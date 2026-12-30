@@ -13,6 +13,9 @@ Usage:
   altra version
   altra status
   altra profile
+  altra telemetry
+  altra storage-profile <path> <block-bytes> <repeats>
+  altra tiny-profile-run <model> <steps> <scalar|fast> <ids...>
   altra power-profile
   altra calibrate
   altra gpu-probe
@@ -23,33 +26,51 @@ Usage:
   altra external-bench <absolute-llama-bench-b13368> <absolute-model> <prompt-count> <generation-count> <repeats>=5
   altra lfm-bench-prefill <absolute-binary> <absolute-LFM-model> <steps> <repeats>=5 <token IDs...>
   altra lfm-bench <absolute-binary> <absolute-LFM-model> <steps> <repeats>=5 <token IDs...>
+  altra identity <model.gguf>
   altra inspect <model.gguf>
+  altra moe-run-mode <verified-official-Q8_0-model> <steps> <grouped|grouped-auto|cache|hybrid|hybrid-strict|hybrid-auto> <IDs...>
+  altra moe-run-ids <verified-official-Q8_0-model> <steps> <IDs...>
+  altra moe-run <verified-official-Q8_0-model> <steps> <prompt>
   altra moe-layer-probe <model.gguf> <routed-layer-index>
   altra inspect-moe <full-model.gguf>
   altra inspect-moe-header <header-range-file> <declared-full-size-bytes>
   altra tokenize <TinyStories Q8_0.gguf> <prompt>
+  altra run-ids-cancellable <model> <steps> <scalar|fast> <deadline-ms> <IDs...>
+  altra lfm-run-ids-cancellable <model> <steps> <scalar|fast> <deadline-ms> <IDs...>
   altra run-ids <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra run <TinyStories Q8_0.gguf> <steps> <prompt>
   altra run-ids-fast <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra run-fast <TinyStories Q8_0.gguf> <steps> <prompt>
   altra run-auto <TinyStories Q8_0.gguf> <steps> <prompt>
   altra lfm-run-ids <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
+  altra lfm-kv-trial <model> <4|8> <prompt IDs...>
+  altra lfm-thermal-run <model> <steps> <worker-cap> <sensor|none> <hot-mC> <cool-mC> <IDs...>
+  altra lfm-resident <model> <steps> <device-MiB> <host-stage-MiB> <IDs...>
+  altra lfm-graph-auto <model> <steps> <budget-MiB> <prompt IDs...>
+  altra lfm-graph-trace <model> <steps> <GPU-percent> <total-MiB> <resident-MiB> <serial|overlap> <refuse|fallback> <IDs...>
+  altra lfm-graph <model> <steps> <GPU-percent> <total-MiB> <resident-MiB> <serial|overlap> <refuse|fallback> <IDs...>
   altra lfm-offload <LFM model> <steps> <GPU-row-percent (1..100)> <device-budget-MiB> <token IDs...>
   altra lfm-run-ids-prefill <LFM model> <steps> <prompt token IDs...>
   altra lfm-run-ids-fused <LFM model> <steps> <workers> <prompt token IDs...>
   altra lfm-run-ids-parallel <LFM model> <steps> <workers> <prompt token IDs...>
   altra lfm-run-ids-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
+  altra lfm-chat-multi <model> <steps> <role> <message> [role message...]
+  altra lfm-chat-tokenize <model> <role> <message> [role message...]
   altra lfm-chat <LFM model> <steps> <system (or empty)> <user>
   altra lfm-profile-run <LFM model> <steps> <workers> <prompt token IDs...>
   altra lfm-trace <LFM model> <steps (1..8)> <prompt token IDs...>
   altra lfm-checkpoint-save <model> <private-dir> <capacity> <prompt IDs...>
+  altra lfm-checkpoint-resume-batched <model> <private-dir> <revision> <steps> <full prompt IDs...>
   altra lfm-checkpoint-resume <model> <private-dir> <revision> <steps> <full prompt IDs...>
+  altra lfm-verify-proposal <model> <prompt-count> <remaining> <prompt IDs then proposal IDs>
+  altra lfm-speculate <model> <steps> <off|fixed|adaptive> <depth (0..8)> <prompt IDs...>
+  altra lfm-batched <LFM model> <steps> <chunk (0=auto,1..128)> <scalar|fast> <prompt IDs...>
   altra lfm-context <LFM model> <steps> <prompt token IDs...>
-  altra lfm-tokenize <LFM2.5-2.6B Q8_0.gguf> <supported Unicode prompt>
-  altra lfm-run-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <supported Unicode prompt>
-  altra lfm-run-auto <LFM2.5-2.6B Q8_0.gguf> <steps> <supported Unicode prompt>
+  altra lfm-tokenize <LFM2.5-2.6B Q8_0.gguf> <Unicode prompt>
+  altra lfm-run-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <Unicode prompt>
+  altra lfm-run-auto <LFM2.5-2.6B Q8_0.gguf> <steps> <Unicode prompt>
 
-Narrow CPU references: TinyStories Q8_0 and LFM2.5-2.6B Q8_0 raw tokens, bounded Unicode subset and pinned simple-chat branch.
+Narrow CPU references: TinyStories Q8_0 and LFM2.5-2.6B Q8_0 raw tokens, full Unicode tokenizer and pinned plain multi-turn chat branch.
 No general model compatibility, generic chat-template interpreter or GPU qualification.
 """
 }
@@ -270,7 +291,7 @@ priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool, auto: 
         std.sys.Stdio.eprintln("Unsupported LFM vocabulary.")
         return 2
     }
-    let encoded = if chat { altra.lfmtokenizer.encode_simple_chat(tok, system, prompt, true) } else { altra.lfmtokenizer.encode_unicode_subset(tok, prompt, true) }
+    let encoded = if chat { altra.lfmtokenizer.encode_simple_chat(tok, system, prompt, true) } else { altra.lfmtokenizer.encode_unicode(tok, prompt, true) }
     let .Ok(ids) = encoded else {
         std.sys.Stdio.eprintln("Unsupported prompt or chat template; input must be within the qualified Unicode subset.")
         return 2
@@ -451,7 +472,7 @@ priv fn lfm_trace(path:str,steps:u64,ids:[str]) -> u8
 }
 
 priv fn lfm_context(path: str, steps: u64, ids: [str]) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,std.sys.Process, std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL }
     fails {std.sys.IoError, altra.policy.AdmissionError, altra.lfm.LfmError, altra.cpu.CpuError, altra.context.ContextError} {
     if steps == 0 || ids.len() == 0 || steps > 128 || ids.len() > 128 || ids.len()+steps > 128 { return 2 }
     let prompt = Vec.with_capacity<u64>(ids.len())
@@ -497,7 +518,7 @@ priv fn select_vector(data: [u8], header: altra.gguf.ModelHeader, width: u64) ->
     false
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError, altra.context.ContextError, altra.transfer.TransferError,altra.replay.ReplayError,altra.moe.MoeError } {
+pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError, altra.context.ContextError, altra.transfer.TransferError,altra.replay.ReplayError,altra.moe.MoeError,altra.moerun.RunError,altra.expert_runtime.RuntimeError,altra.forecast.ForecastError,altra.gpu.KernelError } {
     provide { std.sys.Host, std.tasks.PoolTasks,std.Unsafe,altra.gpu.Loader,altra.gpu.CL } {
         let args = std.os.args()
         if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
@@ -512,9 +533,61 @@ pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, alt
             std.sys.Stdio.write_out(readiness_text())?
             return 0
         }
+        if args[0]=="telemetry" && args.len()==1 {
+            std.sys.Stdio.write_out(altra.telemetry.format_inventory(altra.telemetry.inventory()))?
+            std.sys.Stdio.write_out(altra.telemetry.format_memory(altra.telemetry.memory()))?
+            return 0
+        }
+        if args[0]=="storage-profile" && args.len()==4 {
+            let .Some(profile)=altra.storage.measure(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0)? else {return 2}
+            std.sys.Stdio.write_out(altra.storage.format_profile(profile))?
+            return 0
+        }
+        if args[0]=="tiny-profile-run" && args.len()>=5 {
+            if args[3]!="scalar" && args[3]!="fast" {return 2}
+            return altra.phase.run_tiny(args[1],std.num.parse_u64(args[2]) ?? 0,args[4..args.len()],args[3]=="fast")?
+        }
+        if args[0]=="moe-run-mode" && args.len()>=5 {
+            provide {std.os.Libc} {return altra.moerun_cli.run_mode(args[1],std.num.parse_u64(args[2]) ?? 0,args[3],args[4..args.len()])?}
+        }
+        if args[0]=="moe-run-ids" && args.len()>=4 {return altra.moerun_cli.run_ids(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])?}
+        if args[0]=="moe-run" && args.len()==4 {return altra.moerun_cli.run_text(args[1],std.num.parse_u64(args[2]) ?? 0,args[3])?}
         if args[0] == "profile" && args.len() == 1 {
             std.sys.Stdio.write_out(altra.host.format_profile(altra.host.discover()))?
             return 0
+        }
+        if args[0]=="lfm-chat-multi" && args.len()>=5 {return altra.chat_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()],false)?}
+        if args[0]=="lfm-chat-tokenize" && args.len()>=4 {return altra.chat_cli.run(args[1],0,args[2..args.len()],true)?}
+        if (args[0]=="run-ids-cancellable" || args[0]=="lfm-run-ids-cancellable") && args.len()>=6 {
+            if args[3]!="scalar" && args[3]!="fast" {return 2}
+            let limit=std.num.parse_u64(args[4]) ?? std.u64.MAX
+            if args[0]=="run-ids-cancellable"{return altra.cancel.run_tiny(args[1],std.num.parse_u64(args[2]) ?? 0,args[5..args.len()],args[3]=="fast",limit)?}
+            return altra.cancel.run_lfm(args[1],std.num.parse_u64(args[2]) ?? 0,args[5..args.len()],args[3]=="fast",limit)?
+        }
+        if args[0]=="lfm-kv-trial" && args.len()>=4 {
+            return altra.kvtrial_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])?
+        }
+        if args[0]=="lfm-thermal-run" && args.len()>=8 {
+            return altra.thermal_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[4],std.num.parse_i64(args[5]) ?? 999999,std.num.parse_i64(args[6]) ?? 999999,args[7..args.len()])?
+        }
+        if args[0]=="lfm-resident" && args.len()>=6 {
+            return altra.graph_cli.run_resident(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,std.num.parse_u64(args[4]) ?? 0,args[5..args.len()])?
+        }
+        if args[0]=="lfm-graph-auto" && args.len()>=5 {
+            return altra.adaptive_graph.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[4..args.len()])?
+        }
+        if (args[0]=="lfm-graph" || args[0]=="lfm-graph-trace") && args.len()>=9 {
+            return altra.graph_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 999,std.num.parse_u64(args[4]) ?? 0,std.num.parse_u64(args[5]) ?? 999,args[6],args[7],args[8..args.len()],args[0]=="lfm-graph-trace")?
+        }
+        if args[0]=="lfm-verify-proposal" && args.len()>=5 {
+            return altra.speculate_cli.witness(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[4..args.len()])?
+        }
+        if args[0]=="lfm-speculate" && args.len()>=6 {
+            return altra.speculate_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,args[3],std.num.parse_u64(args[4]) ?? 999,args[5..args.len()])?
+        }
+        if args[0]=="lfm-batched" && args.len()>=6 {
+            if args[4]!="scalar" && args[4]!="fast" {return 2}
+            return altra.batch_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[5..args.len()],args[4]=="fast")?
         }
         if args[0]=="power-profile" && args.len()==1 {std.sys.Stdio.write_out(altra.power.format_sample(altra.power.sample()))?; return 0}
         if args[0] == "calibrate" && args.len() == 1 {
@@ -565,6 +638,7 @@ pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, alt
             std.sys.Stdio.eprintln("Benchmark refused: check absolute paths, input limits and model identity.")
             return 2
         }
+        if args[0]=="identity" && args.len()==2 {return altra.identity_cli.run(args[1])?}
         if args[0]=="moe-layer-probe" && args.len()==3 {return altra.moe_cli.probe(args[1],std.num.parse_u64(args[2]) ?? std.u64.MAX)?}
         if args[0]=="inspect-moe" && args.len()==2 {return altra.moe_cli.inspect(args[1],0)?}
         if args[0]=="inspect-moe-header" && args.len()==3 {let n=std.num.parse_u64(args[2]) ?? 0; if n==0{return 2}; return altra.moe_cli.inspect(args[1],n)?}
@@ -591,7 +665,7 @@ pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, alt
         if args[0] == "lfm-chat" && args.len() == 5 { return lfm_text(args[1],std.num.parse_u64(args[2]) ?? 0,args[4],false,true,true,args[3])? }
         if args[0]=="lfm-profile-run" && args.len()>=5 {return lfm_profile_run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[4..args.len()])?}
         if args[0] == "lfm-trace" && args.len() >= 4 {return lfm_trace(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])?}
-        if args[0]=="lfm-checkpoint-save" || args[0]=="lfm-checkpoint-resume" {return altra.context_cli.run(args[0],args[1..args.len()])?}
+        if args[0]=="lfm-checkpoint-save" || args[0]=="lfm-checkpoint-resume" || args[0]=="lfm-checkpoint-resume-batched" {return altra.context_cli.run(args[0],args[1..args.len()])?}
         if args[0] == "lfm-context" && args.len() >= 4 { return lfm_context(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])? }
         std.sys.Stdio.eprintln("Unknown or incomplete command. See altra help.")
         2

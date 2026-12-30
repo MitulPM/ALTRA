@@ -6,6 +6,10 @@ namespace altra.session
 /// memory guarantee. Input model files must not be mutated while mapped.
 pub linear struct MappedModel {
     priv map: std.ReadMap
+    priv fd:std.os.Fd
+    priv path: str
+    priv observed: std.sys.Stat
+    priv workspace:u64
     priv ledger: altra.policy.Ledger
     priv lease: altra.policy.LeaseId
     priv reader: altra.policy.Ticket
@@ -15,7 +19,7 @@ pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
     needs { std.sys.Fs, std.sys.Clock }
     fails {std.sys.IoError, altra.policy.AdmissionError} {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer { std.sys.Fs.close_quiet(move fd) }
+    errdefer { std.sys.Fs.close_quiet(move fd) }
     let st = std.sys.Fs.stat_fd(fd)?
     if st.kind != .File || st.len > limit { fail .NoCapacity }
     let profile = altra.host.discover()
@@ -36,19 +40,69 @@ pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
     altra.policy.mark_allocated(mut ledger, lease)?
     altra.policy.mark_ready(mut ledger, lease)?
     let reader = altra.policy.retain_read(mut ledger, lease)?
-    MappedModel {map: move mapped, ledger: move ledger, lease, reader}
+    MappedModel {map: move mapped,fd:move fd, path:path.clone(), observed:st,workspace:workspace, ledger: move ledger, lease, reader}
 }
 
 pub fn view_of(model: MappedModel) -> [u8] from { model } {
     model.map.view_of()
 }
 
+// A stable-path snapshot is a conservative lifecycle check, not a defense
+// against an uncooperative writer truncating an actively mapped file.
+pub fn unchanged(model:MappedModel)->bool needs {std.sys.Fs} {
+    let observed=try std.sys.Fs.lstat(model.path)
+    let opened=try std.sys.Fs.stat_fd(model.fd)
+    if observed is .Ok(st) {return st==model.observed && opened==.Ok(model.observed)}
+    false
+}
+
 pub fn close(move model: MappedModel)
+    needs {std.sys.Fs}
     fails { std.os.Errno, altra.policy.AdmissionError } {
-    let MappedModel {map, ledger, lease, reader} = move model
+    let MappedModel {map,fd,path:_,observed:_,workspace:_,ledger,lease,reader}=move model
+    defer {std.sys.Fs.close_quiet(move fd)}
     // At this point the caller cannot hold a live borrowed slice. Map
     // teardown actually happens before the accounting entry is retired.
     std.ReadMap.close(move map)?
     altra.policy.release_read(mut ledger, reader)?
     altra.policy.retire(mut ledger, lease)?
+}
+
+test "mapped source replacement is invalidated without touching the original mapped bytes" {
+    provide {std.sys.Host} {
+        let d=std.test.TempDir.new()?
+        defer {std.test.TempDir.close_quiet(move d)}
+        let a=d.join("model.bin")?
+        let b=d.join("replacement.bin")?
+        std.sys.Fs.write_durable(a,[1u8,2,3,4],.Stable)?
+        std.sys.Fs.write_durable(b,[5u8,6,7,8],.Stable)?
+        let m=open(a,16,0)?
+        defer {let _:Option<()>=try close(move m)}
+        assert unchanged(m)
+        std.sys.Fs.rename(b,a)?
+        assert !unchanged(m)
+        // Mapping stays attached to old inode, but now inadmissible.
+        assert view_of(m)==[1u8,2,3,4]
+    }
+}
+
+// Use the pinned Linux system SHA-256 implementation for artifact identity.
+// The retained FD and stable path are checked both before and after hashing.
+pub fn digest(model:MappedModel)->Option<[u8;32]> needs {std.sys.Fs,std.sys.Process} {
+    if !unchanged(model){return .None}
+    let .Some(hex)=altra.bench.hash_file(model.path) else{return .None}
+    if !unchanged(model){return .None}
+    let out:[u8;32]=[0;32]
+    let decoded=try std.enc.hex_decode(hex,mut out)
+    if decoded!=.Ok(32){return .None}
+    .Some(out)
+}
+
+pub struct ModelAccounting {
+    pub mapped_bytes:u64
+    pub workspace_reserved:u64
+    pub ledger:altra.policy.LedgerSummary
+}
+pub fn accounting(model:MappedModel)->ModelAccounting fails {altra.policy.AdmissionError} {
+    ModelAccounting{mapped_bytes:model.map.len(),workspace_reserved:model.workspace,ledger:altra.policy.ledger_summary(model.ledger)?}
 }

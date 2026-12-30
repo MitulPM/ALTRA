@@ -1,0 +1,120 @@
+namespace altra.adaptive_graph
+
+pub fn median(c:altra.gpu.TensorCandidate)->Option<u64> {
+    if !(c.status is .QualifiedForThisFixture) || c.samples.len()<3 {return .None}
+    let samples=Vec.with_capacity<u64>(c.samples.len())
+    for sample in c.samples {if sample.elapsed_ns==0{return .None};samples.push(sample.elapsed_ns)}
+    samples.sort()
+    .Some(samples[samples.len()/2])
+}
+pub fn choose(cal:altra.gpu.TensorCalibration)->altra.gpu.GraphMode {
+    let .Some(cpu)=median(cal.cpu) else{return .CpuOnly}
+    let best=altra.gpu.GraphMode.CpuOnly
+    let cost=cpu
+    if median(cal.gpu) is .Some(n){
+        if n.to_f64()<cost.to_f64()*0.95 {best=cal.gpu.mode;cost=n}
+    }
+    if median(cal.hybrid) is .Some(n){
+        if n.to_f64()<cost.to_f64()*0.95 {best=cal.hybrid.mode}
+    }
+    best
+}
+priv fn percent(mode:altra.gpu.GraphMode)->u64 {
+    match mode {.CpuOnly=>0,.GpuOnly=>100,.Hybrid(p)=>p.to_u64()}
+}
+priv fn print_candidate(c:altra.gpu.TensorCandidate) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let status=match c.status {.QualifiedForThisFixture=>"local-fixture-parity",.Failed(_)=>"failed",.Mismatch=>"mismatch",.InvalidClock=>"invalid-clock"}
+    std.sys.Stdio.eprintln("Tensor candidate GPU percent=${percent(c.mode)} status=${status} samples=${c.samples.len()}")
+    for r in c.samples {
+        std.sys.Stdio.eprintln("elapsed_ns=${r.elapsed_ns}; max_abs_error=${r.maximum_abs_error}; GPU_rows=${r.report.gpu_rows}; CPU_rows=${r.report.cpu_rows}")
+    }
+}
+// Explicit experimental automatic policy. Tensor calibration alone cannot
+// enable device execution: actual same-model full first-step state/logits are
+// compared bitwise against CPU before a GPU plan is admitted. This is
+// still a local runtime check, not a laptop benchmark/quality qualification.
+pub fn run(path:str,steps:u64,budget_mib:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
+    if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps || budget_mib==0 || budget_mib>512{return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for text in raw{let n=std.num.parse_u64(text) ?? std.u64.MAX;if n>=128000{return 2};ids.push(n)}
+    let cap=ids.len()+steps
+    // Two trial states + checkpoint bytes and driver stage admitted together.
+    let workspace=altra.lfm.state_payload_bytes(cap)?*3+budget_mib*1024*1024+128*1024*1024
+    let map=altra.session.open(path,3*1024*1024*1024,workspace)?
+    let p=altra.lfm.program_compile(move map)?
+    defer {let closed:Option<()>=try altra.lfm.program_close(move p);if closed.is_none(){std.sys.Stdio.eprintln("Model close failed.")}}
+    let chosen=altra.gpu.GraphMode.CpuOnly
+    if (try altra.lfm.graph_calibrate(p,budget_mib*1024*1024,50)) is .Ok(cal){
+        print_candidate(cal.cpu)?
+        print_candidate(cal.gpu)?
+        print_candidate(cal.hybrid)?
+        chosen=choose(cal)
+    }
+    let modes=Vec.new<altra.gpu.ShapeMode>()
+    if altra.gpu.probe().state is .Available {
+        // If a real GPU is available, measure each actual model matrix shape.
+        // A shape absent or failing numerical parity remains CPU-only.
+        if (try altra.lfm.graph_calibrate_shapes(p,budget_mib*1024*1024,50)) is .Ok(profiles) {
+            for profile in profiles{
+                print_candidate(profile.cpu)?
+                print_candidate(profile.gpu)?
+                print_candidate(profile.hybrid)?
+                let selected=choose(profile)
+                if selected!=.CpuOnly {modes.push(altra.gpu.ShapeMode{rows:profile.rows,cols:profile.cols,format:profile.format,mode:selected})}
+            }
+        }
+    }
+    chosen=if modes.len()>0 {.Hybrid(50)}else{.CpuOnly}
+    if modes.len()>0{
+        let cold=altra.host.discover()
+        if (cold.available_ram_upper_bound_bytes ?? 0)<512*1024*1024 || cold.on_ac==.Some(false){chosen=.CpuOnly;modes=Vec.new<altra.gpu.ShapeMode>()}
+        else{
+            let trial=altra.lfm.state_new(1)?
+            let base=altra.lfm.state_new(1)?
+            let ref=altra.lfm.step_compiled(p,mut base,ids[0],false,0)?
+            let metrics=altra.lfm.graph_metrics_new()
+            let trial_runtime=altra.lfm.graph_runtime_open(p,0,0,budget_mib*1024*1024,true,false)?
+            let assigned:Option<()>=try altra.lfm.graph_assign_shapes(mut trial_runtime,modes)
+            let attempt:Option<Vec<f32>>=if assigned.is_some(){try altra.lfm.graph_step(p,mut trial,ids[0],true,mut trial_runtime,mut metrics)}else{.None}
+            let closed=altra.lfm.graph_runtime_close(move trial_runtime)
+            if attempt is .Some(logits){
+                let a=Vec.new<u8>()
+                let b=Vec.new<u8>()
+                altra.lfm.state_encode(base,mut a)?
+                altra.lfm.state_encode(trial,mut b)?
+                if !closed || logits!=ref || a!=b || metrics.gpu_rows==0{chosen=.CpuOnly;modes=Vec.new<altra.gpu.ShapeMode>()}
+            }else{chosen=.CpuOnly;modes=Vec.new<altra.gpu.ShapeMode>()}
+        }
+    }
+    std.sys.Stdio.eprintln("Admitted experimental measured GPU shape count=${modes.len()}; exact local trial gate. No hardware qualification claim.")
+    let runtime=altra.lfm.graph_runtime_open(p,0,0,budget_mib*1024*1024,false,false)?
+    defer {if !altra.lfm.graph_runtime_close(move runtime){std.sys.Stdio.eprintln("Graph runtime close failed.")}}
+    altra.lfm.graph_assign_shapes(mut runtime,modes)?
+    let state=altra.lfm.state_new(cap)?
+    let metrics=altra.lfm.graph_metrics_new()
+    let logits=Vec.new<f32>()
+    for i in 0..ids.len(){logits=altra.lfm.graph_step(p,mut state,ids[i],i+1==ids.len(),mut runtime,mut metrics)?}
+    let last=std.perf.now_ns()
+    // Safety reduction only at committed positions; do not re-explore without
+    // requalification, and never change numerical state representation.
+    for i in 0..steps{
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
+        std.sys.Stdio.write_out("${next}\n")?
+        if next==124900 || i+1==steps{break}
+        let now=std.perf.now_ns()
+        if chosen!=.CpuOnly && now-last>=1000000000{
+            let host=altra.host.discover()
+            if (host.available_ram_upper_bound_bytes ?? 0)<512*1024*1024 || host.on_ac==.Some(false){
+                altra.lfm.graph_switch(mut runtime,.CpuOnly)?
+                chosen=.CpuOnly
+                std.sys.Stdio.eprintln("Committed-boundary CPU safety reduction: battery or pressure.")
+            }
+            last=now
+        }
+        logits=altra.lfm.graph_step(p,mut state,next,true,mut runtime,mut metrics)?
+    }
+    std.sys.Stdio.eprintln("Actual GPU rows=${metrics.gpu_rows}, CPU rows=${metrics.cpu_rows}, fallback=${metrics.fallbacks}; full device qualification separate.")
+    0
+}

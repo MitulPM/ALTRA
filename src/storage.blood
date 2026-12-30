@@ -1,0 +1,66 @@
+namespace altra.storage
+
+/// Read-only file access calibration. OS page-cache state is uncontrolled,
+/// so timings are file-read latency, not claimed physical SSD bandwidth.
+pub struct FileSample {
+    pub lane:str
+    pub offset:u64
+    pub elapsed_ns:u64
+    pub checksum:u64
+}
+pub struct FileProfile {
+    pub len:u64
+    pub block_bytes:u64
+    pub sample_count:u64
+    pub samples:Vec<FileSample>
+    pub identity_stable:bool
+}
+priv fn offset_for(i:u64,blocks:u64,block:u64,scatter:bool)->u64 {
+    let index=if scatter {(i*2654435761)%blocks} else {i%blocks}
+    index*block
+}
+priv fn observe_read(fd:std.os.Fd,offset:u64,block:u64,lane:str)->FileSample
+    needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+    let start=std.sys.Clock.now()
+    let bytes=std.sys.Fs.read_exact_at(fd,offset,block)?
+    let finish=std.sys.Clock.now()
+    let checksum:u64=0
+    for b in bytes {checksum+=b.to_u64()}
+    FileSample {lane:lane.clone(),offset:offset,elapsed_ns:if finish>start {finish-start} else {0},checksum:checksum}
+}
+pub fn measure(path:str,block:u64,repeats:u64)->Option<FileProfile>
+    needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+    if block<4096 || block>1048576 || block%4096!=0 || repeats<5 || repeats>50 {return .None}
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File || st.len<block {return .None}
+    let blocks=st.len/block
+    let samples=Vec.with_capacity<FileSample>(repeats*2)
+    for i in 0..repeats {
+        let seq=offset_for(i,blocks,block,false)
+        let scatter=offset_for(i+1,blocks,block,true)
+        // Alternate order to reduce systematic warm-cache bias.
+        if i%2==0 {
+            samples.push(observe_read(fd,seq,block,"sequential")?)
+            samples.push(observe_read(fd,scatter,block,"scattered")?)
+        } else {
+            samples.push(observe_read(fd,scatter,block,"scattered")?)
+            samples.push(observe_read(fd,seq,block,"sequential")?)
+        }
+    }
+    let stable=std.sys.Fs.stat_fd(fd)?==st
+    .Some(FileProfile {len:st.len,block_bytes:block,sample_count:repeats,samples:samples,identity_stable:stable})
+}
+pub fn format_profile(profile:FileProfile)->str {
+    let out="ALTRA file-read calibration schema=1 cache_state=os_page_cache_uncontrolled file_bytes=${profile.len} block_bytes=${profile.block_bytes} pairs=${profile.sample_count} identity_stable=${profile.identity_stable}\n"
+    for s in profile.samples {out.push("lane=${s.lane} offset=${s.offset} elapsed_ns=${s.elapsed_ns} checksum=${s.checksum}\n")}
+    out
+}
+test "file-read offsets are bounded and aligned" {
+    for i in 0..100 {
+        let x=offset_for(i,19,4096,true)
+        assert x<19*4096 && x%4096==0
+        assert offset_for(i,19,4096,false)<19*4096
+    }
+}

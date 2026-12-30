@@ -1,0 +1,130 @@
+namespace altra.moerun_cli
+
+// CLI entry points restricted to the exact pinned official Q8_0 artifact.
+// Structural inspect is separate from full-file SHA qualification.
+pub fn run_ids(path:str,steps:u64,ids:[str]) -> u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process}
+    fails {std.sys.IoError,altra.moerun.RunError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError} {
+    if steps==0 || steps>4096 || ids.len()==0 || ids.len()>4096 || ids.len()+steps>4096 {return 2}
+    let prompt=Vec.with_capacity<u64>(ids.len())
+    for id in ids {
+        let n=std.num.parse_u64(id) ?? std.u64.MAX
+        if n>=65536 {return 2}
+        prompt.push(n)
+    }
+    let available=altra.host.discover().available_ram_upper_bound_bytes ?? 0
+    if available<512*1024*1024 {
+        std.sys.Stdio.eprintln("Refusing LFM2-MoE run: 512 MiB workspace + headroom not available.")
+        return 2
+    }
+    std.sys.Stdio.eprintln("Verifying complete official LFM2-8B-A1B Q8_0 SHA256; no full mmap.")
+    let p=altra.moerun.open_verified(path,16*1024*1024)?
+    defer {altra.moerun.close(move p)}
+    let result=altra.moerun.generate(p,prompt,steps,16*1024*1024,2*1024*1024*1024,0,128*1024*1024)?
+    std.sys.Stdio.eprintln("Committed=${result.committed}; selected-span bytes=${result.bytes_read}; largest range=${result.largest_range}; routed expert count=${result.routed_count}")
+    for id in result.emitted {std.sys.Stdio.write_out("${id}\n")?}
+    0
+}
+
+pub fn run_text(path:str,steps:u64,prompt:str) -> u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process}
+    fails {std.sys.IoError,altra.moerun.RunError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError} {
+    if steps==0 || steps>4096 {return 2}
+    let available=altra.host.discover().available_ram_upper_bound_bytes ?? 0
+    if available<512*1024*1024 {return 2}
+    std.sys.Stdio.eprintln("Verifying complete official LFM2-8B-A1B Q8_0 SHA256; no full mmap.")
+    let p=altra.moerun.open_verified(path,16*1024*1024)?
+    defer {altra.moerun.close(move p)}
+    let .Ok(tok)=altra.lfmtokenizer.load(altra.moerun.program_prefix(p),altra.moerun.program_header(p)) else {
+        std.sys.Stdio.eprintln("Unsupported MoE tokenizer metadata.")
+        return 2
+    }
+    if tok.bos_id!=1 || tok.eos_id!=7 {return 2}
+    let .Ok(ids)=altra.lfmtokenizer.encode_unicode_subset(tok,prompt,true) else {
+        std.sys.Stdio.eprintln("Unsupported prompt.")
+        return 2
+    }
+    if ids.len()==0 || ids.len()>4096 || ids.len()+steps>4096 {return 2}
+    let r=altra.moerun.generate(p,ids,steps,16*1024*1024,2*1024*1024*1024,0,128*1024*1024)?
+    let .Ok(text)=altra.lfmtokenizer.decode_bytes(tok,r.emitted,false) else {return 2}
+    std.sys.Stdio.write_out(text)?
+    std.sys.Stdio.write_out("\n")?
+    0
+}
+
+// Explicit modes. grouped = layer-major 4-token CPU prefill. cache = measured
+// CPU placement/prefetch only; hybrid = exact independent expert projection
+// pair with GPU attempt and explicit CPU fallback; hybrid-strict refuses if
+// device execution cannot complete. None is an automatic speed claim.
+pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process,std.os.Libc,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.moerun.RunError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError,
+           altra.expert_runtime.RuntimeError,altra.transfer.TransferError,altra.policy.AdmissionError,
+           altra.forecast.ForecastError,altra.gpu.KernelError} {
+    if mode!="grouped" && mode!="grouped-auto" && mode!="cache" && mode!="hybrid" && mode!="hybrid-strict" && mode!="hybrid-auto" {return 2}
+    if steps==0 || steps>4096 || ids.len()==0 || ids.len()>4096 || ids.len()+steps>4096 {return 2}
+    let prompt=Vec.with_capacity<u64>(ids.len())
+    for id in ids {
+        let n=std.num.parse_u64(id) ?? std.u64.MAX
+        if n>=65536 {return 2}
+        prompt.push(n)
+    }
+    let available=altra.host.discover().available_ram_upper_bound_bytes ?? 0
+    if available<512*1024*1024 {return 2}
+    std.sys.Stdio.eprintln("Verifying complete pinned official model artifact; no full mmap.")
+    let p=altra.moerun.open_verified(path,16*1024*1024)?
+    defer {altra.moerun.close(move p)}
+    if mode=="grouped" || mode=="grouped-auto" {
+        let chunk=4
+        if mode=="grouped-auto"{
+            let sample=altra.moerun.calibrate_grouped(p,prompt,128*1024*1024)?
+            chunk=sample.chunk
+            std.sys.Stdio.eprintln("Actual routed prefill calibration: serial_ns=${sample.serial_ns}; grouped_ns=${sample.grouped_ns}; exact=${sample.exact}; selected_chunk=${chunk}")
+        }
+        let r=altra.moerun.generate_grouped(p,prompt,steps,chunk,16*1024*1024,128*1024*1024,128*1024*1024)?
+        std.sys.Stdio.eprintln("Grouped CPU prefill; committed=${r.committed}; actual bytes=${r.bytes_read}; routed slots=${r.routed_count}")
+        for id in r.emitted {std.sys.Stdio.write_out("${id}\n")?}
+        return 0
+    }
+    std.sys.Stdio.eprintln("Preparing trusted expert range SHA manifest from verified immutable artifact (second bounded read pass).")
+    let source=altra.moerun.open_runtime_source(p,path)?
+    defer {altra.transfer.close_source(move source)}
+    let rt=altra.moerun.runtime_new(p,source,32*1024*1024,available,true)?
+    let auto=mode=="hybrid-auto"
+    let qualified=false
+    if auto && (altra.gpu.probe().state is .Available) {
+        let limits=try altra.gpu.q8_device_limits()
+        if limits is .Ok(d) {
+            // Conservative device/host admission; limits are upper bounds,
+            // not observed free VRAM. Real local fixture must also pass.
+            if d.global_memory_bytes>=64*1024*1024 && d.max_allocation_bytes>=4*1024*1024 &&
+               available>=576*1024*1024 {
+                qualified=altra.gpu.graph_expert_pair_smoke_fixture()
+            }
+        }
+    }
+    let hybrid=mode!="cache" && (!auto||qualified)
+    let graph_mode:altra.gpu.GraphMode=if hybrid {.Hybrid(50)} else {.CpuOnly}
+    let placement_mode:altra.moe_placement.Mode=if auto {.Adaptive} else if hybrid {.FixedHybrid}else{.Cpu}
+    let placement=altra.moe_placement.new(placement_mode,qualified,48)
+    if auto {std.sys.Stdio.eprintln("Adaptive expert placement; actual local GPU fixture qualified=${qualified}; CPU until measured exact pair advantage.")}
+    let fallback:altra.gpu.GraphFallback=if mode=="hybrid-strict" {.Refuse} else {.ExplicitCpu}
+    let gpu=altra.gpu.new_q8_graph_runtime(altra.gpu.Q8GraphConfig{
+       model_id:altra.moerun.runtime_scope(),generation:1,mode:graph_mode,fallback:fallback,
+       resident_tensor_a:.None,resident_tensor_b:.None,resident_budget_bytes:if auto&&qualified{16*1024*1024}else{0},
+       stream_budget_bytes:32*1024*1024,forced_serial:false})?
+    defer {let cleanup=try altra.gpu.close_q8_graph_runtime(move gpu)
+        if cleanup.is_err(){std.sys.Stdio.eprintln("Warning: GPU cleanup failure.")}
+    }
+    let r=altra.moerun.generate_runtime_planned(p,prompt,steps,16*1024*1024,2*1024*1024*1024,0,
+       128*1024*1024,source,mut rt,mut gpu,mut placement,true)?
+    let ps=altra.moe_placement.stats(placement)
+    if auto {
+       std.sys.Stdio.eprintln("Adaptive receipts: trials=${ps.trials}; physical trials=${ps.physical_trials}; rejected=${ps.rejected}; GPU commits=${ps.gpu_commits}; CPU commits=${ps.cpu_commits}; explicit fallback commits=${ps.fallback_commits}")
+    }
+    let c=altra.expert_runtime.counters(rt)
+    let f=altra.expert_runtime.forecast_outcome(rt)
+    std.sys.Stdio.eprintln("Mode=${mode}; committed=${r.committed}; actual bytes=${r.actual_bytes}; logical bytes=${r.logical_bytes}; prefetched bytes=${r.prefetch_bytes}; GPU pairs=${r.gpu_pairs}; fallback pairs=${r.gpu_fallbacks}; cache hits=${c.cache_reads}; predictions queued=${c.prefetch_queued}; matched parts=${f.matched_parts}; wrong loaded bytes=${f.loaded_not_needed_bytes}")
+    for id in r.emitted {std.sys.Stdio.write_out("${id}\n")?}
+    0
+}

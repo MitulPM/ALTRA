@@ -23,9 +23,28 @@ install -m 0644 -- "$root/docs/licenses/llama.cpp-MIT.txt" "$stage/licenses/"
 "$stage/bin/altra" version
 "$stage/bin/altra" status
 "$stage/bin/altra" gpu-probe
+# Record the source tree and exact packaged binary. The compiler pin is the
+# declared build contract; independent compiler reproducibility needs a rebuild.
+{
+  printf 'format=altra-development-package-v2\n'
+  printf 'target=linux-x86_64\n'
+  printf 'declared_blood_toolchain=0.0.28\n'
+  printf 'model_weights_bundled=false\n'
+  printf 'external_gpu_driver=OpenCL_optional\n'
+  printf 'external_system_tools=sha256sum_for_identity_and_benchmarking\n'
+  printf 'binary_sha256='
+  sha256sum "$stage/bin/altra" | cut -d' ' -f1
+  printf 'source_manifest_sha256='
+  (cd "$root" && find src -maxdepth 1 -type f -name '*.blood' -print0 | sort -z | xargs -0 sha256sum && sha256sum package.blood) | sha256sum | cut -d' ' -f1
+  if command -v readelf >/dev/null 2>&1; then
+    readelf -d "$stage/bin/altra" | sed -n 's/.*Shared library: \[\(.*\)\]/dynamic_dependency=\1/p' | sort -u
+  else
+    printf 'dynamic_dependency=unknown_readelf_unavailable\n'
+  fi
+} > "$stage/BUILD-METADATA"
 (
   cd -- "$stage"
-  sha256sum bin/altra LICENSE NOTICE IMPLEMENTATION.md licenses/llama.cpp-MIT.txt > SHA256SUMS
+  sha256sum bin/altra LICENSE NOTICE IMPLEMENTATION.md BUILD-METADATA licenses/llama.cpp-MIT.txt > SHA256SUMS
 )
 archive="altra-0.0.1-dev-linux-x86_64.tar.gz"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=ustar -C "$tmp" -cf - "$(basename -- "$stage")" | gzip -n > "$out/$archive"

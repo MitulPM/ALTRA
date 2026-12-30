@@ -28,6 +28,10 @@ pub extern service CL {
     @indirect fn enqueue(fp: u64, queue: u64, kernel: u64, dim: u32, offset: u64, mut global: u64, local: u64, events: u32, wait: u64, event: u64) -> i32
     @indirect fn write_buffer(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr input: [f32], events: u32, wait: u64, event: u64) -> i32
     @indirect fn read_buffer(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr mut out: [f32], events: u32, wait: u64, event: u64) -> i32
+    @indirect fn write_event(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr input: [f32], events: u32, wait: u64, mut event: u64) -> i32
+    @indirect fn enqueue_event(fp: u64, queue: u64, kernel: u64, dim: u32, offset: u64, mut global: u64, local: u64, events: u32, wait: u64, mut event: u64) -> i32
+    @indirect fn read_event(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr mut out: [f32], events: u32, wait: u64, mut event: u64) -> i32
+    @indirect fn event_profile(fp: u64, event: u64, property: u32, bytes: u64, mut value: u64, mut actual: u64) -> i32
     @indirect fn release(fp: u64, handle: u64) -> i32
 }
 
@@ -137,6 +141,7 @@ pub enum KernelError {
     CacheFull
     CacheMiss
     StaleGeneration
+    UnsupportedFormat
 }
 
 priv fn checked_status(code: i32) fails { KernelError } {
@@ -513,6 +518,8 @@ pub linear struct Q8Session {
     priv read_fn: u64
     priv finish_fn: u64
     priv flush_fn: u64
+    priv profile_fn: u64
+    priv free_event: u64
     priv free_context: u64
     priv free_queue: u64
     priv free_program: u64
@@ -520,6 +527,7 @@ pub linear struct Q8Session {
     priv free_buffer: u64
     priv rows: u32
     priv cols: u32
+    priv format: u32
     priv device_bytes: u64
     priv budget_bytes: u64
     priv staging: Vec<f32>
@@ -547,7 +555,15 @@ pub fn q8_session_stats(session: Q8Session) -> SessionStats {
 /// Admit actual packed bytes plus recurrent input/output device buffers and
 /// reusable host result staging under an explicit 512 MiB combined cap.
 pub fn open_q8_session(weights: [u8], rows: u32, cols: u32, budget_bytes: u64) -> Q8Session needs { Loader, CL } fails { KernelError } {
-    let _stride = q8_weight_stride(weights, rows, cols)?
+    open_packed_session(weights,rows,cols,8,budget_bytes)?
+}
+
+priv fn open_packed_session(weights:[u8],rows:u32,cols:u32,format:u32,budget_bytes:u64) -> Q8Session needs {Loader,CL} fails {KernelError} {
+    open_packed_session_on(weights,rows,cols,format,budget_bytes,.None)?
+}
+
+priv fn open_packed_session_on(weights:[u8],rows:u32,cols:u32,format:u32,budget_bytes:u64,expected_device:Option<u64>) -> Q8Session needs {Loader,CL} fails {KernelError} {
+    let _stride=if format==8 {q8_weight_stride(weights,rows,cols)?}else if format==12 {q4_weight_stride(weights,rows,cols)?}else{fail KernelError.InvalidShape}
     let wbytes = weights.len()
     let ibytes = cols.to_u64()*4
     let obytes = rows.to_u64()*4
@@ -559,6 +575,7 @@ pub fn open_q8_session(weights: [u8], rows: u32, cols: u32, budget_bytes: u64) -
     if loader == 0 { fail KernelError.LoaderMissing }
     errdefer close_native(loader)
     let device = first_gpu(loader)?
+    if expected_device.is_some() && expected_device!=.Some(device) {fail KernelError.StaleGeneration}
     let info = get_symbol(loader, c"clGetDeviceInfo")?
     let max_alloc: u64 = 0
     let total_mem: u64 = 0
@@ -580,6 +597,8 @@ pub fn open_q8_session(weights: [u8], rows: u32, cols: u32, budget_bytes: u64) -
     let read_fn = get_symbol(loader, c"clEnqueueReadBuffer")?
     let finish_fn = get_symbol(loader, c"clFinish")?
     let flush_fn = get_symbol(loader, c"clFlush")?
+    let profile_fn = get_symbol(loader, c"clGetEventProfilingInfo")?
+    let free_event = get_symbol(loader, c"clReleaseEvent")?
     let free_context = get_symbol(loader, c"clReleaseContext")?
     let free_queue = get_symbol(loader, c"clReleaseCommandQueue")?
     let free_program = get_symbol(loader, c"clReleaseProgram")?
@@ -591,10 +610,10 @@ pub fn open_q8_session(weights: [u8], rows: u32, cols: u32, budget_bytes: u64) -
     let context_raw = CL.create_context(context_fn, 0, 1, mut dev, 0, 0, mut err)
     let context = checked_handle(context_raw, err)?
     errdefer release_native(free_context, context)
-    let queue_raw = CL.create_queue(queue_fn, context, device, 0, mut err)
+    let queue_raw = CL.create_queue(queue_fn, context, device, 2, mut err)
     let queue = checked_handle(queue_raw, err)?
     errdefer release_native(free_queue, queue)
-    let source = packed_kernel_source()
+    let source = if format==12 {q4_kernel_source()}else{packed_kernel_source()}
     let src_ptr = source.as_ptr()
     let program_raw = CL.create_program(program_fn, context, 1, mut src_ptr, 0, mut err)
     let program = checked_handle(program_raw, err)?
@@ -636,6 +655,8 @@ pub fn open_q8_session(weights: [u8], rows: u32, cols: u32, budget_bytes: u64) -
         read_fn
         finish_fn
         flush_fn
+        profile_fn
+        free_event
         free_context
         free_queue
         free_program
@@ -643,6 +664,7 @@ pub fn open_q8_session(weights: [u8], rows: u32, cols: u32, budget_bytes: u64) -
         free_buffer
         rows
         cols
+        format
         device_bytes
         budget_bytes: std.num.min(budget_bytes, 536870912)
         staging: move staging
@@ -674,6 +696,11 @@ priv fn read_device(mut session: Q8Session) needs { CL } fails { KernelError } {
 /// rebuilding program. Driver errors poison the session; malformed input
 /// rejected before enqueue does not. No partial caller output is committed.
 pub fn dispatch_q8_session(mut session: Q8Session, activation: [f32], mut output: [f32]) needs { CL } fails { KernelError } {
+    if session.format!=8 {fail KernelError.InvalidShape}
+    dispatch_packed_session(mut session,activation,mut output)?
+}
+
+priv fn dispatch_packed_session(mut session:Q8Session,activation:[f32],mut output:[f32]) needs {CL} fails {KernelError} {
     if session.poisoned { fail KernelError.SessionPoisoned }
     if activation.len() != session.cols.to_u64() || output.len() != session.rows.to_u64() {
         fail KernelError.InvalidShape
@@ -770,6 +797,7 @@ test "Persistent packed-weight Q8_0 session checks admission and dispatches twic
 /// serialize the work; qualification must measure actual overlap. No fallback.
 /// CPU weight buffers are caller-owned; extra CPU output scratch is admitted.
 pub fn dispatch_q8_partitioned(mut session: Q8Session, cpu_weights: [u8], activation: [f32], mut output: [f32]) needs { CL } fails { KernelError } {
+    if session.format!=8 {fail KernelError.InvalidShape}
     if session.poisoned { fail KernelError.SessionPoisoned }
     let gpu_rows = session.rows.to_u64()
     if activation.len() != session.cols.to_u64() || output.len() <= gpu_rows ||
@@ -1502,5 +1530,1790 @@ test "Resident cache budget, explicit miss and actual immutable identity reuse w
         assert(missing is .Err(.CacheMiss))
         assert(y[0] == -99.0 && stats.reserved_bytes == 0 && stats.resident_count == 0)
         assert(closed.is_ok())
+    }
+}
+
+/// Device event durations share the device's profiling clock; host intervals
+/// use the host monotonic clock. They are never compared as absolute times.
+pub struct JointTiming {
+    pub upload_ns: Option<u64>
+    pub kernel_ns: Option<u64>
+    pub download_ns: Option<u64>
+    pub cpu_ns: Option<u64>
+    pub host_wait_ns: Option<u64>
+    pub host_total_ns: Option<u64>
+    pub uploaded_bytes: u64
+    pub downloaded_bytes: u64
+    pub gpu_rows: u32
+    pub cpu_rows: u32
+    pub forced_serial: bool
+}
+
+priv fn monotonic_interval(begin: u64, end: u64) -> Option<u64> {
+    if end < begin { return .None }
+    .Some(end-begin)
+}
+
+priv fn profile_interval(session: Q8Session, event: u64) -> Option<u64> needs { CL } {
+    if event == 0 { return .None }
+    let begin: u64 = 0
+    let end: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    if CL.event_profile(session.profile_fn, event, 0x1282, 8, mut begin, mut a) != 0 ||
+        CL.event_profile(session.profile_fn, event, 0x1283, 8, mut end, mut b) != 0 ||
+        a != 8 || b != 8 {
+        return .None
+    }
+    monotonic_interval(begin,end)
+}
+
+priv fn cpu_suffix(weights: [u8], input: [f32], mut stage: [f32]) fails { KernelError } {
+    if stage.len()==0 { return }
+    let result = try altra.cpu.matvec_q8_0(weights,input,mut stage)
+    if result.is_err() { fail KernelError.CpuFailure }
+}
+
+/// Real profiled driver events plus host CPU/merge measurement. If the
+/// driver cannot supply event timestamps, those fields remain unknown;
+/// a serial control runs CPU only after device result completion.
+pub fn dispatch_q8_profiled(mut session: Q8Session, cpu_weights: [u8], activation: [f32], mut output: [f32], forced_serial: bool) -> JointTiming needs { CL, std.sys.Clock } fails { KernelError } {
+    if session.format!=8 {fail KernelError.InvalidShape}
+    dispatch_packed_profiled(mut session,cpu_weights,activation,mut output,forced_serial)?
+}
+
+priv fn dispatch_packed_profiled(mut session:Q8Session,cpu_weights:[u8],activation:[f32],mut output:[f32],forced_serial:bool) -> JointTiming needs {CL,std.sys.Clock} fails {KernelError} {
+    if session.poisoned { fail KernelError.SessionPoisoned }
+    let g = session.rows.to_u64()
+    if activation.len()!=session.cols.to_u64() || output.len()<g ||
+        output.len()-g>std.u32.MAX.to_u64() {
+        fail KernelError.InvalidShape
+    }
+    let c = output.len()-g
+    if c>0 {
+        let _stride=if session.format==12{q4_weight_stride(cpu_weights,c.to_u32(),session.cols)?}else{q8_weight_stride(cpu_weights,c.to_u32(),session.cols)?}
+    } else if cpu_weights.len()!=0 { fail KernelError.InvalidShape }
+    if session.dispatches==std.u64.MAX ||
+        session.device_bytes+output.len()*4>session.budget_bytes {
+        fail KernelError.BudgetExceeded
+    }
+    validate_finite(activation)?
+    let cpu_stage = Vec.filled<f32>(c,0.0)
+    let upload:u64=0
+    let compute:u64=0
+    let download:u64=0
+    errdefer { session.poisoned=true }
+    let result=try profiled_native(mut session,cpu_weights,activation,activation,mut cpu_stage[0..c],forced_serial,mut upload,mut compute,mut download)
+    // Every created event is released once, including partial driver failure.
+    // Drain before releasing events when the submission did not complete.
+    if result.is_err() { release_native(session.finish_fn,session.queue) }
+    let up_rc=if upload!=0 {CL.release(session.free_event,upload)}else{0}
+    let compute_rc=if compute!=0 {CL.release(session.free_event,compute)}else{0}
+    let down_rc=if download!=0 {CL.release(session.free_event,download)}else{0}
+    let timing=result?
+    checked_status(up_rc)?
+    checked_status(compute_rc)?
+    checked_status(down_rc)?
+    for i in 0..g { output[i]=session.staging[i] }
+    for i in 0..c { output[g+i]=cpu_stage[i] }
+    session.dispatches+=1
+    timing
+}
+
+priv fn profiled_native(mut session:Q8Session,cpu_weights:[u8],activation:[f32],cpu_activation:[f32],mut cpu_stage:[f32],forced_serial:bool,mut upload:u64,mut compute:u64,mut download:u64) -> JointTiming needs {CL,std.sys.Clock} fails {KernelError} {
+    let begin=std.sys.Clock.now()
+    let g=session.rows.to_u64()
+    let c=cpu_stage.len()
+    checked_status(CL.write_event(session.write_fn,session.queue,session.input,1,0,activation.len()*4,activation,0,0,mut upload))?
+    if upload==0 { fail KernelError.NullHandle }
+    let rows=g
+    checked_status(CL.enqueue_event(session.enqueue_fn,session.queue,session.kernel,1,0,mut rows,0,0,0,mut compute))?
+    if compute==0 { fail KernelError.NullHandle }
+    checked_status(CL.release(session.flush_fn,session.queue))?
+    let cpu_ns:Option<u64>=.None
+    if !forced_serial && c>0 {
+        let start=std.sys.Clock.now()
+        cpu_suffix_packed(session.format,cpu_weights,cpu_activation,mut cpu_stage[0..c])?
+        cpu_ns=monotonic_interval(start,std.sys.Clock.now())
+    }
+    let wait=std.sys.Clock.now()
+    checked_status(CL.read_event(session.read_fn,session.queue,session.output,1,0,g*4,mut session.staging[0..g],0,0,mut download))?
+    if download==0 { fail KernelError.NullHandle }
+    checked_status(CL.release(session.finish_fn,session.queue))?
+    let host_wait=monotonic_interval(wait,std.sys.Clock.now())
+    if forced_serial && c>0 {
+        let start=std.sys.Clock.now()
+        cpu_suffix_packed(session.format,cpu_weights,cpu_activation,mut cpu_stage[0..c])?
+        cpu_ns=monotonic_interval(start,std.sys.Clock.now())
+    }
+    validate_finite(session.staging[0..g])?
+    validate_finite(cpu_stage[0..c])?
+    JointTiming {
+        upload_ns:profile_interval(session,upload)
+        kernel_ns:profile_interval(session,compute)
+        download_ns:profile_interval(session,download)
+        cpu_ns
+        host_wait_ns:host_wait
+        host_total_ns:monotonic_interval(begin,std.sys.Clock.now())
+        uploaded_bytes:activation.len()*4
+        downloaded_bytes:g*4
+        gpu_rows:session.rows
+        cpu_rows:c.to_u32()
+        forced_serial
+    }
+}
+
+priv fn cached_profiled(mut slot:Option<Q8Session>,cpu_weights:[u8],activation:[f32],mut output:[f32],serial:bool) -> JointTiming needs {CL,std.sys.Clock} fails {KernelError} {
+    let current=move slot
+    match move current {
+        .None=>{
+            slot=.None
+            fail KernelError.CacheMiss
+        }
+        .Some(session)=>{
+            let out=try dispatch_q8_profiled(mut session,cpu_weights,activation,mut output,serial)
+            slot=.Some(move session)
+            out?
+        }
+    }
+}
+
+pub fn dispatch_resident_q8_profiled(mut cache:ResidentQ8Cache,key:ResidentQ8Key,cpu_weights:[u8],activation:[f32],mut output:[f32],serial:bool) -> JointTiming needs {CL,std.sys.Clock} fails {KernelError} {
+    if cache.poisoned {fail KernelError.SessionPoisoned}
+    if output.len()<key.rows.to_u64() || cache.hits==std.u64.MAX {fail KernelError.InvalidShape}
+    let extra=(output.len()-key.rows.to_u64())*4
+    if extra>cache.budget-cache.bytes {fail KernelError.BudgetExceeded}
+    let result=if cache.a_key==.Some(key) {
+        cached_profiled(mut cache.a,cpu_weights,activation,mut output,serial)?
+    } else if cache.b_key==.Some(key) {
+        cached_profiled(mut cache.b,cpu_weights,activation,mut output,serial)?
+    } else {fail KernelError.CacheMiss}
+    cache.hits+=1
+    result
+}
+
+@derive(Copy,Eq)
+pub enum GraphMode {
+    CpuOnly
+    GpuOnly
+    Hybrid(u32)
+}
+
+@derive(Copy,Eq)
+pub enum GraphFallback {
+    Refuse
+    ExplicitCpu
+}
+
+/// Immutable model identity and fixed statically selected resident candidates.
+/// Separate resident and stream reservations prevent double-counting.
+pub struct Q8GraphConfig {
+    pub model_id:u64
+    pub generation:u64
+    pub mode:GraphMode
+    pub fallback:GraphFallback
+    pub resident_tensor_a:Option<u64>
+    pub resident_tensor_b:Option<u64>
+    pub resident_budget_bytes:u64
+    pub stream_budget_bytes:u64
+    pub forced_serial:bool
+}
+
+@derive(Copy)
+pub struct ShapeMode {pub rows:u32,pub cols:u32,pub format:u32,pub mode:GraphMode}
+
+pub linear struct Q8GraphRuntime {
+    priv config:Q8GraphConfig
+    priv cache:ResidentQ8Cache
+    priv completed:u64
+    priv fallback_count:u64
+    priv shape_modes:Vec<ShapeMode>
+    priv full_cache:Option<MultiResidentCache>
+}
+
+@derive(Copy,Eq)
+pub enum GraphExecution {
+    CpuOnly
+    CpuFallback
+    ResidentGpu
+    ResidentHybrid
+    StreamedGpu
+    StreamedHybrid
+}
+
+pub struct GraphMatvecReport {
+    pub execution:GraphExecution
+    pub fallback_reason:Option<KernelError>
+    pub discarded_gpu_attempt:bool
+    pub gpu_rows:u32
+    pub cpu_rows:u32
+    pub resident_weight_hit:bool
+    pub device_weight_upload_bytes:u64
+    pub session_opens:u64
+    pub upload_ns:Option<u64>
+    pub kernel_ns:Option<u64>
+    pub download_ns:Option<u64>
+    pub cpu_ns:Option<u64>
+    pub host_wait_ns:Option<u64>
+    pub host_total_ns:Option<u64>
+    pub activation_upload_bytes:u64
+    pub result_download_bytes:u64
+    pub forced_serial:bool
+}
+
+pub fn new_q8_graph_runtime(config:Q8GraphConfig) -> Q8GraphRuntime fails {KernelError} {
+    if config.model_id==0 || config.generation==0 || config.stream_budget_bytes==0 ||
+       config.resident_budget_bytes>536870912 ||
+       config.stream_budget_bytes>536870912-config.resident_budget_bytes {
+        fail KernelError.BudgetExceeded
+    }
+    if (config.resident_tensor_a.is_some() || config.resident_tensor_b.is_some()) &&
+       config.resident_budget_bytes==0 {fail KernelError.BudgetExceeded}
+    if config.resident_tensor_a.is_some() && config.resident_tensor_a==config.resident_tensor_b {
+        fail KernelError.InvalidShape
+    }
+    if config.mode is .Hybrid(p) {
+        if p==0 || p>=100 {fail KernelError.InvalidShape}
+    }
+    let cache=new_resident_q8_cache(std.num.max(config.resident_budget_bytes,1))?
+    Q8GraphRuntime {config:config.clone(),cache:move cache,completed:0,fallback_count:0,shape_modes:Vec.new<ShapeMode>(),full_cache:.None}
+}
+
+pub fn close_q8_graph_runtime(move runtime:Q8GraphRuntime) needs {Loader,CL} fails {KernelError} {
+    let Q8GraphRuntime {cache,full_cache,..}=move runtime
+    let full=try close_optional_multi(move full_cache)
+    let small=try close_resident_q8_cache(move cache)
+    full?
+    small?
+}
+
+pub fn graph_resident_stats(runtime:Q8GraphRuntime) -> ResidentQ8Stats {
+    resident_q8_stats(runtime.cache)
+}
+
+priv fn graph_report(kind:GraphExecution,gpu_rows:u32,cpu_rows:u32,serial:bool) -> GraphMatvecReport {
+    GraphMatvecReport {
+        execution:kind,fallback_reason:.None,discarded_gpu_attempt:false,gpu_rows,cpu_rows,resident_weight_hit:false,
+        device_weight_upload_bytes:0,session_opens:0,upload_ns:.None,kernel_ns:.None,
+        download_ns:.None,cpu_ns:.None,host_wait_ns:.None,host_total_ns:.None,
+        activation_upload_bytes:0,result_download_bytes:0,forced_serial:serial
+    }
+}
+
+priv fn sum_time(a:Option<u64>,b:Option<u64>) -> Option<u64> {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            if x<=std.u64.MAX-y {return .Some(x+y)}
+        }
+    }
+    .None
+}
+
+priv fn absorb_timings(mut report:GraphMatvecReport,timing:JointTiming,first:bool) {
+    if first {
+        report.upload_ns=timing.upload_ns
+        report.kernel_ns=timing.kernel_ns
+        report.download_ns=timing.download_ns
+        report.host_wait_ns=timing.host_wait_ns
+    } else {
+        report.upload_ns=sum_time(report.upload_ns,timing.upload_ns)
+        report.kernel_ns=sum_time(report.kernel_ns,timing.kernel_ns)
+        report.download_ns=sum_time(report.download_ns,timing.download_ns)
+        report.host_wait_ns=sum_time(report.host_wait_ns,timing.host_wait_ns)
+    }
+    // A static row-partition evaluates the CPU suffix exactly once on the
+    // last GPU chunk, not once per chunk.
+    if timing.cpu_rows>0 {report.cpu_ns=timing.cpu_ns}
+    report.activation_upload_bytes+=timing.uploaded_bytes
+    report.result_download_bytes+=timing.downloaded_bytes
+}
+
+priv fn chunk_profiled(weights:[u8],cpu_weights:[u8],activation:[f32],gpu_rows:u32,cols:u32,mut output:[f32],budget:u64,serial:bool) -> JointTiming needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let s=open_q8_session(weights,gpu_rows,cols,budget)?
+    let dispatch=try dispatch_q8_profiled(mut s,cpu_weights,activation,mut output,serial)
+    let close=try close_q8_session(move s)
+    let profile=dispatch?
+    close?
+    profile
+}
+
+priv fn graph_stream(weights:[u8],activation:[f32],rows:u32,cols:u32,gpu_rows:u32,mut output:[f32],budget:u64,serial:bool) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let stride=q8_full_stride(weights,activation,rows,cols,output.len())?
+    let cpu_rows=rows-gpu_rows
+    let cpu_stage=cpu_rows.to_u64()*4
+    if cpu_stage>budget {fail KernelError.BudgetExceeded}
+    let _minimum=q8_rows_per_chunk(cols,rows,gpu_rows,budget-cpu_stage,DeviceLimits{max_allocation_bytes:std.u64.MAX,global_memory_bytes:std.u64.MAX})?
+    let limits=q8_device_limits()?
+    let n=q8_rows_per_chunk(cols,rows,gpu_rows,budget-cpu_stage,limits)?
+    let remaining=budget-rows.to_u64()*4
+    let stage=Vec.filled<f32>(rows.to_u64(),0.0)
+    let report=graph_report(if cpu_rows==0 {GraphExecution.StreamedGpu}else{GraphExecution.StreamedHybrid},gpu_rows,cpu_rows,serial)
+    let start=std.sys.Clock.now()
+    let r:u32=0
+    let empty:[u8]=[]
+    while r<gpu_rows {
+        let count=std.num.min(n,gpu_rows-r)
+        let a=r.to_u64()
+        let b=a+count.to_u64()
+        // The last GPU chunk borders the CPU suffix; its output slice is
+        // contiguous and can merge after a real asynchronous GPU launch.
+        let final=b==gpu_rows.to_u64()
+        let cpu=if final {weights[b*stride..weights.len()]}else{empty}
+        let end=if final {rows.to_u64()}else{b}
+        let timing=chunk_profiled(weights[a*stride..b*stride],cpu,activation,count,cols,mut stage[a..end],remaining,serial)?
+        absorb_timings(mut report,timing,r==0)
+        report.session_opens+=1
+        r+=count
+    }
+    validate_finite(stage[0..stage.len()])?
+    for i in 0..output.len(){output[i]=stage[i]}
+    report.host_total_ns=monotonic_interval(start,std.sys.Clock.now())
+    report.device_weight_upload_bytes=gpu_rows.to_u64()*stride
+    report
+}
+
+priv fn graph_resident(mut runtime:Q8GraphRuntime,tensor_id:u64,weights:[u8],activation:[f32],rows:u32,cols:u32,gpu_rows:u32,mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let stride=q8_full_stride(weights,activation,rows,cols,output.len())?
+    let key=ResidentQ8Key {model_id:runtime.config.model_id,tensor_id,generation:runtime.config.generation,rows:gpu_rows,cols}
+    let start=std.sys.Clock.now()
+    let split=stride*gpu_rows.to_u64()
+    // Reserve suffix staging even before a new resident admission. The
+    // resident device lease and temporary host CPU stage share one budget.
+    let extra=(rows-gpu_rows).to_u64()*4
+    let stats=resident_q8_stats(runtime.cache)
+    let fresh=runtime.cache.a_key!=.Some(key)&&runtime.cache.b_key!=.Some(key)
+    let new_bytes=if fresh {resident_bytes(key)?}else{0}
+    if extra>stats.budget_bytes-stats.reserved_bytes ||
+       new_bytes>stats.budget_bytes-stats.reserved_bytes-extra {fail KernelError.BudgetExceeded}
+    let inserted=admit_resident_q8(mut runtime.cache,key,weights[0..split])?
+    let timing=dispatch_resident_q8_profiled(mut runtime.cache,key,weights[split..weights.len()],activation,mut output,runtime.config.forced_serial)?
+    let report=graph_report(if gpu_rows==rows{GraphExecution.ResidentGpu}else{GraphExecution.ResidentHybrid},gpu_rows,rows-gpu_rows,runtime.config.forced_serial)
+    absorb_timings(mut report,timing,true)
+    report.resident_weight_hit=!inserted
+    report.device_weight_upload_bytes=if inserted{split}else{0}
+    report.session_opens=if inserted{1}else{0}
+    report.host_total_ns=monotonic_interval(start,std.sys.Clock.now())
+    report
+}
+
+priv fn graph_cpu(weights:[u8],activation:[f32],rows:u32,cols:u32,mut output:[f32],budget:u64,reason:Option<KernelError>) -> GraphMatvecReport needs {std.sys.Clock} fails {KernelError} {
+    let _stride=q8_full_stride(weights,activation,rows,cols,output.len())?
+    if rows.to_u64()*4>budget {fail KernelError.BudgetExceeded}
+    let stage=Vec.filled<f32>(rows.to_u64(),0.0)
+    let begin=std.sys.Clock.now()
+    cpu_suffix(weights,activation,mut stage[0..stage.len()])?
+    validate_finite(stage[0..stage.len()])?
+    let elapsed=monotonic_interval(begin,std.sys.Clock.now())
+    for i in 0..output.len(){output[i]=stage[i]}
+    let out=graph_report(if reason.is_some(){GraphExecution.CpuFallback}else{GraphExecution.CpuOnly},0,rows,false)
+    out.fallback_reason=reason
+    out.discarded_gpu_attempt=reason.is_some()
+    out.cpu_ns=elapsed
+    out.host_total_ns=elapsed
+    out
+}
+
+priv fn may_fallback(error:KernelError) -> bool {
+    match error {
+        .NoGpu=>true
+        .LoaderMissing=>true
+        .MissingSymbol=>true
+        .BudgetExceeded=>true
+        .Driver(_)=>true
+        .NullHandle=>true
+        .SessionPoisoned=>true
+        .CacheFull=>true
+        .UnsupportedFormat=>true
+        _=>false
+    }
+}
+
+/// Graph-ready exact packed operation for dense tensors or selected expert
+/// matrix spans. Neither the routing weights nor token selection is changed.
+/// All output commits are transactional; fallback is explicit and reported.
+pub fn graph_matvec(mut runtime:Q8GraphRuntime,tensor_id:u64,weights:[u8],activation:[f32],rows:u32,cols:u32,mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    if runtime.completed==std.u64.MAX || runtime.fallback_count==std.u64.MAX {fail KernelError.BudgetExceeded}
+    let _stride=q8_full_stride(weights,activation,rows,cols,output.len())?
+    let gpu_rows=match effective_mode(runtime,8,rows,cols) {
+        .CpuOnly=>0
+        .GpuOnly=>rows
+        .Hybrid(p)=>if rows<2 {rows}else{std.num.max(1,std.num.min(rows.to_u64()-1,rows.to_u64()*p.to_u64()/100)).to_u32()}
+    }
+    let result=if gpu_rows==0 {
+        graph_cpu(weights,activation,rows,cols,mut output,runtime.config.stream_budget_bytes,.None)?
+    } else {
+        let resident=runtime.config.resident_tensor_a==.Some(tensor_id)||runtime.config.resident_tensor_b==.Some(tensor_id)
+        let attempt=if runtime.cache.poisoned {
+            Result<GraphMatvecReport,KernelError>.Err(.SessionPoisoned)
+        }else if runtime.full_cache.is_some() {
+            try graph_full_resident(mut runtime,tensor_id,8,weights,activation,rows,cols,mut output)
+        }else if resident {
+            try graph_resident(mut runtime,tensor_id,weights,activation,rows,cols,gpu_rows,mut output)
+        } else {
+            try graph_stream(weights,activation,rows,cols,gpu_rows,mut output,runtime.config.stream_budget_bytes,runtime.config.forced_serial)
+        }
+        match move attempt {
+            .Ok(report)=>report
+            .Err(error)=>{
+                if runtime.config.fallback!=.ExplicitCpu || !may_fallback(error){fail error}
+                let fallback=graph_cpu(weights,activation,rows,cols,mut output,runtime.config.stream_budget_bytes,.Some(error))?
+                runtime.fallback_count+=1
+                fallback
+            }
+        }
+    }
+    runtime.completed+=1
+    result
+}
+
+priv fn witness_graph_config(mode:GraphMode,fallback:GraphFallback,resident:bool,serial:bool) -> Q8GraphConfig {
+    Q8GraphConfig {
+        model_id:1,generation:1,mode,fallback,
+        resident_tensor_a:if resident {.Some(7)}else{.None},
+        resident_tensor_b:.None,
+        resident_budget_bytes:if resident {4096}else{0},
+        stream_budget_bytes:4096,
+        forced_serial:serial
+    }
+}
+
+priv fn route_graph_fixture(mut runtime:Q8GraphRuntime,expected:GraphExecution) -> bool needs {Loader,CL,std.sys.Clock} {
+    let (w,x)=q8_fixture_data()
+    let y=[-99.0_f32,-99.0_f32]
+    let a=try graph_matvec(mut runtime,7,w[0..w.len()],x[0..x.len()],2,64,mut y)
+    let .Ok(first)=a else {return false}
+    if first.execution!=expected || y[0]!=-129.0 || y[1]!=-8.0 {return false}
+    x[0]=-2.0
+    x[32]=2.0
+    let b=try graph_matvec(mut runtime,7,w[0..w.len()],x[0..x.len()],2,64,mut y)
+    let .Ok(second)=b else {return false}
+    if second.execution!=expected || y[0]!=129.0 || y[1]!=8.0 {return false}
+    if expected==.ResidentGpu || expected==.ResidentHybrid {
+        let stats=graph_resident_stats(runtime)
+        if first.resident_weight_hit || !second.resident_weight_hit ||
+            stats.resident_count!=1 || stats.successful_admissions!=1 ||
+            stats.successful_dispatches!=2 || first.device_weight_upload_bytes==0 ||
+            second.device_weight_upload_bytes!=0 {return false}
+    }
+    if expected==.CpuFallback {
+        if !first.discarded_gpu_attempt || first.fallback_reason.is_none() ||
+           first.gpu_rows!=0 || first.kernel_ns.is_some() {return false}
+    }
+    true
+}
+
+priv fn witness_graph_runtime(config:Q8GraphConfig,expected:GraphExecution) -> bool needs {Loader,CL,std.sys.Clock} {
+    let opened=try new_q8_graph_runtime(config)
+    match move opened {
+        .Err(_)=>false
+        .Ok(runtime)=>{
+            let ok=route_graph_fixture(mut runtime,expected)
+            let closed=try close_q8_graph_runtime(move runtime)
+            ok&&closed.is_ok()
+        }
+    }
+}
+
+/// CLI witness runs actual native GPU graph test cases only when a GPU
+/// driver exists; absent drivers exercise explicit CPU fallback and refusal.
+pub fn graph_runtime_smoke_fixture() -> bool needs {Loader,CL,std.sys.Clock} {
+    let p=probe()
+    if !witness_graph_runtime(witness_graph_config(.CpuOnly,.Refuse,false,false),.CpuOnly){return false}
+    if p.state is .Available {
+        witness_graph_runtime(witness_graph_config(.GpuOnly,.Refuse,false,false),.StreamedGpu) &&
+        witness_graph_runtime(witness_graph_config(.GpuOnly,.Refuse,true,false),.ResidentGpu) &&
+        witness_graph_runtime(witness_graph_config(.Hybrid(50),.Refuse,false,false),.StreamedHybrid) &&
+        witness_graph_runtime(witness_graph_config(.Hybrid(50),.Refuse,true,false),.ResidentHybrid) &&
+        witness_graph_runtime(witness_graph_config(.Hybrid(50),.Refuse,true,true),.ResidentHybrid)
+    } else {
+        witness_graph_runtime(witness_graph_config(.Hybrid(50),.ExplicitCpu,true,false),.CpuFallback) &&
+        witness_graph_runtime(witness_graph_config(.GpuOnly,.ExplicitCpu,false,false),.CpuFallback)
+    }
+}
+
+test "Graph runtime exact CPU, explicit fallback and actual resident/streamed profiled modes" {
+    provide {std.Unsafe,Loader,CL,std.sys.Clock.Live} {
+        assert(graph_runtime_smoke_fixture())
+        let p=probe()
+        let opened=try new_q8_graph_runtime(witness_graph_config(.GpuOnly,.Refuse,false,false))
+        let .Ok(runtime)=move opened else {
+            assert(false)
+            return
+        }
+        let (w,x)=q8_fixture_data()
+        let y=[-99.0_f32,-99.0_f32]
+        let attempted=try graph_matvec(mut runtime,7,w[0..w.len()],x[0..x.len()],2,64,mut y)
+        let closed=try close_q8_graph_runtime(move runtime)
+        assert(closed.is_ok())
+        if p.state is .Available {
+            assert(attempted.is_ok()&&y[0]==-129.0&&y[1]==-8.0)
+        }else{
+            assert(attempted.is_err()&&y[0]==-99.0&&y[1]==-99.0)
+        }
+    }
+}
+
+test "Graph configuration rejects invalid fixed ratio" {
+    provide {std.Unsafe,Loader,CL} {
+        let bad=witness_graph_config(.Hybrid(0),.Refuse,false,false)
+        let opened=try new_q8_graph_runtime(bad)
+        match move opened {
+            .Err(e)=>assert(e is .InvalidShape)
+            .Ok(runtime)=>{
+                let _closed=try close_q8_graph_runtime(move runtime)
+                assert(false)
+            }
+        }
+    }
+}
+
+/// Independent matrix branches, unlike row partition: GPU and CPU may use
+/// different activation vectors and matrix dimensions (e.g. two exact MoE
+/// experts after routing). Does not change route selection or merge weights.
+/// Both result buffers are committed together only after both branches pass.
+pub fn dispatch_q8_independent_pair(mut session:Q8Session,gpu_activation:[f32],mut gpu_output:[f32],
+                                  cpu_weights:[u8],cpu_activation:[f32],cpu_rows:u32,cpu_cols:u32,mut cpu_output:[f32],
+                                  serial:bool) -> JointTiming needs {CL,std.sys.Clock} fails {KernelError} {
+    if session.format!=8 {fail KernelError.InvalidShape}
+    if session.poisoned {fail KernelError.SessionPoisoned}
+    let g=session.rows.to_u64()
+    let c=cpu_rows.to_u64()
+    if gpu_activation.len()!=session.cols.to_u64() || gpu_output.len()!=g {
+        fail KernelError.InvalidShape
+    }
+    let _stride=q8_full_stride(cpu_weights,cpu_activation,cpu_rows,cpu_cols,cpu_output.len())?
+    if session.dispatches==std.u64.MAX || session.device_bytes+g*4+c*4>session.budget_bytes {
+        fail KernelError.BudgetExceeded
+    }
+    validate_finite(gpu_activation)?
+    let cpu_stage=Vec.filled<f32>(c,0.0)
+    let upload:u64=0
+    let compute:u64=0
+    let download:u64=0
+    errdefer {session.poisoned=true}
+    let result=try profiled_native(mut session,cpu_weights,gpu_activation,cpu_activation,mut cpu_stage[0..c],serial,mut upload,mut compute,mut download)
+    if result.is_err() {release_native(session.finish_fn,session.queue)}
+    let a=if upload!=0{CL.release(session.free_event,upload)}else{0}
+    let b=if compute!=0{CL.release(session.free_event,compute)}else{0}
+    let d=if download!=0{CL.release(session.free_event,download)}else{0}
+    let timing=result?
+    checked_status(a)?
+    checked_status(b)?
+    checked_status(d)?
+    for i in 0..g {gpu_output[i]=session.staging[i]}
+    for i in 0..c {cpu_output[i]=cpu_stage[i]}
+    session.dispatches+=1
+    timing
+}
+
+priv fn cache_pair_slot(mut slot:Option<Q8Session>,gpu_activation:[f32],mut gpu_output:[f32],
+                        cpu_weights:[u8],cpu_activation:[f32],cpu_rows:u32,cpu_cols:u32,mut cpu_output:[f32],
+                        serial:bool) -> JointTiming needs {CL,std.sys.Clock} fails {KernelError} {
+    let current=move slot
+    match move current {
+        .None=>{
+            slot=.None
+            fail KernelError.CacheMiss
+        }
+        .Some(session)=>{
+            let result=try dispatch_q8_independent_pair(mut session,gpu_activation,mut gpu_output,cpu_weights,cpu_activation,cpu_rows,cpu_cols,mut cpu_output,serial)
+            slot=.Some(move session)
+            result?
+        }
+    }
+}
+
+/// Exact resident GPU tensor versus independent cold CPU tensor. Caller
+/// binds the actual routed expert's key, input and output slot. No hidden
+/// fallback, no duplicate branch evaluation, and no partial result.
+pub fn dispatch_resident_q8_pair(mut cache:ResidentQ8Cache,key:ResidentQ8Key,gpu_activation:[f32],mut gpu_output:[f32],
+                                cpu_weights:[u8],cpu_activation:[f32],cpu_rows:u32,cpu_cols:u32,mut cpu_output:[f32],
+                                serial:bool) -> JointTiming needs {CL,std.sys.Clock} fails {KernelError} {
+    if cache.poisoned {fail KernelError.SessionPoisoned}
+    if cache.hits==std.u64.MAX || cpu_rows.to_u64()*4>cache.budget-cache.bytes {fail KernelError.BudgetExceeded}
+    let report=if cache.a_key==.Some(key) {
+        cache_pair_slot(mut cache.a,gpu_activation,mut gpu_output,cpu_weights,cpu_activation,cpu_rows,cpu_cols,mut cpu_output,serial)?
+    }else if cache.b_key==.Some(key){
+        cache_pair_slot(mut cache.b,gpu_activation,mut gpu_output,cpu_weights,cpu_activation,cpu_rows,cpu_cols,mut cpu_output,serial)?
+    }else{fail KernelError.CacheMiss}
+    cache.hits+=1
+    report
+}
+
+priv fn independent_pair_fixture(mut cache:ResidentQ8Cache) -> bool needs {Loader,CL,std.sys.Clock} {
+    let (w,x)=q8_fixture_data()
+    let key=ResidentQ8Key{model_id:1,tensor_id:9,generation:1,rows:1,cols:64}
+    let admitted=try admit_resident_q8(mut cache,key,w[0..68])
+    if admitted.is_err(){return false}
+    let y=[-99.0_f32]
+    let z=[-99.0_f32]
+    let cpu_x=x.clone()
+    cpu_x[0]=-2.0
+    cpu_x[32]=2.0
+    let report=try dispatch_resident_q8_pair(mut cache,key,x[0..x.len()],mut y,w[68..136],cpu_x[0..cpu_x.len()],1,64,mut z,false)
+    let .Ok(t)=report else{return false}
+    if y[0]!=-129.0 || z[0]!=8.0 || t.gpu_rows!=1 || t.cpu_rows!=1 || t.forced_serial{return false}
+    let serial=try dispatch_resident_q8_pair(mut cache,key,x[0..x.len()],mut y,w[68..136],cpu_x[0..cpu_x.len()],1,64,mut z,true)
+    let .Ok(s)=serial else{return false}
+    y[0]==-129.0 && z[0]==8.0 && s.forced_serial
+}
+
+pub fn independent_pair_smoke_fixture() -> bool needs {Loader,CL,std.sys.Clock} {
+    let opened=try new_resident_q8_cache(4096)
+    match move opened {
+        .Err(_)=>false
+        .Ok(cache)=>{
+            let ok=independent_pair_fixture(mut cache)
+            let closed=try close_resident_q8_cache(move cache)
+            ok&&closed.is_ok()
+        }
+    }
+}
+
+test "Independent resident GPU and CPU expert commute with different activation vectors and merge together" {
+    provide {std.Unsafe,Loader,CL,std.sys.Clock.Live} {
+        let p=probe()
+        assert(independent_pair_smoke_fixture()==(p.state is .Available))
+    }
+}
+
+priv fn graph_pair_cpu(gpu_weights:[u8],gpu_activation:[f32],gpu_rows:u32,mut gpu_output:[f32],
+                       cpu_weights:[u8],cpu_activation:[f32],cpu_rows:u32,mut cpu_output:[f32],
+                       budget:u64,reason:Option<KernelError>) -> GraphMatvecReport needs {std.sys.Clock} fails {KernelError} {
+    let stage_bytes=(gpu_rows.to_u64()+cpu_rows.to_u64())*4
+    if stage_bytes>budget {fail KernelError.BudgetExceeded}
+    let a=Vec.filled<f32>(gpu_rows.to_u64(),0.0)
+    let b=Vec.filled<f32>(cpu_rows.to_u64(),0.0)
+    let start=std.sys.Clock.now()
+    cpu_suffix(gpu_weights,gpu_activation,mut a[0..a.len()])?
+    cpu_suffix(cpu_weights,cpu_activation,mut b[0..b.len()])?
+    validate_finite(a[0..a.len()])?
+    validate_finite(b[0..b.len()])?
+    for i in 0..a.len(){gpu_output[i]=a[i]}
+    for i in 0..b.len(){cpu_output[i]=b[i]}
+    let elapsed=monotonic_interval(start,std.sys.Clock.now())
+    let report=graph_report(if reason.is_some(){GraphExecution.CpuFallback}else{GraphExecution.CpuOnly},0,gpu_rows+cpu_rows,false)
+    report.fallback_reason=reason
+    report.discarded_gpu_attempt=reason.is_some()
+    report.cpu_ns=elapsed
+    report.host_total_ns=elapsed
+    report
+}
+
+priv fn graph_pair_resident(mut runtime:Q8GraphRuntime,tensor_id:u64,gpu_weights:[u8],gpu_activation:[f32],gpu_rows:u32,gpu_cols:u32,mut gpu_output:[f32],
+                            cpu_weights:[u8],cpu_activation:[f32],cpu_rows:u32,cpu_cols:u32,mut cpu_output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let key=ResidentQ8Key {model_id:runtime.config.model_id,tensor_id,generation:runtime.config.generation,rows:gpu_rows,cols:gpu_cols}
+    let stats=resident_q8_stats(runtime.cache)
+    let extra=cpu_rows.to_u64()*4
+    let fresh=runtime.cache.a_key!=.Some(key)&&runtime.cache.b_key!=.Some(key)
+    let charge=if fresh {resident_bytes(key)?}else{0}
+    if extra>stats.budget_bytes-stats.reserved_bytes || charge>stats.budget_bytes-stats.reserved_bytes-extra {
+        fail KernelError.BudgetExceeded
+    }
+    let start=std.sys.Clock.now()
+    let admitted=admit_resident_q8(mut runtime.cache,key,gpu_weights)?
+    let profile=dispatch_resident_q8_pair(mut runtime.cache,key,gpu_activation,mut gpu_output,cpu_weights,cpu_activation,cpu_rows,cpu_cols,mut cpu_output,runtime.config.forced_serial)?
+    let out=graph_report(.ResidentHybrid,gpu_rows,cpu_rows,runtime.config.forced_serial)
+    absorb_timings(mut out,profile,true)
+    out.resident_weight_hit=!admitted
+    out.session_opens=if admitted {1}else{0}
+    out.device_weight_upload_bytes=if admitted {gpu_weights.len()}else{0}
+    out.host_total_ns=monotonic_interval(start,std.sys.Clock.now())
+    out
+}
+
+priv fn chunk_pair(gpu_weights:[u8],gpu_activation:[f32],gpu_rows:u32,gpu_cols:u32,mut gpu_output:[f32],
+                   cpu_weights:[u8],cpu_activation:[f32],cpu_rows:u32,cpu_cols:u32,mut cpu_output:[f32],
+                   budget:u64,serial:bool) -> JointTiming needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let session=open_q8_session(gpu_weights,gpu_rows,gpu_cols,budget)?
+    let result=try dispatch_q8_independent_pair(mut session,gpu_activation,mut gpu_output,cpu_weights,cpu_activation,cpu_rows,cpu_cols,mut cpu_output,serial)
+    let closed=try close_q8_session(move session)
+    let timing=result?
+    closed?
+    timing
+}
+
+priv fn graph_pair_streamed(gpu_weights:[u8],gpu_activation:[f32],gpu_rows:u32,gpu_cols:u32,mut gpu_output:[f32],
+                            cpu_weights:[u8],cpu_activation:[f32],cpu_rows:u32,cpu_cols:u32,mut cpu_output:[f32],
+                            budget:u64,serial:bool) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let stride=q8_full_stride(gpu_weights,gpu_activation,gpu_rows,gpu_cols,gpu_output.len())?
+    let cpu_twice=cpu_rows.to_u64()*8
+    if cpu_twice>budget{fail KernelError.BudgetExceeded}
+    let _minimum=q8_rows_per_chunk(gpu_cols,gpu_rows,gpu_rows,budget-cpu_twice,DeviceLimits{max_allocation_bytes:std.u64.MAX,global_memory_bytes:std.u64.MAX})?
+    let limits=q8_device_limits()?
+    let n=q8_rows_per_chunk(gpu_cols,gpu_rows,gpu_rows,budget-cpu_twice,limits)?
+    let remaining=budget-(gpu_rows.to_u64()+cpu_rows.to_u64())*4
+    let ga=Vec.filled<f32>(gpu_rows.to_u64(),0.0)
+    let ca=Vec.filled<f32>(cpu_rows.to_u64(),0.0)
+    let report=graph_report(.StreamedHybrid,gpu_rows,cpu_rows,serial)
+    let start=std.sys.Clock.now()
+    let r:u32=0
+    let empty:[u8]=[]
+    while r<gpu_rows {
+        let count=std.num.min(n,gpu_rows-r)
+        let a=r.to_u64()
+        let b=a+count.to_u64()
+        let timing=if b==gpu_rows.to_u64() {
+            chunk_pair(gpu_weights[a*stride..b*stride],gpu_activation,count,gpu_cols,mut ga[a..b],cpu_weights,cpu_activation,cpu_rows,cpu_cols,mut ca[0..ca.len()],remaining,serial)?
+        }else{
+            chunk_profiled(gpu_weights[a*stride..b*stride],empty,gpu_activation,count,gpu_cols,mut ga[a..b],remaining,serial)?
+        }
+        absorb_timings(mut report,timing,r==0)
+        report.session_opens+=1
+        r+=count
+    }
+    validate_finite(ga[0..ga.len()])?
+    validate_finite(ca[0..ca.len()])?
+    for i in 0..ga.len(){gpu_output[i]=ga[i]}
+    for i in 0..ca.len(){cpu_output[i]=ca[i]}
+    report.device_weight_upload_bytes=gpu_weights.len()
+    report.host_total_ns=monotonic_interval(start,std.sys.Clock.now())
+    report
+}
+
+/// Exact work-list operation: one selected hot expert's tensor on GPU,
+/// paired with one selected cold expert's independent CPU tensor. Resident
+/// keys match the same static runtime as ordinary graph_matvec. Streamed
+/// alternate explicitly uploads legal GPU chunks and overlaps the final one.
+/// CPU-only mode computes both; a GPU-only configuration must not call a
+/// mixed expert template. Dispatcher does not alter routing or merge weights.
+pub fn graph_expert_pair(mut runtime:Q8GraphRuntime,gpu_tensor_id:u64,gpu_weights:[u8],gpu_activation:[f32],gpu_rows:u32,gpu_cols:u32,mut gpu_output:[f32],
+                         cpu_weights:[u8],cpu_activation:[f32],cpu_rows:u32,cpu_cols:u32,mut cpu_output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    if runtime.completed==std.u64.MAX || runtime.fallback_count==std.u64.MAX ||
+       gpu_rows.to_u64()+cpu_rows.to_u64()>std.u32.MAX.to_u64() {fail KernelError.BudgetExceeded}
+    let _g=q8_full_stride(gpu_weights,gpu_activation,gpu_rows,gpu_cols,gpu_output.len())?
+    let _c=q8_full_stride(cpu_weights,cpu_activation,cpu_rows,cpu_cols,cpu_output.len())?
+    if runtime.config.mode==.GpuOnly {fail KernelError.InvalidShape}
+    let report=if runtime.config.mode==.CpuOnly {
+        graph_pair_cpu(gpu_weights,gpu_activation,gpu_rows,mut gpu_output,cpu_weights,cpu_activation,cpu_rows,mut cpu_output,runtime.config.stream_budget_bytes,.None)?
+    }else{
+        let resident=runtime.config.resident_tensor_a==.Some(gpu_tensor_id)||runtime.config.resident_tensor_b==.Some(gpu_tensor_id)
+        let attempted=if runtime.cache.poisoned {
+            Result<GraphMatvecReport,KernelError>.Err(.SessionPoisoned)
+        }else if resident {
+            try graph_pair_resident(mut runtime,gpu_tensor_id,gpu_weights,gpu_activation,gpu_rows,gpu_cols,mut gpu_output,cpu_weights,cpu_activation,cpu_rows,cpu_cols,mut cpu_output)
+        }else{
+            try graph_pair_streamed(gpu_weights,gpu_activation,gpu_rows,gpu_cols,mut gpu_output,cpu_weights,cpu_activation,cpu_rows,cpu_cols,mut cpu_output,runtime.config.stream_budget_bytes,runtime.config.forced_serial)
+        }
+        match move attempted {
+            .Ok(out)=>out
+            .Err(error)=>{
+                if runtime.config.fallback!=.ExplicitCpu || !may_fallback(error){fail error}
+                let result=graph_pair_cpu(gpu_weights,gpu_activation,gpu_rows,mut gpu_output,cpu_weights,cpu_activation,cpu_rows,mut cpu_output,runtime.config.stream_budget_bytes,.Some(error))?
+                runtime.fallback_count+=1
+                result
+            }
+        }
+    }
+    runtime.completed+=1
+    report
+}
+
+priv fn pair_graph_fixture(mut runtime:Q8GraphRuntime,expected:GraphExecution) -> bool needs {Loader,CL,std.sys.Clock} {
+    let (w,x)=q8_fixture_data()
+    let cpu_x=x.clone()
+    cpu_x[0]=-2.0
+    cpu_x[32]=2.0
+    let g=[-99.0_f32]
+    let c=[-99.0_f32]
+    let report=try graph_expert_pair(mut runtime,7,w[0..68],x[0..x.len()],1,64,mut g,w[68..136],cpu_x[0..cpu_x.len()],1,64,mut c)
+    let .Ok(out)=report else{return false}
+    g[0]==-129.0&&c[0]==8.0&&out.execution==expected
+}
+
+pub fn graph_expert_pair_smoke_fixture() -> bool needs {Loader,CL,std.sys.Clock} {
+    let gpu=probe().state is .Available
+    let a=try new_q8_graph_runtime(witness_graph_config(.Hybrid(50),if gpu{GraphFallback.Refuse}else{GraphFallback.ExplicitCpu},true,false))
+    let .Ok(resident)=move a else{return false}
+    let first=pair_graph_fixture(mut resident,if gpu{GraphExecution.ResidentHybrid}else{GraphExecution.CpuFallback})
+    let closed_a=try close_q8_graph_runtime(move resident)
+    let b=try new_q8_graph_runtime(witness_graph_config(.Hybrid(50),if gpu{GraphFallback.Refuse}else{GraphFallback.ExplicitCpu},false,true))
+    let .Ok(streamed)=move b else{return false}
+    let second=pair_graph_fixture(mut streamed,if gpu{GraphExecution.StreamedHybrid}else{GraphExecution.CpuFallback})
+    let closed_b=try close_q8_graph_runtime(move streamed)
+    first&&second&&closed_a.is_ok()&&closed_b.is_ok()
+}
+
+test "Independent graph expert branches commit both exact outputs, explicit fallback or real GPU" {
+    provide {std.Unsafe,Loader,CL,std.sys.Clock.Live} {
+        assert(graph_expert_pair_smoke_fixture())
+    }
+}
+
+test "Independent graph pair never commits the first branch when the other fails" {
+    provide {std.Unsafe,Loader,CL,std.sys.Clock.Live} {
+        let (w,x)=q8_fixture_data()
+        let g=[-77.0_f32]
+        let c=[-88.0_f32]
+        let opened=try new_q8_graph_runtime(witness_graph_config(.CpuOnly,.Refuse,false,false))
+        let .Ok(runtime)=move opened else {
+            assert(false)
+            return
+        }
+        // A valid first CPU branch and a non-finite second packed scale.
+        w[69]=124
+        let failure=try graph_expert_pair(mut runtime,7,w[0..68],x[0..x.len()],1,64,mut g,w[68..136],x[0..x.len()],1,64,mut c)
+        let closed=try close_q8_graph_runtime(move runtime)
+        assert(failure.is_err()&&closed.is_ok()&&g[0]==-77.0&&c[0]==-88.0)
+        let strict=try new_q8_graph_runtime(witness_graph_config(.Hybrid(50),.Refuse,false,false))
+        let .Ok(gpu)=move strict else {
+            assert(false)
+            return
+        }
+        // Either no GPU is available or the actual GPU operation runs before
+        // the malformed CPU branch. Neither case is allowed to commit.
+        let declined=try graph_expert_pair(mut gpu,7,w[0..68],x[0..x.len()],1,64,mut g,w[68..136],x[0..x.len()],1,64,mut c)
+        let closed2=try close_q8_graph_runtime(move gpu)
+        assert(declined.is_err()&&closed2.is_ok()&&g[0]==-77.0&&c[0]==-88.0)
+    }
+}
+
+/// GGML Q4_K packed: 144 bytes per 256 elements, two little-endian f16
+/// scales, packed 6-bit sub-scales/minima and 128 low/high-nibble bytes.
+/// Uses float scale decode in registers, never a full float weight buffer.
+priv fn q4_kernel_source() -> std.ffi.CStr {
+    c"#pragma OPENCL FP_CONTRACT OFF\nfloat altra_half(uint h){ uint e=(h>>10)&31u; uint f=h&1023u; float v=e==0?((float)f*0x1p-24f):as_float(((e+112u)<<23)|(f<<13)); return (h&32768u)?-v:v; } __kernel void altra_matvec(__global const uchar *w,__global const float *x,__global float *y,uint cols){ size_t r=get_global_id(0); size_t nb=(size_t)(cols/256u); float sum=0.0f; for(size_t b=0;b<nb;++b){ size_t o=(r*nb+b)*144u; uint hd=(uint)w[o]|((uint)w[o+1]<<8); uint hm=(uint)w[o+2]|((uint)w[o+3]<<8); float d=altra_half(hd); float dm=altra_half(hm); size_t s=o+4u; for(uint g=0;g<8u;++g){ uint sc=(g<4u)?((uint)w[s+g]&63u):(((uint)w[s+g+4u]&15u)|(((uint)w[s+g-4u]>>6)<<4)); uint mn=(g<4u)?((uint)w[s+g+4u]&63u):(((uint)w[s+g+4u]>>4)|(((uint)w[s+g]>>6)<<4)); float scale=d*(float)sc; float minimum=dm*(float)mn; size_t at=o+16u+(g/2u)*32u; for(uint i=0;i<32u;++i){uint q=(g&1u)?((uint)w[at+i]>>4):((uint)w[at+i]&15u); sum+=(scale*(float)q-minimum)*x[b*256u+g*32u+i];}}} y[r]=sum;}"
+}
+
+priv fn q4_weight_stride(weights:[u8],rows:u32,cols:u32) -> u64 fails {KernelError} {
+    if rows==0||cols==0||cols%256!=0 {fail KernelError.InvalidShape}
+    let stride=cols.to_u64()/256*144
+    if stride>536870912||rows.to_u64()>536870912/stride {fail KernelError.BudgetExceeded}
+    if weights.len()!=rows.to_u64()*stride {fail KernelError.InvalidShape}
+    for b in 0..weights.len()/144 {
+        let off=b*144
+        let d=weights[off].to_u16()|(weights[off+1].to_u16()<<8)
+        let m=weights[off+2].to_u16()|(weights[off+3].to_u16()<<8)
+        if ((d>>10)&31)==31||((m>>10)&31)==31 {fail KernelError.NonFinite}
+    }
+    stride
+}
+
+priv fn cpu_suffix_packed(format:u32,weights:[u8],input:[f32],mut stage:[f32]) fails {KernelError} {
+    if stage.len()==0{return}
+    let result=try altra.cpu.matvec_gguf(format,weights,input,mut stage)
+    if result.is_err(){fail KernelError.CpuFailure}
+}
+
+/// Q4_K uses the same linear native owner as Q8; named dispatch APIs
+/// validate its stored format so an incompatible kernel cannot be selected.
+pub fn open_q4_k_session(weights:[u8],rows:u32,cols:u32,budget_bytes:u64) -> Q8Session needs {Loader,CL} fails {KernelError} {
+    open_packed_session(weights,rows,cols,12,budget_bytes)?
+}
+
+pub fn dispatch_q4_k_session(mut session:Q8Session,activation:[f32],mut output:[f32]) needs {CL} fails {KernelError} {
+    if session.format!=12 {fail KernelError.InvalidShape}
+    dispatch_packed_session(mut session,activation,mut output)?
+}
+
+pub fn dispatch_q4_k_profiled(mut session:Q8Session,cpu_weights:[u8],activation:[f32],mut output:[f32],serial:bool) -> JointTiming needs {CL,std.sys.Clock} fails {KernelError} {
+    if session.format!=12 {fail KernelError.InvalidShape}
+    dispatch_packed_profiled(mut session,cpu_weights,activation,mut output,serial)?
+}
+
+pub fn close_q4_k_session(move session:Q8Session) needs {Loader,CL} fails {KernelError} {
+    close_q8_session(move session)?
+}
+
+/// Checked direct Q4_K GPU-only matrix submission.
+pub fn matvec_q4_k(weights:[u8],input:[f32],rows:u32,cols:u32,mut output:[f32],budget_bytes:u64) needs {Loader,CL} fails {KernelError} {
+    if input.len()!=cols.to_u64()||output.len()!=rows.to_u64(){fail KernelError.InvalidShape}
+    validate_finite(input)?
+    let _stride=q4_weight_stride(weights,rows,cols)?
+    let cap=std.num.min(budget_bytes,536870912)
+    let stage_bytes=rows.to_u64()*4
+    if stage_bytes>=cap {fail KernelError.BudgetExceeded}
+    let stage=Vec.filled<f32>(output.len(),0.0)
+    let session=open_q4_k_session(weights,rows,cols,cap-stage_bytes)?
+    let result=try dispatch_q4_k_session(mut session,input,mut stage[0..stage.len()])
+    let closed=try close_q4_k_session(move session)
+    result?
+    closed?
+    for i in 0..output.len(){output[i]=stage[i]}
+}
+
+priv fn q4_full_stride(weights:[u8],input:[f32],rows:u32,cols:u32,out_len:u64) -> u64 fails {KernelError} {
+    if rows==0||cols==0||cols%256!=0||input.len()!=cols.to_u64()||out_len!=rows.to_u64() {fail KernelError.InvalidShape}
+    let stride=cols.to_u64()/256*144
+    if rows.to_u64()>std.u64.MAX/stride||weights.len()!=rows.to_u64()*stride{fail KernelError.InvalidShape}
+    validate_finite(input)?
+    stride
+}
+
+pub fn q4_rows_per_chunk(cols:u32,total_rows:u32,gpu_rows:u32,budget_bytes:u64,limits:DeviceLimits) -> u32 fails {KernelError} {
+    if cols==0||cols%256!=0||total_rows==0||gpu_rows==0||gpu_rows>total_rows{fail KernelError.InvalidShape}
+    let stride=cols.to_u64()/256*144
+    let input_bytes=cols.to_u64()*4
+    let stage=total_rows.to_u64()*4
+    let cap=std.num.min(budget_bytes,536870912)
+    if cap<stage||cap-stage<input_bytes||limits.max_allocation_bytes<input_bytes||limits.global_memory_bytes<input_bytes{fail KernelError.BudgetExceeded}
+    let from_budget=(cap-stage-input_bytes)/(stride+8)
+    let from_weight=limits.max_allocation_bytes/stride
+    let from_output=limits.max_allocation_bytes/4
+    let from_device=(limits.global_memory_bytes-input_bytes)/(stride+4)
+    let n=std.num.min(gpu_rows.to_u64(),std.num.min(from_budget,std.num.min(from_weight,std.num.min(from_output,from_device))))
+    if n==0{fail KernelError.BudgetExceeded}
+    n.to_u32()
+}
+
+priv fn q4_chunk(weights:[u8],cpu_weights:[u8],activation:[f32],rows:u32,cols:u32,mut output:[f32],budget:u64,serial:bool) -> JointTiming needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let session=open_q4_k_session(weights,rows,cols,budget)?
+    let result=try dispatch_q4_k_profiled(mut session,cpu_weights,activation,mut output,serial)
+    let closed=try close_q4_k_session(move session)
+    let timing=result?
+    closed?
+    timing
+}
+
+priv fn graph_q4_stream(weights:[u8],activation:[f32],rows:u32,cols:u32,gpu_rows:u32,mut output:[f32],budget:u64,serial:bool) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let stride=q4_full_stride(weights,activation,rows,cols,output.len())?
+    let cpu_rows=rows-gpu_rows
+    let cpu_stage=cpu_rows.to_u64()*4
+    if cpu_stage>budget{fail KernelError.BudgetExceeded}
+    let _minimum=q4_rows_per_chunk(cols,rows,gpu_rows,budget-cpu_stage,DeviceLimits{max_allocation_bytes:std.u64.MAX,global_memory_bytes:std.u64.MAX})?
+    let limits=q8_device_limits()?
+    let n=q4_rows_per_chunk(cols,rows,gpu_rows,budget-cpu_stage,limits)?
+    let remain=std.num.min(budget,536870912)-rows.to_u64()*4
+    let stage=Vec.filled<f32>(rows.to_u64(),0.0)
+    let report=graph_report(if cpu_rows==0{GraphExecution.StreamedGpu}else{GraphExecution.StreamedHybrid},gpu_rows,cpu_rows,serial)
+    let start=std.sys.Clock.now()
+    let r:u32=0
+    let empty:[u8]=[]
+    while r<gpu_rows{
+        let count=std.num.min(n,gpu_rows-r)
+        let a=r.to_u64()
+        let b=a+count.to_u64()
+        let final=b==gpu_rows.to_u64()
+        let cpu=if final{weights[b*stride..weights.len()]}else{empty}
+        let end=if final{rows.to_u64()}else{b}
+        let timing=q4_chunk(weights[a*stride..b*stride],cpu,activation,count,cols,mut stage[a..end],remain,serial)?
+        absorb_timings(mut report,timing,r==0)
+        report.session_opens+=1
+        r+=count
+    }
+    validate_finite(stage[0..stage.len()])?
+    for i in 0..output.len(){output[i]=stage[i]}
+    report.host_total_ns=monotonic_interval(start,std.sys.Clock.now())
+    report.device_weight_upload_bytes=gpu_rows.to_u64()*stride
+    report
+}
+
+pub fn matvec_q4_k_chunked(weights:[u8],input:[f32],rows:u32,cols:u32,mut output:[f32],budget_bytes:u64) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    graph_q4_stream(weights,input,rows,cols,rows,mut output,budget_bytes,false)?
+}
+
+pub fn partitioned_q4_k_chunked(weights:[u8],input:[f32],rows:u32,cols:u32,gpu_rows:u32,mut output:[f32],budget_bytes:u64) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    if gpu_rows==0||gpu_rows>=rows{fail KernelError.InvalidShape}
+    graph_q4_stream(weights,input,rows,cols,gpu_rows,mut output,budget_bytes,false)?
+}
+
+priv fn graph_cpu_q4(weights:[u8],activation:[f32],rows:u32,cols:u32,mut output:[f32],budget:u64,reason:Option<KernelError>) -> GraphMatvecReport needs {std.sys.Clock} fails {KernelError} {
+    let _stride=q4_full_stride(weights,activation,rows,cols,output.len())?
+    if rows.to_u64()*4>budget{fail KernelError.BudgetExceeded}
+    let stage=Vec.filled<f32>(rows.to_u64(),0.0)
+    let begin=std.sys.Clock.now()
+    cpu_suffix_packed(12,weights,activation,mut stage[0..stage.len()])?
+    validate_finite(stage[0..stage.len()])?
+    for i in 0..output.len(){output[i]=stage[i]}
+    let report=graph_report(if reason.is_some(){GraphExecution.CpuFallback}else{GraphExecution.CpuOnly},0,rows,false)
+    report.fallback_reason=reason
+    report.discarded_gpu_attempt=reason.is_some()
+    report.cpu_ns=monotonic_interval(begin,std.sys.Clock.now())
+    report.host_total_ns=report.cpu_ns
+    report
+}
+
+/// Format-aware graph operation: Q8 supports explicit residency, Q4_K
+/// supports a real profiled streamed path. A Q4_K tensor marked resident
+/// is refused (or explicit CPU fallback), since the cache currently owns
+/// Q8 identities only. Never treats code 12 as code 8.
+pub fn graph_matvec_packed(mut runtime:Q8GraphRuntime,tensor_id:u64,format:u32,weights:[u8],activation:[f32],rows:u32,cols:u32,mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    if format==8{return graph_matvec(mut runtime,tensor_id,weights,activation,rows,cols,mut output)?}
+    if format!=12{fail KernelError.UnsupportedFormat}
+    if runtime.completed==std.u64.MAX||runtime.fallback_count==std.u64.MAX{fail KernelError.BudgetExceeded}
+    let _stride=q4_full_stride(weights,activation,rows,cols,output.len())?
+    let gpu_rows=match effective_mode(runtime,format,rows,cols){
+        .CpuOnly=>0
+        .GpuOnly=>rows
+        .Hybrid(p)=>if rows<2{rows}else{std.num.max(1,std.num.min(rows.to_u64()-1,rows.to_u64()*p.to_u64()/100)).to_u32()}
+    }
+    let report=if gpu_rows==0{
+        graph_cpu_q4(weights,activation,rows,cols,mut output,runtime.config.stream_budget_bytes,.None)?
+    }else{
+        let resident=runtime.config.resident_tensor_a==.Some(tensor_id)||runtime.config.resident_tensor_b==.Some(tensor_id)
+        // No silent mutation of the requested resident set.
+        let result=if runtime.cache.poisoned{Result<GraphMatvecReport,KernelError>.Err(.SessionPoisoned)}else if runtime.full_cache.is_some(){try graph_full_resident(mut runtime,tensor_id,12,weights,activation,rows,cols,mut output)}else if resident{Result<GraphMatvecReport,KernelError>.Err(.UnsupportedFormat)}else{try graph_q4_stream(weights,activation,rows,cols,gpu_rows,mut output,runtime.config.stream_budget_bytes,runtime.config.forced_serial)}
+        match move result {
+            .Ok(out)=>out
+            .Err(error)=>{
+                if runtime.config.fallback!=.ExplicitCpu||!may_fallback(error){fail error}
+                let out=graph_cpu_q4(weights,activation,rows,cols,mut output,runtime.config.stream_budget_bytes,.Some(error))?
+                runtime.fallback_count+=1
+                out
+            }
+        }
+    }
+    runtime.completed+=1
+    report
+}
+
+priv fn q4_witness() -> (Vec<u8>,Vec<f32>,f32) {
+    let packing:Vec<u8>=[65,130,131,196,69,134,199,200,15,16,47,255]
+    let scales:Vec<f32>=[1.0,2.0,3.0,4.0,31.0,32.0,47.0,63.0]
+    let mins:Vec<f32>=[5.0,6.0,7.0,8.0,16.0,33.0,50.0,63.0]
+    let w=Vec.filled<u8>(288,0)
+    for r in 0..2 {
+        let a=r*144
+        w[a+1]=60
+        w[a+3]=56
+        for i in 0..12{w[a+i+4]=packing[i]}
+        for i in 0..128{
+            let low=((i*3+1)%16).to_u8()
+            let high=((i*5+10)%16).to_u8()
+            w[a+i+16]=low|(high<<4)
+        }
+    }
+    let x=Vec.filled<f32>(256,0.0)
+    let expected:f32=0.0
+    for i in 0..256 {
+        let g=i/32
+        let offset=(g/2)*32+i%32
+        let q=if g%2==0{(offset*3+1)%16}else{(offset*5+10)%16}
+        x[i]=((i%13).to_f32()-6.0)/8.0
+        expected+=(scales[g]*q.to_f32()-0.5*mins[g])*x[i]
+    }
+    (move w,move x,expected)
+}
+
+pub fn q4_gpu_smoke_fixture() -> bool needs {Loader,CL,std.sys.Clock} {
+    let (w,x,expected)=q4_witness()
+    let y=[-99.0_f32,-99.0_f32]
+    let oracle=try altra.cpu.matvec_q4_k(w[0..w.len()],x[0..x.len()],mut y)
+    if oracle.is_err()||y[0]!=expected||y[1]!=expected{return false}
+    let z=[-99.0_f32,-99.0_f32]
+    let p=probe()
+    let direct=try matvec_q4_k(w[0..w.len()],x[0..x.len()],2,256,mut z,4096)
+    if p.state is .Available {
+        if direct.is_err()||z[0]!=expected||z[1]!=expected{return false}
+        let c=try partitioned_q4_k_chunked(w[0..w.len()],x[0..x.len()],2,256,1,mut z,4096)
+        c.is_ok()&&z[0]==expected&&z[1]==expected
+    }else{
+        direct.is_err()&&z[0]==-99.0&&z[1]==-99.0
+    }
+}
+
+test "Q4_K packed GPU shader conditional parity and exact independent CPU oracle" {
+    provide {std.Unsafe,Loader,CL,std.sys.Clock.Live} {
+        assert(q4_gpu_smoke_fixture())
+        let (w,x,expected)=q4_witness()
+        let y=[-99.0_f32,-99.0_f32]
+        let opened=try new_q8_graph_runtime(witness_graph_config(.Hybrid(50),.ExplicitCpu,false,false))
+        let .Ok(runtime)=move opened else{
+            assert(false)
+            return
+        }
+        let actual=try graph_matvec_packed(mut runtime,7,12,w[0..w.len()],x[0..x.len()],2,256,mut y)
+        let closed=try close_q8_graph_runtime(move runtime)
+        assert(actual.is_ok()&&closed.is_ok()&&y[0]==expected&&y[1]==expected)
+        let invalid=try matvec_q4_k(w[0..143],x[0..x.len()],2,256,mut y,4096)
+        assert(invalid.is_err())
+        assert(y[0]==expected&&y[1]==expected)
+    }
+}
+
+@derive(Copy)
+pub struct GraphRuntimeStats {
+    pub mode:GraphMode
+    pub completed:u64
+    pub cpu_fallbacks:u64
+    pub resident:ResidentQ8Stats
+}
+
+@derive(Copy)
+pub struct ModeSwitchReport {
+    pub from_mode:GraphMode
+    pub to_mode:GraphMode
+    pub retired_bytes:u64
+    pub retired_tensors:u32
+    pub cumulative_completed:u64
+    pub cumulative_cpu_fallbacks:u64
+}
+
+pub fn graph_runtime_stats(runtime:Q8GraphRuntime) -> GraphRuntimeStats {
+    GraphRuntimeStats {
+        mode:runtime.config.mode,completed:runtime.completed,cpu_fallbacks:runtime.fallback_count,
+        resident:resident_q8_stats(runtime.cache)
+    }
+}
+
+/// Only call from the model's committed token/layer boundary. This linear
+/// owner has no outstanding command after a public dispatch returns. A split
+/// change retires all resident keys before mutating mode, since their row
+/// shape depends on split. If release fails, old configuration remains
+/// authoritative and the poisoned cache refuses new work.
+pub fn switch_graph_mode(mut runtime:Q8GraphRuntime,next:GraphMode) -> ModeSwitchReport needs {Loader,CL} fails {KernelError} {
+    if next is .Hybrid(p) {
+        if p==0||p>=100{fail KernelError.InvalidShape}
+    }
+    if runtime.cache.poisoned{fail KernelError.SessionPoisoned}
+    let before=runtime.config.mode
+    let old=resident_q8_stats(runtime.cache)
+    let old_full=graph_full_resident_stats(runtime)
+    if before!=next{
+        if runtime.full_cache.is_some(){
+            errdefer { runtime.cache.poisoned=true }
+            retire_full_cache(mut runtime.full_cache)?
+        }
+        if runtime.cache.a_key is .Some(key){evict_resident_q8(mut runtime.cache,key)?}
+        if runtime.cache.b_key is .Some(key){evict_resident_q8(mut runtime.cache,key)?}
+        runtime.config.mode=next
+    }
+    runtime.shape_modes=Vec.new<ShapeMode>()
+    ModeSwitchReport {
+        from_mode:before,to_mode:next,
+        retired_bytes:if before!=next{old.reserved_bytes+full_reserved(old_full)}else{0},
+        retired_tensors:if before!=next{old.resident_count+full_count(old_full)}else{0},
+        cumulative_completed:runtime.completed,cumulative_cpu_fallbacks:runtime.fallback_count
+    }
+}
+
+@derive(Copy)
+pub struct TensorCalibrationConfig {
+    pub repeats:u32
+    pub hybrid_percent:u32
+    pub budget_bytes:u64
+    pub abs_tolerance:f32
+    pub rel_tolerance:f32
+}
+
+@derive(Copy)
+pub enum CandidateStatus {
+    QualifiedForThisFixture
+    Failed(KernelError)
+    Mismatch
+    InvalidClock
+}
+
+pub struct TensorSample {
+    pub elapsed_ns:u64
+    pub maximum_abs_error:f32
+    pub report:GraphMatvecReport
+}
+
+pub struct TensorCandidate {
+    pub mode:GraphMode
+    pub status:CandidateStatus
+    pub samples:Vec<TensorSample>
+}
+
+pub struct TensorCalibration {
+    pub tensor_id:u64
+    pub format:u32
+    pub rows:u32
+    pub cols:u32
+    pub cpu:TensorCandidate
+    pub gpu:TensorCandidate
+    pub hybrid:TensorCandidate
+}
+
+priv fn check_calibration_output(expected:[f32],observed:[f32],abs_tol:f32,rel_tol:f32) -> Option<f32> {
+    if expected.len()!=observed.len(){return .None}
+    let maximum:f32=0.0
+    for i in 0..expected.len(){
+        let a=expected[i]
+        let b=observed[i]
+        if !std.f32.is_finite(a)||!std.f32.is_finite(b){return .None}
+        let err=std.f32.abs(a-b)
+        let allowance=abs_tol+rel_tol*std.num.max(std.f32.abs(a),std.f32.abs(b))
+        if !std.f32.is_finite(err)||!std.f32.is_finite(allowance)||err>allowance{return .None}
+        maximum=std.num.max(maximum,err)
+    }
+    .Some(maximum)
+}
+
+priv fn run_tensor_samples(mut runtime:Q8GraphRuntime,tensor_id:u64,format:u32,weights:[u8],activation:[f32],rows:u32,cols:u32,reference:[f32],config:TensorCalibrationConfig) -> TensorCandidate needs {Loader,CL,std.sys.Clock} {
+    let samples=Vec.new<TensorSample>()
+    let out=Vec.filled<f32>(rows.to_u64(),0.0)
+    let mode=runtime.config.mode
+    for _ in 0..config.repeats.to_u64() {
+        let start=std.sys.Clock.now()
+        let actual=try graph_matvec_packed(mut runtime,tensor_id,format,weights,activation,rows,cols,mut out[0..out.len()])
+        let ended=std.sys.Clock.now()
+        let report=match move actual {
+            .Err(e)=>return TensorCandidate {mode,status:.Failed(e),samples:move samples}
+            .Ok(r)=>r
+        }
+        if ended<=start{return TensorCandidate {mode,status:.InvalidClock,samples:move samples}}
+        let .Some(error)=check_calibration_output(reference,out[0..out.len()],config.abs_tolerance,config.rel_tolerance) else{
+            return TensorCandidate {mode,status:.Mismatch,samples:move samples}
+        }
+        samples.push(TensorSample {elapsed_ns:ended-start,maximum_abs_error:error,report:move report})
+    }
+    TensorCandidate {mode,status:.QualifiedForThisFixture,samples:move samples}
+}
+
+priv fn calibration_candidate(mode:GraphMode,tensor_id:u64,format:u32,weights:[u8],activation:[f32],rows:u32,cols:u32,reference:[f32],config:TensorCalibrationConfig,available:u64) -> TensorCandidate needs {Loader,CL,std.sys.Clock} {
+    let g=Q8GraphConfig{
+        model_id:1,generation:1,mode,fallback:.Refuse,resident_tensor_a:.None,resident_tensor_b:.None,
+        resident_budget_bytes:0,stream_budget_bytes:available,forced_serial:false
+    }
+    let opened=try new_q8_graph_runtime(g)
+    match move opened {
+        .Err(error)=>TensorCandidate {mode,status:.Failed(error),samples:[]}
+        .Ok(runtime)=>{
+            let report=run_tensor_samples(mut runtime,tensor_id,format,weights,activation,rows,cols,reference,config)
+            let closed=try close_q8_graph_runtime(move runtime)
+            if closed is .Err(e){report.status=.Failed(e)}
+            report
+        }
+    }
+}
+
+/// Actual tensor calibration, using caller's exact activation and weights
+/// with a scalar CPU oracle. GPU/hybrid candidates have refusal-only policy:
+/// an unavailable device cannot create a timing or select a fake candidate.
+/// Qualification here applies only to this numerical input/shape; callers
+/// must not infer global model/hardware/thermal superiority from it.
+pub fn calibrate_graph_tensor(tensor_id:u64,format:u32,weights:[u8],activation:[f32],rows:u32,cols:u32,config:TensorCalibrationConfig) -> TensorCalibration needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    if config.repeats<2||config.repeats>8||config.hybrid_percent==0||config.hybrid_percent>=100 ||
+       config.abs_tolerance<0.0||config.rel_tolerance<0.0||
+       !std.f32.is_finite(config.abs_tolerance)||!std.f32.is_finite(config.rel_tolerance) {
+        fail KernelError.InvalidShape
+    }
+    let _stride=if format==8{q8_full_stride(weights,activation,rows,cols,rows.to_u64())?}
+                else if format==12{q4_full_stride(weights,activation,rows,cols,rows.to_u64())?}else{fail KernelError.UnsupportedFormat}
+    let cap=std.num.min(config.budget_bytes,536870912)
+    let outputs=rows.to_u64()*8
+    if outputs>=cap {fail KernelError.BudgetExceeded}
+    let available=cap-outputs
+    let reference=Vec.filled<f32>(rows.to_u64(),0.0)
+    cpu_suffix_packed(format,weights,activation,mut reference[0..reference.len()])?
+    validate_finite(reference[0..reference.len()])?
+    let cpu=calibration_candidate(.CpuOnly,tensor_id,format,weights,activation,rows,cols,reference[0..reference.len()],config,available)
+    let gpu=calibration_candidate(.GpuOnly,tensor_id,format,weights,activation,rows,cols,reference[0..reference.len()],config,available)
+    let hybrid=calibration_candidate(.Hybrid(config.hybrid_percent),tensor_id,format,weights,activation,rows,cols,reference[0..reference.len()],config,available)
+    TensorCalibration {tensor_id,format,rows,cols,cpu:move cpu,gpu:move gpu,hybrid:move hybrid}
+}
+
+pub fn calibration_and_switch_smoke_fixture() -> bool needs {Loader,CL,std.sys.Clock} {
+    let (w,x)=q8_fixture_data()
+    let config=TensorCalibrationConfig {repeats:2,hybrid_percent:50,budget_bytes:8192,abs_tolerance:0.0,rel_tolerance:0.0}
+    let c=try calibrate_graph_tensor(7,8,w[0..w.len()],x[0..x.len()],2,64,config)
+    let .Ok(cal)=c else{return false}
+    if !(cal.cpu.status is .QualifiedForThisFixture)||cal.cpu.samples.len()!=2{return false}
+    let p=probe()
+    if p.state is .Available {
+        if !(cal.gpu.status is .QualifiedForThisFixture)||!(cal.hybrid.status is .QualifiedForThisFixture)||
+            cal.gpu.samples.len()!=2||cal.hybrid.samples.len()!=2{return false}
+    }else{
+        if !(cal.gpu.status is .Failed(_))||!(cal.hybrid.status is .Failed(_))||
+           cal.gpu.samples.len()!=0||cal.hybrid.samples.len()!=0{return false}
+    }
+    let opened=try new_q8_graph_runtime(witness_graph_config(.CpuOnly,.ExplicitCpu,true,false))
+    let .Ok(runtime)=move opened else{return false}
+    let y=[-99.0_f32,-99.0_f32]
+    let a=try graph_matvec(mut runtime,7,w[0..w.len()],x[0..x.len()],2,64,mut y)
+    let a_ok=a.is_ok()&&y[0]==-129.0&&y[1]==-8.0
+    let switch=try switch_graph_mode(mut runtime,.Hybrid(50))
+    let switch_ok=if switch is .Ok(s){s.cumulative_completed==1&&s.to_mode==.Hybrid(50)&&s.retired_tensors==0}else{false}
+    let b=try graph_matvec(mut runtime,7,w[0..w.len()],x[0..x.len()],2,64,mut y)
+    let b_ok=b.is_ok()&&y[0]==-129.0&&y[1]==-8.0
+    let before=graph_runtime_stats(runtime)
+    let back=try switch_graph_mode(mut runtime,.CpuOnly)
+    let back_ok=if back is .Ok(s){s.cumulative_completed==2&&s.retired_tensors==before.resident.resident_count}else{false}
+    let after=graph_runtime_stats(runtime)
+    let closed=try close_q8_graph_runtime(move runtime)
+    a_ok&&switch_ok&&b_ok&&back_ok&&after.mode==.CpuOnly&&after.completed==2&&
+    after.resident.resident_count==0&&closed.is_ok()
+}
+
+test "Actual tensor calibration refuses absent GPU samples and mode switch retires resident leases at boundary" {
+    provide {std.Unsafe,Loader,CL,std.sys.Clock.Live} {
+        assert(calibration_and_switch_smoke_fixture())
+    }
+}
+
+test "Calibration error admission rejects unsupported tolerances, missing extents and output mismatch" {
+    let a=[1.0_f32,10.0_f32]
+    let b=[1.0_f32,10.01_f32]
+    assert(check_calibration_output(a,b,0.0,0.0).is_none())
+    assert(check_calibration_output(a,b,0.02,0.0).is_some())
+}
+
+// A measured streamed-only per-shape table; resident tensors cannot be
+// silently rebound to a different row geometry. Explicit global mode switches
+// clear the table, including safety downshifts to CPU.
+pub fn assign_shape_modes(mut runtime:Q8GraphRuntime,modes:[ShapeMode]) fails {KernelError} {
+    if modes.len()>32 || runtime.full_cache.is_some() || runtime.cache.poisoned || runtime.config.resident_tensor_a.is_some() || runtime.config.resident_tensor_b.is_some(){fail KernelError.InvalidShape}
+    for i in 0..modes.len(){
+        let m=modes[i]
+        if m.rows==0 || m.cols==0 || (m.format!=8 && m.format!=12){fail KernelError.InvalidShape}
+        if m.mode is .Hybrid(p){if p==0 || p>=100{fail KernelError.InvalidShape}}
+        for j in 0..i{
+            if modes[j].rows==m.rows && modes[j].cols==m.cols && modes[j].format==m.format{fail KernelError.InvalidShape}
+        }
+    }
+    runtime.shape_modes=modes.to_vec()
+}
+priv fn effective_mode(runtime:Q8GraphRuntime,format:u32,rows:u32,cols:u32)->GraphMode {
+    for m in runtime.shape_modes {
+        if m.format==format && m.rows==rows && m.cols==cols{return m.mode}
+    }
+    runtime.config.mode
+}
+test "per-shape table never duplicates shapes and safety switch clears placement" {
+    provide {std.Unsafe,Loader,CL,std.sys.Clock.Live} {
+        let r=new_q8_graph_runtime(witness_graph_config(.CpuOnly,.ExplicitCpu,false,true))?
+        defer {let _=try close_q8_graph_runtime(move r)}
+        let m=ShapeMode{rows:2,cols:64,format:8,mode:.Hybrid(50)}
+        assign_shape_modes(mut r,[m])?
+        assert effective_mode(r,8,2,64)==.Hybrid(50)
+        assert effective_mode(r,8,3,64)==.CpuOnly
+        assert (try assign_shape_modes(mut r,[m,m])).is_err()
+        let _=switch_graph_mode(mut r,.CpuOnly)?
+        assert effective_mode(r,8,2,64)==.CpuOnly
+    }
+}
+
+/// Format-bearing immutable full-tensor identity; no reinterpretation of
+/// Q4_K and Q8_0 under the same model/offset/generation.
+@derive(Copy,Eq)
+pub struct MultiResidentKey {
+    pub model_id:u64
+    pub tensor_id:u64
+    pub generation:u64
+    pub rows:u32
+    pub cols:u32
+    pub format:u32
+}
+
+priv linear struct MultiResidentEntry {
+    key:MultiResidentKey
+    session:Q8Session
+}
+
+pub linear struct MultiResidentCache {
+    priv entries:Vec<MultiResidentEntry>
+    priv loader:u64
+    priv device:u64
+    priv device_budget:u64
+    priv host_budget:u64
+    priv device_bytes:u64
+    priv host_bytes:u64
+    priv limits:DeviceLimits
+    priv max_tensors:u64
+    priv admitted:u64
+    priv hits:u64
+    priv poisoned:bool
+}
+
+@derive(Copy)
+pub struct MultiResidentStats {
+    pub device_capacity_bytes:u64
+    pub host_staging_capacity_bytes:u64
+    pub device_reserved_bytes:u64
+    pub host_staging_reserved_bytes:u64
+    pub resident_count:u64
+    pub successful_admissions:u64
+    pub successful_dispatches:u64
+    pub poisoned:bool
+}
+
+@derive(Copy)
+pub struct MultiResidentCharge {
+    pub device_bytes:u64
+    pub host_staging_bytes:u64
+    pub packed_weight_bytes:u64
+}
+
+/// Bounded multi-tensor accounting has no arbitrary aggregate 512MiB cap.
+/// One native context's individual allocation retains the existing 512MiB
+/// safety boundary. Device reported capacity is an upper bound, not free VRAM.
+pub fn multi_resident_charge(key:MultiResidentKey,limits:DeviceLimits) -> MultiResidentCharge fails {KernelError} {
+    if key.model_id==0||key.generation==0||key.rows==0||key.cols==0 {fail KernelError.InvalidShape}
+    let stride=if key.format==8&&key.cols%32==0 {key.cols.to_u64()/32*34}
+               else if key.format==12&&key.cols%256==0{key.cols.to_u64()/256*144}
+               else{fail KernelError.UnsupportedFormat}
+    if key.rows.to_u64()>536870912/stride{fail KernelError.BudgetExceeded}
+    let w=key.rows.to_u64()*stride
+    let x=key.cols.to_u64()*4
+    let y=key.rows.to_u64()*4
+    if w>limits.max_allocation_bytes||x>limits.max_allocation_bytes||y>limits.max_allocation_bytes||
+       w+x+y>limits.global_memory_bytes||w+x+y+y>536870912{fail KernelError.BudgetExceeded}
+    MultiResidentCharge{device_bytes:w+x+y,host_staging_bytes:y,packed_weight_bytes:w}
+}
+
+pub fn can_admit_multi_resident(device_used:u64,host_used:u64,device_budget:u64,host_budget:u64,charge:MultiResidentCharge) -> bool {
+    device_used<=device_budget&&host_used<=host_budget&&
+    charge.device_bytes<=device_budget-device_used&&charge.host_staging_bytes<=host_budget-host_used
+}
+
+pub fn new_multi_resident_cache(device_budget:u64,host_budget:u64,max_tensors:u64) -> MultiResidentCache needs {Loader,CL} fails {KernelError} {
+    if device_budget==0||host_budget==0||device_budget>std.u64.MAX-host_budget||max_tensors==0||max_tensors>4096 {fail KernelError.BudgetExceeded}
+    let loader=Loader.open(c"libOpenCL.so.1",2)
+    if loader==0{fail KernelError.LoaderMissing}
+    errdefer close_native(loader)
+    let device=first_gpu(loader)?
+    let info=get_symbol(loader,c"clGetDeviceInfo")?
+    let max_alloc:u64=0
+    let total:u64=0
+    checked_status(CL.device_info_u64(info,device,0x1010,8,mut max_alloc,0))?
+    checked_status(CL.device_info_u64(info,device,0x101f,8,mut total,0))?
+    let limits=DeviceLimits{max_allocation_bytes:max_alloc,global_memory_bytes:total}
+    if device_budget>limits.global_memory_bytes{fail KernelError.BudgetExceeded}
+    MultiResidentCache{entries:Vec.new_linear<MultiResidentEntry>(),loader,device,device_budget,host_budget,
+        device_bytes:0,host_bytes:0,limits,max_tensors,admitted:0,hits:0,poisoned:false}
+}
+
+pub fn multi_resident_stats(cache:MultiResidentCache) -> MultiResidentStats {
+    MultiResidentStats{device_capacity_bytes:cache.device_budget,host_staging_capacity_bytes:cache.host_budget,
+        device_reserved_bytes:cache.device_bytes,host_staging_reserved_bytes:cache.host_bytes,
+        resident_count:cache.entries.len_linear(),successful_admissions:cache.admitted,successful_dispatches:cache.hits,poisoned:cache.poisoned}
+}
+
+priv fn lookup_multi(cache:MultiResidentCache,key:MultiResidentKey) -> Option<u64> {
+    let view=cache.entries.view_linear()
+    for i in 0..view.len(){if view[i].key==key{return .Some(i)}}
+    .None
+}
+
+pub fn admit_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey,weights:[u8]) -> bool needs {Loader,CL} fails {KernelError} {
+    if cache.poisoned{fail KernelError.SessionPoisoned}
+    let charge=multi_resident_charge(key,cache.limits)?
+    if weights.len()!=charge.packed_weight_bytes {fail KernelError.InvalidShape}
+    if lookup_multi(cache,key).is_some(){return false}
+    for entry in cache.entries.view_linear() {
+        if entry.key.model_id==key.model_id&&entry.key.tensor_id==key.tensor_id {fail KernelError.StaleGeneration}
+    }
+    if cache.entries.len_linear()>=cache.max_tensors{fail KernelError.CacheFull}
+    if cache.admitted==std.u64.MAX||!can_admit_multi_resident(cache.device_bytes,cache.host_bytes,cache.device_budget,cache.host_budget,charge){fail KernelError.BudgetExceeded}
+    let session=open_packed_session_on(weights,key.rows,key.cols,key.format,charge.device_bytes+charge.host_staging_bytes,.Some(cache.device))?
+    cache.entries.push_linear(MultiResidentEntry{key,session:move session})
+    cache.device_bytes+=charge.device_bytes
+    cache.host_bytes+=charge.host_staging_bytes
+    cache.admitted+=1
+    true
+}
+
+priv fn restore_entries(mut dest:Vec<MultiResidentEntry>,move temp:Vec<MultiResidentEntry>) {
+    std.Vec.drain_with(move temp,|move entry|{dest.push_linear(move entry)})
+}
+
+pub fn dispatch_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey,activation:[f32],mut output:[f32]) -> JointTiming needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    if cache.poisoned{fail KernelError.SessionPoisoned}
+    if cache.hits==std.u64.MAX{fail KernelError.BudgetExceeded}
+    let .Some(index)=lookup_multi(cache,key) else{fail KernelError.CacheMiss}
+    let temp=Vec.new_linear<MultiResidentEntry>()
+    while cache.entries.len_linear()>index+1 {
+        let removed=try cache.entries.pop_linear()
+        let .Ok(entry)=move removed else{
+            restore_entries(mut cache.entries,move temp)
+            fail KernelError.CacheMiss
+        }
+        temp.push_linear(move entry)
+    }
+    let removed=try cache.entries.pop_linear()
+    let .Ok(entry)=move removed else{
+        restore_entries(mut cache.entries,move temp)
+        fail KernelError.CacheMiss
+    }
+    let no_cpu:[u8]=[]
+    let result=try dispatch_packed_profiled(mut entry.session,no_cpu,activation,mut output,false)
+    cache.entries.push_linear(move entry)
+    restore_entries(mut cache.entries,move temp)
+    let timing=result?
+    cache.hits+=1
+    timing
+}
+
+pub fn close_multi_resident_cache(move cache:MultiResidentCache) needs {Loader,CL} fails {KernelError} {
+    let MultiResidentCache{entries,loader,..}=move cache
+    let first:Option<KernelError>=.None
+    std.Vec.drain_with(move entries,|move entry|{
+        let MultiResidentEntry{session,..}=move entry
+        let result=try close_q8_session(move session)
+        if result is .Err(e){if first.is_none(){first=.Some(e)}}
+    })
+    let closed=Loader.close(loader)
+    if first is .Some(e){fail e}
+    checked_status(closed)?
+}
+
+priv fn close_optional_multi(move slot:Option<MultiResidentCache>) needs {Loader,CL} fails {KernelError} {
+    match move slot{
+        .None=>{}
+        .Some(cache)=>close_multi_resident_cache(move cache)?
+    }
+}
+
+priv fn retire_full_cache(mut slot:Option<MultiResidentCache>) needs {Loader,CL} fails {KernelError} {
+    let current=std.mem.take(mut slot)
+    close_optional_multi(move current)?
+}
+
+priv fn insert_full_cache(mut slot:Option<MultiResidentCache>,move cache:MultiResidentCache) needs {Loader,CL} fails {KernelError} {
+    let old=move slot
+    match move old{
+        .None=>{slot=.Some(move cache)}
+        .Some(previous)=>{
+            slot=.Some(move previous)
+            close_multi_resident_cache(move cache)?
+            fail KernelError.CacheFull
+        }
+    }
+}
+
+/// Explicit all-fit residency mode. Only a fixed GpuOnly graph is admitted;
+/// per-shape or hybrid policies must first retire this lease. A single graph
+/// owner retains every eligible packed tensor it visits, rather than evicting
+/// older matrices on each layer. Device and host staging budgets are separate.
+pub fn enable_full_graph_residency(mut runtime:Q8GraphRuntime,device_budget:u64,host_budget:u64,max_tensors:u64) needs {Loader,CL} fails {KernelError} {
+    if runtime.config.mode!=.GpuOnly||runtime.shape_modes.len()!=0||runtime.cache.poisoned||
+       runtime.cache.a_key.is_some()||runtime.cache.b_key.is_some()||runtime.full_cache.is_some() {
+        fail KernelError.InvalidShape
+    }
+    let cache=new_multi_resident_cache(device_budget,host_budget,max_tensors)?
+    insert_full_cache(mut runtime.full_cache,move cache)?
+}
+
+pub fn graph_full_resident_stats(runtime:Q8GraphRuntime) -> Option<MultiResidentStats> {
+    if runtime.full_cache is .Some(cache){return .Some(multi_resident_stats(cache))}
+    .None
+}
+
+priv fn full_reserved(stats:Option<MultiResidentStats>) -> u64 {
+    if stats is .Some(s){
+        if s.device_reserved_bytes>std.u64.MAX-s.host_staging_reserved_bytes{return std.u64.MAX}
+        return s.device_reserved_bytes+s.host_staging_reserved_bytes
+    }
+    0
+}
+
+priv fn full_count(stats:Option<MultiResidentStats>) -> u32 {
+    if stats is .Some(s){return s.resident_count.to_u32()}
+    0
+}
+
+priv fn full_cache_matvec(mut cache:MultiResidentCache,key:MultiResidentKey,weights:[u8],activation:[f32],mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let start=std.sys.Clock.now()
+    let inserted=admit_multi_resident(mut cache,key,weights)?
+    let profile=dispatch_multi_resident(mut cache,key,activation,mut output)?
+    let report=graph_report(.ResidentGpu,key.rows,0,false)
+    absorb_timings(mut report,profile,true)
+    report.resident_weight_hit=!inserted
+    report.device_weight_upload_bytes=if inserted{weights.len()}else{0}
+    report.session_opens=if inserted{1}else{0}
+    report.host_total_ns=monotonic_interval(start,std.sys.Clock.now())
+    report
+}
+
+priv fn full_slot_matvec(mut slot:Option<MultiResidentCache>,key:MultiResidentKey,weights:[u8],activation:[f32],mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let old=move slot
+    match move old{
+        .None=>{
+            slot=.None
+            fail KernelError.CacheMiss
+        }
+        .Some(cache)=>{
+            let result=try full_cache_matvec(mut cache,key,weights,activation,mut output)
+            slot=.Some(move cache)
+            result?
+        }
+    }
+}
+
+priv fn graph_full_resident(mut runtime:Q8GraphRuntime,tensor_id:u64,format:u32,weights:[u8],activation:[f32],rows:u32,cols:u32,mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    if effective_mode(runtime,format,rows,cols)!=.GpuOnly{fail KernelError.InvalidShape}
+    let key=MultiResidentKey{model_id:runtime.config.model_id,tensor_id,generation:runtime.config.generation,rows,cols,format}
+    full_slot_matvec(mut runtime.full_cache,key,weights,activation,mut output)?
+}
+
+@derive(Copy)
+pub struct MultiResidentPlan {
+    pub tensors:u64
+    pub packed_weight_bytes:u64
+    pub device_buffer_bytes:u64
+    pub host_staging_bytes:u64
+}
+
+/// Pure fit preflight for validated immutable model tensor manifest. No
+/// physical device proof is implied by this arithmetic; actual allocation
+/// may still fail due to free-memory/driver context overhead.
+pub fn plan_multi_residency(keys:[MultiResidentKey],limits:DeviceLimits,device_budget:u64,host_budget:u64,max_tensors:u64) -> MultiResidentPlan fails {KernelError} {
+    if keys.len()==0||keys.len()>max_tensors||max_tensors>4096||device_budget>limits.global_memory_bytes||
+       device_budget==0||host_budget==0||device_budget>std.u64.MAX-host_budget {fail KernelError.BudgetExceeded}
+    let d:u64=0
+    let h:u64=0
+    let packed:u64=0
+    for i in 0..keys.len(){
+        let key=keys[i]
+        if key.model_id!=keys[0].model_id||key.generation!=keys[0].generation {fail KernelError.StaleGeneration}
+        for j in 0..i {
+            if keys[j].model_id==key.model_id&&keys[j].tensor_id==key.tensor_id{fail KernelError.StaleGeneration}
+        }
+        let charge=multi_resident_charge(key,limits)?
+        if !can_admit_multi_resident(d,h,device_budget,host_budget,charge){fail KernelError.BudgetExceeded}
+        d+=charge.device_bytes
+        h+=charge.host_staging_bytes
+        packed+=charge.packed_weight_bytes
+    }
+    MultiResidentPlan{tensors:keys.len(),packed_weight_bytes:packed,device_buffer_bytes:d,host_staging_bytes:h}
+}
+
+test "Pure full residency accounting admits gigabyte aggregate without fake device claim" {
+    let limits=DeviceLimits{max_allocation_bytes:536870912,global_memory_bytes:4294967296}
+    let keys=Vec.new<MultiResidentKey>()
+    for id in 0..8 {
+        keys.push(MultiResidentKey{model_id:11,tensor_id:id,generation:1,rows:65536,cols:4096,format:8})
+    }
+    let plan=try plan_multi_residency(keys[0..keys.len()],limits,3221225472,16777216,64)
+    let .Ok(fit)=plan else{
+        assert(false)
+        return
+    }
+    assert(fit.tensors==8 && fit.device_buffer_bytes>2147483648 && fit.host_staging_bytes==2097152)
+    assert((try plan_multi_residency(keys[0..keys.len()],limits,536870912,16777216,64)).is_err())
+    assert((try plan_multi_residency(keys[0..keys.len()],limits,3221225472,1048576,64)).is_err())
+    assert((try plan_multi_residency(keys[0..keys.len()],limits,3221225472,16777216,4)).is_err())
+    keys[7]=keys[0]
+    assert((try plan_multi_residency(keys[0..keys.len()],limits,3221225472,16777216,64)).is_err())
+}
+
+priv linear struct LinearWitness {
+    id:u64
+}
+
+test "Native BLOOD linear Vec move-pop-drain restores stack while owning each element once" {
+    let entries=Vec.new_linear<LinearWitness>()
+    for i in 0..5{entries.push_linear(LinearWitness{id:i})}
+    let temp=Vec.new_linear<LinearWitness>()
+    let .Ok(last)=try entries.pop_linear() else{
+        std.Vec.drain_with(move entries,|move v|{
+            let LinearWitness{id}=move v
+            assert(id<5)
+        })
+        std.Vec.drain_with(move temp,|move v|{
+            let LinearWitness{id}=move v
+            assert(id<5)
+        })
+        assert(false)
+        return
+    }
+    temp.push_linear(move last)
+    let before=entries.len_linear()
+    std.Vec.drain_with(move temp,|move entry|{entries.push_linear(move entry)})
+    let mask:u64=0
+    std.Vec.drain_with(move entries,|move entry|{
+        let LinearWitness{id}=move entry
+        mask=mask|(1<<id)
+    })
+    assert(before==4&&mask==31)
+}
+
+priv fn full_graph_fixture(mut runtime:Q8GraphRuntime) -> bool needs {Loader,CL,std.sys.Clock} {
+    let (w,x)=q8_fixture_data()
+    let a=[-99.0_f32]
+    let first=try graph_matvec_packed(mut runtime,7,8,w[0..68],x[0..x.len()],1,64,mut a)
+    let .Ok(f)=first else{return false}
+    if f.resident_weight_hit||a[0]!=-129.0{return false}
+    let b=[-99.0_f32]
+    let second=try graph_matvec_packed(mut runtime,8,8,w[68..136],x[0..x.len()],1,64,mut b)
+    let .Ok(s)=second else{return false}
+    if s.resident_weight_hit||b[0]!=-8.0{return false}
+    let (q,z,expected)=q4_witness()
+    let c=[-99.0_f32]
+    let third=try graph_matvec_packed(mut runtime,9,12,q[0..144],z[0..z.len()],1,256,mut c)
+    let .Ok(t)=third else{return false}
+    if t.resident_weight_hit||c[0]!=expected{return false}
+    let again=try graph_matvec_packed(mut runtime,7,8,w[0..68],x[0..x.len()],1,64,mut a)
+    let .Ok(hit)=again else{return false}
+    let .Some(stats)=graph_full_resident_stats(runtime) else{return false}
+    if !hit.resident_weight_hit||hit.device_weight_upload_bytes!=0||a[0]!=-129.0||stats.resident_count!=3{return false}
+    let switched=try switch_graph_mode(mut runtime,.CpuOnly)
+    let .Ok(mode)=switched else{return false}
+    mode.retired_tensors==3&&graph_full_resident_stats(runtime).is_none()
+}
+
+pub fn full_resident_smoke_fixture() -> bool needs {Loader,CL,std.sys.Clock} {
+    let p=probe()
+    let opened=try new_q8_graph_runtime(witness_graph_config(.GpuOnly,.Refuse,false,false))
+    let .Ok(runtime)=move opened else{return false}
+    let enabled=try enable_full_graph_residency(mut runtime,1048576,65536,16)
+    let result=if p.state is .Available{enabled.is_ok()&&full_graph_fixture(mut runtime)}else{enabled.is_err()&&graph_full_resident_stats(runtime).is_none()}
+    let closed=try close_q8_graph_runtime(move runtime)
+    result&&closed.is_ok()
+}
+
+test "Full graph cache uses three actual packed tensor sessions only on real GPU, otherwise refuses" {
+    provide {std.Unsafe,Loader,CL,std.sys.Clock.Live} {
+        assert(full_resident_smoke_fixture())
+    }
+}
+
+pub struct HotTensorChange {
+    pub before_a:Option<u64>
+    pub before_b:Option<u64>
+    pub after_a:Option<u64>
+    pub after_b:Option<u64>
+    pub retired_tensors:u32
+    pub retired_bytes:u64
+}
+
+priv fn hot_contains(a:Option<u64>,b:Option<u64>,id:u64) -> bool {
+    a==.Some(id)||b==.Some(id)
+}
+
+/// Apply an explicitly chosen hot-set only at a committed token/layer
+/// boundary. Preserve still-selected sessions; retire deselected exact
+/// leases before changing the policy. New bytes remain admitted only on
+/// actual immutable tensor access. A teardown failure poisons the small
+/// cache and old hot-set policy remains authoritative; no new GPU work.
+pub fn set_graph_hot_tensors(mut runtime:Q8GraphRuntime,hot_a:Option<u64>,hot_b:Option<u64>) -> HotTensorChange needs {Loader,CL} fails {KernelError} {
+    if runtime.cache.poisoned {fail KernelError.SessionPoisoned}
+    if runtime.full_cache.is_some()||runtime.shape_modes.len()!=0||
+       (hot_a.is_some()&&hot_a==hot_b) {fail KernelError.InvalidShape}
+    if (hot_a.is_some()||hot_b.is_some())&&runtime.config.resident_budget_bytes==0 {
+        fail KernelError.BudgetExceeded
+    }
+    let old_a=runtime.config.resident_tensor_a
+    let old_b=runtime.config.resident_tensor_b
+    let before=resident_q8_stats(runtime.cache)
+    if before.reserved_bytes>runtime.config.resident_budget_bytes{fail KernelError.BudgetExceeded}
+    if runtime.cache.a_key is .Some(key) {
+        if !hot_contains(hot_a,hot_b,key.tensor_id){evict_resident_q8(mut runtime.cache,key)?}
+    }
+    if runtime.cache.b_key is .Some(key) {
+        if !hot_contains(hot_a,hot_b,key.tensor_id){evict_resident_q8(mut runtime.cache,key)?}
+    }
+    runtime.config.resident_tensor_a=hot_a
+    runtime.config.resident_tensor_b=hot_b
+    let after=resident_q8_stats(runtime.cache)
+    HotTensorChange{before_a:old_a,before_b:old_b,after_a:hot_a,after_b:hot_b,
+        retired_tensors:before.resident_count-after.resident_count,retired_bytes:before.reserved_bytes-after.reserved_bytes}
+}
+
+pub fn hot_set_smoke_fixture() -> bool needs {Loader,CL,std.sys.Clock} {
+    let p=probe()
+    let opened=try new_q8_graph_runtime(witness_graph_config(.Hybrid(50),.Refuse,true,false))
+    let .Ok(runtime)=move opened else{return false}
+    let (w,x)=q8_fixture_data()
+    let out=[-99.0_f32,-99.0_f32]
+    let proposed=try set_graph_hot_tensors(mut runtime,.Some(7),.Some(8))
+    let mut_ok=proposed.is_ok()
+    let admitted=try graph_matvec(mut runtime,7,w[0..w.len()],x[0..x.len()],2,64,mut out)
+    let before=graph_resident_stats(runtime)
+    let kept=try set_graph_hot_tensors(mut runtime,.Some(7),.Some(9))
+    let keep_ok=if kept is .Ok(c){c.retired_tensors==0}else{false}
+    let changed=try set_graph_hot_tensors(mut runtime,.Some(8),.Some(9))
+    let change_ok=if changed is .Ok(c){c.retired_tensors==before.resident_count}else{false}
+    let duplicate=try set_graph_hot_tensors(mut runtime,.Some(2),.Some(2))
+    let closed=try close_q8_graph_runtime(move runtime)
+    mut_ok&&keep_ok&&change_ok&&duplicate.is_err()&&closed.is_ok()&&
+       admitted.is_ok()==(p.state is .Available)
+}
+
+test "Adaptive hot set preserves selected session and retires deselected lease only" {
+    provide {std.Unsafe,Loader,CL,std.sys.Clock.Live} {
+        assert(hot_set_smoke_fixture())
     }
 }

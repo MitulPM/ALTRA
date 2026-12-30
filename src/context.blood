@@ -26,16 +26,16 @@ pub linear struct BoundModel {
 // Take ownership of the already admitted read-only model mapping. The digest
 // binds all context and checkpoint operations. Host must keep mapped file
 // immutable for this mapping's lifetime (same invariant as the reference CLI).
-pub fn bind(move bytes: altra.session.MappedModel) -> BoundModel fails { ContextError, altra.lfm.LfmError } {
+pub fn bind(move bytes: altra.session.MappedModel) -> BoundModel needs {std.sys.Fs,std.sys.Process} fails { ContextError, altra.lfm.LfmError } {
     let program = altra.lfm.program_compile(move bytes)?
     errdefer { let cleanup: Option<()> = try altra.lfm.program_close(move program) }
     let view = altra.lfm.program_view(program)
     if view.len() > 3 * 1024 * 1024 * 1024 { fail .InvalidModel }
-    let digest = std.crypto.sha256(view)
+    let .Some(digest)=altra.lfm.program_digest(program) else {fail .InvalidModel}
     BoundModel {program: move program, digest: digest}
 }
 
-pub fn close(move model: BoundModel) fails {std.os.Errno, altra.policy.AdmissionError} {
+pub fn close(move model: BoundModel) needs {std.sys.Fs} fails {std.os.Errno, altra.policy.AdmissionError} {
     let BoundModel {program, digest: _} = move model
     altra.lfm.program_close(move program)?
 }
@@ -165,7 +165,7 @@ pub struct PrefillResult {
 // during the synchronous native graph.
 pub fn prefill(model: BoundModel, mut s: Session, expected: u64, prompt: [u64],
     max_bytes: u64, cancelled: bool) -> PrefillResult
-    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL} fails {ContextError, altra.lfm.LfmError, altra.cpu.CpuError} {
+    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {ContextError, altra.lfm.LfmError, altra.cpu.CpuError} {
     authorize(model,s,expected)?
     if cancelled { fail ContextError.Cancelled }
     check_prefix(s.tokens,prompt)?
@@ -215,7 +215,7 @@ pub fn greedy_next(s: Session) -> u64 fails {ContextError} {
 // neither state nor emitted output if any target step fails.
 pub fn verify_draft(model: BoundModel, mut s: Session, expected: u64,
     proposal: [u64], remaining: u64, eos: u64, max_bytes: u64, cancelled: bool)
-    -> DraftResult needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL} fails {ContextError, altra.lfm.LfmError, altra.cpu.CpuError} {
+    -> DraftResult needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {ContextError, altra.lfm.LfmError, altra.cpu.CpuError} {
     authorize(model,s,expected)?
     if cancelled { fail ContextError.Cancelled }
     if proposal.len() > 8 || eos >= 128000 { fail ContextError.TokenOutOfRange }
@@ -336,7 +336,7 @@ priv fn read_wire_header(bytes:[u8], max_bytes:u64) -> WireHeader
     if revision==std.u64.MAX { fail .StaleRevision }
     let capacity=load_u64(bytes,56)?
     let pos=load_u64(bytes,64)?
-    if capacity==0 || capacity>4096 || pos>capacity || load_u64(bytes,72)?!=logits_count(pos) {
+    if capacity==0 || capacity>altra.kv.MAX_CONTEXT || pos>capacity || load_u64(bytes,72)?!=logits_count(pos) {
         fail .InvalidCheckpoint
     }
     if bytes.len()!=serialized_bytes(pos)? { fail .InvalidCheckpoint }
@@ -421,4 +421,126 @@ test "serialized wire detects corruption, truncation, invalid revision and budge
     bytes[100]=bytes[100]^1
     let corrupt:Option<WireHeader>=try read_wire_header(bytes,4*1024*1024)
     assert corrupt.is_none()
+}
+
+// Grouped verified proposal transaction. Accepted output is strictly identical
+// to target greedy law; a rejected batch never publishes pages or recurrent
+// state. Recompute the valid prefix/correction through ordinary target steps.
+pub struct BatchReceipt {
+    pub result:DraftResult
+    pub grouped:bool
+    pub replay:bool
+    pub verify_ns:u64
+    pub replay_ns:u64
+}
+priv struct AcceptedBatch {
+    state:altra.lfm.State
+    logits:Vec<f32>
+    tokens:Vec<u64>
+    accepted:u64
+    bonus:Option<u64>
+}
+priv fn verify_group(model:BoundModel,s:Session,proposal:[u64],remaining:u64,eos:u64,max_bytes:u64)->Option<AcceptedBatch>
+    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {ContextError,altra.lfm.LfmError,altra.cpu.CpuError} {
+    let n=context_capacity(s)
+    let cap=std.num.min(remaining,n-s.tokens.len())
+    if cap==0 || proposal.len()==0 {return .None}
+    if s.tokens.len()>0 && s.tokens[s.tokens.len()-1]==eos{return .None}
+    let count=std.num.min(proposal.len(),cap)
+    let cut=count
+    for i in 0..count {if proposal[i]==eos{cut=i+1;break}}
+    // Check first prediction cheaply. Failed or empty proposals never batch.
+    if greedy_next(s)?!=proposal[0]{return .None}
+    let reserve=payload(n)?
+    let scratch=altra.lfm.batch_scratch_bytes(cut,true)?
+    if reserve>max_bytes || reserve>(max_bytes-reserve)/2 || scratch>max_bytes-3*reserve {return .None}
+    let pending=altra.lfm.state_migrate(s.state,n)?
+    let rows=altra.lfm.step_batch_compiled(model.program,mut pending,proposal[0..cut],s.fast,true,max_bytes-reserve)?
+    if rows.len()!=cut*128000 {fail .InvalidLogits}
+    // rows[i] is probability state *after* proposed position i. Verify
+    // proposal[i+1] against rows[i], preserving the causal shift.
+    for i in 1..cut{
+        let .Ok(next)=altra.model.greedy_argmax(rows[(i-1)*128000..i*128000]) else {fail .InvalidLogits}
+        if next!=proposal[i]{return .None}
+    }
+    let emitted=proposal[0..cut].to_vec()
+    let final_logits=rows[(cut-1)*128000..cut*128000].to_vec()
+    let bonus:Option<u64>=.None
+    if cut<cap && emitted[cut-1]!=eos && cut==proposal.len(){
+        let .Ok(next)=altra.model.greedy_argmax(final_logits) else {fail .InvalidLogits}
+        final_logits=altra.lfm.step_compiled(model.program,mut pending,next,s.fast,0)?
+        emitted.push(next)
+        bonus=.Some(next)
+    }
+    .Some(AcceptedBatch {state:move pending,logits:move final_logits,tokens:move emitted,accepted:cut,bonus:bonus})
+}
+
+pub fn verify_draft_batch(model:BoundModel,mut s:Session,expected:u64,proposal:[u64],remaining:u64,eos:u64,max_bytes:u64,cancelled:bool)->BatchReceipt
+    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {ContextError,altra.lfm.LfmError,altra.cpu.CpuError} {
+    authorize(model,s,expected)?
+    if cancelled {fail ContextError.Cancelled}
+    if proposal.len()>8 || eos>=128000 {fail ContextError.TokenOutOfRange}
+    for token in proposal {if token>=128000 {fail ContextError.TokenOutOfRange}}
+    let start=std.perf.now_ns()
+    if proposal.len()>1 {
+        if verify_group(model,s,proposal,remaining,eos,max_bytes)? is .Some(accepted) {
+            let next=Vec.with_capacity<u64>(context_capacity(s))
+            for id in s.tokens {next.push(id)}
+            for id in accepted.tokens {next.push(id)}
+            s.state=move accepted.state
+            s.logits=move accepted.logits
+            s.tokens=move next
+            s.revision+=1
+            return BatchReceipt{result:DraftResult{emitted:move accepted.tokens,accepted:accepted.accepted,correction:.None,bonus:accepted.bonus,revision:s.revision},grouped:true,replay:false,verify_ns:std.perf.now_ns()-start,replay_ns:0}
+        }
+    }
+    let replay_start=std.perf.now_ns()
+    let result=verify_draft(model,mut s,expected,proposal,remaining,eos,max_bytes,false)?
+    BatchReceipt{result:move result,grouped:false,replay:proposal.len()>1,verify_ns:replay_start-start,replay_ns:std.perf.now_ns()-replay_start}
+}
+
+// Exact suffix-only causal chunks. The outer request remains uncommitted
+// until all chunks succeed, so failed later chunks do not expose partial
+// prompt state. Mandatory original and staged state are budgeted separately.
+pub fn prefill_chunked(model:BoundModel,mut s:Session,expected:u64,prompt:[u64],chunk:u64,max_bytes:u64,cancelled:bool)->PrefillResult
+    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs}
+    fails {ContextError,altra.lfm.LfmError,altra.cpu.CpuError} {
+    authorize(model,s,expected)?
+    if cancelled{fail ContextError.Cancelled}
+    check_prefix(s.tokens,prompt)?
+    let prior=s.tokens.len()
+    let n=context_capacity(s)
+    if prompt.len()>n{fail ContextError.ContextFull}
+    if prior==prompt.len(){return PrefillResult{reused:prior,computed:0,revision:s.revision}}
+    let reserve=payload(n)?
+    if reserve>max_bytes || reserve>max_bytes-reserve{fail ContextError.BudgetRefused}
+    let requested=std.num.min(std.num.max(chunk,1),128)
+    let pending=altra.lfm.state_migrate(s.state,n)?
+    let logits=Vec.new<f32>()
+    let at=prior
+    while at<prompt.len(){
+        if std.tasks.scope_cancelled(){fail ContextError.Cancelled}
+        let count=std.num.min(requested,prompt.len()-at)
+        // Batching requires an additional staged native copy. If that does
+        // not fit, shrink the chunk, never the prompt.
+        while count>1{
+            let cost=altra.lfm.batch_scratch_bytes(count,false)?
+            if reserve<=(max_bytes-reserve)/2 && cost<=max_bytes-3*reserve {break}
+            count=count/2
+        }
+        if count==1{
+            if at+1==prompt.len(){logits=altra.lfm.step_compiled(model.program,mut pending,prompt[at],s.fast,0)?}
+            else{altra.lfm.step_prefill_compiled(model.program,mut pending,prompt[at],s.fast,0)?}
+        }else{
+            logits=altra.lfm.step_batch_compiled(model.program,mut pending,prompt[at..at+count],s.fast,false,max_bytes-reserve)?
+        }
+        at+=count
+    }
+    if std.tasks.scope_cancelled(){fail ContextError.Cancelled}
+    let ids=prompt.to_vec()
+    s.state=move pending
+    s.tokens=move ids
+    s.logits=move logits
+    s.revision+=1
+    PrefillResult {reused:prior,computed:prompt.len()-prior,revision:s.revision}
 }

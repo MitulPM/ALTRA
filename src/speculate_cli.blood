@@ -1,0 +1,88 @@
+namespace altra.speculate_cli
+
+pub fn run(path:str,steps:u64,mode_text:str,depth:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.lfm.LfmError,altra.context.ContextError,altra.cpu.CpuError,altra.policy.AdmissionError} {
+    let mode:altra.speculate.Mode=match mode_text { "off"=>.Off,"fixed"=>.Fixed,"adaptive"=>.Adaptive,_=>return 2 }
+    if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps || depth>8{return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for text in raw{
+        let n=std.num.parse_u64(text) ?? std.u64.MAX
+        if n>=128000{return 2}
+        ids.push(n)
+    }
+    let capacity=ids.len()+steps
+    // Reserve original, staging, batch copy, all verification logits and
+    // ordinary scratch before model map; no unbounded speculative allocations.
+    let budget=altra.lfm.state_payload_bytes(capacity)?*3+altra.lfm.batch_scratch_bytes(std.num.max(1,depth),true)?+128*1024*1024
+    let data=altra.session.open(path,3*1024*1024*1024,budget)?
+    let model=altra.context.bind(move data)?
+    defer {let closed:Option<()>=try altra.context.close(move model); if closed.is_none(){std.sys.Stdio.eprintln("Model close failed.")}}
+    let s=altra.context.session_new(model,capacity,true,budget)?
+    let _=altra.context.prefill(model,mut s,0,ids,budget,false)?
+    let control=altra.speculate.create(mode,depth)
+    let remaining=steps
+    let sampled:u64=0
+    let pressure=false
+    let groups:u64=0
+    let replays:u64=0
+    while remaining>0{
+        let now=std.perf.now_ns()
+        if sampled==0 || now-sampled>=1000000000{
+            let profile=altra.host.discover()
+            pressure=(profile.available_ram_upper_bound_bytes ?? 0)<512*1024*1024 || profile.on_ac==.Some(false)
+            sampled=now
+        }
+        let full=altra.context.propose(s,4,std.num.min(depth,remaining),4096)
+        let selected=altra.speculate.choose(mut control,pressure,std.num.min(full.len(),remaining),full.len()>0)
+        let proposal=full[0..selected]
+        let revision=altra.context.revision(s)
+        let before=std.perf.now_ns()
+        let receipt=altra.context.verify_draft_batch(model,mut s,revision,proposal,remaining,124900,budget,false)?
+        let elapsed=std.perf.now_ns()-before
+        if receipt.result.emitted.len()==0{break}
+        let _=altra.speculate.observe(mut control,selected,elapsed,receipt.result.emitted.len(),receipt.result.accepted)
+        if receipt.grouped{groups+=1}
+        if receipt.replay{replays+=1}
+        let stop=false
+        for token in receipt.result.emitted{
+            std.sys.Stdio.write_out("${token}\n")?
+            remaining-=1
+            if token==124900{stop=true}
+        }
+        if stop{break}
+    }
+    std.sys.Stdio.eprintln("Exact greedy speculative mode=${mode_text}; grouped=${groups}; replay=${replays}; committed=${steps-remaining}; stochastic unsupported.")
+    0
+}
+
+// Diagnostic: caller supplies an explicit proposal instead of n-gram lookup.
+// The target still verifies all positions; output is committed target law only.
+pub fn witness(path:str,prompt_count:u64,remaining:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.lfm.LfmError,altra.context.ContextError,altra.cpu.CpuError,altra.policy.AdmissionError} {
+    if prompt_count==0 || prompt_count>raw.len() || raw.len()-prompt_count>8 || remaining==0 || remaining>16 || prompt_count+remaining>128{return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for text in raw{
+        let n=std.num.parse_u64(text) ?? std.u64.MAX
+        if n>=128000{return 2}
+        ids.push(n)
+    }
+    let cap=prompt_count+remaining
+    let workspace=altra.lfm.state_payload_bytes(cap)?*3+altra.lfm.batch_scratch_bytes(8,true)?+128*1024*1024
+    let map=altra.session.open(path,3*1024*1024*1024,workspace)?
+    let m=altra.context.bind(move map)?
+    defer {let closed:Option<()>=try altra.context.close(move m);if closed.is_none(){std.sys.Stdio.eprintln("Model close failed.")}}
+    let a=altra.context.session_new(m,cap,true,workspace)?
+    let rev=altra.context.prefill(m,mut a,0,ids[0..prompt_count],workspace,false)?
+    let b=altra.context.session_new(m,cap,true,workspace)?
+    let _=altra.context.prefill(m,mut b,0,ids[0..prompt_count],workspace,false)?
+    // Extra simultaneous session is small due to explicit diagnostic cap.
+    let r=altra.context.verify_draft_batch(m,mut a,rev.revision,ids[prompt_count..ids.len()],remaining,124900,workspace,false)?
+    let serial=altra.context.verify_draft(m,mut b,rev.revision,ids[prompt_count..ids.len()],remaining,124900,workspace,false)?
+    let equal=r.result.emitted==serial.emitted && altra.context.tokens(a)==altra.context.tokens(b) && altra.context.target_logits(a)==altra.context.target_logits(b)
+    std.sys.Stdio.eprintln("Grouped=${r.grouped}; replay=${r.replay}; accepted=${r.result.accepted}; exact target/state-logit parity=${equal}")
+    if !equal{return 2}
+    for id in r.result.emitted {std.sys.Stdio.write_out("${id}\n")?}
+    0
+}

@@ -466,3 +466,58 @@ test "S11 eviction drops actual old payload before new load and active borrow pr
         assert (try checkout_bytes(e, borrow)).is_err()
     }
 }
+
+/// Strict per-source range validation without reading weight payload.
+pub fn valid_source_range(source:Source,range:RangeSpec,limits:ReadLimits)->bool {
+    range_fits(source,range,limits)
+}
+pub fn publication_key(e:Executor,r:altra.policy.CacheRef)->Option<altra.policy.ExpertKey> {
+    for b in e.bindings { if b.publication==r {return .Some(b.range.key)} }
+    .None
+}
+pub fn cancel_speculation(mut e:Executor)->u64 fails {altra.policy.AdmissionError} {
+    let cancelled=altra.policy.queue_cancel_pending_speculation(mut e.queue)?
+    for r in cancelled {
+        altra.policy.cache_retire(mut e.cache,mut e.ledger,r)?
+    }
+    prune(mut e)
+    cancelled.len()
+}
+/// Cancel optional pending transfers first, then evict only eligible ready
+/// entries. If remaining mandatory/borrowed state cannot fit, refuse.
+pub fn apply_pressure(mut e:Executor,move budget:altra.policy.Budget)->bool fails {altra.policy.AdmissionError} {
+    let _cancelled=cancel_speculation(mut e)?
+    altra.policy.set_budget(mut e.ledger,move budget)?
+    let relieved=altra.policy.cache_trim_pressure(mut e.cache,mut e.ledger)?
+    prune(mut e)
+    relieved
+}
+pub fn executor_cache_enabled(mut e:Executor,enabled:bool) fails {altra.policy.AdmissionError} {
+    if !enabled {let _cancelled=cancel_speculation(mut e)?}
+    altra.policy.cache_set_enabled(mut e.cache,enabled)
+}
+pub fn source_unchanged(source:Source)->bool needs {std.sys.Fs} {
+    same_snapshot(source)
+}
+pub fn transfer_stage(e:Executor,id:altra.policy.TransferId)->altra.policy.TransferStage fails {altra.policy.AdmissionError} {
+    altra.policy.queue_stage(e.queue,id)?
+}
+/// Confirms opened descriptor has the same stat identity as a caller's
+/// independently verified descriptor, and has not changed since open.
+pub fn source_matches_snapshot(source:Source,expected:std.sys.Stat)->bool needs {std.sys.Fs} {
+    source.snapshot==expected && same_snapshot(source)
+}
+pub fn upgrade_pending(mut e:Executor,id:altra.policy.TransferId) fails {altra.policy.AdmissionError} {
+    altra.policy.queue_upgrade_pending(mut e.queue,id)?
+}
+/// If exact on-demand read is happening now, a not-yet-submitted duplicate
+/// transfer is no longer needed. Ready and dispatched payloads untouched.
+pub fn cancel_pending_key(mut e:Executor,key:altra.policy.ExpertKey)->bool fails {altra.policy.AdmissionError} {
+    if altra.policy.cache_lookup(e.cache,key) is .Some(r){
+        if altra.policy.queue_pending_for_publication(e.queue,r) is .Some(id){
+            cancel_pending(mut e,id)?
+            return true
+        }
+    }
+    false
+}

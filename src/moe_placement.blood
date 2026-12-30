@@ -1,0 +1,221 @@
+namespace altra.moe_placement
+
+/// Placement-only bounded per-layer, per-phase, ordered expert-pair candidates.
+/// Neither identities nor route weights are ever supplied by this planner.
+@derive(Copy,Eq)
+pub enum Mode { Cpu, FixedHybrid, Adaptive }
+
+@derive(Copy,Eq)
+pub enum Decision { Cpu, CalibrateA, CalibrateB, GpuA, GpuB }
+
+@derive(Copy,Eq)
+pub struct Key {
+    pub layer:u64
+    pub expert_a:u64
+    pub expert_b:u64
+    pub bundle:u64
+    pub phase:altra.policy.CachePhase
+}
+
+@derive(Copy)
+priv struct Candidate {
+    key:Key
+    cpu_ns:u64
+    gpu_ns:u64
+    common_io_ns:u64
+    samples:u64
+    invalid:bool
+    tensor_id:u64
+    since:u64
+}
+@derive(Copy,Eq)
+pub struct Stats {
+    pub observations:u64
+    pub trials:u64
+    pub rejected:u64
+    pub physical_trials:u64
+    pub gpu_commits:u64
+    pub cpu_commits:u64
+    pub fallback_commits:u64
+}
+pub struct Planner {
+    mode:Mode
+    qualified:bool
+    candidates:Vec<Candidate>
+    trial_limit:u64
+    stats:Stats
+}
+
+pub fn new(mode:Mode,qualified:bool,trial_limit:u64)->Planner {
+    Planner {mode:mode,qualified:qualified,candidates:Vec.with_capacity<Candidate>(128),
+        trial_limit:std.num.min(trial_limit,64),
+        stats:Stats{observations:0,trials:0,rejected:0,physical_trials:0,gpu_commits:0,cpu_commits:0,fallback_commits:0}}
+}
+pub fn stats(p:Planner)->Stats {p.stats}
+pub fn qualified(p:Planner)->bool {p.qualified}
+pub fn disable_device(mut p:Planner) {p.qualified=false}
+pub fn is_adaptive(p:Planner)->bool {p.mode==.Adaptive}
+priv fn lookup(p:Planner,key:Key)->Option<u64> {
+    for i in 0..p.candidates.len(){if p.candidates[i].key==key{return .Some(i)}}
+    .None
+}
+pub fn reverse(k:Key)->Key {
+    Key{layer:k.layer,expert_a:k.expert_b,expert_b:k.expert_a,bundle:k.bundle,phase:k.phase}
+}
+priv fn beneficial(e:Candidate,io_now:u64)->bool {
+    if e.invalid || e.samples<2 || e.cpu_ns==0 || e.gpu_ns==0 {return false}
+    // Actual current shared cache/read time counts in both alternatives.
+    // Use max observed/current I/O to be conservative under pressure.
+    let io=std.num.max(io_now,e.common_io_ns).to_f64()
+    e.gpu_ns.to_f64()+io < (e.cpu_ns.to_f64()+io)*0.9
+}
+priv fn trial_needed(p:Planner,k:Key)->bool {
+    if p.stats.trials>=p.trial_limit {return false}
+    if lookup(p,k) is .Some(i) {
+        let c=p.candidates[i]
+        return !c.invalid && c.samples<2
+    }
+    p.candidates.len()<128
+}
+pub fn choose(p:Planner,k:Key,current_io_ns:u64,q8:bool)->Decision {
+    if !q8 || p.mode==.Cpu {return .Cpu}
+    if p.mode==.FixedHybrid {return .GpuA}
+    if !p.qualified {return .Cpu}
+    let other=reverse(k)
+    let a=lookup(p,k)
+    let b=lookup(p,other)
+    let winner:Decision=.Cpu
+    let best:u64=std.u64.MAX
+    if a is .Some(i) {
+        if beneficial(p.candidates[i],current_io_ns) {winner=.GpuA;best=p.candidates[i].gpu_ns}
+    }
+    if b is .Some(i) {
+        if beneficial(p.candidates[i],current_io_ns) && p.candidates[i].gpu_ns<best {winner=.GpuB}
+    }
+    if winner!=.Cpu {
+        let chosen=if winner==.GpuB {b}else{a}
+        if chosen is .Some(i) {
+            if p.candidates[i].since>=16 && p.stats.trials<p.trial_limit {
+                return if winner==.GpuB {.CalibrateB}else{.CalibrateA}
+            }
+        }
+        return winner
+    }
+    // Bounded two-sample calibration of actual active tensors; no speculative
+    // device execution when hardware/fixture was unavailable. Both alternatives
+    // return CPU results during calibration.
+    if trial_needed(p,k) {return .CalibrateA}
+    if trial_needed(p,other) {return .CalibrateB}
+    .Cpu
+}
+priv fn smooth(prior:u64,new_value:u64)->u64 {
+    if prior==0 {return new_value}
+    prior/2+new_value/2+((prior%2+new_value%2)/2)
+}
+pub fn observe_trial_id(mut p:Planner,k:Key,tensor_id:u64,cpu_ns:u64,gpu_ns:u64,io_ns:u64,
+    physical:bool,exact:bool) {
+    if p.stats.trials>=p.trial_limit {return}
+    p.stats.trials+=1
+    p.stats.observations+=1
+    if physical {p.stats.physical_trials+=1}
+    let good=physical && exact && cpu_ns>0 && gpu_ns>0
+    if !good {p.stats.rejected+=1}
+    if lookup(p,k) is .Some(i) {
+        let c=p.candidates[i]
+        c.invalid=c.invalid || !good
+        c.cpu_ns=smooth(c.cpu_ns,cpu_ns)
+        c.gpu_ns=smooth(c.gpu_ns,gpu_ns)
+        c.common_io_ns=smooth(c.common_io_ns,io_ns)
+        c.samples+=1
+        c.tensor_id=tensor_id
+        c.since=0
+        p.candidates[i]=c
+    } else if p.candidates.len()<128 {
+        p.candidates.push(Candidate{key:k,cpu_ns:cpu_ns,gpu_ns:gpu_ns,
+            common_io_ns:io_ns,samples:1,invalid:!good,tensor_id:tensor_id,since:0})
+    }
+}
+pub fn observe_trial(mut p:Planner,k:Key,cpu_ns:u64,gpu_ns:u64,io_ns:u64,physical:bool,exact:bool) {
+    observe_trial_id(mut p,k,0,cpu_ns,gpu_ns,io_ns,physical,exact)
+}
+/// Only already physically measured, exact, repeated winners can become resident.
+/// Return stable tie order and at most two distinct physical tensor offsets.
+pub fn hot_set(p:Planner)->(Option<u64>,Option<u64>) {
+    if !p.qualified || p.mode!=.Adaptive {return (.None,.None)}
+    let first:Option<u64>=.None
+    let second:Option<u64>=.None
+    let score_a:u64=0
+    let score_b:u64=0
+    for c in p.candidates {
+        if c.tensor_id!=0 && beneficial(c,c.common_io_ns) {
+            let savings=c.cpu_ns-c.gpu_ns
+            if first==.Some(c.tensor_id) || second==.Some(c.tensor_id) {continue}
+            if savings>score_a {second=first;score_b=score_a;first=.Some(c.tensor_id);score_a=savings}
+            else if savings>score_b {second=.Some(c.tensor_id);score_b=savings}
+        }
+    }
+    (first,second)
+}
+pub fn observe_commit(mut p:Planner,k:Key,ns:u64,io_ns:u64,device:bool,fallback:bool) {
+    if fallback {
+        p.stats.fallback_commits+=1
+        if lookup(p,k) is .Some(i) {p.candidates[i].invalid=true}
+    }
+    if device {
+        p.stats.gpu_commits+=1
+        if lookup(p,k) is .Some(i) {
+            if ns>0 {p.candidates[i].gpu_ns=smooth(p.candidates[i].gpu_ns,ns)}
+            p.candidates[i].since+=1
+            p.candidates[i].common_io_ns=smooth(p.candidates[i].common_io_ns,io_ns)
+        }
+    } else {
+        p.stats.cpu_commits+=1
+        // Fresh CPU measurements may invalidate a weak prior gain under real
+        // pressure; no fabricated recency or transfer estimate.
+        if lookup(p,k) is .Some(i) {
+            if ns>0 && !fallback {p.candidates[i].cpu_ns=smooth(p.candidates[i].cpu_ns,ns)}
+            p.candidates[i].common_io_ns=smooth(p.candidates[i].common_io_ns,io_ns)
+        }
+    }
+}
+test "adaptive placement defaults CPU without device proof and rejects losing or inexact trials" {
+    let k=Key{layer:2,expert_a:1,expert_b:3,bundle:0,phase:.Decode}
+    let none=new(.Adaptive,false,8)
+    assert choose(none,k,0,true)==.Cpu
+    let p=new(.Adaptive,true,8)
+    assert choose(p,k,0,true)==.CalibrateA
+    observe_trial(mut p,k,1000,1200,100,true,true)
+    observe_trial(mut p,k,1000,1200,100,true,true)
+    assert choose(p,k,0,true)==.CalibrateB
+    observe_trial(mut p,reverse(k),1000,100,100,true,false)
+    assert choose(p,k,0,true)==.Cpu
+}
+test "actual oriented measured candidates required; shared transfer dominance and fallback disable wins" {
+    let k=Key{layer:2,expert_a:1,expert_b:3,bundle:1,phase:.Prefill}
+    let p=new(.Adaptive,true,8)
+    observe_trial(mut p,k,1000,500,20,true,true)
+    observe_trial(mut p,k,1000,500,20,true,true)
+    observe_trial(mut p,reverse(k),1000,100,20,true,true)
+    observe_trial(mut p,reverse(k),1000,100,20,true,true)
+    assert choose(p,k,20,true)==.GpuB
+    assert choose(p,k,100000,true)==.Cpu
+    observe_commit(mut p,reverse(k),0,20,false,true)
+    assert choose(p,k,20,true)==.GpuA
+    observe_commit(mut p,k,0,20,false,true)
+    assert choose(p,k,20,true)==.Cpu
+    assert stats(p).fallback_commits==2
+}
+
+test "resident candidates require measured exact physical trials and actual distinct offsets" {
+    let k=Key{layer:2,expert_a:1,expert_b:3,bundle:1,phase:.Prefill}
+    let p=new(.Adaptive,true,12)
+    observe_trial_id(mut p,k,4096,1000,500,20,true,true)
+    assert hot_set(p)==(.None,.None)
+    observe_trial_id(mut p,k,4096,1000,500,20,true,true)
+    observe_trial_id(mut p,reverse(k),8192,1000,100,20,true,true)
+    observe_trial_id(mut p,reverse(k),8192,1000,100,20,true,true)
+    let (first,second)=hot_set(p)
+    assert first==.Some(8192) && second==.Some(4096)
+    disable_device(mut p)
+    assert choose(p,k,0,true)==.Cpu && hot_set(p)==(.None,.None)
+}

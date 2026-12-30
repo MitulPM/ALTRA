@@ -1,0 +1,53 @@
+namespace altra.thermal_cli
+// Read-only application control with explicit optional named sensor thresholds.
+// Thresholds never alter OS power, clocks, voltage, fan or protection settings.
+pub fn run(path:str,steps:u64,ceiling:u64,sensor:str,hot:i64,cool:i64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
+    if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps || ceiling==0 || ceiling>64{return 2}
+    let profile=altra.host.discover()
+    let workers=std.num.min(ceiling,profile.logical_cpus ?? 1)
+    let sensor_name:Option<str>=if sensor=="none"{.None}else{.Some(sensor.clone())}
+    let controller_config=altra.thermal.Config{
+        sample_period_ns:1000000000,stale_after_ns:5000000000,dwell_ns:2000000000,consecutive_threshold:2,
+        healthy_workers:workers,conservative_workers:1,min_available_bytes:512*1024*1024,
+        hot_millideg_c:if sensor_name.is_some(){.Some(hot)}else{.None},cool_millideg_c:if sensor_name.is_some(){.Some(cool)}else{.None}
+    }
+    let .Some(control)=altra.thermal.init(controller_config,sensor_name,profile.captured_ns) else{return 2}
+    let _=altra.thermal.record(mut control,altra.thermal.from_profile(profile,sensor_name))
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for text in raw{let n=std.num.parse_u64(text) ?? std.u64.MAX;if n>=128000{return 2};ids.push(n)}
+    let cap=ids.len()+steps
+    let workspace=altra.lfm.state_payload_bytes(cap)?+256*1024*1024
+    let m=altra.session.open(path,3*1024*1024*1024,workspace)?
+    let p=altra.lfm.program_compile(move m)?
+    defer{let closed:Option<()>=try altra.lfm.program_close(move p);if closed.is_none(){std.sys.Stdio.eprintln("Model close failed.")}}
+    let s=altra.lfm.state_new(cap)?
+    let logits=Vec.new<f32>()
+    for i in 0..ids.len(){
+        let n=refresh(mut control)
+        if i+1<ids.len(){altra.lfm.step_prefill_compiled(p,mut s,ids[i],true,n)?}
+        else{logits=altra.lfm.step_compiled(p,mut s,ids[i],true,n)?}
+    }
+    let window=altra.thermal.latency_new()
+    for i in 0..steps{
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
+        std.sys.Stdio.write_out("${next}\n")?
+        if next==124900 || i+1==steps{break}
+        let n=altra.thermal.rate_ceiling(window,refresh(mut control))
+        let t=std.perf.now_ns()
+        logits=altra.lfm.step_compiled(p,mut s,next,true,n)?
+        let elapsed=std.perf.now_ns()-t
+        altra.thermal.observe_step(mut window,ids.len()+i,n,elapsed)
+        std.sys.Stdio.eprintln("Read-only thermal policy phase=${control.advice.phase==.Stable}; workers=${n}; decode_ns=${elapsed}; speculative_work=${control.advice.allow_draft}")
+    }
+    0
+}
+priv fn refresh(mut c:altra.thermal.Controller)->u64 needs {std.sys.Fs,std.sys.Clock} {
+    let now=std.sys.Clock.now()
+    if c.last_sample_ns.is_none() || now-(c.last_sample_ns ?? 0)>=c.config.sample_period_ns{
+        let p=altra.host.discover()
+        let _=altra.thermal.record(mut c,altra.thermal.from_profile(p,c.sensor_name))
+    }
+    altra.thermal.at_boundary(mut c,std.sys.Clock.now()).max_workers
+}

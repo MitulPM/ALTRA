@@ -1,0 +1,55 @@
+namespace altra.phase
+
+/// Instrument the exact TinyStories CPU inference path and keep setup, prompt
+/// processing, first-token readiness and subsequent committed outputs separate.
+pub fn run_tiny(path:str,steps:u64,ids:[str],fast:bool)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError} {
+    if steps==0 || steps>128 || ids.len()==0 || ids.len()>128 || steps+ids.len()>129 {return 2}
+    let tokens=Vec.with_capacity<u64>(ids.len())
+    for raw in ids {
+        let n=std.num.parse_u64(raw) ?? std.u64.MAX
+        if n>=32000 {return 2}
+        tokens.push(n)
+    }
+    let inventory=altra.telemetry.inventory()
+    let energy_before=altra.power.sample()
+    let start=std.sys.Clock.now()
+    let data=altra.session.open(path,64*1024*1024,16*1024*1024)?
+    defer {
+        let cleanup:Option<()> = try altra.session.close(move data)
+        if cleanup.is_none() {std.sys.Stdio.eprintln("Mapping cleanup failed.")}
+    }
+    let bytes=altra.session.view_of(data)
+    let .Ok(header)=altra.gguf.inspect(bytes) else {return 2}
+    altra.reference.validate_model(bytes,header)?
+    let state=altra.reference.state_new()
+    let logits=Vec.filled<f32>(32000,0.0)
+    let setup_end=std.sys.Clock.now()
+    for tok in tokens {logits=altra.reference.step(bytes,header,mut state,tok,fast)?}
+    let prefill_end=std.sys.Clock.now()
+    let output=Vec.with_capacity<u64>(steps)
+    let intervals=Vec.with_capacity<u64>(steps)
+    let tick=prefill_end
+    let first=0
+    for i in 0..steps {
+        let next=altra.reference.greedy(logits)?
+        output.push(next)
+        let end=std.sys.Clock.now()
+        if i==0 {first=end-start} else {intervals.push(end-tick)}
+        if next==2 || i+1==steps {break}
+        tick=end
+        logits=altra.reference.step(bytes,header,mut state,next,fast)?
+    }
+    let finish=std.sys.Clock.now()
+    let energy_after=altra.power.sample()
+    let memory=altra.telemetry.memory()
+    if start>=setup_end || setup_end>=prefill_end || first==0 || finish<tick {return 2}
+    std.sys.Stdio.write_out("ALTRA phase-profile schema=2 model=tinystories-q8 mode=${if fast {"cpu-simd"} else {"cpu-scalar"}} setup_ns=${setup_end-start} prefill_ns=${prefill_end-setup_end} first_token_ready_ns=$first end_to_end_in_process_ns=${finish-start} prompt_count=${tokens.len()} output_count=${output.len()} worker_cap=1\n")?
+    std.sys.Stdio.write_out("memory ${altra.telemetry.format_memory(memory)}\n")?
+    for i in 0..intervals.len() {std.sys.Stdio.write_out("decode_token_index=${i+1} elapsed_ns=${intervals[i]}\n")?}
+    for id in output {std.sys.Stdio.write_out("committed_token=$id\n")?}
+    std.sys.Stdio.write_out(altra.telemetry.format_inventory(inventory))?
+    std.sys.Stdio.write_out(altra.power.format_pair(energy_before,energy_after))?
+    0
+}

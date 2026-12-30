@@ -1,0 +1,94 @@
+namespace altra.graph_cli
+// Explicit graph mode and separate resident/stream budgets. A nonzero GPU
+// percentage is never treated as qualification. Forced serial is an ablation.
+pub fn run(path:str,steps:u64,pct:u64,budget_mib:u64,resident_mib:u64,order:str,fallback:str,raw:[str],trace:bool)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
+    if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps ||
+       pct>100 || budget_mib==0 || budget_mib>512 || resident_mib>=budget_mib ||
+       (order!="serial" && order!="overlap") || (fallback!="refuse" && fallback!="fallback"){return 2}
+    if pct>0 && fallback=="refuse" && !(altra.gpu.probe().state is .Available){
+        std.sys.Stdio.eprintln("GPU graph unavailable, strict placement refused.")
+        return 2
+    }
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for text in raw{
+        let id=std.num.parse_u64(text) ?? std.u64.MAX
+        if id>=128000{return 2}
+        ids.push(id)
+    }
+    let capacity=ids.len()+steps
+    let cap=altra.lfm.state_payload_bytes(capacity)?
+    let workspace=cap+budget_mib*1024*1024+128*1024*1024
+    let map=altra.session.open(path,3*1024*1024*1024,workspace)?
+    let p=altra.lfm.program_compile(move map)?
+    defer {let closed:Option<()>=try altra.lfm.program_close(move p); if closed.is_none(){std.sys.Stdio.eprintln("Model close failed.")}}
+    let runtime=altra.lfm.graph_runtime_open(p,pct,resident_mib*1024*1024,(budget_mib-resident_mib)*1024*1024,order=="serial",fallback=="fallback")?
+    defer {if !altra.lfm.graph_runtime_close(move runtime){std.sys.Stdio.eprintln("Graph runtime close failed.")}}
+    let s=altra.lfm.state_new(capacity)?
+    let metrics=altra.lfm.graph_metrics_new()
+    metrics.trace_enabled=trace
+    let logits=Vec.new<f32>()
+    for i in 0..ids.len(){
+        logits=altra.lfm.graph_step(p,mut s,ids[i],i+1==ids.len(),mut runtime,mut metrics)?
+    }
+    for i in 0..steps{
+        let .Ok(next)=altra.model.greedy_argmax(logits) else {return 2}
+        std.sys.Stdio.write_out("${next}\n")?
+        if next==124900 || i+1==steps{break}
+        logits=altra.lfm.graph_step(p,mut s,next,true,mut runtime,mut metrics)?
+    }
+    let memory=altra.lfm.program_accounting(p)?
+    std.sys.Stdio.eprintln("Mapped bytes=${memory.mapped_bytes}; workspace reserved=${memory.workspace_reserved}; host state payload bytes=${altra.lfm.state_resident_bytes(s)}; active mapping leases=${memory.ledger.readers}; mapping budget pressure=${memory.ledger.pressure}")
+    // Partial device timing must not be represented as full-device latency.
+    std.sys.Stdio.eprintln("Graph requested GPU rows=${pct}%; actual GPU rows=${metrics.gpu_rows}; CPU rows=${metrics.cpu_rows}; explicit fallback operations=${metrics.fallbacks}; resident hits=${metrics.resident_hits}; matvecs=${metrics.matvecs}; uploaded bytes=${metrics.uploaded_bytes}; downloaded bytes=${metrics.downloaded_bytes}; event samples=${metrics.device_samples}; sampled kernel_ns=${metrics.kernel_ns}; host_ns=${metrics.host_ns}; CPU_ns=${metrics.cpu_ns}; sampled H2D_ns=${metrics.upload_ns}; sampled D2H_ns=${metrics.download_ns}; sampled host wait_ns=${metrics.host_wait_ns}; order=${order}")
+    if trace{
+        std.sys.Stdio.eprintln("ALTRA graph-trace schema=1; bounded records=${metrics.trace.len()}; dropped=${metrics.trace_skipped}; synchronous node order, host/device clocks distinct; no prompt IDs")
+        for row in metrics.trace {
+            std.sys.Stdio.eprintln("tensor_offset=${row.tensor_id}; GPU_rows=${row.gpu_rows}; CPU_rows=${row.cpu_rows}; transfer_bytes=${row.bytes}; host_ns=${row.host_ns}; device_write_ns=${row.upload_ns}; device_kernel_ns=${row.kernel_ns}; device_read_ns=${row.readback_ns}; CPU_ns=${row.cpu_ns}; wait_ns=${row.wait_ns}; fallback=${row.fallback}")
+        }
+    }
+    0
+}
+
+// Fixed GpuOnly packed full-residency control. Fit arithmetic uses complete
+// projection inventory and actual device limits; each real driver admission
+// still must succeed, with explicit failure and no CPU substitution.
+pub fn run_resident(path:str,steps:u64,device_mib:u64,host_mib:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
+    if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps ||
+       device_mib==0 || device_mib>16384 || host_mib==0 || host_mib>512{return 2}
+    if !(altra.gpu.probe().state is .Available){std.sys.Stdio.eprintln("Full residency refused: no qualified physical GPU available.");return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for text in raw{let id=std.num.parse_u64(text) ?? std.u64.MAX;if id>=128000{return 2};ids.push(id)}
+    let capacity=ids.len()+steps
+    // Until independent physical topology qualification, reserve the entire
+    // candidate device allocation against host RAM too (conservative upper
+    // bound, not observed/double-counted physical footprint).
+    let device=device_mib*1024*1024
+    let host=host_mib*1024*1024
+    let workspace=altra.lfm.state_payload_bytes(capacity)?+host+device+128*1024*1024
+    let map=altra.session.open(path,3*1024*1024*1024,workspace)?
+    let p=altra.lfm.program_compile(move map)?
+    defer {let closed:Option<()>=try altra.lfm.program_close(move p);if closed.is_none(){std.sys.Stdio.eprintln("Model close failed.")}}
+    let plan=altra.lfm.full_resident_plan(p,device,host)?
+    std.sys.Stdio.eprintln("Planned packed resident tensors=${plan.tensors}; device bytes=${plan.device_buffer_bytes}; host staging bytes=${plan.host_staging_bytes}; actual driver allocation still required.")
+    let runtime=altra.lfm.graph_runtime_open(p,100,0,64*1024*1024,false,false)?
+    defer {if !altra.lfm.graph_runtime_close(move runtime){std.sys.Stdio.eprintln("Resident driver teardown failed.")}}
+    altra.lfm.enable_full_resident(mut runtime,device,host)?
+    let state=altra.lfm.state_new(capacity)?
+    let metrics=altra.lfm.graph_metrics_new()
+    let logits=Vec.new<f32>()
+    for i in 0..ids.len(){logits=altra.lfm.graph_step(p,mut state,ids[i],i+1==ids.len(),mut runtime,mut metrics)?}
+    for i in 0..steps{
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
+        std.sys.Stdio.write_out("${next}\n")?
+        if next==124900 || i+1==steps{break}
+        logits=altra.lfm.graph_step(p,mut state,next,true,mut runtime,mut metrics)?
+    }
+    if altra.lfm.resident_summary(runtime) is .Some(s){
+        std.sys.Stdio.eprintln("Actual resident tensors=${s.resident_count}; device reserved=${s.device_reserved_bytes}; host staging=${s.host_staging_reserved_bytes}; dispatches=${s.successful_dispatches}; resident hits=${metrics.resident_hits}")
+    }
+    0
+}

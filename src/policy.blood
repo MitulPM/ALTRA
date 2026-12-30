@@ -1157,3 +1157,63 @@ test "S11 measured revalue demotes zero gain protected entry" {
     assert cache_tier(c, a)? == .Probation && cache_protected_claimed(c)? == 0
     assert cache_stage(c, a)? == .Ready
 }
+
+/// Serialized CPU runtime can discard not-yet-dispatched speculative work.
+pub fn queue_cancel_pending_speculation(mut q: TransferQueue) -> Vec<CacheRef> fails {AdmissionError} {
+    let cancelled:Vec<CacheRef>=[]
+    for i in 0..q.entries.len() {
+        if q.entries[i].stage==.Pending && q.entries[i].priority==.Speculative {
+            let id=TransferId {slot:i,generation:q.entries[i].generation}
+            if queue_cancel(mut q,id)? is .Some(r) {cancelled.push(r)}
+        }
+    }
+    cancelled
+}
+
+pub fn queue_upgrade_pending(mut q:TransferQueue,id:TransferId) fails {AdmissionError} {
+    let i=transfer_index(q,id)?
+    if q.entries[i].stage!=.Pending {fail .WrongStage}
+    q.entries[i].priority=.Mandatory
+}
+pub fn queue_pending_for_publication(q:TransferQueue,r:CacheRef)->Option<TransferId> {
+    for i in 0..q.entries.len(){
+        if q.entries[i].stage==.Pending && q.entries[i].publication==r{
+            return .Some(TransferId {slot:i,generation:q.entries[i].generation})
+        }
+    }
+    .None
+}
+
+// Snapshot of accounted ownership, not RSS or driver-reported residency.
+// Stages partition the same claims instead of summing duplicate allocations.
+pub struct LedgerSummary {
+    pub reserved:Bytes
+    pub allocated:Bytes
+    pub ready:Bytes
+    pub retired:Bytes
+    pub mandatory:Bytes
+    pub optional:Bytes
+    pub readers:u64
+    pub fences:u64
+    pub pressure:bool
+}
+pub fn ledger_summary(l:Ledger)->LedgerSummary fails {AdmissionError} {
+    let reserved=zero_bytes()
+    let allocated=zero_bytes()
+    let ready=zero_bytes()
+    let retired=zero_bytes()
+    let readers:u64=0
+    let fences:u64=0
+    for slot in l.slots {
+        match slot.stage {
+            .Free=>{}
+            .Reserved=>{reserved=plus(reserved,slot.bytes)?}
+            .Allocated=>{allocated=plus(allocated,slot.bytes)?}
+            .Ready=>{ready=plus(ready,slot.bytes)?}
+            .Retired=>{retired=plus(retired,slot.bytes)?}
+        }
+        readers=add_checked(readers,slot.reader_ids.len())?
+        fences=add_checked(fences,slot.fence_ids.len())?
+    }
+    LedgerSummary{reserved:reserved,allocated:allocated,ready:ready,retired:retired,mandatory:claimed(l,.Mandatory)?,optional:claimed(l,.Optional)?,readers:readers,fences:fences,pressure:under_pressure(l)?}
+}

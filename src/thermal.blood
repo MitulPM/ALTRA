@@ -190,3 +190,45 @@ test "known battery power restricts application worker budget without OS writes"
     let advice=at_boundary(mut c,1000000000)
     assert advice.phase==.Degraded && advice.max_workers==2 && !advice.allow_draft
 }
+
+// Additional throughput guard for hosts without usable temperature sensors.
+// Only compare observations at the same worker count and coarse context bucket;
+// never interpret longer context overhead as a thermal measurement.
+pub struct LatencyWindow {
+    bucket:u64
+    workers:u64
+    count:u64
+    baseline_ns:u64
+    slow:u64
+    reduced:bool
+}
+pub fn latency_new()->LatencyWindow {LatencyWindow {bucket:std.u64.MAX,workers:0,count:0,baseline_ns:0,slow:0,reduced:false}}
+pub fn observe_step(mut w:LatencyWindow,position:u64,workers:u64,elapsed_ns:u64) {
+    if elapsed_ns==0 || workers==0 {return}
+    let group=position/128
+    if w.bucket!=group || w.workers!=workers {
+        // Once reduced, don't oscillate under unresolved throughput pressure
+        // within this request. Subsequent request may independently recalibrate.
+        w.bucket=group;w.workers=workers;w.count=0;w.baseline_ns=0;w.slow=0
+    }
+    if w.count<3 {
+        w.baseline_ns=std.num.max(w.baseline_ns,elapsed_ns)
+        w.count+=1
+        return
+    }
+    if elapsed_ns.to_f64()>w.baseline_ns.to_f64()*1.30 {w.slow+=1}
+    else {w.slow=0}
+    if w.slow>=3 && workers>1 {w.reduced=true}
+}
+pub fn rate_ceiling(w:LatencyWindow,requested:u64)->u64 {
+    if w.reduced{std.num.max(1,requested/2)}else{requested}
+}
+test "rate limiter only reduces after comparable slow samples" {
+    let w=latency_new()
+    for t in 0..3 {observe_step(mut w,t,4,100)}
+    observe_step(mut w,4,4,140)
+    assert rate_ceiling(w,4)==4
+    observe_step(mut w,5,4,140)
+    observe_step(mut w,6,4,140)
+    assert rate_ceiling(w,4)==2
+}

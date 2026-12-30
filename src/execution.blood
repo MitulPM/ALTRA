@@ -1,0 +1,92 @@
+namespace altra.execution
+
+// Ordered model-local DAG, not arbitrary plugin execution. Static nodes declare
+// dependencies, bounded live workspace and exact recurrence boundary.
+// Ready operations are dispatched once, then acknowledged by the executor.
+@derive(Copy,Eq)
+pub enum Kind { Embedding, Layer, Head }
+pub struct Node {
+    pub kind:Kind
+    pub layer:u64
+    pub deps:Vec<u64>
+    pub workspace:u64
+}
+pub struct Plan {
+    nodes:Vec<Node>
+    pub max_live_bytes:u64
+}
+@derive(Copy,Eq)
+pub enum Error { Shape, Dependency, Capacity, WrongState }
+pub fn compile(layers:u64,workspace:u64)->Plan fails {Error} {
+    if layers==0 || layers>128 || workspace<1024 {fail .Capacity}
+    let nodes=Vec.with_capacity<Node>(layers+2)
+    nodes.push(Node{kind:.Embedding,layer:0,deps:Vec.new<u64>(),workspace:8192})
+    for i in 0..layers {
+        // Repeated layer scratch is reused after each complete fence.
+        nodes.push(Node {kind:.Layer,layer:i,deps:[i],workspace:workspace})
+    }
+    nodes.push(Node {kind:.Head,layer:layers,deps:[layers],workspace:512000})
+    let max=validate(nodes,workspace)?
+    Plan {nodes:move nodes,max_live_bytes:max}
+}
+pub fn validate(nodes:[Node],budget:u64)->u64 fails {Error} {
+    if nodes.len()==0 || nodes.len()>130 {fail .Shape}
+    let peak:u64=0
+    for i in 0..nodes.len(){
+        let n=nodes[i]
+        if n.workspace>budget {fail .Capacity}
+        if n.deps.len()>16 {fail .Dependency}
+        for j in 0..n.deps.len(){
+            if n.deps[j]>=i {fail .Dependency}
+            for k in 0..j{if n.deps[k]==n.deps[j]{fail .Dependency}}
+        }
+        peak=std.num.max(peak,n.workspace)
+    }
+    peak
+}
+pub struct Cursor {
+    finished:Vec<bool>
+    next:u64
+    active:Option<u64>
+    peak:u64
+    failed:bool
+}
+pub fn begin(plan:Plan)->Cursor {
+    Cursor{finished:Vec.filled<bool>(plan.nodes.len(),false),next:0,active:.None,peak:0,failed:false}
+}
+pub fn ready(plan:Plan,mut c:Cursor)->Option<u64> fails {Error} {
+    if c.failed || c.active.is_some() {fail .WrongState}
+    if c.next==plan.nodes.len(){return .None}
+    let n=plan.nodes[c.next]
+    for dep in n.deps{if !c.finished[dep]{fail .Dependency}}
+    c.active=.Some(c.next)
+    c.peak=std.num.max(c.peak,n.workspace)
+    .Some(c.next)
+}
+pub fn finish(mut c:Cursor,node:u64,success:bool) fails {Error} {
+    if c.active!=.Some(node) || c.failed || node>=c.finished.len(){fail .WrongState}
+    c.active=.None
+    if !success{c.failed=true;return}
+    c.finished[node]=true
+    c.next+=1
+}
+pub fn complete(plan:Plan,c:Cursor)->bool {
+    !c.failed && c.active.is_none() && c.next==plan.nodes.len()
+}
+pub fn peak(c:Cursor)->u64{c.peak}
+test "model DAG only readies dependencies; failed operation fences future dispatch" {
+    let p=compile(2,1024*1024)?
+    let c=begin(p)
+    assert ready(p,mut c)?==.Some(0)
+    assert (try ready(p,mut c)).is_err()
+    finish(mut c,0,true)?
+    assert ready(p,mut c)?==.Some(1)
+    finish(mut c,1,false)?
+    assert (try ready(p,mut c)).is_err()
+    assert !complete(p,c)
+}
+test "DAG rejects cycles, missing producers, duplicate dependencies and budget overflow" {
+    assert (try validate([Node{kind:.Head,layer:0,deps:[0],workspace:1}],10)).is_err()
+    assert (try validate([Node{kind:.Embedding,layer:0,deps:[],workspace:11}],10)).is_err()
+    assert (try validate([Node{kind:.Embedding,layer:0,deps:[],workspace:1},Node{kind:.Head,layer:1,deps:[0,0],workspace:1}],10)).is_err()
+}

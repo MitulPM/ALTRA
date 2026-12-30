@@ -1,0 +1,59 @@
+namespace altra.batch_cli
+// Explicit fixed or measured chunk policy. Full prompt and output are admitted
+// before mapping; each prefill tile commits exactly once. Never truncate.
+pub fn run(path:str,steps:u64,chunk:u64,raw:[str],fast:bool)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
+    if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps || chunk>128 {
+        std.sys.Stdio.eprintln("Invalid context, generation or prefill chunk bound.")
+        return 2
+    }
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for text in raw {
+        let n=std.num.parse_u64(text) ?? std.u64.MAX
+        if n>=128000 {return 2}
+        ids.push(n)
+    }
+    let capacity=ids.len()+steps
+    let state_bytes=altra.lfm.state_payload_bytes(capacity)?
+    let reserved_chunk=if chunk==0 {16}else{chunk}
+    let batch_bytes=altra.lfm.batch_scratch_bytes(reserved_chunk,false)?
+    let workspace=state_bytes*2+batch_bytes+128*1024*1024
+    let map=altra.session.open(path,3*1024*1024*1024,workspace)?
+    let program=altra.lfm.program_compile(move map)?
+    defer {let closed:Option<()>=try altra.lfm.program_close(move program); if closed.is_none(){std.sys.Stdio.eprintln("Model cleanup failed.")}}
+    let selected=chunk
+    if selected==0 {
+        let profile=altra.lfm.calibrate_prefill(program,ids.len(),reserved_chunk,workspace,fast)?
+        selected=profile.choice.tokens
+        for sample in profile.samples {std.sys.Stdio.eprintln("Actual kernel calibration: tokens=${sample.tokens}, reference_ns=${sample.reference_ns}, tiled_ns=${sample.tiled_ns}, exact=${sample.exact_match}")}
+    }
+    let state=altra.lfm.state_new(capacity)?
+    let start=0
+    let logits=Vec.new<f32>()
+    let prefill_start=std.perf.now_ns()
+    while start<ids.len(){
+        let n=std.num.min(selected,ids.len()-start)
+        let profile=altra.host.discover()
+        let remaining=profile.available_ram_upper_bound_bytes ?? 0
+        if remaining<128*1024*1024 {std.sys.Stdio.eprintln("Memory pressure: prefill refused before next tile.");return 2}
+        if n==1 {
+            if start+1==ids.len(){logits=altra.lfm.step_compiled(program,mut state,ids[start],fast,0)?}
+            else{altra.lfm.step_prefill_compiled(program,mut state,ids[start],fast,0)?}
+        }else{
+            logits=altra.lfm.step_batch_compiled(program,mut state,ids[start..start+n],fast,false,workspace)?
+        }
+        start+=n
+    }
+    let prefill_ns=std.perf.now_ns()-prefill_start
+    std.sys.Stdio.eprintln("Batched packed prefill: tokens=${ids.len()} chunk=${selected} state_payload_bytes=${altra.lfm.state_resident_bytes(state)} elapsed_ns=${prefill_ns}")
+    for i in 0..steps{
+        let .Ok(next)=altra.model.greedy_argmax(logits) else {return 2}
+        // Direct generation returns the final proposal as a committed output
+        // once verified by target logits; no speculative unverified text.
+        std.sys.Stdio.write_out("${next}\n")?
+        if next==124900 || i+1==steps {break}
+        logits=altra.lfm.step_compiled(program,mut state,next,fast,0)?
+    }
+    0
+}

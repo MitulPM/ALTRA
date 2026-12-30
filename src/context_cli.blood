@@ -14,13 +14,15 @@ priv fn ids(args:[str]) -> Vec<u64> fails {altra.context.ContextError} {
 }
 
 pub fn run(command:str, args:[str]) -> u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError,altra.context.ContextError} {
-    if (command!="lfm-checkpoint-save" && command!="lfm-checkpoint-resume") || args.len()<4 { return 2 }
+    if (command!="lfm-checkpoint-save" && command!="lfm-checkpoint-resume" && command!="lfm-checkpoint-resume-batched") || args.len()<4 { return 2 }
     // Reference CLI reserves both CPU context workspace and explicit wire
     // checkpoint buffers before mapping. No host memory guarantee claimed.
-    let cap:u64=128*1024*1024
-    let map=altra.session.open(args[0],3*1024*1024*1024,256*1024*1024)?
+    let declared=if command=="lfm-checkpoint-save"{std.num.parse_u64(args[2]) ?? 0}else{altra.kv.MAX_CONTEXT}
+    if declared==0 || declared>altra.kv.MAX_CONTEXT{return 2}
+    let cap=altra.lfm.state_payload_bytes(declared)?*3+128*1024*1024
+    let map=altra.session.open(args[0],3*1024*1024*1024,cap+128*1024*1024)?
     let model=altra.context.bind(move map)?
     defer {
         let cleanup:Option<()>=try altra.context.close(move model)
@@ -28,7 +30,7 @@ pub fn run(command:str, args:[str]) -> u8
     }
     if command=="lfm-checkpoint-save" {
         let capacity=std.num.parse_u64(args[2]) ?? 0
-        if capacity==0 || capacity>128 || args.len()-3>capacity {return 2}
+        if capacity==0 || capacity>altra.kv.MAX_CONTEXT || args.len()-3>capacity {return 2}
         let prompt=ids(args[3..args.len()])?
         let s=altra.context.session_new(model,capacity,true,cap)?
         let prefill=altra.context.prefill(model,mut s,0,prompt,cap,false)?
@@ -39,11 +41,11 @@ pub fn run(command:str, args:[str]) -> u8
     if args.len()<5 {return 2}
     let expected=std.num.parse_u64(args[2]) ?? std.u64.MAX
     let steps=std.num.parse_u64(args[3]) ?? 0
-    if steps==0 || steps>128 || args.len()-4>128 || expected==std.u64.MAX {return 2}
+    if steps==0 || steps>altra.kv.MAX_CONTEXT || args.len()-4>altra.kv.MAX_CONTEXT || expected==std.u64.MAX {return 2}
     let prompt=ids(args[4..args.len()])?
     let s=altra.context.load_checkpoint(model,args[1],expected,true,cap)?
     if prompt.len()+steps>altra.context.context_capacity(s) { return 2 }
-    let prefill=altra.context.prefill(model,mut s,expected,prompt,cap,false)?
+    let prefill=if command=="lfm-checkpoint-resume-batched"{altra.context.prefill_chunked(model,mut s,expected,prompt,4,cap,false)?}else{altra.context.prefill(model,mut s,expected,prompt,cap,false)?}
     std.sys.Stdio.eprintln("Checkpoint loaded at revision=${expected}; reused=${prefill.reused}; computed=${prefill.computed}")
     let generated=Vec.with_capacity<u64>(steps)
     for _ in 0..steps {

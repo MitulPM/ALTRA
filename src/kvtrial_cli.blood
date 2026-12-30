@@ -1,0 +1,20 @@
+namespace altra.kvtrial_cli
+pub fn run(path:str,bits:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
+    if raw.len()==0 || raw.len()>128 || (bits!=4 && bits!=8){return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for t in raw{let n=std.num.parse_u64(t) ?? std.u64.MAX;if n>=128000{return 2};ids.push(n)}
+    let scope=ids.len()+2
+    let workspace=altra.lfm.state_payload_bytes(scope)?*3+128*1024*1024
+    let m=altra.session.open(path,3*1024*1024*1024,workspace)?
+    let p=altra.lfm.program_compile(move m)?
+    defer {let closed:Option<()>=try altra.lfm.program_close(move p); if closed.is_none(){std.sys.Stdio.eprintln("Mapping cleanup failed.")}}
+    let s=altra.lfm.state_new(scope)?
+    let logits=Vec.new<f32>()
+    for id in ids {logits=altra.lfm.step_compiled(p,mut s,id,true,0)?}
+    let .Ok(next)=altra.model.greedy_argmax(logits) else {return 2}
+    let trial=altra.lfm.kv_trial(p,s,next,bits,workspace)?
+    std.sys.Stdio.write_out("Optional KV Q${bits} round-trip: prefix_tokens=${ids.len()} encoded_payload_bytes=${trial.encoded_bytes} native_KV_bytes=${ids.len()*8*512*2*4} next_logit_max_abs_error=${trial.max_logit_error} same_greedy=${trial.same_greedy}; native_ns=${trial.native_ns}; reconstructed_trial_ns=${trial.trial_ns}. Experimental codec only; no runtime memory saving or quality qualification claimed.\n")?
+    0
+}

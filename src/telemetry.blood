@@ -1,0 +1,151 @@
+namespace altra.telemetry
+
+/// Read-only diagnostic snapshot. RSS is actual resident pages, PSS apportions
+/// shared pages, and HWM is process-lifetime peak RSS; these are not additive.
+pub struct MemorySample {
+    pub monotonic_ns:u64
+    pub rss_bytes:Option<u64>
+    pub peak_rss_bytes:Option<u64>
+    pub pss_bytes:Option<u64>
+    pub swap_pss_bytes:Option<u64>
+}
+pub struct PressureLine {
+    pub avg10:Option<f64>
+    pub avg60:Option<f64>
+    pub avg300:Option<f64>
+    pub total_us:Option<u64>
+}
+pub struct PressureSample {
+    pub some:Option<PressureLine>
+    pub full:Option<PressureLine>
+}
+pub struct CacheInfo {
+    pub id:str
+    pub level:Option<u64>
+    pub kind:Option<str>
+    pub size:Option<str>
+    pub line_bytes:Option<u64>
+    pub shared_cpus:Option<str>
+}
+pub struct Inventory {
+    pub monotonic_ns:u64
+    pub kernel:Option<str>
+    pub cpu_arch:Option<str>
+    pub cpu0_caches:Vec<CacheInfo>
+    pub cpu_pressure:PressureSample
+    pub ram_pressure:PressureSample
+    pub io_pressure:PressureSample
+    pub process_cgroup:Option<str>
+}
+priv fn text(path:str)->Option<str> needs {std.sys.Fs} {
+    let raw:Option<str>=try std.sys.Fs.read_text(path)
+    if raw is .Some(s) {return .Some(s.trim())}
+    .None
+}
+priv fn number(path:str)->Option<u64> needs {std.sys.Fs} {
+    if text(path) is .Some(v) {return try std.num.parse_u64(v)}
+    .None
+}
+pub fn memory() -> MemorySample needs {std.sys.Fs,std.sys.Clock} {
+    let status=text("/proc/self/status") ?? ""
+    // This is relatively expensive: call only at explicit profiling boundaries,
+    // never per generated token.
+    let rollup=text("/proc/self/smaps_rollup") ?? ""
+    MemorySample {monotonic_ns:std.sys.Clock.now(),rss_bytes:altra.host.parse_proc_kib(status,"VmRSS"),
+      peak_rss_bytes:altra.host.parse_proc_kib(status,"VmHWM"),pss_bytes:altra.host.parse_proc_kib(rollup,"Pss"),
+      swap_pss_bytes:altra.host.parse_proc_kib(rollup,"SwapPss")}
+}
+priv fn parse_pct(raw:str)->Option<f64> {
+    let value:Option<f64>=try std.num.parse_f64(raw)
+    if value is .Some(v) {
+        if v>=0.0 && v<=100.0 {return .Some(v)}
+    }
+    .None
+}
+priv fn pressure_line(line:str)->PressureLine {
+    let a10:Option<f64>=.None
+    let a60:Option<f64>=.None
+    let a300:Option<f64>=.None
+    let total:Option<u64>=.None
+    for item in line.split(" ") {
+        if item.starts_with("avg10=") {a10=parse_pct(item[6..item.len()])}
+        else if item.starts_with("avg60=") {a60=parse_pct(item[6..item.len()])}
+        else if item.starts_with("avg300=") {a300=parse_pct(item[7..item.len()])}
+        else if item.starts_with("total=") {total=try std.num.parse_u64(item[6..item.len()])}
+    }
+    PressureLine {avg10:a10,avg60:a60,avg300:a300,total_us:total}
+}
+pub fn parse_pressure(raw:str)->PressureSample {
+    let some:Option<PressureLine>=.None
+    let full:Option<PressureLine>=.None
+    for line in raw.lines() {
+        if line.starts_with("some ") {some=.Some(pressure_line(line))}
+        else if line.starts_with("full ") {full=.Some(pressure_line(line))}
+    }
+    PressureSample {some:some,full:full}
+}
+priv fn numbered_index(s:str)->bool {
+    if !s.starts_with("index") || s.len()<6 || s.len()>8 {return false}
+    for i in 5..s.len() {if s.byte(i)<48 || s.byte(i)>57 {return false}}
+    true
+}
+pub fn inventory()->Inventory needs {std.sys.Fs,std.sys.Clock} {
+    let caches=Vec.new<CacheInfo>()
+    if (try std.sys.Fs.list("/sys/devices/system/cpu/cpu0/cache")) is .Ok(entries) {
+        for e in entries {
+            if caches.len()>=16 {break}
+            if !numbered_index(e.name) {continue}
+            let dir="/sys/devices/system/cpu/cpu0/cache/${e.name}"
+            caches.push(CacheInfo {id:e.name.clone(),level:number("$dir/level"),kind:text("$dir/type"),size:text("$dir/size"),
+                line_bytes:number("$dir/coherency_line_size"),shared_cpus:text("$dir/shared_cpu_list")})
+        }
+    }
+    Inventory {monotonic_ns:std.sys.Clock.now(),kernel:text("/proc/sys/kernel/osrelease"),
+        cpu_arch:text("/sys/kernel/arch"),cpu0_caches:caches,cpu_pressure:parse_pressure(text("/proc/pressure/cpu") ?? ""),
+        ram_pressure:parse_pressure(text("/proc/pressure/memory") ?? ""),
+        io_pressure:parse_pressure(text("/proc/pressure/io") ?? ""),
+        process_cgroup:text("/proc/self/cgroup")}
+}
+priv fn opt(x:Option<u64>)->str {if x is .Some(v) {"$v"} else {"unknown"}}
+priv fn percent(x:Option<f64>)->str {if x is .Some(v) {"$v"} else {"unknown"}}
+pub fn format_memory(sample:MemorySample)->str {
+    "rss_bytes=${opt(sample.rss_bytes)} peak_rss_bytes=${opt(sample.peak_rss_bytes)} pss_bytes=${opt(sample.pss_bytes)} swap_pss_bytes=${opt(sample.swap_pss_bytes)} memory_stamp_ns=${sample.monotonic_ns}"
+}
+priv fn format_pressure(label:str,p:Option<PressureLine>)->str {
+    if p is .Some(v) {
+        return "$label avg10=${percent(v.avg10)} avg60=${percent(v.avg60)} avg300=${percent(v.avg300)} total_us=${opt(v.total_us)}\n"
+    }
+    "$label unknown\n"
+}
+pub fn format_inventory(p:Inventory)->str {
+    let out="ALTRA telemetry schema=1 monotonic_ns=${p.monotonic_ns}\nkernel=${p.kernel ?? "unknown"}\ncpu_arch=${p.cpu_arch ?? "unknown"}\ncache_cpu0_only=true\n"
+    for cache in p.cpu0_caches {
+        out.push("cache=${cache.id} level=${opt(cache.level)} type=${cache.kind ?? "unknown"} size=${cache.size ?? "unknown"} line_bytes=${opt(cache.line_bytes)} shared_cpus=${cache.shared_cpus ?? "unknown"}\n")
+    }
+    out.push(format_pressure("cpu_psi_some",p.cpu_pressure.some))
+    out.push(format_pressure("cpu_psi_full",p.cpu_pressure.full))
+    out.push(format_pressure("memory_psi_some",p.ram_pressure.some))
+    out.push(format_pressure("memory_psi_full",p.ram_pressure.full))
+    out.push(format_pressure("io_psi_some",p.io_pressure.some))
+    out.push(format_pressure("io_psi_full",p.io_pressure.full))
+    out
+}
+test "PSI parser preserves unknown fields and rejects invalid percentages" {
+    let p=parse_pressure("some avg10=1.25 avg60=0.00 avg300=100.01 total=12\nfull avg10=-1 avg60=0.0 total=0\n")
+    let .Some(s)=p.some else {assert false
+        return}
+    assert s.avg10==.Some(1.25)
+    assert s.avg60==.Some(0.0)
+    assert s.avg300.is_none()
+    assert s.total_us==.Some(12)
+    let .Some(f)=p.full else {assert false
+        return}
+    assert f.avg10.is_none()
+    assert f.total_us==.Some(0)
+    assert parse_pressure("").some.is_none()
+}
+test "bounded cache names cannot traverse sysfs" {
+    assert numbered_index("index0")
+    assert !numbered_index("index/../")
+    assert !numbered_index("not-index0")
+}

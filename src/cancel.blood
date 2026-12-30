@@ -1,0 +1,163 @@
+namespace altra.cancel
+
+/// Scoped std watcher; no application-installed asynchronous allocation,
+/// mutation or I/O handler. Poll only at synchronous, resource-safe boundaries.
+@derive(Copy,Eq)
+pub enum Stop { Interrupt, Terminate, Deadline }
+pub fn stop_code(stop:Stop)->u8 {
+    match stop {.Interrupt=>130, .Terminate=>143, .Deadline=>124}
+}
+priv fn reason(stop:Stop)->str {
+    match stop {.Interrupt=>"sigint", .Terminate=>"sigterm", .Deadline=>"deadline"}
+}
+pub fn inspect(watch:std.sys.SignalWatcher,start_ns:u64,limit_ns:u64)
+    ->Option<Stop> needs {std.sys.Signals,std.sys.Clock} fails {std.sys.IoError} {
+    let sig=std.sys.Signals.try_recv(watch)?
+    if sig is .Some(s) {
+        if s is .Int {return .Some(.Interrupt)}
+        if s is .Term {return .Some(.Terminate)}
+    }
+    let now=std.sys.Clock.now()
+    if limit_ns>0 && now>=start_ns && now-start_ns>=limit_ns {return .Some(.Deadline)}
+    .None
+}
+pub fn cancelled(stop:Stop,phase:str,committed:u64)->u8 needs {std.sys.Stdio} {
+    std.sys.Stdio.eprintln("ALTRA status=cancelled reason=${reason(stop)} phase=$phase committed_count=$committed resume=not_supported")
+    stop_code(stop)
+}
+priv fn lifecycle(phase:str,detail:str,committed:u64) needs {std.sys.Stdio} {
+    std.sys.Stdio.eprintln("ALTRA status=$detail phase=$phase committed_count=$committed")
+}
+priv fn steps_valid(steps:u64,ids:[str],limit_ms:u64)->bool {
+    steps>0 && steps<=128 && ids.len()>0 && ids.len()<=128 && ids.len()+steps<=129 && limit_ms<=3600000
+}
+pub fn run_tiny(path:str,steps:u64,ids:[str],fast:bool,limit_ms:u64)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError} {
+    if !steps_valid(steps,ids,limit_ms) {
+        lifecycle("configuration","invalid_input",0)
+        return 2
+    }
+    let tokens=Vec.with_capacity<u64>(ids.len())
+    for raw in ids {
+        let n=std.num.parse_u64(raw) ?? std.u64.MAX
+        if n>=32000 {lifecycle("configuration","invalid_token",0)
+            return 2}
+        tokens.push(n)
+    }
+    let committed:u64=0
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer {let _=try std.sys.Signals.close(move watch)}
+    let start=std.sys.Clock.now()
+    let limit=limit_ms*1000000
+    lifecycle("loading","running",0)
+    if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"loading",0)}
+    let .Some(data):Option<altra.session.MappedModel>=try altra.session.open(path,64*1024*1024,16*1024*1024) else {
+        lifecycle("loading","io_or_admission_failure",0)
+        return 2
+    }
+    defer {
+        let cleanup:Option<()>=try altra.session.close(move data)
+        lifecycle("cleanup",if cleanup.is_some() {"released"} else {"release_failed"},committed)
+    }
+    if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"loading",0)}
+    let bytes=altra.session.view_of(data)
+    let .Ok(header)=altra.gguf.inspect(bytes) else {
+        lifecycle("inspection","invalid_model",0)
+        return 2
+    }
+    altra.reference.validate_model(bytes,header)?
+    let state=altra.reference.state_new()
+    let logits=Vec.filled<f32>(32000,0.0)
+    lifecycle("prefill","running",0)
+    for token in tokens {
+        if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"prefill",0)}
+        logits=altra.reference.step(bytes,header,mut state,token,fast)?
+        if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"prefill",0)}
+    }
+    lifecycle("decode","running",0)
+    for i in 0..steps {
+        if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"decode",committed)}
+        let next=altra.reference.greedy(logits)?
+        if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"decode",committed)}
+        // Only verified greedy outputs are emitted. If stopped after output,
+        // that committed prefix is preserved but the in-memory session is discarded.
+        std.sys.Stdio.write_out("$next\n")?
+        committed+=1
+        if next==2 || i+1==steps {break}
+        logits=altra.reference.step(bytes,header,mut state,next,fast)?
+    }
+    lifecycle("completed","completed",committed)
+    0
+}
+pub fn run_lfm(path:str,steps:u64,ids:[str],fast:bool,limit_ms:u64)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError} {
+    if !steps_valid(steps,ids,limit_ms) {lifecycle("configuration","invalid_input",0)
+        return 2}
+    let tokens=Vec.with_capacity<u64>(ids.len())
+    for raw in ids {
+        let n=std.num.parse_u64(raw) ?? std.u64.MAX
+        if n>=128000 {lifecycle("configuration","invalid_token",0)
+            return 2}
+        tokens.push(n)
+    }
+    let committed:u64=0
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer {let _=try std.sys.Signals.close(move watch)}
+    let start=std.sys.Clock.now()
+    let limit=limit_ms*1000000
+    lifecycle("loading","running",0)
+    if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"loading",0)}
+    let .Some(data):Option<altra.session.MappedModel>=try altra.session.open(path,3*1024*1024*1024,256*1024*1024) else {
+        lifecycle("loading","io_or_admission_failure",0)
+        return 2
+    }
+    let program=altra.lfm.program_compile(move data)?
+    defer {let cleanup:Option<()>=try altra.lfm.program_close(move program)
+        lifecycle("cleanup",if cleanup.is_some() {"released"} else {"release_failed"},committed)}
+    if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"loading",0)}
+    let state=altra.lfm.state_new(128)?
+    let logits=Vec.filled<f32>(128000,0.0)
+    lifecycle("prefill","running",0)
+    for token in tokens {
+        if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"prefill",0)}
+        // Serial CPU only: no background asynchronous GPU completion or worker migration.
+        logits=altra.lfm.step_compiled(program,mut state,token,fast,0)?
+        if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"prefill",0)}
+    }
+    lifecycle("decode","running",0)
+    for i in 0..steps {
+        if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"decode",committed)}
+        let .Ok(next)=altra.model.greedy_argmax(logits) else {
+            lifecycle("decode","invalid_logits",committed)
+            return 2
+        }
+        if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"decode",committed)}
+        std.sys.Stdio.write_out("$next\n")?
+        committed+=1
+        if next==124900 || i+1==steps {break}
+        logits=altra.lfm.step_compiled(program,mut state,next,fast,0)?
+    }
+    lifecycle("completed","completed",committed)
+    0
+}
+test "explicit cancellation status and deadline bounds" {
+    assert stop_code(.Interrupt)==130
+    assert stop_code(.Terminate)==143
+    assert stop_code(.Deadline)==124
+    assert steps_valid(8,["1"],0)
+    assert !steps_valid(8,["1"],3600001)
+    assert !steps_valid(0,["1"],0)
+}
+test "scoped signal watcher consumes only checked signals" {
+    provide {std.sys.Signals.Test,std.sys.Clock.Test} {
+        let watcher=std.sys.Signals.open([.Int,.Term])?
+        defer {let _=try std.sys.Signals.close(move watcher)}
+        assert inspect(watcher,0,0)?.is_none()
+        std.sys.Signals.Test.inject(.Int)
+        assert inspect(watcher,0,0)?==.Some(.Interrupt)
+        std.sys.Signals.Test.inject(.Term)
+        assert inspect(watcher,0,0)?==.Some(.Terminate)
+    }
+}

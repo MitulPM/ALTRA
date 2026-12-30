@@ -1,26 +1,33 @@
-# 18-spec implementation scope — sprint 4
+# Frozen v8 scope reconciliation
 
-Rounded estimates assess native implementation breadth against each original specification, not the fraction of acceptance requirements passed. The equal-weight mean is **approximately 75%** (75.6% arithmetic mean, not measured precision); 13/18 parts are estimated at 75% or more. All 18 issues remain open. GPU hardware, sustained laptop operation, measured competitor parity and full routed-model generation are not qualified.
+The earlier 75% figure was a rough implementation estimate. This sprint replaces that estimate with a **requirement-by-requirement trace against the unchanged v8 plan and all 18 original specifications**: [112-entry requirement mapping](REQUIREMENT-TRACE.md).
 
-| Part | Estimate | Working scope and remaining material gap |
-|---|---:|---|
-| 01 Benchmark harness | 80% | Internal paired, phase profiler and independent pinned external comparison; shared timing boundaries/sustained workload still incomplete |
-| 02 Hardware discovery/calibration | 75% | Actual host and bounded device descriptor/calibration, CPU shape sample; joint-load/UMA verification missing |
-| 03 GGUF loader | 85% | Validated packed mapping, compiled artifact owner, actual official dense and routed metadata/ranges; shards and broader formats |
-| 04 Architecture/tokenizer | 80% | Two full CPU models and real official MoE routed FFN sublayer; Unicode subset and pinned simple chat, but not full MoE or generic multi-turn |
-| 05 Unified memory | 75% | Mapped ownership, actual bounded payloads, GPU session/slot budgets and admitted workspace; physical topology/residency accounting incomplete |
-| 06 CPU kernels | 85% | Scalar, SIMD, parallel and paired Q8 matvecs, actual runtime calibration; broader quant/batching evidence missing |
-| 07 GPU kernels | 75% | Direct packed OpenCL dispatch, reusable buffers, chunking and resident cache APIs; actual driver/whole-graph qualification unavailable |
-| 08 Graph runtime | 80% | Model-bound compiled graph, state transactions, per-layer trace, DAG estimator, explicit offload; generalized scheduler and real GPU dependency proof missing |
-| 09 Hybrid execution | 65% | Streamed GPU matvec and mixed-row full-LFM graph code, asynchronous persistent partition primitive, real routed MoE sublayer; not full MoE cooperative execution or measured overlap |
-| 10 Adaptive planner | 75% | Observed scalar/SIMD/parallel/paired costs, critical-path model and pressure/AC guard; measured multi-device crossover open |
-| 11 Expert cache | 75% | Actual host payload cache, generation/fences, policy replay, actual expert span execution, resident tensor cache; cache not yet part of full MoE graph |
-| 12 Predictive data movement | 70% | Mandatory queue, deadlines, checked actual ranges, consumption and metrics; no online learned prediction or async host/GPU transfers in routed runtime |
-| 13 Prefill | 80% | Exact prefix reuse, actual suffix staging, head elision, fused FFN and paired quality-gated timing; broader token batching missing |
-| 14 Attention/context | 85% | Native state, prefix, migration, rollback, model/precision-bound durable save/restart; KV quantization/tiering and long contexts open |
-| 15 Speculative decoding | 65% | Actual greedy prompt lookup, target-law verification and checkpoint/revision semantics; batched acceleration, stochastic/adaptive draft not established |
-| 16 Thermal/power | 70% | Read-only discovery, domain energy validity, hysteretic pressure/battery guard; qualified thermal thresholds and sustained battery measurements missing |
-| 17 Runtime/distribution | 85% | Actual local build/package/install smoke, private durable checkpoint recovery, diagnostic/CLI boundaries; target laptop and signal/device-loss breadth |
-| 18 Performance qualification | 55% | Pinned CPU benchmark/quality evidence, phase/profile/RSS and ablations; external quality gate fails on one case, matched laptop/device, sustained/energy missing |
+- All 112 IDs mapped to an integrated source path or explicit conditional policy.
+- 69 implemented/local paths; 37 implemented code or runnable gates awaiting real hardware, full checkpoint or quality qualification.
+- Six conditional clauses explicitly gated rather than inventing hardware capability or activating unqualified optimizations. They are listed, not silently counted as accepted.
+- No claimed full acceptance and no performance victory.
 
-The percentages express implementation judgment, not an artificial acceptance counter. See [sprint 4 evidence](evidence/sprint-04.md) and [implementation](IMPLEMENTATION.md). Next prioritize complete native MoE graph and cache executor wiring, actual hardware-qualified offload and competitive timing.
+This is source-scope reconciliation for the initial native Linux model family. The complete official MoE artifact, physical GPU and target laptop are not available to this cloud host. Cross-engine exact-token gates also fail for specific prompts. The 18 issues remain open for acceptance rather than misleadingly closed on source implementation.
+
+| Part | Connected implementation and boundary |
+|---|---|
+| 01 Benchmark harness | Versioned strict/tuned manifests, actual comparator, paired/sustained and pressure harness; matched timing/quality still required |
+| 02 Hardware discovery | Read-only host/cache/energy/device and storage probes, actual shape measurements; no inferred UMA/overlap |
+| 03 GGUF loader | Safe packed descriptors, retained FD and snapshot, system SHA identity, single-file scope and explicit shard refusal |
+| 04 Model adapter/tokenizer | TinyStories/dense LFM and complete pinned MoE source graph, full Unicode and pinned multi-turn plain template; actual full MoE gate open |
+| 05 Memory manager | Owner/lease/generation accounting, mapped state, bounded page/payload and separate GPU staging/device budgets; target high-water validation open |
+| 06 CPU engine | Native scalar, SIMD, parallel, paired and tiled Q8/Q4, measured crossover and exact grouped paths |
+| 07 GPU engine | Packed Q8/Q4, event profiling, chunked streaming, resident and multi-tensor full-residency source; no physical GPU qualification |
+| 08 Graph runtime | Compiled model DAG, checked ready sequence/reused scratch, staged state and bounded redacted traces; optional capture not enabled without evidence |
+| 09 Hybrid execution | Exact mixed rows and independent native routed expert pairs, selectable static/serial/fallback policies; actual GPU overlap unknown |
+| 10 Adaptive planner | Bounded actual tensor and per-shape candidate selection, local full-step gate, per-layer expert placement and safety downshift |
+| 11 Expert cache | Cost/phase-aware bounded actual range cache, protected/hot set, replay/oracle and runtime MoE routing connection |
+| 12 Predictive data movement | Actual mandatory/optional queue, verified range reads, route-confirmed cancellation and duplicate suppression; asynchronous SSD optimization gated |
+| 13 Prefill | Layer-major exact causal packed batch, optional measured chunk selection, grouped selected MoE and chunked exact suffix resume |
+| 14 Attention/context | Native paged FP32, exact prefix/checkpoint and revision, long bounded capacity, opt-in Q4/Q8 codec experiment only |
+| 15 Speculation | Off/fixed/adaptive greedy actual target verification, grouped accepted/rejected rollback; stochastic explicitly unsupported pending proof |
+| 16 Thermal/power | Read-only named sensor/energy domain and measured latency, memory, battery guards; sustained thermal effectiveness unavailable |
+| 17 Reliability/distribution | Cooperative cancel/deadline on explicit CPU path, safe model identity, actual package and build helpers; target/device reliability unqualified |
+| 18 Qualification | Runnable manifest, phase/sustained/ablation matrix, actual failed and passing observations; no fabricated competitive ranking |
+
+See [current evidence](evidence/sprint-05.md). Original v8 and 18 specification files are frozen.

@@ -1,0 +1,564 @@
+namespace altra.expert_runtime
+
+/// One-scope CPU exact weight provider. Forecast, queue and measured lookup
+/// costs only influence placement; original router IDs remain authoritative.
+@derive(Copy,Eq)
+pub enum RuntimeError {
+    Bounds
+    Identity
+    MissingRange
+    Refused
+}
+pub struct Options {
+    pub scope:u64
+    pub max_ranges:u64
+    pub max_reuses:u64
+    pub max_prediction_parts:u64
+    pub max_slots:u64
+    pub max_tickets:u64
+    pub cache_bytes:u64
+    pub protected_bytes:u64
+    pub queue_slots:u64
+    pub queue_bytes:u64
+    pub mandatory_slots:u64
+    pub mandatory_bytes:u64
+    pub read_limits:altra.transfer.ReadLimits
+}
+@derive(Copy,Eq)
+pub struct AccessReport {
+    pub report:altra.transfer.ReadReport
+    pub elapsed_ns:Option<u64>
+    pub cache_hit:bool
+    pub logical_bytes:u64
+}
+@derive(Copy,Eq)
+pub struct CostProfile {
+    pub direct_ns:Option<u64>
+    pub resident_ns:Option<u64>
+    pub movement_ns:Option<u64>
+}
+@derive(Copy,Eq)
+pub struct Counters {
+    pub direct_reads:u64
+    pub cache_reads:u64
+    pub direct_actual_bytes:u64
+    pub logical_cache_bytes:u64
+    pub prefetch_queued:u64
+    pub prefetch_refused:u64
+}
+@derive(Copy,Eq)
+pub struct ForecastOutcome {
+    pub matched_parts:u64
+    pub cancelled_wrong_parts:u64
+    pub loaded_not_needed_bytes:u64
+}
+priv struct PendingPrediction {
+    id:altra.policy.TransferId
+    key:altra.policy.ExpertKey
+    token:u64
+    phase:altra.policy.CachePhase
+    bytes:u64
+    loaded:bool
+}
+priv struct Registered {
+    range:altra.transfer.RangeSpec
+    prefill:CostProfile
+    decode:CostProfile
+}
+pub struct Runtime {
+    priv options:Options
+    priv forecast_config:altra.forecast.Config
+    priv forecast:altra.forecast.Forecaster
+    priv executor:altra.transfer.Executor
+    priv registry:Vec<Registered>
+    priv mandatory_bytes:u64
+    priv predictions_enabled:bool
+    priv pressure_refused:bool
+    priv counters:Counters
+    priv forecast_outcome:ForecastOutcome
+    priv predictions:Vec<PendingPrediction>
+}
+@derive(Copy,Eq)
+pub struct PredictionWindow {
+    pub token:u64
+    pub layer:u64
+    pub phase:altra.policy.CachePhase
+    pub now_ns:u64
+    pub deadline_ns:u64
+    pub margin_ns:u64
+    pub expert_limit:u64
+}
+@derive(Copy,Eq)
+pub struct ScheduleReport {
+    pub predicted_experts:u64
+    pub eligible_parts:u64
+    pub queued_parts:u64
+    pub refused_parts:u64
+}
+priv fn empty_profile()->CostProfile {CostProfile {direct_ns:.None,resident_ns:.None,movement_ns:.None}}
+/// Conservative host allowance for forecast arrays, registry growth and two
+/// caller-owned bounded buffers during calibration. Not observed RSS.
+pub fn mandatory_required(config:altra.forecast.Config,options:Options)->u64
+    fails {RuntimeError,altra.forecast.ForecastError,altra.policy.AdmissionError} {
+    if options.max_ranges==0 || options.max_ranges>32768 ||
+       options.max_reuses==0 || options.max_reuses>1024 ||
+       options.max_prediction_parts==0 || options.max_prediction_parts>256 {fail .Bounds}
+    let metadata=altra.forecast.metadata_required(config)?
+    let registered=altra.policy.add_checked(altra.policy.mul_checked(options.max_ranges,512)?,
+        altra.policy.mul_checked(options.max_prediction_parts,256)?)?
+    let scratch=altra.policy.mul_checked(options.read_limits.max_range_bytes,2)?
+    altra.policy.add_checked(altra.policy.add_checked(metadata,registered)?,scratch)?
+}
+pub fn new(config:altra.forecast.Config,move options:Options,move budget:altra.policy.Budget)->Runtime
+    fails {RuntimeError,altra.forecast.ForecastError,altra.policy.AdmissionError,altra.transfer.TransferError} {
+    let claim=mandatory_required(config,options)?
+    budget.mandatory_min.host=altra.policy.add_checked(budget.mandatory_min.host,claim)?
+    let exec=altra.transfer.executor_new(options.scope,move budget,options.max_slots,options.max_tickets,
+        options.cache_bytes,options.protected_bytes,options.queue_slots,options.queue_bytes,
+        options.mandatory_slots,options.mandatory_bytes,options.read_limits)?
+    let predictor=altra.forecast.new(config)?
+    Runtime {options:move options,forecast_config:config,forecast:move predictor,executor:move exec,
+        registry:[],mandatory_bytes:claim,predictions_enabled:true,pressure_refused:false,
+        counters:Counters {direct_reads:0,cache_reads:0,direct_actual_bytes:0,logical_cache_bytes:0,
+                           prefetch_queued:0,prefetch_refused:0},
+        forecast_outcome:ForecastOutcome {matched_parts:0,cancelled_wrong_parts:0,loaded_not_needed_bytes:0},
+        predictions:[]}
+}
+priv fn registry_index(r:Runtime,key:altra.policy.ExpertKey)->Option<u64> {
+    for i in 0..r.registry.len(){if r.registry[i].range.key==key{return .Some(i)}}
+    .None
+}
+priv fn copy_range(x:altra.transfer.RangeSpec)->altra.transfer.RangeSpec {
+    altra.transfer.RangeSpec {key:x.key,offset:x.offset,length:x.length,digest:x.digest}
+}
+/// Caller supplies trusted digest for exact range from independently verified
+/// model identity. Metadata/stat alone is not model content authentication.
+pub fn register_range(mut r:Runtime,source:altra.transfer.Source,move range:altra.transfer.RangeSpec)
+    fails {RuntimeError} {
+    if range.key.scope!=r.options.scope || range.key.device!=0 ||
+       range.key.layer>=r.forecast_config.layers || range.key.expert>=r.forecast_config.experts ||
+       !altra.transfer.valid_source_range(source,range,r.options.read_limits) {fail .Bounds}
+    if registry_index(r,range.key) is .Some(i) {
+        let prior=r.registry[i].range
+        if prior.offset!=range.offset || prior.length!=range.length || prior.digest!=range.digest {fail .Identity}
+        return
+    }
+    if r.registry.len()>=r.options.max_ranges {fail .Refused}
+    r.registry.push(Registered {range:move range,prefill:empty_profile(),decode:empty_profile()})
+}
+priv fn index(r:Runtime,key:altra.policy.ExpertKey)->u64 fails {RuntimeError} {
+    let .Some(i)=registry_index(r,key) else {fail .MissingRange}
+    i
+}
+priv fn contains_id(ids:[u64],v:u64)->bool {
+    for id in ids{if id==v{return true}}
+    false
+}
+priv fn pending_alive(p:PendingPrediction,e:altra.transfer.Executor)->bool {
+    if p.loaded{return true}
+    let result=try altra.transfer.transfer_stage(e,p.id)
+    result.is_ok()
+}
+priv fn prune_predictions(mut predictions:Vec<PendingPrediction>,e:altra.transfer.Executor){
+    predictions.retain {p=>pending_alive(p,e)}
+}
+pub fn observe_routes(mut r:Runtime,token:u64,layer:u64,phase:altra.policy.CachePhase,ids:[u64])
+    fails {altra.forecast.ForecastError,altra.policy.AdmissionError} {
+    altra.forecast.observe_routes(mut r.forecast,token,layer,phase,ids)?
+    for p in r.predictions {
+        if p.phase!=phase || p.token!=token || p.key.layer!=layer{continue}
+        if contains_id(ids,p.key.expert) {
+            r.forecast_outcome.matched_parts=altra.policy.add_checked(r.forecast_outcome.matched_parts,1)?
+            if !p.loaded {
+                let stage=try altra.transfer.transfer_stage(r.executor,p.id)
+                if stage==.Ok(altra.policy.TransferStage.Pending) {
+                    altra.transfer.upgrade_pending(mut r.executor,p.id)?
+                }
+            }
+        } else if p.loaded {
+            r.forecast_outcome.loaded_not_needed_bytes=altra.policy.add_checked(r.forecast_outcome.loaded_not_needed_bytes,p.bytes)?
+        } else {
+            let stage=try altra.transfer.transfer_stage(r.executor,p.id)
+            if stage==.Ok(altra.policy.TransferStage.Pending) {
+                altra.transfer.cancel_pending(mut r.executor,p.id)?
+                r.forecast_outcome.cancelled_wrong_parts=altra.policy.add_checked(r.forecast_outcome.cancelled_wrong_parts,1)?
+            }
+        }
+    }
+    r.predictions.retain {p=> !(p.phase==phase && p.token==token && p.key.layer==layer)}
+    prune_predictions(mut r.predictions,r.executor)
+}
+pub fn reset_sequence(mut r:Runtime) fails {altra.policy.AdmissionError}{
+    altra.forecast.reset_sequence(mut r.forecast)
+    let _cancelled=altra.transfer.cancel_speculation(mut r.executor)?
+    r.predictions.clear()
+}
+pub fn forecast_next(r:Runtime,token:u64,layer:u64,phase:altra.policy.CachePhase,limit:u64)
+    ->Vec<altra.forecast.Prediction> fails {altra.forecast.ForecastError} {
+    altra.forecast.forecast_next(r.forecast,token,layer,phase,limit)?
+}
+priv fn smooth(prior:Option<u64>,actual:u64)->Option<u64> {
+    // Zero duration means no useful resolution. Avoid overflow averaging.
+    if actual==0{return prior}
+    if prior is .Some(old){return .Some((old/2)+(actual/2)+((old%2+actual%2)/2))}
+    .Some(actual)
+}
+priv fn elapsed(start:u64,end:u64)->Option<u64> {
+    if end<start{return .None}
+    .Some(end-start)
+}
+priv fn publish_cost(mut entry:Registered,phase:altra.policy.CachePhase,direct:Option<u64>,
+                    resident:Option<u64>,movement:Option<u64>) {
+    let p=if phase==.Prefill {entry.prefill} else {entry.decode}
+    if direct is .Some(ns){p.direct_ns=smooth(p.direct_ns,ns)}
+    if resident is .Some(ns){p.resident_ns=smooth(p.resident_ns,ns)}
+    if movement is .Some(ns){p.movement_ns=smooth(p.movement_ns,ns)}
+    if phase==.Prefill {entry.prefill=p} else {entry.decode=p}
+}
+pub fn cost_profile(r:Runtime,key:altra.policy.ExpertKey,phase:altra.policy.CachePhase)->CostProfile fails {RuntimeError} {
+    let i=index(r,key)?
+    if phase==.Prefill{return r.registry[i].prefill}
+    r.registry[i].decode
+}
+priv fn clear(mut dest:[u8]) {
+    for i in 0..dest.len(){dest[i]=0}
+}
+/// Exact fallback directly fills caller-owned scratch. Cached reads copy the
+/// same verified packed bytes and release the temporary checkout; no weights
+/// are re-quantized, synthesized or selected here. Actual bytes refers to I/O,
+/// logical bytes to the valid payload delivered.
+pub fn read_expert(mut r:Runtime,source:altra.transfer.Source,key:altra.policy.ExpertKey,
+                   phase:altra.policy.CachePhase,mut dest:[u8],cancelled:bool)->AccessReport
+    needs {std.sys.Fs,std.os.Libc,std.sys.Clock}
+    fails {RuntimeError,altra.transfer.TransferError,altra.policy.AdmissionError} {
+    let i=index(r,key)?
+    if dest.len()!=r.registry[i].range.length {clear(mut dest)
+        fail .Bounds}
+    if r.pressure_refused {clear(mut dest)
+        fail .Refused}
+    let start=std.sys.Clock.now()
+    if cancelled || !altra.transfer.source_unchanged(source) ||
+        !altra.transfer.valid_source_range(source,r.registry[i].range,r.options.read_limits) {
+        clear(mut dest)
+        let status:altra.transfer.ReadStatus=if cancelled {.Cancelled} else {.ChangedSource}
+        return AccessReport {report:altra.transfer.ReadReport {status,actual_bytes:0},
+            elapsed_ns:elapsed(start,std.sys.Clock.now()),cache_hit:false,logical_bytes:0}
+    }
+    let demand=altra.transfer.checkout(mut r.executor,key)?
+    if demand is .Ready(borrow) {
+        let copied=false
+        {
+            let result=try altra.transfer.checkout_bytes(r.executor,borrow)
+            if result is .Ok(data) {
+                if data.len()==dest.len() {
+                    for j in 0..dest.len(){dest[j]=data[j]}
+                    copied=true
+                }
+            }
+        }
+        altra.transfer.release_checkout(mut r.executor,borrow,phase,copied)?
+        if !copied {clear(mut dest)
+            fail .Identity}
+        if !altra.transfer.source_unchanged(source) {clear(mut dest)
+            return AccessReport {report:altra.transfer.ReadReport {status:.ChangedSource,actual_bytes:0},
+                elapsed_ns:elapsed(start,std.sys.Clock.now()),cache_hit:true,logical_bytes:0}}
+        let duration=elapsed(start,std.sys.Clock.now())
+        publish_cost(mut r.registry[i],phase,.None,duration,.None)
+        r.counters.cache_reads=altra.policy.add_checked(r.counters.cache_reads,1)?
+        r.counters.logical_cache_bytes=altra.policy.add_checked(r.counters.logical_cache_bytes,dest.len())?
+        return AccessReport {report:altra.transfer.ReadReport {status:.Exact,actual_bytes:0},
+            elapsed_ns:duration,cache_hit:true,logical_bytes:dest.len()}
+    }
+    let _cancelled_duplicate=altra.transfer.cancel_pending_key(mut r.executor,key)?
+    prune_predictions(mut r.predictions,r.executor)
+    let report=altra.transfer.read_exact_verified(source,r.registry[i].range,r.options.read_limits,mut dest,false)
+    let duration=elapsed(start,std.sys.Clock.now())
+    if report.status==.Exact {publish_cost(mut r.registry[i],phase,duration,.None,duration)}
+    r.counters.direct_reads=altra.policy.add_checked(r.counters.direct_reads,1)?
+    r.counters.direct_actual_bytes=altra.policy.add_checked(r.counters.direct_actual_bytes,report.actual_bytes)?
+    AccessReport {report,elapsed_ns:duration,cache_hit:false,
+                  logical_bytes:if report.status==.Exact{dest.len()}else{0}}
+}
+/// Real calibration: exact bounded pread and independent byte copy into a
+/// caller-admitted scratch buffer. Copy timing is an initial resident estimate;
+/// actual cache checkout observations replace it over time.
+pub fn calibrate_range(mut r:Runtime,source:altra.transfer.Source,key:altra.policy.ExpertKey,
+                       phase:altra.policy.CachePhase,mut dest:[u8],mut scratch:[u8])->bool
+    needs {std.sys.Fs,std.os.Libc,std.sys.Clock}
+    fails {RuntimeError,altra.policy.AdmissionError} {
+    let i=index(r,key)?
+    if r.pressure_refused || dest.len()!=scratch.len() || dest.len()!=r.registry[i].range.length {
+        clear(mut dest)
+        clear(mut scratch)
+        return false
+    }
+    let start=std.sys.Clock.now()
+    let report=altra.transfer.read_exact_verified(source,r.registry[i].range,r.options.read_limits,mut dest,false)
+    let direct=elapsed(start,std.sys.Clock.now())
+    if report.status!=.Exact{clear(mut scratch)
+        return false}
+    let copy_start=std.sys.Clock.now()
+    for j in 0..dest.len(){scratch[j]=dest[j]}
+    let resident=elapsed(copy_start,std.sys.Clock.now())
+    if dest!=scratch{return false}
+    publish_cost(mut r.registry[i],phase,direct,resident,direct)
+    r.counters.direct_reads=altra.policy.add_checked(r.counters.direct_reads,1)?
+    r.counters.direct_actual_bytes=altra.policy.add_checked(r.counters.direct_actual_bytes,report.actual_bytes)?
+    true
+}
+priv fn upper_backlog(r:Runtime)->u64 fails {altra.policy.AdmissionError} {
+    let maximum:u64=0
+    for entry in r.registry {
+        maximum=std.num.max(maximum,entry.prefill.movement_ns??0)
+        maximum=std.num.max(maximum,entry.decode.movement_ns??0)
+    }
+    altra.policy.mul_checked(maximum,altra.transfer.queue_count(r.executor))?
+}
+priv fn attempt_enqueue(mut r:Runtime,source:altra.transfer.Source,i:u64,
+                       phase:altra.policy.CachePhase,reuses:u64,probability:u64,
+                       priority:altra.policy.TransferPriority,now:u64,deadline:u64,margin:u64)
+    ->altra.transfer.EnqueueDecision fails {altra.policy.AdmissionError,altra.transfer.TransferError} {
+    let profile=if phase==.Prefill {r.registry[i].prefill}else{r.registry[i].decode}
+    let .Some(direct)=profile.direct_ns else{return .OnDemand}
+    let .Some(resident)=profile.resident_ns else{return .OnDemand}
+    let .Some(movement)=profile.movement_ns else{return .OnDemand}
+    if direct<=resident || r.pressure_refused{return .OnDemand}
+    let benefit=altra.policy.mul_checked(reuses,direct-resident)?
+    let finish=altra.policy.add_checked(now,altra.policy.add_checked(upper_backlog(r),movement)?)?
+    let hint=altra.transfer.TransferHint {priority,deadline_ns:deadline,finish_upper_ns:finish,
+        probability_ppm:probability,avoided_wait_ns:benefit,movement_ns:movement,contention_ns:margin}
+    let cost=altra.transfer.CostHint {reuses,uncached_ns:direct,resident_ns:resident,
+        movement_ns:movement,disruption_ns:0,hysteresis_ns:margin}
+    let range=copy_range(r.registry[i].range)
+    altra.transfer.enqueue(mut r.executor,source,move range,hint,cost,now,margin,r.predictions_enabled)?
+}
+/// Optional measured warm selection for a currently requested exact key.
+pub fn enqueue_known(mut r:Runtime,source:altra.transfer.Source,key:altra.policy.ExpertKey,
+                     phase:altra.policy.CachePhase,expected_reuses:u64,now:u64,deadline:u64)
+    ->altra.transfer.EnqueueDecision fails {RuntimeError,altra.policy.AdmissionError,altra.transfer.TransferError} {
+    let i=index(r,key)?
+    if expected_reuses==0 || expected_reuses>r.options.max_reuses{fail .Bounds}
+    attempt_enqueue(mut r,source,i,phase,expected_reuses,1000000,.Mandatory,now,deadline,0)?
+}
+pub fn schedule_predictions(mut r:Runtime,source:altra.transfer.Source,window:PredictionWindow)
+    ->ScheduleReport fails {altra.forecast.ForecastError,altra.policy.AdmissionError,altra.transfer.TransferError} {
+    let report=ScheduleReport {predicted_experts:0,eligible_parts:0,queued_parts:0,refused_parts:0}
+    if !r.predictions_enabled || r.pressure_refused || window.now_ns>=window.deadline_ns{return report}
+    let predictions=forecast_next(r,window.token,window.layer,window.phase,window.expert_limit)?
+    report.predicted_experts=predictions.len()
+    for prediction in predictions {
+        for i in 0..r.registry.len() {
+            let key=r.registry[i].range.key
+            if key.layer!=prediction.layer || key.expert!=prediction.expert{continue}
+            if report.eligible_parts>=r.options.max_prediction_parts || r.predictions.len()>=r.options.max_prediction_parts{return report}
+            let tracked=false
+            for previous in r.predictions {if previous.key==key{tracked=true}}
+            if tracked{continue}
+            report.eligible_parts+=1
+            let reuses=std.num.min(r.options.max_reuses,std.num.max(1,prediction.sample_count))
+            let result=attempt_enqueue(mut r,source,i,window.phase,reuses,prediction.probability_ppm,
+                .Speculative,window.now_ns,window.deadline_ns,window.margin_ns)?
+            if result is .Queued(id) {
+                r.predictions.push(PendingPrediction {id,key,token:window.token,phase:window.phase,
+                    bytes:r.registry[i].range.length,loaded:false})
+                report.queued_parts+=1
+                r.counters.prefetch_queued=altra.policy.add_checked(r.counters.prefetch_queued,1)?
+            } else if result==.OnDemand {
+                report.refused_parts+=1
+                r.counters.prefetch_refused=altra.policy.add_checked(r.counters.prefetch_refused,1)?
+            }
+        }
+    }
+    report
+}
+/// Synchronous CPU queue progress only; does not claim true overlap. Transfer
+/// observation includes digest/fstat/cache bookkeeping as specified.
+pub fn pump(mut r:Runtime,source:altra.transfer.Source,phase:altra.policy.CachePhase,
+            cancelled:bool)->altra.transfer_timing.TimedExecution
+    needs {std.sys.Fs,std.os.Libc,std.sys.Clock}
+    fails {altra.transfer.TransferError,altra.policy.AdmissionError} {
+    let timed=altra.transfer_timing.execute_timed(mut r.executor,source,
+        altra.transfer.DispatchOptions {allow_speculation:r.predictions_enabled && !r.pressure_refused,
+                                        cancelled_before_io:cancelled})?
+    if timed.outcome is .Finished{publication,report:read,cached} {
+        if cached && read.status==.Exact {
+            if altra.transfer.publication_key(r.executor,publication) is .Some(key) {
+                for i in 0..r.predictions.len(){if r.predictions[i].key==key{r.predictions[i].loaded=true}}
+                if registry_index(r,key) is .Some(i) {
+                    publish_cost(mut r.registry[i],phase,.None,.None,timed.elapsed_ns)
+                }
+            }
+        }
+    }
+    prune_predictions(mut r.predictions,r.executor)
+    timed
+}
+pub fn set_predictions(mut r:Runtime,enabled:bool) fails {altra.policy.AdmissionError} {
+    r.predictions_enabled=enabled
+    if !enabled{let _cancelled=altra.transfer.cancel_speculation(mut r.executor)?
+        r.predictions.clear()}
+}
+pub fn apply_pressure(mut r:Runtime,move budget:altra.policy.Budget)->bool
+    fails {altra.policy.AdmissionError} {
+    r.predictions_enabled=false
+    budget.mandatory_min.host=altra.policy.add_checked(budget.mandatory_min.host,r.mandatory_bytes)?
+    let relieved=altra.transfer.apply_pressure(mut r.executor,move budget)?
+    r.predictions.clear()
+    r.pressure_refused=!relieved
+    relieved
+}
+pub fn cache_bytes(r:Runtime)->u64 fails {altra.policy.AdmissionError}{altra.transfer.cache_bytes(r.executor)?}
+pub fn queue_count(r:Runtime)->u64{altra.transfer.queue_count(r.executor)}
+pub fn queue_stats(r:Runtime)->altra.policy.QueueStats{altra.transfer.queue_stats(r.executor)}
+pub fn counters(r:Runtime)->Counters{r.counters}
+
+pub fn forecast_outcome(r:Runtime)->ForecastOutcome{r.forecast_outcome}
+
+priv fn fixture_config()->altra.forecast.Config {
+    altra.forecast.Config {layers:4,experts:4,route_width:1,min_observations:2,recency_window:16,
+        decay_interval:100,max_predictions:4,metadata_limit_bytes:65536}
+}
+priv fn fixture_options()->Options {
+    Options {scope:7,max_ranges:8,max_reuses:32,max_prediction_parts:8,max_slots:8,max_tickets:8,
+        cache_bytes:131072,protected_bytes:65536,queue_slots:6,queue_bytes:196608,
+        mandatory_slots:1,mandatory_bytes:65536,read_limits:altra.transfer.ReadLimits {max_range_bytes:65536,chunk_bytes:8192}}
+}
+priv fn fixture_budget(capacity:u64)->altra.policy.Budget {
+    altra.policy.Budget {topology:.Discrete,capacity:altra.policy.Bytes {host:capacity,device:0,pinned:0},
+        headroom:altra.policy.zero_bytes(),mandatory_min:altra.policy.zero_bytes()}
+}
+priv fn key(layer:u64,expert:u64,part:u64)->altra.policy.ExpertKey {
+    altra.policy.ExpertKey {scope:7,layer,expert,bundle:part,quant:8,layout:0,device:0}
+}
+priv fn fixture_range(data:[u8],layer:u64,expert:u64,part:u64,offset:u64,length:u64)->altra.transfer.RangeSpec {
+    altra.transfer.RangeSpec {key:key(layer,expert,part),offset,length,
+        digest:std.crypto.sha256(data[offset..offset+length])}
+}
+
+test "S11 S12 native online exact provider and calibrated placement or refusal" {
+    provide {std.sys.Host,std.os.Libc} {
+        let dir=std.test.TempDir.with_prefix("altra-online")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("model-fixture.bin")?
+        let bytes=Vec.filled<u8>(131072,0)
+        for i in 0..bytes.len(){bytes[i]=(i%251).to_u8()}
+        std.sys.Fs.write(path,bytes)?
+        let source=open_fixture(path,bytes.len())?
+        defer altra.transfer.close_source(move source)
+        let r=new(fixture_config(),fixture_options(),fixture_budget(1048576))?
+        register_range(mut r,source,fixture_range(bytes,2,3,0,0,65536))?
+        register_range(mut r,source,fixture_range(bytes,2,1,0,65536,65536))?
+        let dest=Vec.filled<u8>(65536,0)
+        let scratch=Vec.filled<u8>(65536,0)
+        let selected=key(2,3,0)
+        for _i in 0..3 {
+            assert calibrate_range(mut r,source,selected,.Decode,mut dest,mut scratch)?
+            assert dest.view_of()==bytes[0..65536] && scratch==dest
+        }
+        for t in 0..3 {
+            observe_routes(mut r,t,1,.Decode,[0])?
+            observe_routes(mut r,t,2,.Decode,[3])?
+        }
+        observe_routes(mut r,3,1,.Decode,[0])?
+        assert forecast_next(r,3,2,.Decode,1)?[0].expert==3
+        let profile=cost_profile(r,selected,.Decode)?
+        assert profile.direct_ns.is_some() && profile.resident_ns.is_some() && profile.movement_ns.is_some()
+        let now=std.sys.Clock.now()
+        let schedule=schedule_predictions(mut r,source,PredictionWindow {token:3,layer:2,phase:.Decode,
+            now_ns:now,deadline_ns:now+5000000000,margin_ns:0,expert_limit:1})?
+        assert schedule.predicted_experts==1 && schedule.eligible_parts==1
+        if schedule.queued_parts==1 {
+            let outcome=pump(mut r,source,.Decode,false)?
+            assert outcome.outcome is .Finished {cached:true,..}
+            observe_routes(mut r,3,2,.Decode,[3])?
+            assert forecast_outcome(r).matched_parts==1
+            let report=read_expert(mut r,source,selected,.Decode,mut dest,false)?
+            assert report.report.status==.Exact && report.cache_hit && report.report.actual_bytes==0
+            assert queue_stats(r).moved_bytes==65536
+        } else {
+            observe_routes(mut r,3,2,.Decode,[3])?
+            let report=read_expert(mut r,source,selected,.Decode,mut dest,false)?
+            assert report.report.status==.Exact && !report.cache_hit && report.report.actual_bytes==65536
+        }
+        assert dest.view_of()==bytes[0..65536]
+        std.sys.Stdio.write_out("SYNTHETIC FILE witness: exact native reads= ${counters(r).direct_reads}; physical_read_bytes=${counters(r).direct_actual_bytes}; cache_reads=${counters(r).cache_reads}; admitted_prefetch_parts=${schedule.queued_parts}; moved_bytes=${queue_stats(r).moved_bytes}; initial_direct_ns=${profile.direct_ns??0}; initial_copy_ns=${profile.resident_ns??0}; no overlap/GPU/model speed claim\n")?
+        let wrong=fixture_range(bytes,2,3,0,65536,65536)
+        assert (try register_range(mut r,source,move wrong)).is_err()
+        let refusal=try apply_pressure(mut r,fixture_budget(1))
+        // Insufficient mandatory floor must explicitly refuse.
+        assert refusal==.Ok(false)
+        let denied:Option<AccessReport>=try read_expert(mut r,source,selected,.Decode,mut dest,false)
+        assert denied.is_none()
+        assert dest==Vec.filled<u8>(65536,0)
+    }
+}
+priv fn open_fixture(path:str,len:u64)->altra.transfer.Source needs {std.sys.Fs}
+    fails {std.sys.IoError,altra.transfer.TransferError} {
+    altra.transfer.open_source(path,7,len)?
+}
+test "S11 S12 online registry rejects unknown source and invalid digest" {
+    provide {std.sys.Host,std.os.Libc} {
+        let dir=std.test.TempDir.with_prefix("altra-online-bad")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("model-fixture.bin")?
+        let bytes=Vec.filled<u8>(65536,77)
+        std.sys.Fs.write(path,bytes)?
+        let source=open_fixture(path,bytes.len())?
+        defer altra.transfer.close_source(move source)
+        let r=new(fixture_config(),fixture_options(),fixture_budget(1048576))?
+        let range=fixture_range(bytes,2,3,0,0,65536)
+        range.digest[0]=range.digest[0]^1
+        register_range(mut r,source,move range)?
+        let dest=Vec.filled<u8>(65536,0)
+        let scratch=Vec.filled<u8>(65536,0)
+        assert !calibrate_range(mut r,source,key(2,3,0),.Decode,mut dest,mut scratch)?
+        let report=read_expert(mut r,source,key(2,3,0),.Decode,mut dest,false)?
+        assert report.report.status==.DigestMismatch && report.report.actual_bytes==65536
+        assert report.logical_bytes==0 && dest==Vec.filled<u8>(65536,0)
+        let cancelled=read_expert(mut r,source,key(2,3,0),.Decode,mut dest,true)?
+        assert cancelled.report.status==.Cancelled && cancelled.report.actual_bytes==0
+        assert cost_profile(r,key(2,3,0),.Decode)?.direct_ns.is_none()
+    }
+}
+
+test "S12 observe real wrong route cancels a pending forecast; matched direct miss cancels duplicate" {
+    provide {std.sys.Host,std.os.Libc} {
+        let dir=std.test.TempDir.with_prefix("altra-online-correct")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("fixture.bin")?
+        let bytes=Vec.filled<u8>(65536,33)
+        std.sys.Fs.write(path,bytes)?
+        let source=open_fixture(path,bytes.len())?
+        defer altra.transfer.close_source(move source)
+        let r=new(fixture_config(),fixture_options(),fixture_budget(1048576))?
+        register_range(mut r,source,fixture_range(bytes,2,3,0,0,65536))?
+        let dest=Vec.filled<u8>(65536,0)
+        let scratch=Vec.filled<u8>(65536,0)
+        for _i in 0..3{assert calibrate_range(mut r,source,key(2,3,0),.Decode,mut dest,mut scratch)?}
+        for t in 0..5 {
+            observe_routes(mut r,t,1,.Decode,[0])?
+            observe_routes(mut r,t,2,.Decode,[3])?
+        }
+        observe_routes(mut r,5,1,.Decode,[0])?
+        let start=std.sys.Clock.now()
+        let report=schedule_predictions(mut r,source,PredictionWindow {token:5,layer:2,phase:.Decode,
+            now_ns:start,deadline_ns:start+5000000000,margin_ns:0,expert_limit:1})?
+        assert report.predicted_experts==1
+        observe_routes(mut r,5,2,.Decode,[1])?
+        if report.queued_parts==1 {
+            assert forecast_outcome(r).cancelled_wrong_parts==1 && queue_count(r)==0
+            assert cache_bytes(r)?==0
+        }
+        observe_routes(mut r,6,1,.Decode,[0])?
+        let start2=std.sys.Clock.now()
+        let second=schedule_predictions(mut r,source,PredictionWindow {token:6,layer:2,phase:.Decode,
+            now_ns:start2,deadline_ns:start2+5000000000,margin_ns:0,expert_limit:1})?
+        observe_routes(mut r,6,2,.Decode,[3])?
+        if second.queued_parts==1 {
+            assert forecast_outcome(r).matched_parts==1 && queue_count(r)==1
+        }
+        let read=read_expert(mut r,source,key(2,3,0),.Decode,mut dest,false)?
+        assert read.report.status==.Exact && !read.cache_hit && dest==bytes
+        assert queue_count(r)==0 && cache_bytes(r)?==0
+    }
+}

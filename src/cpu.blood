@@ -1044,3 +1044,398 @@ test "pair Q8 cancelled caller and exceptional finite activation path" {
         }
     }
 }
+
+// Token-major packed GEMM. Each four-token tile reads the immutable quantized
+// weight block once, reuses its decoded lanes, and applies each token's exact
+// original accumulation order. No full dequantized or transposed matrix.
+@derive(Copy, Eq)
+pub enum BatchPolicy {
+    Scalar
+    Q8Simd
+}
+
+@derive(Copy)
+priv struct Tile4 {
+    v0: f32
+    v1: f32
+    v2: f32
+    v3: f32
+}
+
+pub fn max_batch_tokens() -> u64 { 128 }
+
+priv fn q8_tile_scalar(w: [u8], x0: [f32], x1: [f32], x2: [f32], x3: [f32]) -> Tile4 fails { CpuError } {
+    let s0: f32 = 0.0
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    let s3: f32 = 0.0
+    for block in 0..(x0.len()/32) {
+        let off = block*34
+        let d = decode_f16(read_u16_le(w,off))?
+        let a0: f32 = 0.0
+        let a1: f32 = 0.0
+        let a2: f32 = 0.0
+        let a3: f32 = 0.0
+        for j in 0..32 {
+            let q = signed_byte(w[off+2+j]).to_f32()
+            let k = block*32+j
+            a0 += q*x0[k]
+            a1 += q*x1[k]
+            a2 += q*x2[k]
+            a3 += q*x3[k]
+        }
+        s0 += d*a0
+        s1 += d*a1
+        s2 += d*a2
+        s3 += d*a3
+    }
+    Tile4 {v0:s0,v1:s1,v2:s2,v3:s3}
+}
+
+priv fn q8_tile_simd(w: [u8], x0: [f32], x1: [f32], x2: [f32], x3: [f32]) -> Tile4 fails { CpuError } {
+    let s0: f32 = 0.0
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    let s3: f32 = 0.0
+    for block in 0..(x0.len()/32) {
+        let off = block*34
+        let d = decode_f16(read_u16_le(w,off))?
+        let a0 = std.simd.f32x8.splat(0.0)
+        let a1 = std.simd.f32x8.splat(0.0)
+        let a2 = std.simd.f32x8.splat(0.0)
+        let a3 = std.simd.f32x8.splat(0.0)
+        for j in 0..4 {
+            let q = q8_float8(w,off+2+j*8)
+            let k = block*32+j*8
+            a0 = std.simd.f32x8.fma(q,std.simd.f32x8.load_slice(x0,k),a0)
+            a1 = std.simd.f32x8.fma(q,std.simd.f32x8.load_slice(x1,k),a1)
+            a2 = std.simd.f32x8.fma(q,std.simd.f32x8.load_slice(x2,k),a2)
+            a3 = std.simd.f32x8.fma(q,std.simd.f32x8.load_slice(x3,k),a3)
+        }
+        s0 += d*std.simd.f32x8.reduce_add(a0)
+        s1 += d*std.simd.f32x8.reduce_add(a1)
+        s2 += d*std.simd.f32x8.reduce_add(a2)
+        s3 += d*std.simd.f32x8.reduce_add(a3)
+    }
+    Tile4 {v0:s0,v1:s1,v2:s2,v3:s3}
+}
+
+priv fn q4_tile_scalar(w: [u8], x0: [f32], x1: [f32], x2: [f32], x3: [f32]) -> Tile4 fails { CpuError } {
+    let s0: f32 = 0.0
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    let s3: f32 = 0.0
+    for block in 0..(x0.len()/256) {
+        let off = block*144
+        let d = decode_f16(read_u16_le(w,off))?
+        let dmin = decode_f16(read_u16_le(w,off+2))?
+        let scales=w[off+4..off+16]
+        for group in 0..8 {
+            let scale=d*q4_k_scale(scales,group).to_f32()
+            let minimum=dmin*q4_k_min(scales,group).to_f32()
+            let start=off+16+(group/2)*32
+            for j in 0..32 {
+                let q=if group%2==0 {w[start+j]&15} else {w[start+j]>>4}
+                let value=scale*q.to_f32()-minimum
+                let k=block*256+group*32+j
+                s0+=value*x0[k]
+                s1+=value*x1[k]
+                s2+=value*x2[k]
+                s3+=value*x3[k]
+            }
+        }
+    }
+    Tile4 {v0:s0,v1:s1,v2:s2,v3:s3}
+}
+
+priv fn q8_exceptional(x: [f32]) -> bool {
+    let max_abs: f64=0.0
+    for v in x {max_abs=std.num.max(max_abs,std.f32.abs(v).to_f64())}
+    max_abs*x.len().to_f64()*8384512.0>1.0e38
+}
+
+priv fn checked_row_for_format(code:u32,cols:u64,policy:BatchPolicy) -> u64 fails {CpuError} {
+    match code {
+        8 => packed_row_bytes(cols,32,34)?
+        12 => {
+            if policy!=.Scalar {fail .UnsupportedFormat}
+            packed_row_bytes(cols,256,144)?
+        }
+        _ => fail .UnsupportedFormat
+    }
+}
+
+priv fn validate_batch(code:u32,w:[u8],x:[f32],cols:u64,rows:u64,tokens:u64,out_len:u64,policy:BatchPolicy) -> u64 fails {CpuError} {
+    if tokens==0 || tokens>max_batch_tokens() {fail .Shape}
+    let rb=checked_row_for_format(code,cols,policy)?
+    check_matrix(w.len(),rb,rows)?
+    check_matrix(x.len(),cols,tokens)?
+    check_matrix(out_len,rows,tokens)?
+    check_input(x)?
+    rb
+}
+
+// Feature-off primitive: repeat the exact selected matvec, token-major order.
+// Outputs are tentative and caller must discard on failure.
+pub fn matmul_gguf_batch_reference(code:u32,w:[u8],input:[f32],cols:u64,rows:u64,tokens:u64,mut output:[f32],policy:BatchPolicy) fails {CpuError} {
+    let _=validate_batch(code,w,input,cols,rows,tokens,output.len(),policy)?
+    for t in 0..tokens {
+        if std.tasks.scope_cancelled() {fail .Cancelled}
+        let x=input[t*cols..(t+1)*cols]
+        if policy==.Q8Simd {
+            matvec_q8_0_simd(w,x,mut output[t*rows..(t+1)*rows])?
+        } else {
+            matvec_gguf(code,w,x,mut output[t*rows..(t+1)*rows])?
+        }
+    }
+}
+
+pub fn matmul_gguf_batch(code:u32,w:[u8],input:[f32],cols:u64,rows:u64,tokens:u64,mut output:[f32],policy:BatchPolicy) fails {CpuError} {
+    let rb=validate_batch(code,w,input,cols,rows,tokens,output.len(),policy)?
+    let exceptional=Vec.filled<bool>(tokens,false)
+    if policy==.Q8Simd {
+        for t in 0..tokens {exceptional[t]=q8_exceptional(input[t*cols..(t+1)*cols])}
+    }
+    // Row-first order reuses weight blocks across four token columns. Handle
+    // incomplete tiles and exceptional tokens with existing per-row kernels.
+    for r in 0..rows {
+        if std.tasks.scope_cancelled() {fail .Cancelled}
+        let weight=w[r*rb..(r+1)*rb]
+        let t:u64=0
+        while t<tokens {
+            if tokens-t>=4 && !exceptional[t] && !exceptional[t+1] && !exceptional[t+2] && !exceptional[t+3] {
+                let x0=input[t*cols..(t+1)*cols]
+                let x1=input[(t+1)*cols..(t+2)*cols]
+                let x2=input[(t+2)*cols..(t+3)*cols]
+                let x3=input[(t+3)*cols..(t+4)*cols]
+                let v=if code==12 {q4_tile_scalar(weight,x0,x1,x2,x3)?}
+                  else if policy==.Q8Simd {q8_tile_simd(weight,x0,x1,x2,x3)?}
+                  else {q8_tile_scalar(weight,x0,x1,x2,x3)?}
+                if !std.f32.is_finite(v.v0)||!std.f32.is_finite(v.v1)||!std.f32.is_finite(v.v2)||!std.f32.is_finite(v.v3) {fail .NonFiniteInput}
+                output[t*rows+r]=v.v0
+                output[(t+1)*rows+r]=v.v1
+                output[(t+2)*rows+r]=v.v2
+                output[(t+3)*rows+r]=v.v3
+                t+=4
+            } else {
+                let x=input[t*cols..(t+1)*cols]
+                let v=if code==12 {row_q4_k(weight,x)?}
+                  else if policy==.Q8Simd&&!exceptional[t] {row_q8_0_simd(weight,x)?}
+                  else {row_q8_0(weight,x)?}
+                if !std.f32.is_finite(v) {fail .NonFiniteInput}
+                output[t*rows+r]=v
+                t+=1
+            }
+        }
+    }
+}
+
+test "packed tiled Q8 batch exact scalar and SIMD parity across all tile tails" {
+    let cols_all:Vec<u64>=[32,96,544,2048]
+    let batches:Vec<u64>=[1,2,3,4,5,7,8,9,13]
+    let modes:Vec<BatchPolicy>=[.Scalar,.Q8Simd]
+    for cols in cols_all {
+        let rows:u64=7
+        let w=bench_q8_weights(rows,cols)
+        for block in 0..(w.len()/34) {
+            if block%3==0 {w[block*34]=1;w[block*34+1]=0}
+            else if block%3==1 {w[block*34+1]=184}
+        }
+        for tokens in batches {
+            let x=bench_q8_input(cols*tokens)
+            for policy in modes {
+                let a=Vec.filled<f32>(rows*tokens,0.0)
+                let b=Vec.filled<f32>(rows*tokens,0.0)
+                matmul_gguf_batch_reference(8,w,x,cols,rows,tokens,mut a,policy)?
+                matmul_gguf_batch(8,w,x,cols,rows,tokens,mut b,policy)?
+                for i in 0..a.len() {assert std.f32.to_bits(a[i])==std.f32.to_bits(b[i])}
+            }
+        }
+    }
+}
+
+priv fn q4_batch_fixture(rows:u64,cols:u64)->Vec<u8> {
+    let w=Vec.filled<u8>(rows*(cols/256)*144,0)
+    let packing:Vec<u8>=[65,130,131,196,69,134,199,200,15,16,47,255]
+    for block in 0..(w.len()/144) {
+        let off=block*144
+        w[off+1]=if block%2==0 {60} else {56}
+        w[off+3]=56
+        for j in 0..12 {w[off+4+j]=packing[j]}
+        for j in 0..128 {w[off+16+j]=((block*23+j*17)%256).to_u8()}
+    }
+    w
+}
+
+test "packed tiled Q4_K multiblock mixed nibbles/scale groups and nonmultiple tile exact parity" {
+    let rows:u64=3
+    let cols:u64=768
+    let w=q4_batch_fixture(rows,cols)
+    for tokens in 1..11 {
+        let x=bench_q8_input(cols*tokens)
+        let a=Vec.filled<f32>(rows*tokens,0.0)
+        let b=Vec.filled<f32>(rows*tokens,0.0)
+        matmul_gguf_batch_reference(12,w,x,cols,rows,tokens,mut a,.Scalar)?
+        matmul_gguf_batch(12,w,x,cols,rows,tokens,mut b,.Scalar)?
+        for i in 0..a.len() {assert std.f32.to_bits(a[i])==std.f32.to_bits(b[i])}
+        assert (try matmul_gguf_batch(12,w,x,cols,rows,tokens,mut b,.Q8Simd)) is .Err(.UnsupportedFormat)
+    }
+}
+
+test "packed GEMM invalid shape/extent/token limit and cancellation; exceptional SIMD token remains independent" {
+    let w=bench_q8_weights(2,32)
+    let x=Vec.filled<f32>(32*5,0.0)
+    x[1]=1.0e35
+    x[32+5]=1.13
+    let a=Vec.filled<f32>(10,0.0)
+    let b=Vec.filled<f32>(10,0.0)
+    matmul_gguf_batch_reference(8,w,x,32,2,5,mut a,.Q8Simd)?
+    matmul_gguf_batch(8,w,x,32,2,5,mut b,.Q8Simd)?
+    for i in 0..a.len() {assert std.f32.to_bits(a[i])==std.f32.to_bits(b[i])}
+    assert (try matmul_gguf_batch(8,w,x,32,2,0,mut b,.Scalar)) is .Err(.Shape)
+    assert (try matmul_gguf_batch(8,w,x,32,2,129,mut b,.Scalar)) is .Err(.Shape)
+    assert (try matmul_gguf_batch(8,w[0..w.len()-1],x,32,2,5,mut b,.Scalar)) is .Err(.Shape)
+    assert (try matmul_gguf_batch(8,w,x,32,2,5,mut b[0..9],.Scalar)) is .Err(.Shape)
+    provide {std.tasks.PoolTasks} {
+        scope {
+            let token=std.tasks.scope_token()
+            token.cancel()
+            let out=Vec.filled<f32>(10,17.0)
+            assert (try matmul_gguf_batch(8,w,x,32,2,5,mut out,.Q8Simd)) is .Err(.Cancelled)
+            for v in out {assert v==17.0}
+        }
+    }
+}
+
+// Measured kernel crossover record, scoped by caller to actual model/kernel/hardware
+// profile identity. This is not end-to-end prefill, thermal or quality evidence.
+@derive(Copy)
+pub struct PackedBatchTiming {
+    pub profile_id: u64
+    pub code: u32
+    pub policy: BatchPolicy
+    pub cols: u64
+    pub rows: u64
+    pub tokens: u64
+    pub reference_ns: u64
+    pub tiled_ns: u64
+    pub exact_match: bool
+}
+
+@derive(Copy)
+pub struct PackedChunkChoice {
+    pub tokens: u64
+    pub tiled: bool
+    pub estimated_total_ns: Option<u64>
+}
+
+// Calibration allocation cap only charges these two temporary outputs; the
+// mapped weights and caller-owned input/mandatory graph state are separate.
+pub fn measure_packed_batch(profile_id:u64,code:u32,w:[u8],input:[f32],cols:u64,rows:u64,tokens:u64,policy:BatchPolicy,max_temp_bytes:u64)
+    -> PackedBatchTiming needs {std.sys.Clock} fails {CpuError} {
+    if profile_id==0 || rows==0 || tokens==0 || tokens>max_batch_tokens() || rows>std.u64.MAX/tokens {fail .Shape}
+    let n=rows*tokens
+    if n>max_temp_bytes/8 {fail .Shape}
+    let _=validate_batch(code,w,input,cols,rows,tokens,n,policy)?
+    let a=Vec.filled<f32>(n,0.0)
+    let b=Vec.filled<f32>(n,0.0)
+    // Warm both paths before paired/interleaved samples.
+    matmul_gguf_batch_reference(code,w,input,cols,rows,tokens,mut a,policy)?
+    matmul_gguf_batch(code,w,input,cols,rows,tokens,mut b,policy)?
+    let refs=Vec.with_capacity<u64>(5)
+    let tiles=Vec.with_capacity<u64>(5)
+    let exact=true
+    for round in 0..5 {
+        if round%2==0 {
+            let t=std.sys.Clock.now()
+            matmul_gguf_batch_reference(code,w,input,cols,rows,tokens,mut a,policy)?
+            refs.push(std.sys.Clock.now()-t)
+            let u=std.sys.Clock.now()
+            matmul_gguf_batch(code,w,input,cols,rows,tokens,mut b,policy)?
+            tiles.push(std.sys.Clock.now()-u)
+        } else {
+            let t=std.sys.Clock.now()
+            matmul_gguf_batch(code,w,input,cols,rows,tokens,mut b,policy)?
+            tiles.push(std.sys.Clock.now()-t)
+            let u=std.sys.Clock.now()
+            matmul_gguf_batch_reference(code,w,input,cols,rows,tokens,mut a,policy)?
+            refs.push(std.sys.Clock.now()-u)
+        }
+        for i in 0..n {
+            if std.f32.to_bits(a[i])!=std.f32.to_bits(b[i]) {exact=false}
+        }
+    }
+    refs.sort()
+    tiles.sort()
+    PackedBatchTiming {profile_id,code,policy,cols,rows,tokens,reference_ns:refs[2],tiled_ns:tiles[2],exact_match:exact}
+}
+
+priv fn projected_total(chunk:u64,remaining:u64,ns:u64)->Option<u64> {
+    if chunk==0||ns==0 {return .None}
+    // Overestimate a final partial tile using a full-chunk sample; no optimistic
+    // hidden tail division. Multiplication checked against external measurements.
+    let rounds=remaining/chunk+if remaining%chunk==0 {0} else {1}
+    if rounds>std.u64.MAX/ns {return .None}
+    .Some(rounds*ns)
+}
+
+// This only sizes the admitted temporary input/output payload for one operation;
+// caller separately budgets graph activations, grouping scatter, KV/recurrent
+// state, allocator and transfer buffers. Context is NEVER shortened by choice.
+pub fn choose_packed_chunk(profile_id:u64,code:u32,policy:BatchPolicy,cols:u64,rows:u64,remaining:u64,max_chunk:u64,workspace_bytes:u64,timings:[PackedBatchTiming])
+    -> PackedChunkChoice fails {CpuError} {
+    if rows==0||remaining==0||max_chunk==0||cols>std.u64.MAX-rows {fail .Shape}
+    let _=checked_row_for_format(code,cols,policy)?
+    let elements=cols+rows
+    if elements>(std.u64.MAX-1)/4 {fail .Shape}
+    let bytes_per_token=elements*4+1
+    let cap=std.num.min(std.num.min(remaining,max_chunk),std.num.min(max_batch_tokens(),workspace_bytes/bytes_per_token))
+    if cap==0 {fail .Shape}
+    let best=PackedChunkChoice {tokens:1,tiled:false,estimated_total_ns:.None}
+    for sample in timings {
+        if sample.profile_id==profile_id && profile_id!=0 && sample.code==code && sample.policy==policy &&
+           sample.cols==cols && sample.rows==rows && sample.tokens>0 && sample.tokens<=cap {
+            // Require material improvement (5% margin), exact parity, nonzero data
+            // before selecting tiled over separately measured feature-off.
+            let faster=sample.exact_match&&sample.tiled_ns>0&&sample.reference_ns>0&&
+                sample.tiled_ns.to_f64()<0.95*sample.reference_ns.to_f64()
+            let ns=if faster {sample.tiled_ns} else {sample.reference_ns}
+            if projected_total(sample.tokens,remaining,ns) is .Some(total) {
+                if best.estimated_total_ns.is_none()||total<(best.estimated_total_ns??std.u64.MAX) {
+                    best=PackedChunkChoice {tokens:sample.tokens,tiled:faster,estimated_total_ns:.Some(total)}
+                }
+            }
+        }
+    }
+    best
+}
+
+test "measured chunk choice refuses impossible budget, wrong profile/shape/mode and invalid fast parity" {
+    let s:Vec<PackedBatchTiming>=[
+        PackedBatchTiming {profile_id:7,code:8,policy:.Q8Simd,cols:32,rows:16,tokens:1,reference_ns:100,tiled_ns:99,exact_match:true},
+        PackedBatchTiming {profile_id:7,code:8,policy:.Q8Simd,cols:32,rows:16,tokens:4,reference_ns:400,tiled_ns:250,exact_match:true},
+        PackedBatchTiming {profile_id:7,code:8,policy:.Q8Simd,cols:32,rows:16,tokens:8,reference_ns:800,tiled_ns:10,exact_match:false},
+        PackedBatchTiming {profile_id:8,code:8,policy:.Q8Simd,cols:32,rows:16,tokens:8,reference_ns:800,tiled_ns:1,exact_match:true},
+        PackedBatchTiming {profile_id:7,code:8,policy:.Scalar,cols:32,rows:16,tokens:8,reference_ns:800,tiled_ns:1,exact_match:true}
+    ]
+    let a=choose_packed_chunk(7,8,.Q8Simd,32,16,10,8,2000,s)?
+    assert a.tokens==4&&a.tiled&&a.estimated_total_ns==.Some(750)
+    let small=choose_packed_chunk(7,8,.Q8Simd,32,16,10,8,193,s)?
+    assert small.tokens==1&&!small.tiled
+    let stale=choose_packed_chunk(9,8,.Q8Simd,32,16,10,8,2000,s)?
+    assert stale.tokens==1&&!stale.tiled&&stale.estimated_total_ns.is_none()
+    assert (try choose_packed_chunk(7,8,.Q8Simd,32,16,10,8,192,s)) is .Err(.Shape)
+    assert (try choose_packed_chunk(7,8,.Q8Simd,32,16,0,8,2000,s)) is .Err(.Shape)
+    let tail=choose_packed_chunk(7,8,.Q8Simd,32,16,3,8,2000,s)?
+    assert tail.tokens==1
+}
+
+test "calibration validates budget and exact output in actual native kernel" {
+    provide {std.sys.Clock.Live} {
+        let w=bench_q8_weights(3,32)
+        let x=bench_q8_input(4*32)
+        assert (try measure_packed_batch(1,8,w,x,32,3,4,.Q8Simd,95)) is .Err(.Shape)
+        let t=measure_packed_batch(1,8,w,x,32,3,4,.Q8Simd,96)?
+        assert t.exact_match&&t.tokens==4&&t.profile_id==1
+    }
+}

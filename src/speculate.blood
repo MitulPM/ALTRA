@@ -1,0 +1,98 @@
+namespace altra.speculate
+
+// Bounded cost-per-valid-token controller. Observations are from actual target
+// verification, not proposals. Cold/unknown pressure or unqualified numerical
+// mode always selects depth zero. Deliberate bounded exploration only.
+@derive(Copy,Eq)
+pub enum Mode { Off, Fixed, Adaptive }
+@derive(Copy)
+pub struct Bucket {
+    pub count:u64
+    pub ns:u64
+    pub emitted:u64
+    pub proposals:u64
+    pub accepted:u64
+}
+pub struct Control {
+    pub mode:Mode
+    pub cap:u64
+    pub selected:u64
+    windows:u64
+    buckets:Vec<Bucket>
+}
+pub fn create(mode:Mode,cap:u64)->Control {
+    let n=std.num.min(cap,8)
+    Control {mode:mode,cap:n,selected:0,windows:0,buckets:Vec.filled<Bucket>(9,Bucket{count:0,ns:0,emitted:0,proposals:0,accepted:0})}
+}
+pub fn choose(mut c:Control,pressure:bool,feasible:u64,proposal_available:bool)->u64 {
+    if c.mode==.Off || pressure || !proposal_available || feasible==0 || c.cap==0 {c.selected=0;return 0}
+    let cap=std.num.min(c.cap,feasible)
+    if c.mode==.Fixed {c.selected=cap;return cap}
+    c.windows+=1
+    // Need a measured ordinary path before exploration.
+    if c.buckets[0].count<2 {c.selected=0;return 0}
+    // Try only one bounded candidate every four requests, then require evidence.
+    if c.windows%4==0 {
+        for d in 1..cap+1{
+            if c.buckets[d].count<2 {c.selected=d;return d}
+        }
+    }
+    let best:u64=0
+    let baseline=c.buckets[0].ns.to_f64()/c.buckets[0].emitted.to_f64()
+    let cost=baseline
+    for d in 1..cap+1{
+        let b=c.buckets[d]
+        if b.count<2 || b.emitted==0 || b.accepted*4<b.proposals {continue}
+        let observed=b.ns.to_f64()/b.emitted.to_f64()
+        // 5% margin disallows noise-only changes and preserves stable selection.
+        if observed<cost*0.95 {cost=observed;best=d}
+    }
+    if c.selected<=cap && c.selected>0 {
+        let old=c.buckets[c.selected]
+        if old.count>=2 && old.emitted>0 && old.accepted*4>=old.proposals {
+            let observed=old.ns.to_f64()/old.emitted.to_f64()
+            if observed<baseline*0.95 && observed<=cost*1.05 {best=c.selected}
+        }
+    }
+    c.selected=best
+    best
+}
+pub fn observe(mut c:Control,depth:u64,elapsed:u64,emitted:u64,accepted:u64)->bool {
+    if depth>8 || elapsed==0 || emitted==0 || emitted>depth+1 || accepted>depth || accepted>emitted {return false}
+    let b=c.buckets[depth]
+    // bounded rolling history, no long-lived counters that grow without limit.
+    if b.count>=32 || b.ns>std.u64.MAX-elapsed {
+        b.count=b.count/2
+        b.ns=b.ns/2
+        b.emitted=b.emitted/2
+        b.proposals=b.proposals/2
+        b.accepted=b.accepted/2
+    }
+    if b.ns>std.u64.MAX-elapsed {return false}
+    b.count+=1;b.ns+=elapsed;b.emitted+=emitted;b.proposals+=depth;b.accepted+=accepted
+    c.buckets[depth]=b
+    true
+}
+pub fn bucket(c:Control,depth:u64)->Option<Bucket> {
+    if depth>8 {return .None}
+    .Some(c.buckets[depth])
+}
+test "adaptive starts ordinary, only selects measured faster depth, pressure always disables" {
+    let c=create(.Adaptive,4)
+    assert choose(mut c,false,4,true)==0
+    assert observe(mut c,0,100,1,0)
+    assert observe(mut c,0,100,1,0)
+    assert observe(mut c,2,110,3,2)
+    assert observe(mut c,2,110,3,2)
+    assert choose(mut c,false,4,true)==2
+    assert choose(mut c,true,4,true)==0
+    assert choose(mut c,false,1,false)==0
+}
+test "bad acceptance and slower policy do not qualify even after observations" {
+    let c=create(.Adaptive,2)
+    assert observe(mut c,0,100,1,0)
+    assert observe(mut c,0,100,1,0)
+    assert observe(mut c,1,150,1,0)
+    assert observe(mut c,1,150,1,0)
+    assert choose(mut c,false,2,true)==0
+}

@@ -27,22 +27,24 @@ priv struct Span {
 }
 
 pub struct State {
+    valid: bool
     position: u64
     context: u64
-    keys: Vec<f32>
-    values: Vec<f32>
+    kv: altra.kv.Store
     conv: Vec<f32>
+    conv_scratch:Vec<f32>
 }
 
 pub fn state_new(context: u64) -> State fails { LfmError } {
     // Explicitly bounded reference cache; caller's laptop memory plan governs.
-    if context == 0 || context > 4096 { fail LfmError.Shape }
+    if context == 0 || context > altra.kv.MAX_CONTEXT { fail LfmError.Shape }
+    let .Ok(kv) = try altra.kv.new(8,512,context) else { fail LfmError.Shape }
     State {
+        valid:true
         position: 0
         context: context
-        keys: Vec.filled<f32>(8 * context * 512, 0.0)
-        values: Vec.filled<f32>(8 * context * 512, 0.0)
-        conv: Vec.filled<f32>(30 * 2 * 2048, 0.0)
+        kv: move kv
+        conv: Vec.filled<f32>(30 * 2 * 2048, 0.0),conv_scratch:Vec.filled<f32>(30*2048,0.0)
     }
 }
 
@@ -116,6 +118,7 @@ priv struct GraphPlan {
     embedding: Span
     final_norm: Span
     layers: Vec<LayerPlan>
+    schedule:altra.execution.Plan
 }
 
 // Owns the same admitted immutable mapping used to resolve spans. No caller may
@@ -191,20 +194,27 @@ priv fn compile_graph(data: [u8], h: altra.gguf.ModelHeader) -> GraphPlan fails 
         layers.push(LayerPlan {attn_norm, ffn_norm, gate, up, down, core})
     }
     if attn_index != 8 || layers.len() != 30 { fail LfmError.Shape }
-    GraphPlan {embedding, final_norm, layers: move layers}
+    let .Ok(schedule)=try altra.execution.compile(30,16*1024*1024) else {fail LfmError.Shape}
+    GraphPlan {embedding, final_norm, layers: move layers,schedule:move schedule}
 }
 
 pub fn validate_model(data: [u8], h: altra.gguf.ModelHeader) fails { LfmError } {
     let _ = compile_graph(data, h)?
 }
 
-pub fn program_compile(move model: altra.session.MappedModel) -> CompiledProgram fails { LfmError } {
+pub fn program_compile(move model: altra.session.MappedModel) -> CompiledProgram needs {std.sys.Fs} fails { LfmError } {
     errdefer { let cleanup: Option<()> = try altra.session.close(move model) }
     let data = altra.session.view_of(model)
     let .Ok(header) = altra.gguf.inspect_header(data, data.len()) else { fail .BadTensor }
     let graph = compile_graph(data, header)?
     CompiledProgram {model: move model, header: move header, graph: move graph}
 }
+
+pub fn program_accounting(program:CompiledProgram)->altra.session.ModelAccounting fails {altra.policy.AdmissionError} {altra.session.accounting(program.model)?}
+
+pub fn program_digest(program:CompiledProgram)->Option<[u8;32]> needs {std.sys.Fs,std.sys.Process} {altra.session.digest(program.model)}
+
+pub fn program_unchanged(program:CompiledProgram)->bool needs {std.sys.Fs} {altra.session.unchanged(program.model)}
 
 pub fn program_view(program: CompiledProgram) -> [u8] from { program } {
     altra.session.view_of(program.model)
@@ -214,12 +224,12 @@ pub fn program_header(program: CompiledProgram) -> view altra.gguf.ModelHeader f
     program.header
 }
 
-pub fn program_close(move program: CompiledProgram) fails { std.os.Errno, altra.policy.AdmissionError } {
+pub fn program_close(move program: CompiledProgram) needs {std.sys.Fs} fails { std.os.Errno, altra.policy.AdmissionError } {
     let CompiledProgram {model, header: _, graph: _} = move program
     altra.session.close(move model)?
 }
 
-priv fn multiply(data: [u8], t: Span, input: [f32], fast: bool, workers: u64,gpu_percent:u64,gpu_budget:u64) -> Vec<f32> needs { std.tasks.Tasks, altra.gpu.Loader, altra.gpu.CL } fails { LfmError, altra.cpu.CpuError } {
+priv fn multiply(data: [u8], t: Span, input: [f32], fast: bool, workers: u64,gpu_percent:u64,gpu_budget:u64) -> Vec<f32> needs { std.tasks.Tasks, altra.gpu.Loader, altra.gpu.CL,std.sys.Clock } fails { LfmError, altra.cpu.CpuError } {
     if t.code != 8 || input.len() != t.cols { fail LfmError.Shape }
     let result = Vec.filled<f32>(t.rows, 0.0)
     if gpu_percent>0 {
@@ -323,8 +333,52 @@ pub fn gqa(q: [f32], k: [f32], v: [f32], q_heads: u64, kv_heads: u64, dim: u64) 
     out
 }
 
+// Identical FP32 arithmetic order to gqa; read each active page directly.
+pub fn gqa_paged(q:[f32],kv:altra.kv.Store,layer:u64,steps:u64,q_heads:u64,kv_heads:u64,dim:u64)->Vec<f32> fails {LfmError} {
+    if steps==0 || steps>altra.kv.MAX_CONTEXT || dim==0 || kv_heads==0 || q_heads==0 || q_heads%kv_heads!=0 || q.len()/dim!=q_heads || q.len()%dim!=0 {fail .Shape}
+    let width=kv_heads*dim
+    let out=Vec.filled<f32>(q.len(),0.0)
+    let scale=1.0/std.f32.sqrt(dim.to_f32())
+    for head in 0..q_heads {
+        let kv_start=(head/(q_heads/kv_heads))*dim
+        let q_start=head*dim
+        let scores=Vec.filled<f32>(steps,0.0)
+        for t in 0..steps {
+            let .Ok(k)=try altra.kv.key(kv,layer,t) else {fail .Shape}
+            if k.len()!=width {fail .Shape}
+            let sum:f32=0.0
+            for d in 0..dim {sum+=q[q_start+d]*k[kv_start+d]}
+            scores[t]=sum*scale
+        }
+        let .Ok(p)=altra.model.softmax(scores) else {fail .NonFinite}
+        for t in 0..steps {
+            let .Ok(v)=try altra.kv.value(kv,layer,t) else {fail .Shape}
+            if v.len()!=width {fail .Shape}
+            for d in 0..dim {out[q_start+d]+=p[t]*v[kv_start+d]}
+        }
+        for d in 0..dim {if !std.f32.is_finite(out[q_start+d]){fail .NonFinite}}
+    }
+    out
+}
+
+test "page boundary GQA is bit-exact with contiguous reference" {
+    let s=altra.kv.new(1,4,33)?
+    let k=Vec.new<f32>()
+    let v=Vec.new<f32>()
+    for t in 0..33 {
+        let tk=[t.to_f32()/17.0,0.25,-0.5,0.75]
+        let tv=[1.0f32,t.to_f32()/33.0,0.5,-0.25]
+        altra.kv.ensure(mut s,t)?
+        altra.kv.write(mut s,0,t,tk,tv)?
+        for a in tk {k.push(a)}
+        for a in tv {v.push(a)}
+    }
+    let q=[0.25f32,0.5,0.75,1.0,-0.25,0.5,0.75,-1.0]
+    assert gqa(q,k,v,4,2,2)?==gqa_paged(q,s,0,33,4,2,2)?
+}
+
 pub fn step(data: [u8],h:altra.gguf.ModelHeader,mut state:State,token:u64,fast:bool,workers:u64)
-    -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL} fails {LfmError,altra.cpu.CpuError} {
+    -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
     let trace=Vec.new<u64>()
     let graph = compile_graph(data,h)?
     step_impl(data,graph,mut state,token,fast,workers,true,false,mut trace,0,0,false)?
@@ -334,7 +388,7 @@ pub fn step(data: [u8],h:altra.gguf.ModelHeader,mut state:State,token:u64,fast:b
 // Preserve the entire recurrent and attention transition; only omit unused
 // vocabulary logits. The last prompt token always calls full step.
 pub fn step_prefill(data:[u8],h:altra.gguf.ModelHeader,mut state:State,token:u64,fast:bool,workers:u64)
-    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL} fails {LfmError,altra.cpu.CpuError} {
+    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
     let trace=Vec.new<u64>()
     let graph = compile_graph(data,h)?
     let ignored=step_impl(data,graph,mut state,token,fast,workers,false,false,mut trace,0,0,false)?
@@ -347,7 +401,7 @@ pub struct TracedStep {
     pub total_ns: u64
 }
 pub fn step_trace(data:[u8],h:altra.gguf.ModelHeader,mut state:State,token:u64,fast:bool,workers:u64,need_logits:bool)
-    -> TracedStep needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL} fails {LfmError,altra.cpu.CpuError} {
+    -> TracedStep needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
     let trace=Vec.with_capacity<u64>(31)
     let start=std.perf.now_ns()
     let graph = compile_graph(data,h)?
@@ -358,22 +412,32 @@ pub fn step_trace(data:[u8],h:altra.gguf.ModelHeader,mut state:State,token:u64,f
 }
 // Compiled and legacy calls share the exact numerical executor.
 pub fn step_compiled(program: CompiledProgram, mut state: State, token: u64, fast: bool, workers: u64) -> Vec<f32>
-    needs { std.tasks.Tasks, altra.gpu.Loader, altra.gpu.CL } fails { LfmError, altra.cpu.CpuError } {
+    needs { std.tasks.Tasks, altra.gpu.Loader, altra.gpu.CL,std.sys.Clock,std.sys.Fs } fails { LfmError, altra.cpu.CpuError } {
+    if !state.valid || !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+
     let trace=Vec.new<u64>()
-    step_impl(program_view(program),program.graph,mut state,token,fast,workers,true,false,mut trace,0,0,false)?
+    let result=step_impl(program_view(program),program.graph,mut state,token,fast,workers,true,false,mut trace,0,0,false)?
+    if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+    result
 }
 pub fn step_prefill_compiled(program: CompiledProgram, mut state: State, token: u64, fast: bool, workers: u64)
-    needs { std.tasks.Tasks, altra.gpu.Loader, altra.gpu.CL } fails { LfmError, altra.cpu.CpuError } {
+    needs { std.tasks.Tasks, altra.gpu.Loader, altra.gpu.CL,std.sys.Clock,std.sys.Fs } fails { LfmError, altra.cpu.CpuError } {
+    if !state.valid || !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+
     let trace=Vec.new<u64>()
     let ignored=step_impl(program_view(program),program.graph,mut state,token,fast,workers,false,false,mut trace,0,0,false)?
+    if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
     assert ignored.len()==0
 }
 
 pub fn step_trace_compiled(program:CompiledProgram,mut state:State,token:u64,fast:bool,workers:u64,need_logits:bool)
-    -> TracedStep needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL} fails {LfmError,altra.cpu.CpuError} {
+    -> TracedStep needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError} {
+    if !state.valid || !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+
     let trace=Vec.with_capacity<u64>(31)
     let start=std.perf.now_ns()
     let logits=step_impl(program_view(program),program.graph,mut state,token,fast,workers,need_logits,true,mut trace,0,0,false)?
+    if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
     let duration=std.perf.now_ns()-start
     let output=trace[30]
     TracedStep {logits:move logits,layer_ns:trace[0..30].to_vec(),output_ns:output,total_ns:duration}
@@ -383,51 +447,201 @@ pub fn step_trace_compiled(program:CompiledProgram,mut state:State,token:u64,fas
 // normalization, attention, recurrent state and merge remain native CPU.
 // Failure does not publish the next state position or switch numeric policy.
 pub fn step_offload(program:CompiledProgram,mut state:State,token:u64,gpu_percent:u64,gpu_budget:u64,need_logits:bool)
-    -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL} fails {LfmError,altra.cpu.CpuError} {
+    -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError} {
+    if !state.valid || !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+
     if gpu_percent==0 || gpu_percent>100 || gpu_budget<1024*1024 || gpu_budget>512*1024*1024 {fail LfmError.Shape}
     let trace=Vec.new<u64>()
-    step_impl(program_view(program),program.graph,mut state,token,true,0,need_logits,false,mut trace,gpu_percent,gpu_budget,false)?
+    let result=step_impl(program_view(program),program.graph,mut state,token,true,0,need_logits,false,mut trace,gpu_percent,gpu_budget,false)?
+    if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+    result
 }
 pub fn step_fused_compiled(program:CompiledProgram,mut state:State,token:u64,workers:u64,need_logits:bool)
-    -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL} fails {LfmError,altra.cpu.CpuError} {
+    -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError} {
+    if !state.valid || !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+
     let trace=Vec.new<u64>()
-    step_impl(program_view(program),program.graph,mut state,token,true,workers,need_logits,false,mut trace,0,0,true)?
+    let result=step_impl(program_view(program),program.graph,mut state,token,true,workers,need_logits,false,mut trace,0,0,true)?
+    if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+    result
 }
-priv fn step_impl(data: [u8], graph: GraphPlan, mut state: State, token: u64, fast: bool, workers: u64, need_logits:bool, trace_enabled:bool, mut trace:Vec<u64>,gpu_percent:u64,gpu_budget:u64,paired:bool) -> Vec<f32> needs { std.tasks.Tasks, altra.gpu.Loader, altra.gpu.CL } fails { LfmError, altra.cpu.CpuError } {
+pub struct MatrixTrace {
+    pub tensor_id:u64
+    pub execution:altra.gpu.GraphExecution
+    pub gpu_rows:u32
+    pub cpu_rows:u32
+    pub bytes:u64
+    pub host_ns:Option<u64>
+    pub upload_ns:Option<u64>
+    pub kernel_ns:Option<u64>
+    pub readback_ns:Option<u64>
+    pub cpu_ns:Option<u64>
+    pub wait_ns:Option<u64>
+    pub fallback:bool
+}
+pub struct GraphMetrics {
+    pub trace_enabled:bool
+    pub trace_skipped:u64
+    pub trace:Vec<MatrixTrace>
+    pub matvecs:u64
+    pub fallbacks:u64
+    pub resident_hits:u64
+    pub gpu_rows:u64
+    pub cpu_rows:u64
+    pub uploaded_bytes:u64
+    pub downloaded_bytes:u64
+    pub kernel_ns:u64
+    pub kernel_samples:u64
+    pub host_ns:u64
+    pub cpu_ns:u64
+    pub upload_ns:u64
+    pub download_ns:u64
+    pub host_wait_ns:u64
+    pub device_samples:u64
+}
+pub fn graph_metrics_new()->GraphMetrics {
+    GraphMetrics {trace_enabled:false,trace_skipped:0,trace:Vec.new<MatrixTrace>(),matvecs:0,fallbacks:0,resident_hits:0,gpu_rows:0,cpu_rows:0,uploaded_bytes:0,downloaded_bytes:0,kernel_ns:0,kernel_samples:0,host_ns:0,cpu_ns:0,upload_ns:0,download_ns:0,host_wait_ns:0,device_samples:0}
+}
+pub fn graph_metrics_add(mut metrics:GraphMetrics,tensor_id:u64,r:altra.gpu.GraphMatvecReport) {
+    if metrics.trace_enabled {
+        if metrics.trace.len()<1024 {
+            metrics.trace.push(MatrixTrace {tensor_id:tensor_id,execution:r.execution,gpu_rows:r.gpu_rows,cpu_rows:r.cpu_rows,
+                bytes:r.device_weight_upload_bytes+r.activation_upload_bytes+r.result_download_bytes,
+                host_ns:r.host_total_ns,upload_ns:r.upload_ns,kernel_ns:r.kernel_ns,readback_ns:r.download_ns,cpu_ns:r.cpu_ns,wait_ns:r.host_wait_ns,fallback:r.execution==.CpuFallback})
+        }else{metrics.trace_skipped+=1}
+    }
+    metrics.matvecs+=1
+    if r.execution==.CpuFallback {metrics.fallbacks+=1}
+    if r.resident_weight_hit {metrics.resident_hits+=1}
+    metrics.gpu_rows+=r.gpu_rows.to_u64()
+    metrics.cpu_rows+=r.cpu_rows.to_u64()
+    metrics.uploaded_bytes+=r.device_weight_upload_bytes+r.activation_upload_bytes
+    metrics.downloaded_bytes+=r.result_download_bytes
+    if r.kernel_ns is .Some(n){metrics.kernel_ns+=n;metrics.kernel_samples+=1}
+    if r.host_total_ns is .Some(n){metrics.host_ns+=n}
+    if r.cpu_ns is .Some(n){metrics.cpu_ns+=n}
+    if r.upload_ns is .Some(n){metrics.upload_ns+=n}
+    if r.download_ns is .Some(n){metrics.download_ns+=n}
+    if r.host_wait_ns is .Some(n){metrics.host_wait_ns+=n}
+    if r.upload_ns.is_some() && r.kernel_ns.is_some() && r.download_ns.is_some(){metrics.device_samples+=1}
+}
+
+priv fn dispatch_matrix(data:[u8],t:Span,input:[f32],fast:bool,workers:u64,gpu_percent:u64,gpu_budget:u64,
+    mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics)->Vec<f32>
+    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
+    let current=move runtime
+    match move current {
+        .None=>{
+            runtime=.None
+            multiply(data,t,input,fast,workers,gpu_percent,gpu_budget)?
+        }
+        .Some(r)=>{
+            if t.code!=8 || input.len()!=t.cols {runtime=.Some(move r);fail LfmError.Shape}
+            let out=Vec.filled<f32>(t.rows,0.0)
+            let bytes=try span(data,t)
+            let result=if bytes is .Ok(w) {
+                try altra.gpu.graph_matvec_packed(mut r,t.offset,t.code,w,input,t.rows.to_u32(),t.cols.to_u32(),mut out)
+            }else{runtime=.Some(move r);fail LfmError.BadTensor}
+            runtime=.Some(move r)
+            let .Ok(report)=result else {fail LfmError.DeviceFailure}
+            graph_metrics_add(mut metrics,t.offset,report)
+            out
+        }
+    }
+}
+pub fn graph_runtime_close(move runtime:Option<altra.gpu.Q8GraphRuntime>) -> bool needs {altra.gpu.Loader,altra.gpu.CL} {
+    match move runtime{
+        .None=>true
+        .Some(r)=>(try altra.gpu.close_q8_graph_runtime(move r)).is_ok()
+    }
+}
+
+priv fn step_impl(data: [u8], graph: GraphPlan, mut state: State, token: u64, fast: bool, workers: u64, need_logits:bool, trace_enabled:bool, mut trace:Vec<u64>,gpu_percent:u64,gpu_budget:u64,paired:bool) -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
+    let runtime:Option<altra.gpu.Q8GraphRuntime>=.None
+    defer {let _=graph_runtime_close(move runtime)}
+    let metrics=graph_metrics_new()
+    step_core(data,graph,mut state,token,fast,workers,need_logits,trace_enabled,mut trace,gpu_percent,gpu_budget,paired,mut runtime,mut metrics)?
+}
+
+pub fn graph_step(program:CompiledProgram,mut state:State,token:u64,need_logits:bool,mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics) -> Vec<f32>
+    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError} {
+    if !state.valid || !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+
+    if runtime.is_none(){fail LfmError.DeviceFailure}
+    let trace=Vec.new<u64>()
+    let result=step_core(program_view(program),program.graph,mut state,token,true,0,need_logits,false,mut trace,0,0,false,mut runtime,mut metrics)?
+    if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+    result
+}
+
+pub fn graph_runtime_open(program:CompiledProgram,percent:u64,resident_budget:u64,stream_budget:u64,serial:bool,fallback:bool) -> Option<altra.gpu.Q8GraphRuntime> needs {altra.gpu.Loader,altra.gpu.CL} fails {LfmError} {
+    if percent>100 || stream_budget==0 {fail .Shape}
+    let mode:altra.gpu.GraphMode=if percent==0 {.CpuOnly}else if percent==100 {.GpuOnly}else{.Hybrid(percent.to_u32())}
+    // The runtime is scoped to this bound immutable model. Static resident
+    // candidates are chosen only when the actual native allocation limit fits.
+    let hot_a:Option<u64>=.None
+    let hot_b:Option<u64>=.None
+    if percent>0 && resident_budget>0 {
+        if (try altra.gpu.q8_device_limits()) is .Ok(limits){
+            let owner=program.graph.embedding
+            let r=std.num.max(1,owner.rows*percent/100)
+            let bytes=r*(owner.cols/32)*34
+            let cost=bytes+owner.cols*4+r*8
+            if cost<=resident_budget && cost<=limits.max_allocation_bytes && cost<=limits.global_memory_bytes {hot_a=.Some(owner.offset)}
+            let t=program.graph.layers[0].gate
+            let tr=std.num.max(1,t.rows*percent/100)
+            let tb=tr*(t.cols/32)*34
+            let tc=tb+t.cols*4+tr*8
+            let consumed=if hot_a.is_some(){cost}else{0}
+            if consumed<=resident_budget && tc<=resident_budget-consumed && tc<=limits.max_allocation_bytes && tc<=limits.global_memory_bytes {hot_b=.Some(t.offset)}
+        }
+    }
+    let config=altra.gpu.Q8GraphConfig {model_id:1,generation:1,mode:mode,fallback:if fallback {.ExplicitCpu}else{.Refuse},
+        resident_tensor_a:hot_a,resident_tensor_b:hot_b,resident_budget_bytes:resident_budget,stream_budget_bytes:stream_budget,forced_serial:serial}
+    let r=try altra.gpu.new_q8_graph_runtime(config)
+    match move r {.Ok(v)=>.Some(move v),.Err(_)=>fail LfmError.DeviceFailure}
+}
+
+priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fast: bool, workers: u64, need_logits:bool, trace_enabled:bool, mut trace:Vec<u64>,gpu_percent:u64,gpu_budget:u64,paired:bool,mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics) -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
+    if !state.valid {fail LfmError.BadTensor}
     let pos = state.position
     if pos >= state.context { fail .ContextFull }
-    let x = embed(data, graph.embedding, token)?
-    let next_conv = Vec.filled<f32>(30*2048, 0.0)
+    if (try altra.kv.ensure(mut state.kv,pos)).is_err() { fail .ContextFull }
+    let cursor=altra.execution.begin(graph.schedule)
+    if (try altra.execution.ready(graph.schedule,mut cursor))!=.Ok(.Some(0)) {fail LfmError.Shape}
+    let x=embed(data,graph.embedding,token)?
+    if (try altra.execution.finish(mut cursor,0,true)).is_err(){fail LfmError.Shape}
+    // One scratch allocation per state, reused only after synchronous
+    // dependent nodes finish and their device fences have returned.
     for layer in 0..graph.layers.len() {
+        if (try altra.execution.ready(graph.schedule,mut cursor))!=.Ok(.Some(layer+1)){fail LfmError.Shape}
         let lp = graph.layers[layer]
         let layer_start=if trace_enabled {std.perf.now_ns()} else {0}
         let z = norm(data, lp.attn_norm, x)?
         if lp.core is .Attention(a) {
-            let q = multiply(data, a.q, z, fast, workers,gpu_percent,gpu_budget)?
-            let k = multiply(data, a.k, z, fast, workers,gpu_percent,gpu_budget)?
-            let v = multiply(data, a.v, z, fast, workers,gpu_percent,gpu_budget)?
+            let q = dispatch_matrix(data, a.q, z, fast, workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+            let k = dispatch_matrix(data, a.k, z, fast, workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+            let v = dispatch_matrix(data, a.v, z, fast, workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
             let qw = norm_weights(data, a.q_norm)?
             let kw = norm_weights(data, a.k_norm)?
             normalize_rotate(mut q, qw, pos)?
             normalize_rotate(mut k, kw, pos)?
-            let base = a.cache_index*state.context*512
-            let current = base + pos*512
-            for d in 0..512 { state.keys[current+d] = k[d]; state.values[current+d] = v[d] }
-            let attended = gqa(q, state.keys[base..current+512], state.values[base..current+512], 32, 8, 64)?
-            let o = multiply(data, a.output, attended, fast, workers,gpu_percent,gpu_budget)?
+            if (try altra.kv.write(mut state.kv,a.cache_index,pos,k,v)).is_err() { fail LfmError.Shape }
+            let attended = gqa_paged(q,state.kv,a.cache_index,pos+1,32,8,64)?
+            let o = dispatch_matrix(data, a.output, attended, fast, workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
             for d in 0..2048 { x[d] += o[d] }
         } else {
             let .Conv(c) = lp.core else { fail LfmError.Shape }
-            let bcx = multiply(data,c.input_proj,z,fast,workers,gpu_percent,gpu_budget)?
+            let bcx = dispatch_matrix(data,c.input_proj,z,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
             let t = c.taps
             let taps = Vec.filled<f32>(6144,0.0)
             altra.cpu.decode_f32_row(span(data,t)?,mut taps)?
             let base = layer*4096
             let convolved = shortconv(bcx,taps,state.conv[base..base+2048],state.conv[base+2048..base+4096])?
-            let o = multiply(data,c.output_proj,convolved.gated,fast,workers,gpu_percent,gpu_budget)?
+            let o = dispatch_matrix(data,c.output_proj,convolved.gated,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
             for d in 0..2048 {
                 x[d] += o[d]
-                next_conv[layer*2048+d] = convolved.pending[d]
+                state.conv_scratch[layer*2048+d] = convolved.pending[d]
             }
         }
         let ff = norm(data,lp.ffn_norm,x)?
@@ -437,8 +651,8 @@ priv fn step_impl(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
             altra.cpu.matvec_q8_0_pair(span(data,lp.gate)?,span(data,lp.up)?,ff,mut a,mut b,std.num.max(workers,1))?
             (move a,move b)
         } else {
-            let a=multiply(data,lp.gate,ff,fast,workers,gpu_percent,gpu_budget)?
-            let b=multiply(data,lp.up,ff,fast,workers,gpu_percent,gpu_budget)?
+            let a=dispatch_matrix(data,lp.gate,ff,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+            let b=dispatch_matrix(data,lp.up,ff,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
             (move a,move b)
         }
         for d in 0..10752 {
@@ -446,19 +660,22 @@ priv fn step_impl(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
             let silu = if val >= 0.0 { val / (1.0+std.f32.exp(-val)) } else { val*std.f32.exp(val)/(1.0+std.f32.exp(val)) }
             gate[d] = silu*up[d]
         }
-        let down = multiply(data,lp.down,gate,fast,workers,gpu_percent,gpu_budget)?
+        let down = dispatch_matrix(data,lp.down,gate,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
         for d in 0..2048 { x[d] += down[d] }
         if trace_enabled {trace.push(std.perf.now_ns()-layer_start)}
+        if (try altra.execution.finish(mut cursor,layer+1,true)).is_err(){fail LfmError.Shape}
     }
+    if (try altra.execution.ready(graph.schedule,mut cursor))!=.Ok(.Some(graph.layers.len()+1)){fail LfmError.Shape}
     let head_start=if trace_enabled {std.perf.now_ns()} else {0}
     for v in x {if !std.f32.is_finite(v) {fail .NonFinite}}
     let logits=Vec.new<f32>()
     if need_logits {
         let final_x=norm(data,graph.final_norm,x)?
-        logits=multiply(data,graph.embedding,final_x,fast,workers,gpu_percent,gpu_budget)?
+        logits=dispatch_matrix(data,graph.embedding,final_x,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
         for v in logits {if !std.f32.is_finite(v) {fail .NonFinite}}
     }
     if trace_enabled {trace.push(std.perf.now_ns()-head_start)}
+    if (try altra.execution.finish(mut cursor,graph.layers.len()+1,true)).is_err() || !altra.execution.complete(graph.schedule,cursor){fail LfmError.Shape}
     // Only now commit short-convolution cache. Attention pending slots remain
     // invisible after a failure and are entirely overwritten by the next attempt.
     for layer in 0..graph.layers.len() {
@@ -466,7 +683,7 @@ priv fn step_impl(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
             let base = layer*4096
             for d in 0..2048 {
                 state.conv[base+d] = state.conv[base+2048+d]
-                state.conv[base+2048+d] = next_conv[layer*2048+d]
+                state.conv[base+2048+d] = state.conv_scratch[layer*2048+d]
             }
         }
     }
@@ -505,26 +722,22 @@ test "LFM GQA maps contiguous query groups to independent KV heads" {
 test "LFM state context is bounded and starts with zero history" {
     let state = state_new(2)?
     assert state_position(state) == 0
-    assert state.keys.len() == 8192
+    assert altra.kv.page_count(state.kv)==0
+    assert altra.kv.resident_bytes(state.kv)==0
     assert state.conv.len() == 122880
     assert state.conv[0] == 0.0
     assert (try state_new(0)).is_err()
-    assert (try state_new(4097)).is_err()
+    assert (try state_new(altra.kv.MAX_CONTEXT+1)).is_err()
 }
 // Copy only committed attention positions. The convolution cache already
 // contains exactly the last two committed B*X vectors of each shortconv layer.
 // Explicit capacity bound prevents an accidental larger allocation.
 pub fn state_migrate(state: State, context: u64) -> State fails { LfmError } {
+    if !state.valid {fail .BadTensor}
     if context < state.position { fail .ContextFull }
     let out = state_new(context)?
-    for layer in 0..8 {
-        let src = layer * state.context * 512
-        let dst = layer * context * 512
-        for i in 0..state.position * 512 {
-            out.keys[dst+i] = state.keys[src+i]
-            out.values[dst+i] = state.values[src+i]
-        }
-    }
+    let .Ok(copied) = try altra.kv.copy_prefix(state.kv,state.position,context) else { fail LfmError.Shape }
+    out.kv = move copied
     for i in 0..state.conv.len() { out.conv[i] = state.conv[i] }
     out.position = state.position
     out
@@ -534,24 +747,31 @@ pub fn state_capacity(state: State) -> u64 { state.context }
 
 // Physical vector payload only (does not include allocator/scratch overhead).
 pub fn state_payload_bytes(context: u64) -> u64 fails { LfmError } {
-    if context == 0 || context > 4096 { fail LfmError.Shape }
-    (8 * context * 512 * 2 + 30 * 2 * 2048) * 4
+    if context == 0 || context > altra.kv.MAX_CONTEXT { fail LfmError.Shape }
+    let .Ok(kv) = try altra.kv.new(8,512,context) else { fail LfmError.Shape }
+    altra.kv.reserved_bytes(kv) + (30 * 3 * 2048)*4
 }
 
 test "migration preserves committed KV and shortconv, never copies tentative slots" {
     let s = state_new(3)?
     s.position = 2
-    s.keys[0] = 2.0
-    s.values[512] = 3.0
-    s.keys[1024] = 99.0  // uncommitted
-    s.keys[1536] = 5.0   // second layer committed
+    let keys = Vec.filled<f32>(512,2.0)
+    let vals = Vec.filled<f32>(512,3.0)
+    for pos in 0..3 {
+        altra.kv.ensure(mut s.kv,pos)?
+        altra.kv.write(mut s.kv,0,pos,keys,vals)?
+    }
+    let other=Vec.filled<f32>(512,5.0)
+    altra.kv.write(mut s.kv,1,0,other,vals)?
+    let pending=Vec.filled<f32>(512,99.0)
+    altra.kv.write(mut s.kv,0,2,pending,vals)?
     s.conv[100] = 7.0
     let t = state_migrate(s, 4)?
     assert t.position == 2
-    assert t.keys[0] == 2.0
-    assert t.values[512] == 3.0
-    assert t.keys[1024] == 0.0
-    assert t.keys[2048] == 5.0
+    assert altra.kv.key(t.kv,0,0)?[0] == 2.0
+    assert altra.kv.value(t.kv,0,1)?[0] == 3.0
+    assert altra.kv.key(t.kv,0,2)?[0] == 0.0
+    assert altra.kv.key(t.kv,1,0)?[0] == 5.0
     assert t.conv[100] == 7.0
     t.conv[100] = 8.0
     assert s.conv[100] == 7.0
@@ -582,7 +802,7 @@ test "compiled span validation checks exact byte extent and shape before use" {
 }
 // Compact little-endian fp32 checkpoint state; excludes spare and pending KV.
 pub fn state_wire_bytes(position: u64) -> u64 fails {LfmError} {
-    if position > 4096 { fail .Shape }
+    if position > altra.kv.MAX_CONTEXT { fail .Shape }
     (8*position*512*2 + 30*2*2048)*4
 }
 priv fn push_float(mut out: Vec<u8>, val: f32) fails {LfmError} {
@@ -591,10 +811,16 @@ priv fn push_float(mut out: Vec<u8>, val: f32) fails {LfmError} {
     for i in 0..4 { out.push(((bits >> (8*i).to_u32()) & 255).to_u8()) }
 }
 pub fn state_encode(state: State, mut out: Vec<u8>) fails {LfmError} {
+    if !state.valid {fail .BadTensor}
     for layer in 0..8 {
-        let base = layer*state.context*512
-        for i in 0..state.position*512 { push_float(mut out,state.keys[base+i])? }
-        for i in 0..state.position*512 { push_float(mut out,state.values[base+i])? }
+        for pos in 0..state.position {
+            let .Ok(k)=try altra.kv.key(state.kv,layer,pos) else {fail LfmError.Shape}
+            for val in k {push_float(mut out,val)?}
+        }
+        for pos in 0..state.position {
+            let .Ok(v)=try altra.kv.value(state.kv,layer,pos) else {fail LfmError.Shape}
+            for val in v {push_float(mut out,val)?}
+        }
     }
     for val in state.conv { push_float(mut out,val)? }
 }
@@ -611,9 +837,18 @@ pub fn state_decode(bytes: [u8], position: u64, capacity: u64) -> State fails {L
     let state = state_new(capacity)?
     let at:u64 = 0
     for layer in 0..8 {
-        let base = layer*capacity*512
-        for i in 0..position*512 { state.keys[base+i] = wire_float(bytes,at)?; at+=4 }
-        for i in 0..position*512 { state.values[base+i] = wire_float(bytes,at)?; at+=4 }
+        let half = position*512*4
+        for pos in 0..position {
+            let key=Vec.filled<f32>(512,0.0)
+            let val=Vec.filled<f32>(512,0.0)
+            for d in 0..512 {
+                key[d]=wire_float(bytes,at+(pos*512+d)*4)?
+                val[d]=wire_float(bytes,at+half+(pos*512+d)*4)?
+            }
+            if (try altra.kv.ensure(mut state.kv,pos)).is_err() {fail .Shape}
+            if (try altra.kv.write(mut state.kv,layer,pos,key,val)).is_err() {fail .Shape}
+        }
+        at+=half*2
     }
     for i in 0..state.conv.len() { state.conv[i] = wire_float(bytes,at)?; at+=4 }
     state.position = position
@@ -622,16 +857,300 @@ pub fn state_decode(bytes: [u8], position: u64, capacity: u64) -> State fails {L
 test "wire checkpoint omits pending KV and preserves exact finite float bits" {
     let s=state_new(2)?
     s.position=1
-    s.keys[0]=-2.5
-    s.values[0]=std.f32.from_bits(2147483648)
-    s.keys[512]=999.0
+    let k=Vec.filled<f32>(512,-2.5)
+    let v=Vec.filled<f32>(512,std.f32.from_bits(2147483648))
+    altra.kv.ensure(mut s.kv,0)?
+    altra.kv.write(mut s.kv,0,0,k,v)?
+    altra.kv.write(mut s.kv,0,1,Vec.filled<f32>(512,999.0),v)?
     s.conv[5]=0.125
     let bytes=Vec.with_capacity<u8>(state_wire_bytes(1)?)
     state_encode(s,mut bytes)?
     assert bytes.len()==state_wire_bytes(1)?
     let t=state_decode(bytes,1,3)?
     assert t.position==1 && t.context==3
-    assert t.keys[0]==-2.5 && std.f32.to_bits(t.values[0])==2147483648
-    assert t.keys[512]==0.0 && t.conv[5]==0.125
+    assert altra.kv.key(t.kv,0,0)?[0]==-2.5 && std.f32.to_bits(altra.kv.value(t.kv,0,0)?[0])==2147483648
+    assert altra.kv.key(t.kv,0,1)?[0]==0.0 && t.conv[5]==0.125
     assert (try state_decode(bytes[0..bytes.len()-1],1,3)).is_err()
+}
+
+// Token-major packed prefill execution. Layer projections see a tile of causal
+// positions; recurrent/attention operations still process token order exactly.
+// This path uses the same native scalar or SIMD Q8 numerical policy.
+priv fn batch_norm(data:[u8],t:Span,x:[f32],count:u64)->Vec<f32> fails {LfmError,altra.cpu.CpuError} {
+    if x.len()!=count*t.cols {fail LfmError.Shape}
+    let w=norm_weights(data,t)?
+    let result=Vec.with_capacity<f32>(x.len())
+    for i in 0..count{
+        let .Ok(row)=altra.model.rms_norm(x[i*t.cols..(i+1)*t.cols],w,0.00001) else {fail .NonFinite}
+        for a in row {result.push(a)}
+    }
+    result
+}
+priv fn batch_mat(data:[u8],t:Span,x:[f32],count:u64,fast:bool)->Vec<f32> fails {LfmError,altra.cpu.CpuError} {
+    if x.len()!=count*t.cols || count==0 || count>128 || t.code!=8 {fail LfmError.Shape}
+    let out=Vec.filled<f32>(count*t.rows,0.0)
+    let mode:altra.cpu.BatchPolicy=if fast {.Q8Simd} else {.Scalar}
+    altra.cpu.matmul_gguf_batch(t.code,span(data,t)?,x,t.cols,t.rows,count,mut out,mode)?
+    out
+}
+pub fn batch_scratch_bytes(count:u64,all_logits:bool)->u64 fails {LfmError} {
+    if count==0 || count>128 {fail LfmError.Shape}
+    // Conservative simultaneous activation/scratch cap, independent of weights.
+    count*256*1024 + (if all_logits {count} else {1})*128000*4 + 1024*1024
+}
+pub fn state_resident_bytes(s:State)->u64 {altra.kv.resident_bytes(s.kv)+(s.conv.len()+s.conv_scratch.len())*4}
+
+// All changes are staged against an exact checkpoint. Failure leaves original
+// position, pages and recurrent state unchanged. all_logits is reserved for
+// verification; ordinary prefill materializes only the final vocabulary head.
+pub fn step_batch_compiled(program:CompiledProgram,mut state:State,tokens:[u64],fast:bool,all_logits:bool,max_workspace:u64)
+    -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError} {
+    if !state.valid || !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+
+    let count=tokens.len()
+    let start=state.position
+    if count==0 || count>128 || start>state.context || count>state.context-start {fail .ContextFull}
+    let cap=state_payload_bytes(state.context)?
+    let scratch=batch_scratch_bytes(count,all_logits)?
+    if cap>max_workspace || cap>max_workspace-cap || scratch>max_workspace-cap-cap {fail .ContextFull}
+    let staged=state_migrate(state,state.context)?
+    let data=program_view(program)
+    let graph=program.graph
+    let x=Vec.with_capacity<f32>(count*2048)
+    for i in 0..count{
+        if (try altra.kv.ensure(mut staged.kv,start+i)).is_err(){fail .ContextFull}
+        let row=embed(data,graph.embedding,tokens[i])?
+        for val in row {x.push(val)}
+    }
+    for layer in 0..graph.layers.len(){
+        let lp=graph.layers[layer]
+        let z=batch_norm(data,lp.attn_norm,x,count)?
+        let projected:Vec<f32>=if lp.core is .Attention(a){
+            let q=batch_mat(data,a.q,z,count,fast)?
+            let k=batch_mat(data,a.k,z,count,fast)?
+            let v=batch_mat(data,a.v,z,count,fast)?
+            let qw=norm_weights(data,a.q_norm)?
+            let kw=norm_weights(data,a.k_norm)?
+            let attended=Vec.with_capacity<f32>(count*2048)
+            for i in 0..count{
+                let qr=q[i*2048..(i+1)*2048].to_vec()
+                let kr=k[i*512..(i+1)*512].to_vec()
+                normalize_rotate(mut qr,qw,start+i)?
+                normalize_rotate(mut kr,kw,start+i)?
+                if (try altra.kv.write(mut staged.kv,a.cache_index,start+i,kr,v[i*512..(i+1)*512])).is_err(){fail LfmError.Shape}
+                let row=gqa_paged(qr,staged.kv,a.cache_index,start+i+1,32,8,64)?
+                for val in row {attended.push(val)}
+            }
+            batch_mat(data,a.output,attended,count,fast)?
+        }else{
+            let .Conv(c)=lp.core else {fail LfmError.Shape}
+            let bcx=batch_mat(data,c.input_proj,z,count,fast)?
+            let taps=Vec.filled<f32>(6144,0.0)
+            altra.cpu.decode_f32_row(span(data,c.taps)?,mut taps)?
+            let gated=Vec.with_capacity<f32>(count*2048)
+            let base=layer*4096
+            for i in 0..count{
+                let conv=shortconv(bcx[i*6144..(i+1)*6144],taps,staged.conv[base..base+2048],staged.conv[base+2048..base+4096])?
+                for d in 0..2048{
+                    gated.push(conv.gated[d])
+                    staged.conv[base+d]=staged.conv[base+2048+d]
+                    staged.conv[base+2048+d]=conv.pending[d]
+                }
+            }
+            batch_mat(data,c.output_proj,gated,count,fast)?
+        }
+        for i in 0..x.len(){x[i]+=projected[i]}
+        let ff=batch_norm(data,lp.ffn_norm,x,count)?
+        let gate=batch_mat(data,lp.gate,ff,count,fast)?
+        let up=batch_mat(data,lp.up,ff,count,fast)?
+        for i in 0..gate.len(){
+            let v=gate[i]
+            let silu=if v>=0.0 {v/(1.0+std.f32.exp(-v))}else{v*std.f32.exp(v)/(1.0+std.f32.exp(v))}
+            gate[i]=silu*up[i]
+        }
+        let down=batch_mat(data,lp.down,gate,count,fast)?
+        for i in 0..x.len(){x[i]+=down[i]}
+    }
+    for v in x {if !std.f32.is_finite(v){fail .NonFinite}}
+    let logits=if all_logits {
+        let h=batch_norm(data,graph.final_norm,x,count)?
+        batch_mat(data,graph.embedding,h,count,fast)?
+    }else{
+        let h=norm(data,graph.final_norm,x[(count-1)*2048..count*2048])?
+        multiply(data,graph.embedding,h,fast,0,0,0)?
+    }
+    for val in logits {if !std.f32.is_finite(val){fail .NonFinite}}
+    if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
+    staged.position=start+count
+    state=move staged
+    logits
+}
+
+// In-process measured chunk profile scoped to this immutable binding and
+// actual representative first FFN packed rows; no reusable cross-device score.
+pub struct ChunkCalibration {
+    pub choice:altra.cpu.PackedChunkChoice
+    pub samples:Vec<altra.cpu.PackedBatchTiming>
+}
+pub fn calibrate_prefill(program:CompiledProgram,remaining:u64,max_chunk:u64,workspace:u64,fast:bool)->ChunkCalibration
+    needs {std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
+    if remaining==0 || max_chunk==0 || max_chunk>128{fail LfmError.Shape}
+    let t=program.graph.layers[0].gate
+    let rows=std.num.min(t.rows,1024)
+    let row_bytes=t.cols/32*34
+    let w=span(program_view(program),t)?[0..rows*row_bytes]
+    let policy:altra.cpu.BatchPolicy=if fast {.Q8Simd}else{.Scalar}
+    let samples=Vec.new<altra.cpu.PackedBatchTiming>()
+    for count in [1u64,4,8,16]{
+        if count<=remaining && count<=max_chunk {
+            let x=Vec.filled<f32>(count*t.cols,0.0)
+            for i in 0..x.len(){x[i]=((i%17).to_f32()-8.0)/8.0}
+            samples.push(altra.cpu.measure_packed_batch(1,8,w,x,t.cols,rows,count,policy,workspace)?)
+        }
+    }
+    let choice=altra.cpu.choose_packed_chunk(1,8,policy,t.cols,rows,remaining,max_chunk,workspace,samples)?
+    ChunkCalibration {choice:choice,samples:move samples}
+}
+
+// Actual representative packed tensor calibration; persisted measurements can
+// be used by harness separately. Candidate results qualify this input only.
+pub fn graph_calibrate(program:CompiledProgram,budget:u64,split:u32)->altra.gpu.TensorCalibration
+    needs {altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError} {
+    let t=program.graph.layers[0].gate
+    let rows=std.num.min(t.rows,1024)
+    let bytes=span(program_view(program),t)?[0..rows*(t.cols/32)*34]
+    let x=Vec.filled<f32>(t.cols,0.0)
+    for i in 0..x.len(){x[i]=((i%17).to_f32()-8.0)/8.0}
+    let .Ok(result)=try altra.gpu.calibrate_graph_tensor(t.offset,t.code,bytes,x,rows.to_u32(),t.cols.to_u32(),
+        altra.gpu.TensorCalibrationConfig {repeats:3,hybrid_percent:split,budget_bytes:budget,abs_tolerance:0.0,rel_tolerance:0.0}) else {fail .DeviceFailure}
+    result
+}
+pub fn graph_switch(mut runtime:Option<altra.gpu.Q8GraphRuntime>,mode:altra.gpu.GraphMode)
+    needs {altra.gpu.Loader,altra.gpu.CL} fails {LfmError} {
+    let old=move runtime
+    match move old{
+        .None=>{runtime=.None;fail LfmError.DeviceFailure}
+        .Some(r)=>{
+            let switched=try altra.gpu.switch_graph_mode(mut r,mode)
+            runtime=.Some(move r)
+            if switched.is_err(){fail LfmError.DeviceFailure}
+        }
+    }
+}
+
+// Calibrate each distinct *actual* packed matrix shape once, using a bound
+// model's immutable tensor rather than an unrelated square synthetic matrix.
+// No cross-device reuse; caller explicitly runs this experimental path.
+pub fn graph_calibrate_shapes(program:CompiledProgram,budget:u64,split:u32)->Vec<altra.gpu.TensorCalibration>
+    needs {altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError} {
+    let spans=Vec.new<Span>()
+    for lp in program.graph.layers {
+        if lp.core is .Attention(a){spans.push(a.q);spans.push(a.k);spans.push(a.v);spans.push(a.output)}
+        else if lp.core is .Conv(c){spans.push(c.input_proj);spans.push(c.output_proj)}
+        spans.push(lp.gate);spans.push(lp.up);spans.push(lp.down)
+    }
+    spans.push(program.graph.embedding)
+    let results=Vec.new<altra.gpu.TensorCalibration>()
+    for t in spans {
+        let known=false
+        for r in results {if r.rows.to_u64()==t.rows && r.cols.to_u64()==t.cols && r.format==t.code {known=true}}
+        if known {continue}
+        if results.len()>=16 {fail LfmError.Shape}
+        let x=Vec.filled<f32>(t.cols,0.0)
+        for i in 0..x.len(){x[i]=((i%29).to_f32()-14.0)/14.0}
+        let .Ok(cal)=try altra.gpu.calibrate_graph_tensor(t.offset,t.code,span(program_view(program),t)?,x,t.rows.to_u32(),t.cols.to_u32(),
+            altra.gpu.TensorCalibrationConfig {repeats:3,hybrid_percent:split,budget_bytes:budget,abs_tolerance:0.0,rel_tolerance:0.0}) else {fail .DeviceFailure}
+        results.push(cal)
+    }
+    results
+}
+pub fn graph_assign_shapes(mut runtime:Option<altra.gpu.Q8GraphRuntime>,modes:[altra.gpu.ShapeMode]) fails {LfmError} {
+    let old=move runtime
+    match move old{
+        .None=>{runtime=.None;fail LfmError.DeviceFailure}
+        .Some(r)=>{
+            let result=try altra.gpu.assign_shape_modes(mut r,modes)
+            runtime=.Some(move r)
+            if result.is_err(){fail LfmError.DeviceFailure}
+        }
+    }
+}
+
+// Evaluate compressed FP32 KV round-trip with the actual bound model. The
+// candidate reconstructs exact positions into a separate state; it is not
+// published, persisted or presented as ordinary supported inference precision.
+pub struct KVTrial {
+    pub encoded_bytes:u64
+    pub max_logit_error:f32
+    pub same_greedy:bool
+    pub native_ns:u64
+    pub trial_ns:u64
+}
+pub fn kv_trial(program:CompiledProgram,source:State,next:u64,bits:u64,max_workspace:u64)->KVTrial
+    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError} {
+    let cap=state_payload_bytes(source.context)?
+    if !source.valid || source.position>=source.context || cap>max_workspace/3 || (bits!=4 && bits!=8){fail LfmError.Shape}
+    let baseline=state_migrate(source,source.context)?
+    let alternate=state_migrate(source,source.context)?
+    let encoded:u64=0
+    for layer in 0..8{
+        for pos in 0..source.position{
+            let .Ok(k)=try altra.kv.key(source.kv,layer,pos) else {fail LfmError.Shape}
+            let .Ok(v)=try altra.kv.value(source.kv,layer,pos) else {fail LfmError.Shape}
+            let .Ok(qk)=try altra.kv.quantize(k,bits) else {fail .NonFinite}
+            let .Ok(qv)=try altra.kv.quantize(v,bits) else {fail .NonFinite}
+            encoded+=altra.kv.packed_bytes(qk)+altra.kv.packed_bytes(qv)
+            let .Ok(dk)=try altra.kv.dequantize(qk) else {fail .NonFinite}
+            let .Ok(dv)=try altra.kv.dequantize(qv) else {fail .NonFinite}
+            if (try altra.kv.write(mut alternate.kv,layer,pos,dk,dv)).is_err(){fail .NonFinite}
+        }
+    }
+    let a=std.perf.now_ns()
+    let av=step_compiled(program,mut baseline,next,true,0)?
+    let elapsed_a=std.perf.now_ns()-a
+    let b=std.perf.now_ns()
+    let bv=step_compiled(program,mut alternate,next,true,0)?
+    let elapsed_b=std.perf.now_ns()-b
+    let max_error=0.0f32
+    for i in 0..av.len(){max_error=std.num.max(max_error,std.f32.abs(av[i]-bv[i]))}
+    let .Ok(ga)=altra.model.greedy_argmax(av) else {fail .NonFinite}
+    let .Ok(gb)=altra.model.greedy_argmax(bv) else {fail .NonFinite}
+    KVTrial{encoded_bytes:encoded,max_logit_error:max_error,same_greedy:ga==gb,native_ns:elapsed_a,trial_ns:elapsed_b}
+}
+
+// Construct actual immutable projection inventory for fully resident execution.
+// Tied embedding/output occurs once; attention/norm/recurrent remain CPU.
+pub fn full_resident_plan(program:CompiledProgram,device_budget:u64,host_budget:u64) -> altra.gpu.MultiResidentPlan
+    needs {altra.gpu.Loader,altra.gpu.CL} fails {LfmError} {
+    let spans=Vec.new<Span>()
+    for lp in program.graph.layers {
+        if lp.core is .Attention(a){spans.push(a.q);spans.push(a.k);spans.push(a.v);spans.push(a.output)}
+        else if lp.core is .Conv(c){spans.push(c.input_proj);spans.push(c.output_proj)}
+        spans.push(lp.gate);spans.push(lp.up);spans.push(lp.down)
+    }
+    spans.push(program.graph.embedding)
+    let keys=Vec.new<altra.gpu.MultiResidentKey>()
+    for t in spans {
+        let found=false
+        for k in keys{if k.tensor_id==t.offset{found=true}}
+        if !found{keys.push(altra.gpu.MultiResidentKey {model_id:1,tensor_id:t.offset,generation:1,rows:t.rows.to_u32(),cols:t.cols.to_u32(),format:t.code})}
+    }
+    let .Ok(limits)=try altra.gpu.q8_device_limits() else{fail LfmError.DeviceFailure}
+    let .Ok(plan)=try altra.gpu.plan_multi_residency(keys,limits,device_budget,host_budget,512) else{fail LfmError.DeviceFailure}
+    plan
+}
+pub fn enable_full_resident(mut runtime:Option<altra.gpu.Q8GraphRuntime>,device:u64,host:u64) needs {altra.gpu.Loader,altra.gpu.CL} fails {LfmError} {
+    let old=move runtime
+    match move old{
+        .None=>{runtime=.None;fail LfmError.DeviceFailure}
+        .Some(r)=>{
+            let enabled=try altra.gpu.enable_full_graph_residency(mut r,device,host,512)
+            runtime=.Some(move r)
+            if enabled.is_err(){fail LfmError.DeviceFailure}
+        }
+    }
+}
+pub fn resident_summary(runtime:Option<altra.gpu.Q8GraphRuntime>)->Option<altra.gpu.MultiResidentStats> {
+    if runtime is .Some(r){return altra.gpu.graph_full_resident_stats(r)}
+    .None
 }

@@ -1,0 +1,25 @@
+namespace altra.identity_cli
+// Explicit local model identity command. No model paths/prompts logged by
+// generation; this invocation hashes the operator-chosen file via system SHA.
+pub fn run(path:str)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let before=std.sys.Fs.stat_fd(fd)?
+    if before.kind!=.File || before.len==0 {return 2}
+    let start=std.perf.now_ns()
+    let prefix=std.sys.Fs.read_exact_at(fd,0,std.num.min(before.len,16*1024*1024))?
+    let .Ok(h)=altra.gguf.inspect_header(prefix,before.len) else{return 2}
+    let parse_ns=std.perf.now_ns()-start
+    let hash_start=std.perf.now_ns()
+    let .Some(digest)=altra.bench.hash_file(path) else{return 2}
+    let hash_ns=std.perf.now_ns()-hash_start
+    if std.sys.Fs.stat_fd(fd)?!=before || std.sys.Fs.lstat(path)?!=before{return 2}
+    let arch=if (altra.gguf.metadata_string(prefix,h,"general.architecture")) is .Ok(a){a}else{"unknown"}
+    let source=if digest=="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"{"LiquidAI/LFM2.5-2.6B-GGUF e7caca5d835a3901a8e0d63e94009429bafafdfc; LFM Open v1.0"}
+       else if digest=="3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20"{"LiquidAI/LFM2-8B-A1B-GGUF 145e98524a2ed11d35a45e0080febcee063749b6"}
+       else if digest=="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"{"TinyStories reference checkpoint"}
+       else{"Unknown artifact provenance; no automatic trust"}
+    let template=if (altra.gguf.metadata_string(prefix,h,"tokenizer.chat_template")) is .Ok(t) {std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(t)))}else{"none"}
+    std.sys.Stdio.write_out("ALTRA model identity schema=1 sha256=${digest}; bytes=${before.len}; GGUF=${h.version}; architecture=${arch}; tensors=${h.tensor_count}; parse_ns=${parse_ns}; system_hash_ns=${hash_ns}; template_sha256=${template}\nsource=${source}\n")?
+    0
+}

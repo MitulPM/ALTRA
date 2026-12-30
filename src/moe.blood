@@ -497,3 +497,602 @@ test "real temporary file reads only selected ranges with hard byte refusal" {
         assert too_total.total<=91
     }
 }
+// Compiled packed layer adapter. Used by architecture-specific graph compilers
+// after they validate the model profile; generic shape allowance is deliberately
+// not treated as additional model support.
+pub fn compile_packed_layer(h:altra.gguf.ModelHeader,file_len:u64,layer:u64,c:Config)
+    -> Layer fails {MoeError} {
+    if layer<c.dense_leading || layer>=c.layers {fail .Unsupported}
+    load_descriptor(h,file_len,layer,c)?
+}
+
+// Execute one already-validated layer, using the same opened FD as the complete
+// graph compiler. The outer graph additionally compares its original stat
+// identity before and after each complete token transaction.
+pub fn forward_layer_fd(fd:std.os.Fd,layer:Layer,x:[f32],max_range:u64,max_total:u64)
+    -> FileResult needs {std.sys.Fs} fails {MoeError,std.sys.IoError,altra.cpu.CpuError} {
+    let before=std.sys.Fs.stat_fd(fd)?
+    if before.kind!=.File || before.len==0 {fail .InvalidFile}
+    if max_range==0 || max_range>16*1024*1024 ||
+       max_total==0 || max_total>256*1024*1024 {fail .BudgetRefused}
+    let budget=ReadBudget {total:0,largest:0,max_range:max_range,max_total:max_total}
+    let result=forward_ranges(fd,layer,x,before.len,mut budget)?
+    if std.sys.Fs.stat_fd(fd)?!=before {fail .FileChanged}
+    FileResult {route:move result.route,output:move result.output,bytes_read:budget.total,largest_range:budget.largest}
+}
+// Grouped prefill policy is explicit: Q8Simd applies only to Q8_0; other
+// supported formats keep their scalar numerical contract. Routing is always
+// the existing unbiased-weight/bias-selection scalar reference.
+@derive(Copy, Eq)
+pub enum ExpertBatchMode {
+    ReferenceScalar
+    TiledScalar
+    TiledQ8Simd
+}
+
+pub struct GroupedResult {
+    pub routes: Vec<Route>
+    pub output: Vec<f32>
+    pub groups: u64
+    pub selected_slots: u64
+}
+
+pub struct GroupedFileResult {
+    pub result: GroupedResult
+    pub bytes_read: u64
+    pub largest_range: u64
+}
+
+// Workspace accounting includes input normalization, gather, per-rank scatter,
+// 2 intermediate projections, final output and conservative route/group storage.
+// File raw-range allocation is independently capped by max_range.
+pub fn grouped_workspace(c: Config, tokens: u64) -> u64 fails {MoeError} {
+    if tokens==0||tokens>altra.cpu.max_batch_tokens()||c.hidden==0||c.intermediate==0||
+       c.experts==0||c.experts>64||c.topk==0||c.topk>c.experts {fail .Shape}
+    let hidden=checked_mul(c.hidden,checked_add(c.topk,6)?)?
+    let inter=checked_mul(c.intermediate,3)?
+    let floats=checked_mul(tokens,checked_add(hidden,inter)?)?
+    let slot_meta=checked_mul(checked_mul(tokens,c.topk)?,32)?
+    checked_add(checked_add(checked_mul(floats,4)?,slot_meta)?,65536)?
+}
+
+priv fn grouped_plan(c: Config,routes:[Route]) -> Vec<Vec<u64>> fails {MoeError} {
+    let groups=Vec.with_capacity<Vec<u64>>(c.experts)
+    for _ in 0..c.experts {groups.push(Vec.new<u64>())}
+    for t in 0..routes.len() {
+        if routes[t].ids.len()!=c.topk||routes[t].weights.len()!=c.topk {fail .Shape}
+        let seen=Vec.filled<bool>(c.experts,false)
+        for rank in 0..c.topk {
+            let id=routes[t].ids[rank]
+            let w=routes[t].weights[rank]
+            if id>=c.experts||seen[id] {fail .OutOfBounds}
+            if !std.f32.is_finite(w)||w<0.0 {fail .NonFinite}
+            seen[id]=true
+            groups[id].push(t*c.topk+rank)
+        }
+    }
+    groups
+}
+
+priv fn gather_selected(c:Config,z:[f32],slots:[u64]) -> Vec<f32> fails {MoeError} {
+    let out=Vec.filled<f32>(checked_mul(slots.len(),c.hidden)?,0.0)
+    for i in 0..slots.len() {
+        let t=slots[i]/c.topk
+        if t>=z.len()/c.hidden {fail .OutOfBounds}
+        for d in 0..c.hidden {out[i*c.hidden+d]=z[t*c.hidden+d]}
+    }
+    out
+}
+
+priv fn scatter_selected(c:Config,slots:[u64],down:[f32],mut ordered:[f32],mut seen:[bool]) fails {MoeError} {
+    if down.len()!=checked_mul(slots.len(),c.hidden)? {fail .Shape}
+    for i in 0..slots.len() {
+        let slot=slots[i]
+        if slot>=seen.len()||seen[slot] {fail .OutOfBounds}
+        for d in 0..c.hidden {ordered[slot*c.hidden+d]=down[i*c.hidden+d]}
+        seen[slot]=true
+    }
+}
+
+// Never reduce in expert iteration order. The scatter retains each token's
+// original router rank; final weighted reduction is exactly the existing forward.
+priv fn reduce_selected(c:Config,routes:[Route],ordered:[f32],seen:[bool]) -> Vec<f32> fails {MoeError} {
+    for done in seen {if !done {fail .Missing}}
+    let output=Vec.filled<f32>(checked_mul(routes.len(),c.hidden)?,0.0)
+    for t in 0..routes.len() {
+        for rank in 0..c.topk {
+            let slot=t*c.topk+rank
+            for d in 0..c.hidden {
+                let i=t*c.hidden+d
+                output[i]+=routes[t].weights[rank]*ordered[slot*c.hidden+d]
+                if !std.f32.is_finite(output[i]) {fail .NonFinite}
+            }
+        }
+    }
+    output
+}
+
+priv fn group_project(t:ExpertSpan,bytes:[u8],x:[f32],tokens:u64,mode:ExpertBatchMode) -> Vec<f32> fails {MoeError,altra.cpu.CpuError} {
+    if tokens==0||x.len()!=checked_mul(tokens,t.cols)?||bytes.len()!=t.bytes {fail MoeError.Shape}
+    let out=Vec.filled<f32>(checked_mul(tokens,t.rows)?,0.0)
+    if t.ggml_type==0 {
+        // F32 remains the scalar path; not claimed as packed batching.
+        for i in 0..tokens {
+            altra.cpu.matvec_gguf(0,bytes,x[i*t.cols..(i+1)*t.cols],mut out[i*t.rows..(i+1)*t.rows])?
+        }
+    } else {
+        let policy:altra.cpu.BatchPolicy=if t.ggml_type==8&&mode==.TiledQ8Simd {.Q8Simd} else {.Scalar}
+        if mode==.ReferenceScalar {
+            altra.cpu.matmul_gguf_batch_reference(t.ggml_type,bytes,x,t.cols,t.rows,tokens,mut out,policy)?
+        } else {
+            altra.cpu.matmul_gguf_batch(t.ggml_type,bytes,x,t.cols,t.rows,tokens,mut out,policy)?
+        }
+    }
+    out
+}
+
+priv fn group_silu(mut gate:[f32],up:[f32]) fails {MoeError} {
+    if gate.len()!=up.len() {fail .Shape}
+    for j in 0..gate.len() {
+        gate[j]=gate[j]*sigmoid(gate[j])*up[j]
+        if !std.f32.is_finite(gate[j]) {fail .NonFinite}
+    }
+}
+
+priv fn normalize_routes(c:Config,layer:Layer,x:[f32],tokens:u64,norm_raw:[u8],gate_raw:[u8],bias_raw:[u8]) -> (Vec<f32>,Vec<Route>) fails {MoeError,altra.cpu.CpuError} {
+    if x.len()!=checked_mul(tokens,c.hidden)? {fail MoeError.Shape}
+    let norm=Vec.filled<f32>(c.hidden,0.0)
+    altra.cpu.decode_f32_row(norm_raw,mut norm)?
+    let bias=Vec.filled<f32>(c.experts,0.0)
+    altra.cpu.decode_f32_row(bias_raw,mut bias)?
+    let normalized=Vec.filled<f32>(x.len(),0.0)
+    let routes=Vec.with_capacity<Route>(tokens)
+    for t in 0..tokens {
+        if std.tasks.scope_cancelled() {fail altra.cpu.CpuError.Cancelled}
+        let .Ok(z)=altra.model.rms_norm(x[t*c.hidden..(t+1)*c.hidden],norm,0.00001) else {fail .NonFinite}
+        let logits=Vec.filled<f32>(c.experts,0.0)
+        altra.cpu.matvec_gguf(layer.gate.ggml_type,gate_raw,z,mut logits)?
+        routes.push(route(logits,bias,c.topk)?)
+        for d in 0..c.hidden {normalized[t*c.hidden+d]=z[d]}
+    }
+    (move normalized,move routes)
+}
+
+// Public grouped selected-work primitive for immutable mapped/local bytes.
+// Routing may be computed separately; validates exact ID/rank list, reads only
+// selected expert matrices and returns a fully reduced tentative chunk.
+pub fn grouped_selected(data:[u8],layer:Layer,z:[f32],routes:[Route],mode:ExpertBatchMode,max_workspace:u64) -> Vec<f32> fails {MoeError,altra.cpu.CpuError} {
+    let c=layer.config
+    let tokens=routes.len()
+    if grouped_workspace(c,tokens)?>max_workspace {fail .BudgetRefused}
+    if z.len()!=checked_mul(tokens,c.hidden)? {fail MoeError.Shape}
+    let groups=grouped_plan(c,routes)?
+    let total=checked_mul(tokens,c.topk)?
+    let ordered=Vec.filled<f32>(checked_mul(total,c.hidden)?,0.0)
+    let seen=Vec.filled<bool>(total,false)
+    for id in 0..groups.len() {
+        if std.tasks.scope_cancelled() {fail altra.cpu.CpuError.Cancelled}
+        let slots=groups[id]
+        if slots.len()>0 {
+            let x=gather_selected(c,z,slots)?
+            let spans=selected_spans(layer,id)?
+            let gate=group_project(spans[0],slice(data,spans[0])?,x,slots.len(),mode)?
+            let up=group_project(spans[2],slice(data,spans[2])?,x,slots.len(),mode)?
+            group_silu(mut gate,up)?
+            let down=group_project(spans[1],slice(data,spans[1])?,gate,slots.len(),mode)?
+            scatter_selected(c,slots,down,mut ordered,mut seen)?
+        }
+    }
+    if std.tasks.scope_cancelled() {fail altra.cpu.CpuError.Cancelled}
+    reduce_selected(c,routes,ordered,seen)?
+}
+
+pub fn forward_grouped(data:[u8],layer:Layer,input:[f32],tokens:u64,mode:ExpertBatchMode,max_workspace:u64) -> GroupedResult fails {MoeError,altra.cpu.CpuError} {
+    let c=layer.config
+    if grouped_workspace(c,tokens)?>max_workspace {fail .BudgetRefused}
+    let (z,routes)=normalize_routes(c,layer,input,tokens,slice(data,layer.norm)?,slice(data,layer.gate)?,slice(data,layer.bias)?)?
+    let out=grouped_selected(data,layer,z,routes,mode,max_workspace)?
+    let groups=grouped_plan(c,routes)?
+    let n:u64=0
+    for g in groups {if g.len()>0 {n+=1}}
+    GroupedResult {routes:move routes,output:move out,groups:n,selected_slots:tokens*c.topk}
+}
+
+priv fn group_project_fd(fd:std.os.Fd,t:ExpertSpan,x:[f32],tokens:u64,mode:ExpertBatchMode,file_len:u64,mut budget:ReadBudget)
+    -> Vec<f32> needs {std.sys.Fs} fails {MoeError,std.sys.IoError,altra.cpu.CpuError} {
+    // Exactly one selected weight matrix allocated at a time; allocation ends
+    // before the next projection. Grouped tokens reuse these packed bytes.
+    let bytes=read_weights(fd,t,file_len,mut budget)?
+    group_project(t,bytes,x,tokens,mode)?
+}
+
+priv fn normalize_routes_fd(fd:std.os.Fd,layer:Layer,input:[f32],tokens:u64,file_len:u64,mut budget:ReadBudget)
+    -> (Vec<f32>,Vec<Route>) needs {std.sys.Fs} fails {MoeError,std.sys.IoError,altra.cpu.CpuError} {
+    let c=layer.config
+    let norm_raw=read_weights(fd,layer.norm,file_len,mut budget)?
+    let router_raw=read_weights(fd,layer.gate,file_len,mut budget)?
+    let bias_raw=read_weights(fd,layer.bias,file_len,mut budget)?
+    normalize_routes(c,layer,input,tokens,norm_raw,router_raw,bias_raw)?
+}
+
+// Same-FD pre-resolved layer graph: stat before/after, exact selected range
+// reads once per occupied expert group. Header bytes (resolved by caller) are
+// not counted in this function's read receipt. No result on refusal/failure.
+pub fn forward_grouped_fd(fd:std.os.Fd,layer:Layer,input:[f32],tokens:u64,mode:ExpertBatchMode,max_workspace:u64,max_range:u64,max_total:u64)
+    -> GroupedFileResult needs {std.sys.Fs} fails {MoeError,std.sys.IoError,altra.cpu.CpuError} {
+    let c=layer.config
+    if grouped_workspace(c,tokens)?>max_workspace || max_range==0||max_range>16*1024*1024||max_total==0||max_total>256*1024*1024 {fail .BudgetRefused}
+    let before=std.sys.Fs.stat_fd(fd)?
+    if before.kind!=.File||before.len==0 {fail .InvalidFile}
+    let budget=ReadBudget{total:0,largest:0,max_range,max_total}
+    let (z,routes)=normalize_routes_fd(fd,layer,input,tokens,before.len,mut budget)?
+    let groups=grouped_plan(c,routes)?
+    let total=checked_mul(tokens,c.topk)?
+    let ordered=Vec.filled<f32>(checked_mul(total,c.hidden)?,0.0)
+    let seen=Vec.filled<bool>(total,false)
+    let n:u64=0
+    for id in 0..groups.len() {
+        if std.tasks.scope_cancelled() {fail altra.cpu.CpuError.Cancelled}
+        let slots=groups[id]
+        if slots.len()>0 {
+            n+=1
+            let x=gather_selected(c,z,slots)?
+            let spans=selected_spans(layer,id)?
+            let gate=group_project_fd(fd,spans[0],x,slots.len(),mode,before.len,mut budget)?
+            let up=group_project_fd(fd,spans[2],x,slots.len(),mode,before.len,mut budget)?
+            group_silu(mut gate,up)?
+            let down=group_project_fd(fd,spans[1],gate,slots.len(),mode,before.len,mut budget)?
+            scatter_selected(c,slots,down,mut ordered,mut seen)?
+        }
+    }
+    if std.tasks.scope_cancelled() {fail altra.cpu.CpuError.Cancelled}
+    let output=reduce_selected(c,routes,ordered,seen)?
+    let after=std.sys.Fs.stat_fd(fd)?
+    if after!=before {fail .FileChanged}
+    GroupedFileResult {result:GroupedResult{routes:move routes,output:move output,groups:n,selected_slots:total},bytes_read:budget.total,largest_range:budget.largest}
+}
+
+priv fn grouped_fixture() -> (Vec<u8>,Layer,Vec<f32>) fails {MoeError} {
+    let c=Config{hidden:32,intermediate:32,experts:4,topk:2,layers:3,dense_leading:2}
+    let router_bytes:u64=512
+    let bias_bytes:u64=16
+    let norm_bytes:u64=128
+    let per:u64=32*34
+    let base=router_bytes+bias_bytes+norm_bytes
+    let total=base+12*per
+    let h=altra.gguf.ModelHeader {version:3,tensor_count:6,metadata_count:0,alignment:4,data_offset:0,
+        metadata:Vec.new<altra.gguf.MetadataEntry>(),tensors:[
+            desc("blk.2.ffn_gate_inp.weight",[32,4],0,router_bytes),
+            desc("blk.2.exp_probs_b.bias",[4],router_bytes,bias_bytes),
+            desc("blk.2.ffn_norm.weight",[32],router_bytes+bias_bytes,norm_bytes),
+            altra.gguf.TensorDesc{name:"blk.2.ffn_gate_exps.weight",dims:[32,32,4],type_code:8,relative_offset:base,offset:base,byte_len:4*per},
+            altra.gguf.TensorDesc{name:"blk.2.ffn_down_exps.weight",dims:[32,32,4],type_code:8,relative_offset:base+4*per,offset:base+4*per,byte_len:4*per},
+            altra.gguf.TensorDesc{name:"blk.2.ffn_up_exps.weight",dims:[32,32,4],type_code:8,relative_offset:base+8*per,offset:base+8*per,byte_len:4*per}]}
+    let data=Vec.with_capacity<u8>(total)
+    for id in 0..4 {
+        for col in 0..32 {
+            let v:f32=if id==0&&col==0 {1.0} else if id==1&&col==0 {-1.0} else if id==2&&col==1 {2.0} else {0.0}
+            f32put(mut data,v)
+        }
+    }
+    for v in [0.0f32,0.0,0.0,-100.0] {f32put(mut data,v)}
+    for _ in 0..32 {f32put(mut data,1.0)}
+    for projection in 0..3 {
+        for id in 0..4 {
+            for row in 0..32 {
+                data.push(0)
+                // Expert 3 is poisoned and never selected.
+                data.push(if id==3 {124} else {56})
+                for col in 0..32 {
+                    data.push(if row==col {(id+projection+1).to_u8()} else if (row+col+id)%11==0 {255} else {0})
+                }
+            }
+        }
+    }
+    assert data.len()==total
+    let input=Vec.filled<f32>(13*32,0.0)
+    for t in 0..13 {
+        for col in 0..32 {input[t*32+col]=((col%5).to_f32()-2.0)*0.125}
+        input[t*32]=if t%3==0 {3.0} else if t%3==1 {-3.0} else {1.0}
+        input[t*32+1]=if t%3==0 {-2.0} else if t%3==1 {2.0} else {3.0}
+    }
+    let l=load_descriptor(h,total,2,c)?
+    (move data,move l,move input)
+}
+
+test "grouped selected Q8 routed prefill exact per-token route rank, scatter and reduction" {
+    let (data,l,input)=grouped_fixture()?
+    let c=l.config
+    let budget=grouped_workspace(c,13)?
+    let tiled=forward_grouped(data,l,input,13,.TiledScalar,budget)?
+    assert tiled.groups==3&&tiled.selected_slots==26
+    let ref_batch=forward_grouped(data,l,input,13,.ReferenceScalar,budget)?
+    for t in 0..13 {
+        let expected=forward(data,l,input[t*32..(t+1)*32])?
+        assert tiled.routes[t].ids==expected.route.ids
+        assert tiled.routes[t].weights==expected.route.weights
+        assert tiled.routes[t].ids[0]!=3&&tiled.routes[t].ids[1]!=3
+        for d in 0..32 {
+            assert std.f32.to_bits(tiled.output[t*32+d])==std.f32.to_bits(expected.output[d])
+            assert std.f32.to_bits(tiled.output[t*32+d])==std.f32.to_bits(ref_batch.output[t*32+d])
+        }
+    }
+    // Actual differing expert order across tokens exercises rank-stable reduction.
+    assert tiled.routes[0].ids!=tiled.routes[1].ids
+    let too_small:Option<GroupedResult>=try forward_grouped(data,l,input,13,.TiledScalar,budget-1)
+    assert too_small.is_none()
+    let malformed:Vec<Route>=[Route{ids:[0,0],weights:[0.5,0.5]}]
+    let bad:Option<Vec<f32>>=try grouped_selected(data,l,input[0..32],malformed,.TiledScalar,budget)
+    assert bad.is_none()
+}
+
+test "grouped same alive FD reads selected expert weights once and exact scatter parity" {
+    provide {std.sys.Host} {
+        let (data,l,input)=grouped_fixture()?
+        let temp=std.test.TempDir.new()?
+        defer {std.test.TempDir.close_quiet(move temp)}
+        let path=temp.join("grouped-weights.bin")?
+        std.sys.Fs.write_durable(path,data,.Stable)?
+        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+        defer {std.sys.Fs.close_quiet(move fd)}
+        let before=std.sys.Fs.stat_fd(fd)?
+        let c=l.config
+        let budget=grouped_workspace(c,13)?
+        let selected_bytes:u64=512+16+128+3*3*1088
+        let actual=forward_grouped_fd(fd,l,input,13,.TiledScalar,budget,1088,selected_bytes)?
+        let expected=forward_grouped(data,l,input,13,.TiledScalar,budget)?
+        assert actual.bytes_read==selected_bytes
+        assert actual.largest_range==1088
+        assert actual.result.groups==3
+        assert actual.result.output==expected.output
+        for t in 0..13 {
+            assert actual.result.routes[t].ids==expected.routes[t].ids
+            assert actual.result.routes[t].weights==expected.routes[t].weights
+        }
+        assert std.sys.Fs.stat_fd(fd)?==before
+        let too_small:Option<GroupedFileResult>=try forward_grouped_fd(fd,l,input,13,.TiledScalar,budget,1088,selected_bytes-1)
+        assert too_small.is_none()
+        let too_range:Option<GroupedFileResult>=try forward_grouped_fd(fd,l,input,13,.TiledScalar,budget,1087,selected_bytes)
+        assert too_range.is_none()
+    }
+}
+
+test "grouped cancellation refuses whole chunk before publishing output" {
+    provide {std.tasks.PoolTasks} {
+        let (data,l,input)=grouped_fixture()?
+        let budget=grouped_workspace(l.config,13)?
+        scope {
+            let token=std.tasks.scope_token()
+            token.cancel()
+            let failed:Option<GroupedResult>=try forward_grouped(data,l,input,13,.TiledScalar,budget)
+            assert failed.is_none()
+        }
+    }
+}
+
+pub fn runtime_key(scope:u64,layer_id:u64,expert_id:u64,bundle:u64,t:ExpertSpan)
+    -> altra.policy.ExpertKey {
+    altra.policy.ExpertKey {scope:scope,layer:layer_id,expert:expert_id,bundle:bundle,
+        quant:t.ggml_type.to_u64(),layout:1,device:0}
+}
+
+pub struct RuntimeResult {
+    pub route:Route
+    pub output:Vec<f32>
+    pub logical_bytes:u64
+    pub actual_bytes:u64
+    pub largest_range:u64
+    pub gpu_pairs:u64
+    pub gpu_fallbacks:u64
+}
+priv fn cached_range(mut runtime:altra.expert_runtime.Runtime,source:altra.transfer.Source,
+    key:altra.policy.ExpertKey,t:ExpertSpan,phase:altra.policy.CachePhase,mut b:ReadBudget)
+    -> Vec<u8> needs {std.sys.Fs,std.os.Libc,std.sys.Clock}
+    fails {MoeError,altra.expert_runtime.RuntimeError,altra.transfer.TransferError,altra.policy.AdmissionError} {
+    if t.bytes>b.max_range || b.total>b.max_total || t.bytes>b.max_total-b.total {
+        fail MoeError.BudgetRefused
+    }
+    let raw=Vec.filled<u8>(t.bytes,0)
+    // Calibrate the first live demand (not fake timings). The returned bytes
+    // are already verified by digest; subsequent reads use exact cache lookup.
+    let profile=altra.expert_runtime.cost_profile(runtime,key,phase)?
+    if profile.resident_ns.is_none() {
+        let copy=Vec.filled<u8>(t.bytes,0)
+        if !altra.expert_runtime.calibrate_range(mut runtime,source,key,phase,mut raw,mut copy)? {
+            fail MoeError.InvalidFile
+        }
+    } else {
+        let access=altra.expert_runtime.read_expert(mut runtime,source,key,phase,mut raw,false)?
+        if access.report.status!=.Exact || access.logical_bytes!=t.bytes {fail MoeError.InvalidFile}
+    }
+    b.total+=t.bytes
+    b.largest=std.num.max(b.largest,t.bytes)
+    raw
+}
+
+priv fn elapsed_ns(start:u64)->u64 needs {std.sys.Clock} {
+    let now=std.sys.Clock.now()
+    if now>=start {now-start} else {0}
+}
+priv fn cpu_pair(a:ExpertSpan,aw:[u8],ax:[f32],b:ExpertSpan,bw:[u8],bx:[f32],
+    mut ao:[f32],mut bo:[f32]) fails {altra.cpu.CpuError} {
+    altra.cpu.matvec_gguf(a.ggml_type,aw,ax,mut ao)?
+    altra.cpu.matvec_gguf(b.ggml_type,bw,bx,mut bo)?
+}
+priv fn gpu_pair(mut gpu:altra.gpu.Q8GraphRuntime,reverse:bool,
+    a:ExpertSpan,aw:[u8],ax:[f32],b:ExpertSpan,bw:[u8],bx:[f32],mut ao:[f32],mut bo:[f32])
+    ->altra.gpu.GraphMatvecReport needs {altra.gpu.Loader,altra.gpu.CL,std.sys.Clock}
+    fails {altra.gpu.KernelError} {
+    if reverse {
+        altra.gpu.graph_expert_pair(mut gpu,b.offset,bw,bx,b.rows.to_u32(),b.cols.to_u32(),mut bo,
+            aw,ax,a.rows.to_u32(),a.cols.to_u32(),mut ao)?
+    } else {
+        altra.gpu.graph_expert_pair(mut gpu,a.offset,aw,ax,a.rows.to_u32(),a.cols.to_u32(),mut ao,
+            bw,bx,b.rows.to_u32(),b.cols.to_u32(),mut bo)?
+    }
+}
+priv fn pair_projection(mut gpu:altra.gpu.Q8GraphRuntime,mut planner:altra.moe_placement.Planner,
+    key:altra.moe_placement.Key,io_ns:u64,
+    a:ExpertSpan,aw:[u8],ax:[f32],b:ExpertSpan,bw:[u8],bx:[f32])
+    -> (Vec<f32>,Vec<f32>,u64,u64)
+    needs {altra.gpu.Loader,altra.gpu.CL,std.sys.Clock}
+    fails {altra.cpu.CpuError,altra.gpu.KernelError} {
+    let ao=Vec.filled<f32>(a.rows,0.0)
+    let bo=Vec.filled<f32>(b.rows,0.0)
+    let choice=altra.moe_placement.choose(planner,key,io_ns,a.ggml_type==8&&b.ggml_type==8)
+    let reversed=choice==.CalibrateB || choice==.GpuB
+    let candidate=if reversed {altra.moe_placement.reverse(key)} else {key}
+    let pairs:u64=0
+    let fallbacks:u64=0
+    if choice==.CalibrateA || choice==.CalibrateB {
+        // Both measured strategies execute actual live weights/activations.
+        // The calibration step always publishes CPU values, even on exact GPU
+        // parity. No speed claim based on the doubled calibration cost.
+        let cpu_start=std.sys.Clock.now()
+        cpu_pair(a,aw,ax,b,bw,bx,mut ao,mut bo)?
+        let cpu_elapsed=elapsed_ns(cpu_start)
+        let ga=Vec.filled<f32>(a.rows,0.0)
+        let gb=Vec.filled<f32>(b.rows,0.0)
+        let gpu_start=std.sys.Clock.now()
+        let attempt=try gpu_pair(mut gpu,reversed,a,aw,ax,b,bw,bx,mut ga,mut gb)
+        let gpu_elapsed=elapsed_ns(gpu_start)
+        let physical=false
+        let exact=false
+        if attempt is .Ok(report) {
+            physical=report.execution!=.CpuFallback && report.execution!=.CpuOnly
+            exact=ao==ga && bo==gb
+        }
+        altra.moe_placement.observe_trial_id(mut planner,candidate,if reversed {b.offset} else {a.offset},cpu_elapsed,gpu_elapsed,io_ns,physical,exact)
+        altra.moe_placement.observe_commit(mut planner,candidate,cpu_elapsed,io_ns,false,false)
+    } else if choice==.GpuA || choice==.GpuB {
+        let start=std.sys.Clock.now()
+        let attempt=try gpu_pair(mut gpu,reversed,a,aw,ax,b,bw,bx,mut ao,mut bo)
+        match move attempt {
+            .Ok(report)=>{
+                if report.execution==.CpuFallback {
+                    fallbacks=1
+                    if altra.moe_placement.is_adaptive(planner) {cpu_pair(a,aw,ax,b,bw,bx,mut ao,mut bo)?}
+                }
+                else if report.execution!=.CpuOnly {pairs=1}
+            }
+            .Err(e)=>{
+                if !altra.moe_placement.is_adaptive(planner) {fail e}
+                cpu_pair(a,aw,ax,b,bw,bx,mut ao,mut bo)?
+                fallbacks=1
+            }
+        }
+        altra.moe_placement.observe_commit(mut planner,candidate,elapsed_ns(start),io_ns,pairs==1,fallbacks==1)
+    } else {
+        let start=std.sys.Clock.now()
+        cpu_pair(a,aw,ax,b,bw,bx,mut ao,mut bo)?
+        altra.moe_placement.observe_commit(mut planner,key,elapsed_ns(start),io_ns,false,false)
+    }
+    (move ao,move bo,pairs,fallbacks)
+}
+
+// Placement-only prediction and exact range integrity. Router always runs on
+// actual input; cache/independent GPU pair can only alter where exact selected
+// expert projections execute, never their IDs, weights or merge order.
+pub fn forward_layer_runtime_planned(fd:std.os.Fd,layer:Layer,x:[f32],scope:u64,layer_id:u64,token:u64,
+    phase:altra.policy.CachePhase,source:altra.transfer.Source,mut runtime:altra.expert_runtime.Runtime,
+    mut gpu:altra.gpu.Q8GraphRuntime,mut planner:altra.moe_placement.Planner,max_range:u64,max_total:u64)
+    -> RuntimeResult needs {std.sys.Fs,std.os.Libc,std.sys.Clock,altra.gpu.Loader,altra.gpu.CL}
+    fails {MoeError,std.sys.IoError,altra.cpu.CpuError,altra.expert_runtime.RuntimeError,
+           altra.transfer.TransferError,altra.policy.AdmissionError,altra.forecast.ForecastError,altra.gpu.KernelError} {
+    let observed=std.sys.Fs.stat_fd(fd)?
+    if observed.kind!=.File || !altra.transfer.source_matches_snapshot(source,observed) {fail MoeError.FileChanged}
+    if max_range==0 || max_range>16*1024*1024 || max_total==0 || max_total>256*1024*1024 {fail MoeError.BudgetRefused}
+    let budget=ReadBudget{total:0,largest:0,max_range:max_range,max_total:max_total}
+    let c=layer.config
+    if x.len()!=c.hidden {fail MoeError.Shape}
+    let w=Vec.filled<f32>(c.hidden,0.0)
+    altra.cpu.decode_f32_row(read_weights(fd,layer.norm,observed.len,mut budget)?,mut w)?
+    let .Ok(z)=altra.model.rms_norm(x,w,0.00001) else {fail MoeError.NonFinite}
+    let logits=multiply_file(fd,layer.gate,z,observed.len,mut budget)?
+    let bias=Vec.filled<f32>(c.experts,0.0)
+    altra.cpu.decode_f32_row(read_weights(fd,layer.bias,observed.len,mut budget)?,mut bias)?
+    let selected=route(logits,bias,c.topk)?
+    altra.expert_runtime.observe_routes(mut runtime,token,layer_id,phase,selected.ids)?
+    let direct_before=altra.expert_runtime.counters(runtime).direct_actual_bytes
+    let local_bytes=budget.total
+    let out=Vec.filled<f32>(c.hidden,0.0)
+    let gpairs:u64=0
+    let fallbacks:u64=0
+    let i:u64=0
+    while i<selected.ids.len() {
+        let id=selected.ids[i]
+        let spans=selected_spans(layer,id)?
+        if i+1<selected.ids.len() {
+            let id2=selected.ids[i+1]
+            let s2=selected_spans(layer,id2)?
+            // Keep raw pair lifetimes scoped to a single projection, bounded
+            // by two range buffers; preserve sequential original merge order.
+            let (ga,gb,n1,f1)={
+                let start=std.sys.Clock.now()
+                let a=cached_range(mut runtime,source,runtime_key(scope,layer_id,id,0,spans[0]),spans[0],phase,mut budget)?
+                let b=cached_range(mut runtime,source,runtime_key(scope,layer_id,id2,0,s2[0]),s2[0],phase,mut budget)?
+                pair_projection(mut gpu,mut planner,altra.moe_placement.Key{layer:layer_id,expert_a:id,expert_b:id2,bundle:0,phase:phase},elapsed_ns(start),spans[0],a,z,s2[0],b,z)?
+            }
+            let (ua,ub,n2,f2)={
+                let start=std.sys.Clock.now()
+                let a=cached_range(mut runtime,source,runtime_key(scope,layer_id,id,2,spans[2]),spans[2],phase,mut budget)?
+                let b=cached_range(mut runtime,source,runtime_key(scope,layer_id,id2,2,s2[2]),s2[2],phase,mut budget)?
+                pair_projection(mut gpu,mut planner,altra.moe_placement.Key{layer:layer_id,expert_a:id,expert_b:id2,bundle:2,phase:phase},elapsed_ns(start),spans[2],a,z,s2[2],b,z)?
+            }
+            for j in 0..c.intermediate {
+                ga[j]=ga[j]*sigmoid(ga[j])*ua[j]
+                gb[j]=gb[j]*sigmoid(gb[j])*ub[j]
+            }
+            let (da,db,n3,f3)={
+                let start=std.sys.Clock.now()
+                let a=cached_range(mut runtime,source,runtime_key(scope,layer_id,id,1,spans[1]),spans[1],phase,mut budget)?
+                let b=cached_range(mut runtime,source,runtime_key(scope,layer_id,id2,1,s2[1]),s2[1],phase,mut budget)?
+                pair_projection(mut gpu,mut planner,altra.moe_placement.Key{layer:layer_id,expert_a:id,expert_b:id2,bundle:1,phase:phase},elapsed_ns(start),spans[1],a,ga,s2[1],b,gb)?
+            }
+            for d in 0..c.hidden {
+                out[d]+=selected.weights[i]*da[d]
+                out[d]+=selected.weights[i+1]*db[d]
+            }
+            gpairs+=n1+n2+n3
+            fallbacks+=f1+f2+f3
+            i+=2
+        } else {
+            let gate=Vec.filled<f32>(c.intermediate,0.0)
+            let up=Vec.filled<f32>(c.intermediate,0.0)
+            {
+                let raw=cached_range(mut runtime,source,runtime_key(scope,layer_id,id,0,spans[0]),spans[0],phase,mut budget)?
+                altra.cpu.matvec_gguf(spans[0].ggml_type,raw,z,mut gate)?
+            }
+            {
+                let raw=cached_range(mut runtime,source,runtime_key(scope,layer_id,id,2,spans[2]),spans[2],phase,mut budget)?
+                altra.cpu.matvec_gguf(spans[2].ggml_type,raw,z,mut up)?
+            }
+            for j in 0..c.intermediate {gate[j]=gate[j]*sigmoid(gate[j])*up[j]}
+            let down=Vec.filled<f32>(c.hidden,0.0)
+            {
+                let raw=cached_range(mut runtime,source,runtime_key(scope,layer_id,id,1,spans[1]),spans[1],phase,mut budget)?
+                altra.cpu.matvec_gguf(spans[1].ggml_type,raw,gate,mut down)?
+            }
+            for d in 0..c.hidden {out[d]+=selected.weights[i]*down[d]}
+            i+=1
+        }
+    }
+    for val in out {if !std.f32.is_finite(val) {fail MoeError.NonFinite}}
+    if std.sys.Fs.stat_fd(fd)?!=observed || !altra.transfer.source_matches_snapshot(source,observed) {fail MoeError.FileChanged}
+    let direct_after=altra.expert_runtime.counters(runtime).direct_actual_bytes
+    RuntimeResult {route:move selected,output:move out,logical_bytes:budget.total,
+        actual_bytes:local_bytes+direct_after-direct_before,largest_range:budget.largest,gpu_pairs:gpairs,gpu_fallbacks:fallbacks}
+}
+
+// Compatibility entry: fixed explicit modes retain prior semantics.
+pub fn forward_layer_runtime(fd:std.os.Fd,layer:Layer,x:[f32],scope:u64,layer_id:u64,token:u64,
+    phase:altra.policy.CachePhase,source:altra.transfer.Source,mut runtime:altra.expert_runtime.Runtime,
+    mut gpu:altra.gpu.Q8GraphRuntime,hybrid:bool,max_range:u64,max_total:u64)
+    -> RuntimeResult needs {std.sys.Fs,std.os.Libc,std.sys.Clock,altra.gpu.Loader,altra.gpu.CL}
+    fails {MoeError,std.sys.IoError,altra.cpu.CpuError,altra.expert_runtime.RuntimeError,
+           altra.transfer.TransferError,altra.policy.AdmissionError,altra.forecast.ForecastError,altra.gpu.KernelError} {
+    let mode:altra.moe_placement.Mode=if hybrid {.FixedHybrid}else{.Cpu}
+    let planner=altra.moe_placement.new(mode,false,0)
+    forward_layer_runtime_planned(fd,layer,x,scope,layer_id,token,phase,source,mut runtime,mut gpu,
+        mut planner,max_range,max_total)?
+}

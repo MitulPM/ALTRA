@@ -6,6 +6,7 @@ namespace altra.gguf
 pub enum ParseError {
     BadMagic
     UnsupportedVersion
+    UnsupportedShards
     Truncated
     LimitExceeded
     Overflow
@@ -252,6 +253,11 @@ priv fn parse(data: [u8], file_len: u64) -> ModelHeader fails { ParseError } {
     let alignment: u64 = 32
     for _ in 0..metadata_count {
         let name = read_name(data, mut c, true)?
+        // Only self-contained single-file artifacts are qualified. Reject all
+        // official split manifest keys even when a malformed shard claims count=1.
+        if name == "split.no" || name == "split.count" || name == "split.tensors.count" {
+            fail .UnsupportedShards
+        }
         let code = read_u32(data, mut c)?
         let start = c.pos
         if name == "general.alignment" {

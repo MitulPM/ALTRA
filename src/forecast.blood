@@ -1,0 +1,239 @@
+namespace altra.forecast
+
+/// Online placement-only predictor. Learns from exact route IDs supplied by
+/// the native router, never selects, weights or replaces an expert.
+@derive(Copy, Eq)
+pub enum ForecastError {
+    BadBounds
+    InvalidRoute
+    DuplicateObservation
+    Overflow
+}
+@derive(Copy, Eq)
+pub struct Config {
+    pub layers: u64
+    pub experts: u64
+    pub route_width: u64
+    pub min_observations: u64
+    pub recency_window: u64
+    pub decay_interval: u64
+    pub max_predictions: u64
+    pub metadata_limit_bytes: u64
+}
+@derive(Copy)
+priv struct Count {
+    count: u64
+    last: u64
+}
+priv struct Previous {
+    valid: bool
+    token: u64
+    layer: u64
+    ids: Vec<u64>
+}
+priv struct History {
+    tick: u64
+    observed: Vec<u64>
+    hits: Vec<Count>
+    adjacency_exposure: Vec<u64>
+    adjacency_hits: Vec<u64>
+    previous: Previous
+}
+pub struct Forecaster {
+    priv config: Config
+    priv prefill: History
+    priv decode: History
+}
+@derive(Copy, Eq)
+pub struct Prediction {
+    pub layer: u64
+    pub expert: u64
+    pub probability_ppm: u64
+    pub sample_count: u64
+    pub adjacent_evidence: bool
+}
+priv fn checked_mul(a: u64,b: u64) -> u64 fails {ForecastError} {
+    if a!=0 && b>std.u64.MAX/a {fail .Overflow}
+    a*b
+}
+priv fn checked_add(a:u64,b:u64) -> u64 fails {ForecastError} {
+    if b>std.u64.MAX-a {fail .Overflow}
+    a+b
+}
+/// Conservative payload allowance, includes previous route vectors and
+/// allocator/metadata overhead margin. This is not RSS.
+pub fn metadata_required(c:Config) -> u64 fails {ForecastError} {
+    if c.layers==0 || c.layers>64 || c.experts==0 || c.experts>128 ||
+       c.route_width==0 || c.route_width>c.experts || c.route_width>16 ||
+       c.max_predictions==0 || c.max_predictions>c.experts ||
+       c.min_observations==0 || c.recency_window==0 || c.decay_interval<c.min_observations ||
+       c.decay_interval>1000000 {fail .BadBounds}
+    let n=checked_mul(c.layers,c.experts)?
+    let matrix=checked_mul(n,c.experts)?
+    let per=checked_add(checked_mul(matrix,8)?,checked_mul(n,24)?)?
+    checked_add(checked_mul(checked_add(per,checked_mul(c.layers+c.route_width,8)?)?,2)?,4096)?
+}
+priv fn history(c:Config) -> History {
+    let n=c.layers*c.experts
+    History {tick:0,observed:Vec.filled<u64>(c.layers,0),
+        hits:Vec.filled<Count>(n,Count {count:0,last:0}),
+        adjacency_exposure:Vec.filled<u64>(n,0),
+        adjacency_hits:Vec.filled<u64>(n*c.experts,0),
+        previous:Previous {valid:false,token:0,layer:0,ids:[]}}
+}
+pub fn new(c:Config) -> Forecaster fails {ForecastError} {
+    if metadata_required(c)?>c.metadata_limit_bytes {fail .BadBounds}
+    Forecaster {config:c,prefill:history(c),decode:history(c)}
+}
+priv fn validate_route(c:Config,layer:u64,ids:[u64]) fails {ForecastError} {
+    if layer>=c.layers || ids.len()!=c.route_width {fail .InvalidRoute}
+    for i in 0..ids.len() {
+        if ids[i]>=c.experts {fail .InvalidRoute}
+        for j in 0..i {if ids[i]==ids[j] {fail .InvalidRoute}}
+    }
+}
+priv fn decay(mut h:History) {
+    for i in 0..h.observed.len(){h.observed[i]/=2}
+    for i in 0..h.hits.len(){h.hits[i].count/=2}
+    for i in 0..h.adjacency_exposure.len(){h.adjacency_exposure[i]/=2}
+    for i in 0..h.adjacency_hits.len(){h.adjacency_hits[i]/=2}
+}
+priv fn observe(mut h:History,c:Config,token:u64,layer:u64,ids:[u64]) fails {ForecastError} {
+    if h.previous.valid && token==h.previous.token && layer==h.previous.layer {
+        fail .DuplicateObservation
+    }
+    h.tick=checked_add(h.tick,1)?
+    if h.tick%c.decay_interval==0 {decay(mut h)}
+    h.observed[layer]=checked_add(h.observed[layer],1)?
+    for id in ids {
+        let i=layer*c.experts+id
+        h.hits[i].count=checked_add(h.hits[i].count,1)?
+        h.hits[i].last=h.tick
+    }
+    // Same logical token and adjacent physical layers only. Never artificial
+    // transitions across sequence resets, phase switches or skipped layers.
+    if h.previous.valid && token==h.previous.token && layer==h.previous.layer+1 {
+        for prev in h.previous.ids {
+            let row=layer*c.experts+prev
+            h.adjacency_exposure[row]=checked_add(h.adjacency_exposure[row],1)?
+            for id in ids {
+                let p=row*c.experts+id
+                h.adjacency_hits[p]=checked_add(h.adjacency_hits[p],1)?
+            }
+        }
+    }
+    h.previous=Previous {valid:true,token,layer,ids:ids.to_vec()}
+}
+pub fn observe_routes(mut f:Forecaster, token:u64, layer:u64, phase:altra.policy.CachePhase,
+                      ids:[u64]) fails {ForecastError} {
+    validate_route(f.config,layer,ids)?
+    if phase==.Prefill {observe(mut f.prefill,f.config,token,layer,ids)?}
+    else {observe(mut f.decode,f.config,token,layer,ids)?}
+}
+/// Boundary cuts adjacency, not learned phase-local statistics.
+pub fn reset_sequence(mut f:Forecaster){
+    f.prefill.previous.valid=false
+    f.decode.previous.valid=false
+}
+priv fn ppm(n:u64,d:u64) -> u64 {
+    if d==0 {return 0}
+    std.num.min(1000000,(n.to_f64()*1000000.0/d.to_f64()).to_u64())
+}
+priv fn score(h:History,c:Config,token:u64,layer:u64,id:u64) -> Prediction {
+    let i=layer*c.experts+id
+    let count=h.observed[layer]
+    let frequency=ppm(h.hits[i].count,count)
+    let age=h.tick-h.hits[i].last
+    let recent=if h.hits[i].last==0 || age>=c.recency_window {0}
+        else {ppm(c.recency_window-age,c.recency_window)}
+    let adjacent: u64=0
+    let rows:u64=0
+    let adj_samples:u64=0
+    if h.previous.valid && h.previous.token==token && layer==h.previous.layer+1 {
+        for prev in h.previous.ids {
+            let row=layer*c.experts+prev
+            let samples=h.adjacency_exposure[row]
+            if samples>=c.min_observations {
+                adjacent+=ppm(h.adjacency_hits[row*c.experts+id],samples)
+                rows+=1
+                adj_samples=std.num.max(adj_samples,samples)
+            }
+        }
+    }
+    let enough=count>=c.min_observations
+    let value=if rows>0 {(frequency*3+recent*2+(adjacent/rows)*5)/10}
+        else if enough {(frequency*3+recent*2)/5}
+        else {0}
+    Prediction {layer,expert:id,probability_ppm:value,sample_count:std.num.max(count,adj_samples),
+                adjacent_evidence:rows>0}
+}
+priv fn predict(h:History,c:Config,token:u64,layer:u64,limit:u64) -> Vec<Prediction> {
+    let selected=Vec.filled<bool>(c.experts,false)
+    let out:Vec<Prediction>=[]
+    for _i in 0..limit {
+        let best:Option<Prediction>=.None
+        for id in 0..c.experts {
+            if selected[id] {continue}
+            let p=score(h,c,token,layer,id)
+            if p.probability_ppm==0 {continue}
+            if best is .Some(prior) {
+                if p.probability_ppm>prior.probability_ppm {best=.Some(p)}
+            } else {best=.Some(p)}
+        }
+        let .Some(p)=best else {break}
+        selected[p.expert]=true
+        out.push(p)
+    }
+    out
+}
+pub fn forecast_next(f:Forecaster,token:u64,layer:u64,phase:altra.policy.CachePhase,
+                    limit:u64) -> Vec<Prediction> fails {ForecastError} {
+    if layer>=f.config.layers || limit>f.config.max_predictions {fail .BadBounds}
+    if phase==.Prefill {return predict(f.prefill,f.config,token,layer,limit)}
+    predict(f.decode,f.config,token,layer,limit)
+}
+pub fn observations(f:Forecaster,layer:u64,phase:altra.policy.CachePhase) -> u64 fails {ForecastError} {
+    if layer>=f.config.layers {fail .BadBounds}
+    if phase==.Prefill {return f.prefill.observed[layer]}
+    f.decode.observed[layer]
+}
+
+priv fn test_config() -> Config {
+    Config {layers:4,experts:4,route_width:1,min_observations:2,recency_window:16,
+        decay_interval:100,max_predictions:4,metadata_limit_bytes:65536}
+}
+test "S11 phase-specific frequency and adjacent layer conditional predictions" {
+    let f=new(test_config())?
+    for t in 0..3 {
+        observe_routes(mut f,t,1,.Decode,[0])?
+        observe_routes(mut f,t,2,.Decode,[3])?
+    }
+    for t in 0..3 {
+        observe_routes(mut f,t,1,.Prefill,[0])?
+        observe_routes(mut f,t,2,.Prefill,[1])?
+    }
+    observe_routes(mut f,4,1,.Decode,[0])?
+    let d=forecast_next(f,4,2,.Decode,1)?
+    assert d.len()==1 && d[0].expert==3 && d[0].adjacent_evidence
+    observe_routes(mut f,4,1,.Prefill,[0])?
+    let p=forecast_next(f,4,2,.Prefill,1)?
+    assert p.len()==1 && p[0].expert==1 && p[0].adjacent_evidence
+    reset_sequence(mut f)
+    let d2=forecast_next(f,4,2,.Decode,1)?
+    assert d2[0].expert==3 && !d2[0].adjacent_evidence
+}
+test "S11 predictor no leak from unknown future route, duplicate or bad ID" {
+    let c=test_config()
+    c.route_width=2
+    let f=new(c)?
+    assert forecast_next(f,0,2,.Decode,2)?.is_empty()
+    assert (try observe_routes(mut f,0,0,.Decode,[1,1])).is_err()
+    assert (try observe_routes(mut f,0,0,.Decode,[1,4])).is_err()
+    observe_routes(mut f,0,0,.Decode,[1,2])?
+    assert (try observe_routes(mut f,0,0,.Decode,[1,2])).is_err()
+    assert observations(f,0,.Decode)?==1
+    assert forecast_next(f,0,1,.Decode,2)?.is_empty()
+    let small=test_config()
+    small.metadata_limit_bytes=1
+    assert (try new(small)).is_err()
+}
