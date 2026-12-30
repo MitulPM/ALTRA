@@ -1,0 +1,525 @@
+namespace altra.replay
+
+/// This module replays serialized demand traces and models critical-path costs.
+/// It performs no hardware I/O and is not a benchmark of full inference.
+@derive(Copy, Eq)
+pub enum TraceKind {
+    Synthetic
+    CalibrationCallerAttested
+    HeldOutCallerAttested
+}
+@derive(Copy, Eq)
+pub enum ReplayError {
+    BadIdentity
+    BadBounds
+    InconsistentBytes
+    Overflow
+    WorkLimit
+    Invariant
+}
+pub struct Event {
+    pub key: altra.policy.ExpertKey
+    pub phase: altra.policy.CachePhase
+    pub bytes: u64
+    pub resident_ns: u64
+    pub uncached_ns: u64
+    pub movement_ns: u64
+}
+@derive(Copy, Eq)
+priv struct KeyBytes {
+    key: altra.policy.ExpertKey
+    bytes: u64
+}
+pub struct Trace {
+    priv model_scope: u64
+    priv trace_id: u64
+    priv kind: TraceKind
+    priv max_events: u64
+    priv events: Vec<Event>
+    priv keys: Vec<KeyBytes>
+}
+pub fn trace_new(model_scope: u64, trace_id: u64, kind: TraceKind,
+                 max_events: u64) -> Trace fails { ReplayError } {
+    if max_events == 0 || max_events > 100000 { fail .BadBounds }
+    Trace { model_scope, trace_id, kind, max_events, events: [], keys: [] }
+}
+pub fn trace_kind(t: Trace) -> TraceKind { t.kind }
+pub fn trace_len(t: Trace) -> u64 { t.events.len() }
+pub fn trace_push(mut t: Trace, move event: Event) fails { ReplayError } {
+    if event.key.scope != t.model_scope { fail .BadIdentity }
+    if event.bytes == 0 || t.events.len() >= t.max_events { fail .BadBounds }
+    if event.movement_ns > std.u64.MAX - event.resident_ns { fail .Overflow }
+    let known = for prior in t.keys {
+        if prior.key == event.key {
+            if prior.bytes != event.bytes { fail .InconsistentBytes }
+            break true
+        }
+    } else { false }
+    if !known {
+        if t.keys.len() >= 4096 { fail .BadBounds }
+        t.keys.push(KeyBytes { key: event.key, bytes: event.bytes })
+    }
+    t.events.push(move event)
+}
+@derive(Copy, Eq)
+pub enum Policy {
+    Off
+    Lru
+    Frequency
+    Cost
+    ProtectedCost
+}
+@derive(Copy, Eq)
+pub struct Metrics {
+    pub hits: u64
+    pub misses: u64
+    pub promotions: u64
+    pub evictions: u64
+    pub moved_bytes: u64
+    pub peak_bytes: u64
+    pub modeled_ns: u64
+}
+@derive(Copy, Eq)
+pub struct ReplayOptions {
+    pub capacity_bytes: u64
+    pub protected_bytes: u64
+    pub max_keys: u64
+    pub reuse_horizon: u64
+    pub replacement_margin_ns: u64
+    pub max_work: u64 = 10000000
+}
+pub struct ReplaySummary {
+    pub kind: TraceKind
+    pub trace_id: u64
+    pub model_scope: u64
+    pub capacity_bytes: u64
+    pub policy: Policy
+    pub metrics: Metrics
+}
+@derive(Copy, Eq)
+priv struct DemandStats {
+    count: u64
+    recent_tick: u64
+    resident_ns: u64
+    uncached_ns: u64
+    movement_ns: u64
+}
+priv struct Item {
+    key: altra.policy.ExpertKey
+    bytes: u64
+    resident: bool
+    protected: bool
+    hit_count: u64
+    train_prefill: u64
+    train_decode: u64
+    prefill: DemandStats
+    decode: DemandStats
+}
+priv fn empty_stats() -> DemandStats {
+    DemandStats { count: 0, recent_tick: 0, resident_ns: 0, uncached_ns: 0, movement_ns: 0 }
+}
+priv fn empty_metrics() -> Metrics {
+    Metrics { hits: 0, misses: 0, promotions: 0, evictions: 0, moved_bytes: 0, peak_bytes: 0, modeled_ns: 0 }
+}
+priv fn sum(a: u64, b: u64) -> u64 fails { ReplayError } {
+    if b > std.u64.MAX - a { fail .Overflow }
+    a + b
+}
+priv fn item_index(items: [Item], key: altra.policy.ExpertKey) -> Option<u64> {
+    for i in 0..items.len() { if items[i].key == key { return .Some(i) } }
+    .None
+}
+priv fn ensure_item(mut items: Vec<Item>, event: Event, max_keys: u64) -> u64 fails { ReplayError } {
+    if item_index(items, event.key) is .Some(i) {
+        if items[i].bytes != event.bytes { fail .InconsistentBytes }
+        return i
+    }
+    if items.len() >= max_keys { fail .BadBounds }
+    let i = items.len()
+    items.push(Item { key: event.key, bytes: event.bytes, resident: false, protected: false,
+        hit_count: 0, train_prefill: 0, train_decode: 0, prefill: empty_stats(), decode: empty_stats() })
+    i
+}
+/// Cost fitting never reads future evaluation events. Calibration records may
+/// initialize reuse counts, but they cannot preload any resident bytes.
+priv fn train(mut items: Vec<Item>, calibration: Trace, evaluation: Trace,
+              max_keys: u64) fails { ReplayError } {
+    if calibration.model_scope != evaluation.model_scope ||
+        calibration.trace_id == evaluation.trace_id ||
+        calibration.kind == .HeldOutCallerAttested ||
+        evaluation.kind == .CalibrationCallerAttested ||
+        (evaluation.kind == .HeldOutCallerAttested && calibration.kind != .CalibrationCallerAttested) {
+        fail .BadIdentity
+    }
+    for event in calibration.events {
+        let i = ensure_item(mut items, event, max_keys)?
+        if event.phase == .Prefill {
+            items[i].train_prefill = sum(items[i].train_prefill, 1)?
+            items[i].prefill.resident_ns = event.resident_ns
+            items[i].prefill.uncached_ns = event.uncached_ns
+            items[i].prefill.movement_ns = event.movement_ns
+        } else {
+            items[i].train_decode = sum(items[i].train_decode, 1)?
+            items[i].decode.resident_ns = event.resident_ns
+            items[i].decode.uncached_ns = event.uncached_ns
+            items[i].decode.movement_ns = event.movement_ns
+        }
+    }
+}
+priv fn phase_value(item: Item, phase: altra.policy.CachePhase, horizon: u64) -> f64
+    fails { ReplayError, altra.policy.AdmissionError } {
+    let stat = if phase == .Prefill { item.prefill } else { item.decode }
+    let learned = if phase == .Prefill { item.train_prefill } else { item.train_decode }
+    let reuses = std.num.min(horizon, std.num.max(1, sum(learned, stat.count)?))
+    altra.policy.cache_value(reuses, stat.uncached_ns, stat.resident_ns,
+        stat.movement_ns, 0, item.bytes)?
+}
+priv fn value(item: Item, horizon: u64) -> f64 fails { ReplayError, altra.policy.AdmissionError } {
+    phase_value(item, .Prefill, horizon)? + phase_value(item, .Decode, horizon)?
+}
+priv fn note_demand(mut item: Item, event: Event, tick: u64) fails { ReplayError } {
+    if event.phase == .Prefill {
+        item.prefill.count = sum(item.prefill.count, 1)?
+        item.prefill.recent_tick = tick
+        item.prefill.resident_ns = event.resident_ns
+        item.prefill.uncached_ns = event.uncached_ns
+        item.prefill.movement_ns = event.movement_ns
+    } else {
+        item.decode.count = sum(item.decode.count, 1)?
+        item.decode.recent_tick = tick
+        item.decode.resident_ns = event.resident_ns
+        item.decode.uncached_ns = event.uncached_ns
+        item.decode.movement_ns = event.movement_ns
+    }
+}
+priv fn frequency(i: Item) -> u64 fails { ReplayError } {
+    sum(sum(i.prefill.count, i.decode.count)?, sum(i.train_prefill, i.train_decode)?)?
+}
+priv fn recent(i: Item) -> u64 { std.num.max(i.prefill.recent_tick, i.decode.recent_tick) }
+priv fn before_victim(a: Item, b: Item, policy: Policy, horizon: u64)
+    -> bool fails { ReplayError, altra.policy.AdmissionError } {
+    if policy == .ProtectedCost && a.protected != b.protected { return !a.protected }
+    if policy == .Lru { return recent(a) < recent(b) }
+    if policy == .Frequency {
+        let fa = frequency(a)?
+        let fb = frequency(b)?
+        if fa != fb { return fa < fb }
+        return recent(a) < recent(b)
+    }
+    let va = value(a, horizon)?
+    let vb = value(b, horizon)?
+    if va != vb { return va < vb }
+    recent(a) < recent(b)
+}
+priv fn pick_victim(items: [Item], selected: Vec<u64>, policy: Policy, horizon: u64)
+    -> Option<u64> fails { ReplayError, altra.policy.AdmissionError } {
+    let best: Option<u64> = .None
+    for i in 0..items.len() {
+        if !items[i].resident || selected.contains(i) { continue }
+        if best is .Some(j) {
+            if before_victim(items[i], items[j], policy, horizon)? { best = .Some(i) }
+        } else { best = .Some(i) }
+    }
+    best
+}
+pub fn replay(evaluation: Trace, calibration: Trace, options: ReplayOptions, policy: Policy)
+    -> ReplaySummary fails { ReplayError, altra.policy.AdmissionError } {
+    if options.protected_bytes > options.capacity_bytes || options.max_keys == 0 ||
+        options.max_keys > 4096 || options.reuse_horizon == 0 || options.reuse_horizon > 100000 {
+        fail .BadBounds
+    }
+    let items: Vec<Item> = []
+    if options.max_work == 0 || options.max_work > 50000000 { fail .BadBounds }
+    let work: u64 = 0
+    for _event in calibration.events {
+        charge_work(mut work, options.max_keys, options.max_work)?
+    }
+    train(mut items, calibration, evaluation, options.max_keys)?
+    let m = empty_metrics()
+    let used: u64 = 0
+    let protected: u64 = 0
+    for index in 0..evaluation.events.len() {
+        let e = evaluation.events[index]
+        charge_work(mut work, std.num.max(1, items.len()), options.max_work)?
+        let i = ensure_item(mut items, e, options.max_keys)?
+        // Current demand/cost becomes available now; never read later events.
+        note_demand(mut items[i], e, index + 1)?
+        if items[i].resident {
+            m.hits = sum(m.hits, 1)?
+            m.modeled_ns = sum(m.modeled_ns, e.resident_ns)?
+            items[i].hit_count = sum(items[i].hit_count, 1)?
+            if policy == .ProtectedCost && !items[i].protected && items[i].hit_count >= 2 &&
+                e.bytes <= options.protected_bytes - protected {
+                items[i].protected = true
+                protected += e.bytes
+            }
+            continue
+        }
+        m.misses = sum(m.misses, 1)?
+        let promote = policy != .Off && e.bytes <= options.capacity_bytes
+        let victims: Vec<u64> = []
+        let available = options.capacity_bytes - used
+        let candidate_value: f64 = 0.0
+        if promote && (policy == .Cost || policy == .ProtectedCost) {
+            candidate_value = value(items[i], options.reuse_horizon)?
+            if candidate_value <= 0.0 { promote = false }
+        }
+        while promote && available < e.bytes {
+            charge_work(mut work, std.num.max(1, items.len()), options.max_work)?
+            let .Some(v) = pick_victim(items, victims, policy, options.reuse_horizon)? else {
+                promote = false
+                break
+            }
+            victims.push(v)
+            available = sum(available, items[v].bytes)?
+        }
+        if promote && (policy == .Cost || policy == .ProtectedCost) && !victims.is_empty() {
+            let removed_value: f64 = 0.0
+            for v in victims { removed_value += value(items[v], options.reuse_horizon)? * items[v].bytes.to_f64() }
+            if candidate_value * e.bytes.to_f64() <= removed_value + options.replacement_margin_ns.to_f64() {
+                promote = false
+            }
+        }
+        if !promote {
+            m.modeled_ns = sum(m.modeled_ns, e.uncached_ns)?
+            continue
+        }
+        for v in victims {
+            used -= items[v].bytes
+            if items[v].protected { protected -= items[v].bytes }
+            items[v].resident = false
+            items[v].protected = false
+            items[v].hit_count = 0
+            m.evictions = sum(m.evictions, 1)?
+        }
+        used = sum(used, e.bytes)?
+        if used > options.capacity_bytes { fail .Invariant }
+        items[i].resident = true
+        items[i].protected = false
+        items[i].hit_count = 0
+        m.peak_bytes = std.num.max(m.peak_bytes, used)
+        m.promotions = sum(m.promotions, 1)?
+        m.moved_bytes = sum(m.moved_bytes, e.bytes)?
+        m.modeled_ns = sum(m.modeled_ns, sum(e.movement_ns, e.resident_ns)?)?
+    }
+    ReplaySummary { kind: evaluation.kind, trace_id: evaluation.trace_id, model_scope: evaluation.model_scope,
+        capacity_bytes: options.capacity_bytes, policy, metrics: m }
+}
+
+/// Fixed-cost exact offline oracle for demand-admission only. The search
+/// may bypass a miss or evict any subset before admitting that exact key.
+/// It cannot prefetch, alter routes, use future work in online policies,
+/// or claim a hardware latency result.
+@derive(Copy, Eq)
+pub struct OracleOptions {
+    pub capacity_bytes: u64
+    pub max_keys: u64
+    pub max_events: u64
+    pub max_transitions: u64
+}
+pub struct OracleSummary {
+    pub kind: TraceKind
+    pub trace_id: u64
+    pub model_scope: u64
+    pub capacity_bytes: u64
+    pub transitions: u64
+    pub metrics: Metrics
+}
+priv fn bit_count(mask: u64) -> u64 {
+    let rest = mask
+    let n: u64 = 0
+    while rest != 0 {
+        rest &= rest - 1
+        n += 1
+    }
+    n
+}
+priv fn key_index(t: Trace, key: altra.policy.ExpertKey) -> u64 fails { ReplayError } {
+    for i in 0..t.keys.len() { if t.keys[i].key == key { return i } }
+    fail .Invariant
+}
+priv fn subset_bytes(t: Trace, mask: u64) -> u64 fails { ReplayError } {
+    let out: u64 = 0
+    for i in 0..t.keys.len() {
+        if (mask & (1 << i)) != 0 { out = sum(out, t.keys[i].bytes)? }
+    }
+    out
+}
+priv fn charge_work(mut work: u64, units: u64, max: u64) fails { ReplayError } {
+    if work > max || units > max - work { fail .WorkLimit }
+    work += units
+}
+priv fn check_work(mut work: u64, max: u64) fails { ReplayError } {
+    charge_work(mut work, 1, max)?
+}
+priv fn preferable(a: Metrics, b: Metrics) -> bool {
+    if a.modeled_ns != b.modeled_ns { return a.modeled_ns < b.modeled_ns }
+    if a.moved_bytes != b.moved_bytes { return a.moved_bytes < b.moved_bytes }
+    if a.peak_bytes != b.peak_bytes { return a.peak_bytes < b.peak_bytes }
+    if a.misses != b.misses { return a.misses < b.misses }
+    a.evictions < b.evictions
+}
+priv fn record(mut slot: Option<Metrics>, candidate: Metrics) {
+    if slot is .Some(prior) {
+        if preferable(candidate, prior) { slot = .Some(candidate) }
+    } else { slot = .Some(candidate) }
+}
+priv fn count_hit(m: Metrics, cost: u64) -> Metrics fails { ReplayError } {
+    Metrics { hits: sum(m.hits, 1)?, modeled_ns: sum(m.modeled_ns, cost)?, ..m }
+}
+priv fn count_miss(m: Metrics, cost: u64) -> Metrics fails { ReplayError } {
+    Metrics { misses: sum(m.misses, 1)?, modeled_ns: sum(m.modeled_ns, cost)?, ..m }
+}
+priv fn count_admission(m: Metrics, event: Event, evicted: u64, used: u64) -> Metrics fails { ReplayError } {
+    Metrics { misses: sum(m.misses, 1)?, promotions: sum(m.promotions, 1)?,
+        evictions: sum(m.evictions, evicted)?, moved_bytes: sum(m.moved_bytes, event.bytes)?,
+        peak_bytes: std.num.max(m.peak_bytes, used),
+        modeled_ns: sum(m.modeled_ns, sum(event.movement_ns, event.resident_ns)?)?, ..m }
+}
+pub fn oracle(t: Trace, options: OracleOptions) -> OracleSummary fails { ReplayError } {
+    if t.kind == .CalibrationCallerAttested || options.max_keys > 12 ||
+        t.keys.len() > options.max_keys || t.events.len() > options.max_events ||
+        options.max_events > 256 || options.max_transitions == 0 ||
+        options.max_transitions > 50000000 {
+        fail .BadBounds
+    }
+    let states: u64 = 1 << t.keys.len()
+    let bytes = Vec.filled<u64>(states, 0)
+    for mask in 0..states { bytes[mask] = subset_bytes(t, mask)? }
+    let previous = Vec.filled<Option<Metrics>>(states, .None)
+    previous[0] = .Some(empty_metrics())
+    let work: u64 = 0
+    for event in t.events {
+        let key = key_index(t, event.key)?
+        let flag: u64 = 1 << key
+        let following = Vec.filled<Option<Metrics>>(states, .None)
+        for mask in 0..states {
+            if previous[mask] is .Some(m) {
+                check_work(mut work, options.max_transitions)?
+                if (mask & flag) != 0 {
+                    record(mut following[mask], count_hit(m, event.resident_ns)?)
+                } else {
+                    record(mut following[mask], count_miss(m, event.uncached_ns)?)
+                    if event.bytes <= options.capacity_bytes {
+                        let subset = mask
+                        while true {
+                            check_work(mut work, options.max_transitions)?
+                            let next = subset | flag
+                            if bytes[next] <= options.capacity_bytes {
+                                let removed = bit_count(mask) - bit_count(subset)
+                                record(mut following[next], count_admission(m, event, removed, bytes[next])?)
+                            }
+                            if subset == 0 { break }
+                            subset = (subset - 1) & mask
+                        }
+                    }
+                }
+            }
+        }
+        previous = move following
+    }
+    let best: Option<Metrics> = .None
+    for state in previous {
+        if state is .Some(m) { record(mut best, m) }
+    }
+    let .Some(metrics) = best else { fail .Invariant }
+    OracleSummary { kind: t.kind, trace_id: t.trace_id, model_scope: t.model_scope,
+        capacity_bytes: options.capacity_bytes, transitions: work, metrics }
+}
+
+priv fn key(id: u64) -> altra.policy.ExpertKey {
+    altra.policy.ExpertKey { scope: 9, layer: 1, expert: id, bundle: 0, quant: 4, layout: 0, device: 0 }
+}
+priv fn event(id: u64, size: u64, resident: u64, uncached: u64, movement: u64) -> Event {
+    Event { key: key(id), phase: .Decode, bytes: size, resident_ns: resident,
+        uncached_ns: uncached, movement_ns: movement }
+}
+priv fn options(cap: u64) -> ReplayOptions {
+    ReplayOptions { capacity_bytes: cap, protected_bytes: cap, max_keys: 8,
+        reuse_horizon: 10, replacement_margin_ns: 0 }
+}
+priv fn oropts(cap: u64) -> OracleOptions {
+    OracleOptions { capacity_bytes: cap, max_keys: 8, max_events: 64, max_transitions: 10000 }
+}
+test "S11 synthetic exact oracle bypasses expensive miss without changing demands" {
+    let calibration = trace_new(9, 2, .Synthetic, 10)?
+    let eval = trace_new(9, 1, .Synthetic, 10)?
+    trace_push(mut eval, event(0, 4, 2, 20, 5))?
+    trace_push(mut eval, event(1, 4, 2, 3, 50))?
+    trace_push(mut eval, event(0, 4, 2, 20, 5))?
+    let lru = replay(eval, calibration, options(4), .Lru)?
+    let freq = replay(eval, calibration, options(4), .Frequency)?
+    let off = replay(eval, calibration, options(4), .Off)?
+    let cost = replay(eval, calibration, options(4), .Cost)?
+    let optimal = oracle(eval, oropts(4))?
+    assert lru.metrics.misses == 3 && lru.metrics.modeled_ns == 66
+    assert freq.metrics.modeled_ns == 66
+    assert off.metrics.modeled_ns == 43
+    assert optimal.metrics.modeled_ns == 12 && optimal.metrics.hits == 1
+    assert cost.metrics.modeled_ns == 12 && cost.metrics.moved_bytes == 4
+    assert optimal.metrics.peak_bytes == 4 && optimal.kind == .Synthetic
+}
+test "S11 variable capacity and deterministic repeat across cache policies" {
+    let calibration = trace_new(9, 2, .Synthetic, 10)?
+    trace_push(mut calibration, event(0, 5, 5, 50, 10))?
+    trace_push(mut calibration, event(1, 3, 5, 40, 8))?
+    let eval = trace_new(9, 3, .Synthetic, 20)?
+    for _i in 0..2 {
+        trace_push(mut eval, event(0, 5, 5, 50, 10))?
+        trace_push(mut eval, event(1, 3, 5, 40, 8))?
+        trace_push(mut eval, event(2, 2, 5, 30, 4))?
+        trace_push(mut eval, event(0, 5, 5, 50, 10))?
+    }
+    let opts = options(7)
+    let optimal = oracle(eval, oropts(7))?
+    let policies: Vec<Policy> = [.Off, .Lru, .Frequency, .Cost, .ProtectedCost]
+    for p in policies {
+        let first = replay(eval, calibration, opts, p)?
+        let second = replay(eval, calibration, opts, p)?
+        assert first.metrics == second.metrics
+        assert first.metrics.hits + first.metrics.misses == trace_len(eval)
+        assert first.metrics.peak_bytes <= 7
+        assert first.metrics.modeled_ns >= optimal.metrics.modeled_ns
+        assert first.trace_id == 3 && first.kind == .Synthetic
+    }
+    assert optimal.metrics.peak_bytes <= 7
+}
+test "S11 replay rejects scope mismatch inconsistent bytes and leakage" {
+    let eval = trace_new(9, 3, .HeldOutCallerAttested, 2)?
+    trace_push(mut eval, event(0, 4, 2, 20, 5))?
+    assert (try trace_push(mut eval, event(0, 5, 2, 20, 5))).is_err()
+    let wrong = event(1, 4, 2, 20, 5)
+    wrong.key.scope = 8
+    assert (try trace_push(mut eval, move wrong)).is_err()
+    let same_id = trace_new(9, 3, .CalibrationCallerAttested, 10)?
+    let synthetic = trace_new(9, 1, .Synthetic, 10)?
+    let refused_1: Option<ReplaySummary> = try replay(eval, same_id, options(4), .Cost)
+    assert refused_1.is_none()
+    let refused_2: Option<ReplaySummary> = try replay(eval, synthetic, options(4), .Cost)
+    assert refused_2.is_none()
+    let refused_3: Option<ReplaySummary> = try replay(eval, eval, options(4), .Cost)
+    assert refused_3.is_none()
+    let inconsistent = trace_new(9, 1, .CalibrationCallerAttested, 10)?
+    trace_push(mut inconsistent, event(0, 5, 2, 20, 5))?
+    let refused_4: Option<ReplaySummary> = try replay(eval, inconsistent, options(4), .Frequency)
+    assert refused_4.is_none()
+}
+test "S11 bounded oracle and online work refusal zero capacity" {
+    let calibration = trace_new(9, 7, .Synthetic, 10)?
+    let eval = trace_new(9, 8, .Synthetic, 10)?
+    trace_push(mut eval, event(0, 4, 2, 20, 5))?
+    trace_push(mut eval, event(1, 3, 2, 20, 5))?
+    let out = oracle(eval, oropts(0))?
+    assert out.metrics.modeled_ns == 40 && out.metrics.peak_bytes == 0
+    assert replay(eval, calibration, options(0), .Cost)?.metrics.modeled_ns == 40
+    let limited = oropts(10)
+    limited.max_transitions = 1
+    assert (try oracle(eval, limited)).is_err()
+    limited.max_transitions = 100
+    limited.max_keys = 1
+    assert (try oracle(eval, limited)).is_err()
+    let online = options(7)
+    online.max_work = 1
+    let refused_5: Option<ReplaySummary> = try replay(eval, calibration, online, .Lru)
+    assert refused_5.is_none()
+}

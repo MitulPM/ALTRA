@@ -1,0 +1,81 @@
+namespace altra.schedule
+
+// Bounded critical-path estimator for already validated operations. Overlap is
+// never inferred: independent lanes share one serial gate unless simultaneous
+// cost measurements were explicitly qualified by the caller.
+@derive(Copy,Eq)
+pub enum Lane { Cpu, Device, Transfer, Merge }
+
+pub struct Node {
+    pub lane: Lane
+    pub deps: Vec<u64>
+    pub solo_ns:u64
+    pub joint_ns:Option<u64>
+}
+
+pub struct Timeline {
+    pub starting_ns:Vec<u64>
+    pub ending_ns:Vec<u64>
+    pub critical_ns:u64
+    pub simultaneous_costs:bool
+}
+
+pub fn estimate(nodes:[Node],joint_qualified:bool,max_nodes:u64) -> Option<Timeline> {
+    if nodes.len()==0 || max_nodes==0 || max_nodes>4096 || nodes.len()>max_nodes{return .None}
+    let start=Vec.filled<u64>(nodes.len(),0)
+    let end=Vec.filled<u64>(nodes.len(),0)
+    let lanes=Vec.filled<u64>(4,0)
+    let all_ready=0
+    for i in 0..nodes.len() {
+        let node=nodes[i]
+        if node.solo_ns==0 || node.deps.len()>64{return .None}
+        let lane=match node.lane {.Cpu=>0,.Device=>1,.Transfer=>2,.Merge=>3}
+        // Merge shares CPU resources. Unqualified joint execution serializes all.
+        let index=if lane==3 {0} else {lane}
+        let earliest=if joint_qualified {lanes[index]} else {all_ready}
+        for d in node.deps {
+            if d>=i{return .None}
+            earliest=std.num.max(earliest,end[d])
+        }
+        let duration=if joint_qualified {node.joint_ns ?? 0} else {node.solo_ns}
+        if duration==0 || duration>std.u64.MAX-earliest{return .None}
+        start[i]=earliest
+        end[i]=earliest+duration
+        lanes[index]=end[i]
+        all_ready=std.num.max(all_ready,end[i])
+    }
+    .Some(Timeline {starting_ns:move start,ending_ns:move end,critical_ns:all_ready,simultaneous_costs:joint_qualified})
+}
+
+// CPU fixed graph trace reconstructs explicit dependency chain. Real trace
+// measurements feed this diagnostic; no fabricated GPU costs.
+pub fn reconstruct_cpu(layers:[u64],head_ns:u64) -> Option<Timeline> {
+    if layers.len()!=30 || head_ns==0{return .None}
+    let nodes=Vec.with_capacity<Node>(31)
+    for i in 0..layers.len() {
+        let deps=Vec.new<u64>()
+        if i>0 {deps.push(i-1)}
+        nodes.push(Node {lane:.Cpu,deps:move deps,solo_ns:layers[i],joint_ns:.None})
+    }
+    nodes.push(Node {lane:.Cpu,deps:[29],solo_ns:head_ns,joint_ns:.None})
+    estimate(nodes,false,31)
+}
+
+test "critical path serializes without joint proof and models measured joint contention" {
+    let nodes:Vec<Node>=[Node {lane:.Cpu,deps:[],solo_ns:10,joint_ns:.Some(12)},
+        Node {lane:.Transfer,deps:[],solo_ns:5,joint_ns:.Some(8)},
+        Node {lane:.Device,deps:[1],solo_ns:8,joint_ns:.Some(9)},
+        Node {lane:.Merge,deps:[0,2],solo_ns:2,joint_ns:.Some(3)}]
+    let .Some(a)=estimate(nodes,false,4) else {assert false;return}
+    let .Some(b)=estimate(nodes,true,4) else {assert false;return}
+    assert a.critical_ns==25
+    assert b.critical_ns==20
+    assert b.starting_ns[2]==8
+    assert b.starting_ns[3]==17
+}
+test "unknown costs, cycles, overflows rejected" {
+    let a=[Node {lane:.Cpu,deps:[],solo_ns:2,joint_ns:.None}]
+    assert estimate(a,true,1).is_none()
+    assert estimate([Node {lane:.Cpu,deps:[0],solo_ns:2,joint_ns:.None}],false,1).is_none()
+    assert estimate([Node {lane:.Cpu,deps:[],solo_ns:std.u64.MAX,joint_ns:.None},Node {lane:.Cpu,deps:[0],solo_ns:1,joint_ns:.None}],false,2).is_none()
+}

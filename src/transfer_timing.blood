@@ -1,0 +1,57 @@
+namespace altra.transfer_timing
+
+/// Includes serialized dispatch/read/digest/fstat/cache bookkeeping. It is
+/// elapsed host time, not isolated pread latency or overlapped throughput.
+@derive(Copy, Eq)
+pub struct TimedRead {
+    pub report: altra.transfer.ReadReport
+    pub elapsed_ns: Option<u64>
+}
+@derive(Copy, Eq)
+pub struct TimedExecution {
+    pub outcome: altra.transfer.ExecutionOutcome
+    pub elapsed_ns: Option<u64>
+}
+priv fn elapsed(started: u64, ended: u64) -> Option<u64> {
+    if ended < started { return .None }
+    .Some(ended - started)
+}
+pub fn read_timed(source: altra.transfer.Source, range: altra.transfer.RangeSpec,
+                  limits: altra.transfer.ReadLimits, mut dest: [u8], cancelled_before_io: bool)
+    -> TimedRead needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let report = altra.transfer.read_exact_verified(source, range, limits, mut dest, cancelled_before_io)
+    TimedRead { report, elapsed_ns: elapsed(start, std.sys.Clock.now()) }
+}
+pub fn execute_timed(mut e: altra.transfer.Executor, source: altra.transfer.Source,
+                     options: altra.transfer.DispatchOptions) -> TimedExecution
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock }
+    fails { altra.transfer.TransferError, altra.policy.AdmissionError } {
+    let start = std.sys.Clock.now()
+    let outcome = altra.transfer.execute_next(mut e, source, start, options)?
+    TimedExecution { outcome, elapsed_ns: elapsed(start, std.sys.Clock.now()) }
+}
+test "elapsed counter never fabricates negative duration" {
+    assert elapsed(5, 8) == .Some(3)
+    assert elapsed(5, 5) == .Some(0)
+    assert elapsed(5, 4).is_none()
+}
+test "native host timed range preserves actual bytes and independent digest" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("altra-timed-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("weights.bin")?
+        std.sys.Fs.write(path, std.bytes.of_str("abcdefghij"))?
+        let source = altra.transfer.open_source(path, 7, 10)?
+        defer altra.transfer.close_source(move source)
+        let key = altra.policy.ExpertKey { scope: 7, layer: 0, expert: 1, bundle: 0, quant: 8, layout: 0, device: 0 }
+        let range = altra.transfer.RangeSpec { key, offset: 6, length: 4,
+            digest: [151,92,167,43,107,223,14,147,139,204,33,71,39,201,57,247,252,100,16,158,232,241,74,221,69,90,35,100,232,209,69,31] }
+        let limits = altra.transfer.ReadLimits { max_range_bytes: 8, chunk_bytes: 2 }
+        let dest = Vec.filled<u8>(4, 0)
+        let timed = read_timed(source, range, limits, mut dest, false)
+        assert timed.report.status == .Exact && timed.report.actual_bytes == 4
+        assert dest == std.bytes.of_str("ghij")
+        assert timed.elapsed_ns.is_some()
+    }
+}

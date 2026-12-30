@@ -1,0 +1,54 @@
+namespace altra.moe_cli
+
+// Deliberately header-only option for large model files or a published
+// GGUF header range; declared size never establishes weights are present.
+pub fn inspect(path:str,declared:u64) -> u8
+    needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.sys.IoError,altra.moe.MoeError} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File {return 2}
+    let prefix=std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024))?
+    if st!=std.sys.Fs.stat_fd(fd)? {return 2}
+    let file_len=if declared==0 {st.len} else {declared}
+    if file_len<st.len {return 2}
+    let .Ok(header)=altra.gguf.inspect_header(prefix,file_len) else {return 2}
+    let cfg=altra.moe.config(prefix,header)?
+    std.sys.Stdio.write_out("Native LFM2-MoE header inspection; declared_file_bytes=${file_len}; observed_header_source_bytes=${st.len}; no generation or weight integrity assertion.\n")?
+    std.sys.Stdio.write_out("hidden=${cfg.hidden} intermediate=${cfg.intermediate} experts=${cfg.experts} topk=${cfg.topk} layers=${cfg.layers} dense_leading=${cfg.dense_leading}\n")?
+    for i in cfg.dense_leading..cfg.layers {
+        let layer=altra.moe.load_layer(prefix,header,file_len,i)?
+        let first=altra.moe.selected_spans(layer,0)?
+        let last=altra.moe.selected_spans(layer,cfg.experts-1)?
+        std.sys.Stdio.write_out("routed_layer=${i} gate_bytes=${first[0].bytes} down_bytes=${first[1].bytes} up_bytes=${first[2].bytes} last_offset=${last[2].offset}\n")?
+    }
+    0
+}
+
+// Explicit single routed FFN witness over packed file spans, using deterministic
+// input. Caller verifies the official artifact checksum separately. Not a full
+// model, not a chat interface, and not a claim all file weights are present.
+pub fn probe(path:str,layer:u64) -> u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock}
+    fails {std.sys.IoError,altra.moe.MoeError,altra.cpu.CpuError} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let before=std.sys.Fs.stat_fd(fd)?
+    if before.kind!=.File {return 2}
+    let bytes=std.sys.Fs.read_exact_at(fd,0,std.num.min(before.len,16*1024*1024))?
+    let .Ok(h)=altra.gguf.inspect_header(bytes,before.len) else {return 2}
+    let config=altra.moe.config(bytes,h)?
+    let x=Vec.filled<f32>(config.hidden,0.0)
+    for i in 0..x.len(){x[i]=((i%17).to_f32()-8.0)/8.0}
+    let start=std.sys.Clock.now()
+    let result=altra.moe.forward_file(fd,layer,x,16*1024*1024,16*1024*1024,256*1024*1024)?
+    let elapsed=std.sys.Clock.now()-start
+    if std.sys.Fs.stat_fd(fd)?!=before{return 2}
+    std.sys.Stdio.write_out("LFM2-MoE single routed FFN layer=${layer}; actual positional reads=${result.bytes_read}; largest_range=${result.largest_range}; elapsed_ns=${elapsed}; deterministic input, no full model claim.\n")?
+    for i in 0..result.route.ids.len(){std.sys.Stdio.write_out("expert=${result.route.ids[i]} weight=${result.route.weights[i]}\n")?}
+    let sum=0.0_f64
+    for v in result.output {sum+=v.to_f64()}
+    std.sys.Stdio.write_out("output_width=${result.output.len()}; output_sum=${sum}\n")?
+    0
+}

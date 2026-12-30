@@ -1,0 +1,62 @@
+namespace altra.transfer_probe
+
+// Explicit diagnostic: exact immutable checkpoint reads through the real bounded
+// transfer/cache executor, followed by consumption of actual packed rows.
+// This is not an expert routing path or proof of asynchronous overlap.
+pub fn run(path:str) -> u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.os.Libc}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.transfer.TransferError,altra.cpu.CpuError} {
+    let model=altra.session.open(path,3*1024*1024*1024,16*1024*1024)?
+    defer {let cleanup:Option<()> = try altra.session.close(move model)
+        if cleanup.is_none() {std.sys.Stdio.eprintln("Mapping cleanup failed.")}
+    }
+    let data=altra.session.view_of(model)
+    let .Ok(header)=altra.gguf.inspect_header(data,data.len()) else {return 2}
+    for t in header.tensors {
+        if t.name!="token_embd.weight" || t.type_code!=8 || t.dims.len()!=2 || t.dims[0]==0 || t.dims[0]%32!=0 || t.dims[0]>8192 || t.dims[1]<32 {continue}
+        let cols=t.dims[0]
+        let size=16*(cols/32)*34
+        if t.offset>data.len() || size*2>data.len()-t.offset {return 2}
+        let first=data[t.offset..t.offset+size]
+        let second=data[t.offset+size..t.offset+2*size]
+        let source=altra.transfer.open_source(path,17,data.len())?
+        defer altra.transfer.close_source(move source)
+        let budget=altra.policy.Budget {topology:.Discrete,capacity:altra.policy.Bytes {host:4*size,device:0,pinned:0},headroom:altra.policy.zero_bytes(),mandatory_min:altra.policy.zero_bytes()}
+        let limits=altra.transfer.ReadLimits {max_range_bytes:size,chunk_bytes:std.num.min(size,65536)}
+        let e=altra.transfer.executor_new(17,move budget,4,8,2*size,size,4,4*size,1,size,limits)?
+        let k0=altra.policy.ExpertKey {scope:17,layer:0,expert:0,bundle:0,quant:8,layout:0,device:0}
+        let k1=altra.policy.ExpertKey {scope:17,layer:0,expert:1,bundle:0,quant:8,layout:0,device:0}
+        let now=std.sys.Clock.now()
+        let cost=altra.transfer.CostHint {reuses:2,uncached_ns:1000,resident_ns:100,movement_ns:100,disruption_ns:0,hysteresis_ns:0}
+        // Diagnostic fixed hints deliberately not described as learned prediction.
+        let spec=altra.transfer.TransferHint {priority:.Speculative,deadline_ns:now+10000000000,finish_upper_ns:now+5000000000,probability_ppm:1000000,avoided_wait_ns:10000000,movement_ns:100,contention_ns:0}
+        let must=altra.transfer.TransferHint {priority:.Mandatory,deadline_ns:now+10000000000,finish_upper_ns:now+5000000000,probability_ppm:1000000,avoided_wait_ns:10000000,movement_ns:100,contention_ns:0}
+        let .Queued(_) = altra.transfer.enqueue(mut e,source,altra.transfer.RangeSpec {key:k0,offset:t.offset,length:size,digest:std.crypto.sha256(first)},spec,cost,now,0,true)? else {return 2}
+        let .Queued(_) = altra.transfer.enqueue(mut e,source,altra.transfer.RangeSpec {key:k1,offset:t.offset+size,length:size,digest:std.crypto.sha256(second)},must,cost,now,0,true)? else {return 2}
+        let timed=altra.transfer_timing.execute_timed(mut e,source,altra.transfer.DispatchOptions {allow_speculation:true,cancelled_before_io:false})?
+        let .Finished {publication:_,report,cached} = timed.outcome else {return 2}
+        if !cached || report.status!=.Exact || report.actual_bytes!=size {return 2}
+        let .Ready(borrow1)=altra.transfer.checkout(mut e,k1)? else {return 2}
+        {
+            let loaded=altra.transfer.checkout_bytes(e,borrow1)?
+            if loaded!=second {return 2}
+            let x=Vec.filled<f32>(cols,1.0)
+            let a=Vec.filled<f32>(16,0.0)
+            let b=Vec.filled<f32>(16,0.0)
+            altra.cpu.matvec_q8_0(loaded,x,mut a)?
+            altra.cpu.matvec_q8_0(second,x,mut b)?
+            if a!=b {return 2}
+        }
+        altra.transfer.release_checkout(mut e,borrow1,.Decode,true)?
+        let timed2=altra.transfer_timing.execute_timed(mut e,source,altra.transfer.DispatchOptions {allow_speculation:true,cancelled_before_io:false})?
+        let .Finished {publication:_,report:report2,cached:cached2}=timed2.outcome else {return 2}
+        if !cached2 || report2.status!=.Exact {return 2}
+        let .Ready(borrow0)=altra.transfer.checkout(mut e,k0)? else {return 2}
+        if altra.transfer.checkout_bytes(e,borrow0)?!=first {return 2}
+        altra.transfer.release_checkout(mut e,borrow0,.Prefill,true)?
+        let stats=altra.transfer.queue_stats(e)
+        std.sys.Stdio.write_out("Actual model range transfer: mandatory first; each=${size} bytes; moved=${stats.moved_bytes}; cached=${altra.transfer.payload_bytes_owned(e)?}; exact packed CPU consumption=true; serial only; mandatory_elapsed_ns=${timed.elapsed_ns}; next_elapsed_ns=${timed2.elapsed_ns}\n")?
+        return 0
+    }
+    2
+}

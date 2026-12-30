@@ -1,0 +1,468 @@
+namespace altra.transfer
+
+/// Linux CPU reference transfer executor. A loader must supply expected range
+/// digests from trusted verified immutable artifact metadata; content hashing
+/// is prototype integrity checking, not a cryptographic production guarantee.
+@derive(Copy, Eq)
+pub enum TransferError {
+    NotRegular
+    IdentityMismatch
+    BadRange
+    InvalidLimit
+    MissingBinding
+    StaleCheckout
+}
+@derive(Copy, Eq)
+pub enum ReadStatus {
+    Exact
+    BadRange
+    ChangedSource
+    ShortRead
+    IoFailure
+    DigestMismatch
+    Cancelled
+}
+@derive(Copy, Eq)
+pub struct ReadReport {
+    pub status: ReadStatus
+    pub actual_bytes: u64
+}
+pub linear struct Source {
+    priv fd: std.os.Fd
+    priv snapshot: std.sys.Stat
+    priv scope: u64
+}
+pub struct RangeSpec {
+    pub key: altra.policy.ExpertKey
+    pub offset: u64
+    pub length: u64
+    pub digest: [u8; 32]
+}
+@derive(Copy, Eq)
+pub struct ReadLimits {
+    pub max_range_bytes: u64
+    pub chunk_bytes: u64
+}
+@derive(Copy, Eq)
+pub struct CostHint {
+    pub reuses: u64
+    pub uncached_ns: u64
+    pub resident_ns: u64
+    pub movement_ns: u64
+    pub disruption_ns: u64
+    pub hysteresis_ns: u64
+}
+@derive(Copy, Eq)
+pub struct TransferHint {
+    pub priority: altra.policy.TransferPriority
+    pub deadline_ns: u64
+    pub finish_upper_ns: u64
+    pub probability_ppm: u64
+    pub avoided_wait_ns: u64
+    pub movement_ns: u64
+    pub contention_ns: u64
+}
+pub fn open_source(path: str, scope: u64, expected_size: u64) -> Source
+    needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let snapshot = std.sys.Fs.stat_fd(fd)?
+    if snapshot.kind != .File { fail .NotRegular }
+    if snapshot.len != expected_size || snapshot.file_id().is_none() { fail .IdentityMismatch }
+    Source { fd: move fd, snapshot, scope }
+}
+pub fn close_source(move source: Source) needs { std.sys.Fs } {
+    let Source { fd, .. } = move source
+    std.sys.Fs.close_quiet(move fd)
+}
+priv fn valid_limits(limits: ReadLimits) -> bool {
+    limits.chunk_bytes > 0 && limits.max_range_bytes > 0 &&
+        limits.chunk_bytes <= limits.max_range_bytes
+}
+priv fn range_fits(source: Source, range: RangeSpec, limits: ReadLimits) -> bool {
+    range.key.scope == source.scope && valid_limits(limits) &&
+        range.length > 0 && range.length <= limits.max_range_bytes &&
+        range.offset <= source.snapshot.len &&
+        range.length <= source.snapshot.len - range.offset &&
+        range.offset <= std.i64.MAX.to_u64() &&
+        range.length <= std.i64.MAX.to_u64() - range.offset
+}
+priv fn wipe(mut dest: [u8]) {
+    for i in 0..dest.len() { dest[i] = 0 }
+}
+priv fn same_snapshot(source: Source) -> bool needs { std.sys.Fs } {
+    let result = try std.sys.Fs.stat_fd(source.fd)
+    result == .Ok(source.snapshot)
+}
+priv fn failed_read(mut dest: [u8], status: ReadStatus, actual_bytes: u64) -> ReadReport {
+    wipe(mut dest)
+    ReadReport { status, actual_bytes }
+}
+/// Exact on-demand path also used by the cache loader. Buffer already belongs
+/// to caller/its ledger. Failure wipes destination; no partial bytes exposed.
+pub fn read_exact_verified(source: Source, range: RangeSpec, limits: ReadLimits,
+                           mut dest: [u8], cancelled_before_io: bool) -> ReadReport
+                           needs { std.sys.Fs, std.os.Libc } {
+    if cancelled_before_io { return failed_read(mut dest, .Cancelled, 0) }
+    if dest.len() != range.length || !range_fits(source, range, limits) {
+        return failed_read(mut dest, .BadRange, 0)
+    }
+    if !same_snapshot(source) { return failed_read(mut dest, .ChangedSource, 0) }
+    let actual: u64 = 0
+    while actual < range.length {
+        let count = std.num.min(limits.chunk_bytes, range.length - actual)
+        let result = try source.fd.pread(mut dest[actual..actual+count], range.offset + actual)
+        if result is .Ok(n) {
+            if n == 0 { return failed_read(mut dest, .ShortRead, actual) }
+            if n > count { return failed_read(mut dest, .IoFailure, actual) }
+            actual += n
+        } else { return failed_read(mut dest, .IoFailure, actual) }
+    }
+    if !same_snapshot(source) { return failed_read(mut dest, .ChangedSource, actual) }
+    if std.crypto.sha256(dest) != range.digest { return failed_read(mut dest, .DigestMismatch, actual) }
+    ReadReport { status: .Exact, actual_bytes: actual }
+}
+priv fn same_range(a: RangeSpec, b: RangeSpec) -> bool {
+    a.key == b.key && a.offset == b.offset && a.length == b.length && a.digest == b.digest
+}
+priv struct Binding {
+    publication: altra.policy.CacheRef
+    range: RangeSpec
+}
+priv struct Payload {
+    publication: altra.policy.CacheRef
+    data: Vec<u8>
+}
+pub struct Executor {
+    priv ledger: altra.policy.Ledger
+    priv cache: altra.policy.ExpertCache
+    priv queue: altra.policy.TransferQueue
+    priv limits: ReadLimits
+    priv bindings: Vec<Binding>
+    priv payloads: Vec<Payload>
+    priv active_borrows: Vec<altra.policy.CacheBorrow>
+}
+@derive(Copy, Eq)
+pub enum EnqueueDecision {
+    OnDemand
+    AlreadyReady
+    Queued { id: altra.policy.TransferId }
+}
+@derive(Copy, Eq)
+pub enum ExecutionOutcome {
+    Idle
+    Expired { publication: altra.policy.CacheRef }
+    Finished { publication: altra.policy.CacheRef, report: ReadReport, cached: bool }
+}
+pub fn executor_new(scope: u64, move budget: altra.policy.Budget, max_slots: u64,
+                     max_tickets: u64, max_cache_bytes: u64, protected_bytes: u64,
+                     queue_slots: u64, queue_bytes: u64, mandatory_slots: u64,
+                     mandatory_bytes: u64, limits: ReadLimits) -> Executor
+                     fails { TransferError, altra.policy.AdmissionError } {
+    if !valid_limits(limits) { fail .InvalidLimit }
+    Executor {
+        ledger: altra.policy.ledger_new(move budget, max_slots, max_tickets)?,
+        cache: altra.policy.cache_new(scope, max_slots, max_cache_bytes, protected_bytes)?,
+        queue: altra.policy.queue_new(queue_slots, queue_bytes, mandatory_slots, mandatory_bytes)?,
+        limits, bindings: [], payloads: [], active_borrows: [],
+    }
+}
+priv fn live_publication(cache: altra.policy.ExpertCache, publication: altra.policy.CacheRef) -> bool {
+    let stage = try altra.policy.cache_stage(cache, publication)
+    stage.is_ok()
+}
+priv fn prune_bindings(mut bindings: Vec<Binding>, cache: altra.policy.ExpertCache) {
+    bindings.retain { b => live_publication(cache, b.publication) }
+}
+priv fn prune_payloads(mut payloads: Vec<Payload>, cache: altra.policy.ExpertCache) {
+    payloads.retain { p => live_publication(cache, p.publication) }
+}
+priv fn prune(mut e: Executor) {
+    prune_bindings(mut e.bindings, e.cache)
+    prune_payloads(mut e.payloads, e.cache)
+}
+priv fn binding_index(e: Executor, r: altra.policy.CacheRef) -> u64 fails { TransferError } {
+    for i in 0..e.bindings.len() { if e.bindings[i].publication == r { return i } }
+    fail .MissingBinding
+}
+pub fn enqueue(mut e: Executor, source: Source, move range: RangeSpec, hint: TransferHint,
+                cost: CostHint, now_ns: u64, margin_ns: u64, allow_speculation: bool)
+                -> EnqueueDecision fails { TransferError, altra.policy.AdmissionError } {
+    if !range_fits(source, range, e.limits) { fail .BadRange }
+    let existing = altra.policy.cache_lookup(e.cache, range.key)
+    if existing is .Some(r) {
+        if !same_range(e.bindings[binding_index(e, r)?].range, range) { fail .IdentityMismatch }
+        if altra.policy.cache_stage(e.cache, r)? == .Ready { return .AlreadyReady }
+    }
+    let candidate = altra.policy.cache_promote(mut e.cache, mut e.ledger, range.key,
+        altra.policy.Bytes { host: range.length, device: 0, pinned: 0 }, range.length,
+        cost.reuses, cost.uncached_ns, cost.resident_ns, cost.movement_ns, cost.disruption_ns, cost.hysteresis_ns)?
+    prune(mut e)
+    let .Some(r) = candidate else { return .OnDemand }
+    let created = existing.is_none()
+    let req = altra.policy.TransferRequest { publication: r, bytes: range.length, priority: hint.priority,
+        deadline_ns: hint.deadline_ns, finish_upper_ns: hint.finish_upper_ns,
+        probability_ppm: hint.probability_ppm, avoided_wait_ns: hint.avoided_wait_ns,
+        movement_ns: hint.movement_ns, contention_ns: hint.contention_ns }
+    let queued = try altra.policy.enqueue_cache_transfer(mut e.queue, e.cache, req, now_ns, margin_ns, allow_speculation)
+    match queued {
+        .Ok(value) => {
+            if value is .Some(id) {
+                if created { e.bindings.push(Binding { publication: r, range: move range }) }
+                return .Queued(id)
+            }
+            if created { altra.policy.cache_retire(mut e.cache, mut e.ledger, r)?
+                prune(mut e) }
+            .OnDemand
+        }
+        .Err(err) => {
+            if created { altra.policy.cache_retire(mut e.cache, mut e.ledger, r)?
+                prune(mut e) }
+            fail err
+        }
+    }
+}
+pub fn cancel_pending(mut e: Executor, id: altra.policy.TransferId) fails { altra.policy.AdmissionError } {
+    if altra.policy.queue_cancel(mut e.queue, id)? is .Some(r) {
+        altra.policy.cache_retire(mut e.cache, mut e.ledger, r)?
+    }
+    prune(mut e)
+}
+pub fn cache_bytes(e: Executor) -> u64 fails { altra.policy.AdmissionError } {
+    altra.policy.cache_claimed(e.cache)?
+}
+pub fn payload_bytes_owned(e: Executor) -> u64 fails { altra.policy.AdmissionError } {
+    let n: u64 = 0
+    for p in e.payloads { n = altra.policy.add_checked(n, p.data.len())? }
+    n
+}
+pub fn queue_stats(e: Executor) -> altra.policy.QueueStats { altra.policy.queue_stats(e.queue) }
+pub fn queue_count(e: Executor) -> u64 { altra.policy.queue_outstanding_count(e.queue) }
+priv fn settle_unstarted(mut e: Executor, d: altra.policy.TransferDispatch) fails { altra.policy.AdmissionError } {
+    if live_publication(e.cache, d.publication) {
+        altra.policy.cache_retire(mut e.cache, mut e.ledger, d.publication)?
+    }
+    let _result = altra.policy.queue_settle(mut e.queue, altra.policy.TransferReceipt {
+        id: d.id, publication: d.publication, actual_bytes: 0, success: false })?
+    prune(mut e)
+}
+@derive(Copy, Eq)
+pub struct DispatchOptions {
+    pub allow_speculation: bool
+    pub cancelled_before_io: bool
+}
+/// Synchronous bounded CPU pread; cancellation is observed at dispatch before
+/// I/O. There is no concurrent worker or guarantee to interrupt a syscall.
+pub fn execute_next(mut e: Executor, source: Source, now_ns: u64,
+                    options: DispatchOptions) -> ExecutionOutcome
+                    needs { std.sys.Fs, std.os.Libc } fails { TransferError, altra.policy.AdmissionError } {
+    match altra.policy.queue_next(mut e.queue, now_ns, options.allow_speculation)? {
+        .Empty => .Idle
+        .Expired(d) => {
+            altra.policy.cache_retire(mut e.cache, mut e.ledger, d.publication)?
+            prune(mut e)
+            .Expired(d.publication)
+        }
+        .Work(d) => {
+            if options.cancelled_before_io {
+                settle_unstarted(mut e, d)?
+                return .Finished { publication: d.publication, report: ReadReport { status: .Cancelled, actual_bytes: 0 }, cached: false }
+            }
+            let binding = try binding_index(e, d.publication)
+            let .Ok(i) = binding else { settle_unstarted(mut e, d)?
+                                        fail .MissingBinding }
+            if !range_fits(source, e.bindings[i].range, e.limits) || e.bindings[i].range.length != d.bytes {
+                settle_unstarted(mut e, d)?
+                fail .BadRange
+            }
+            let data = Vec.filled<u8>(d.bytes, 0)
+            let pending = try altra.policy.cache_begin_load(mut e.cache, mut e.ledger, d.publication)
+            let .Ok(fence) = pending else { settle_unstarted(mut e, d)?
+                                           fail .WrongStage }
+            let report = read_exact_verified(source, e.bindings[i].range, e.limits, mut data, false)
+            let cached = altra.policy.settle_cache_transfer(mut e.queue, mut e.cache, mut e.ledger,
+                altra.policy.TransferReceipt { id: d.id, publication: d.publication,
+                    actual_bytes: report.actual_bytes, success: report.status == .Exact }, fence)?
+            if cached { e.payloads.push(Payload { publication: d.publication, data: move data }) }
+            prune(mut e)
+            .Finished { publication: d.publication, report, cached }
+        }
+    }
+}
+pub fn checkout(mut e: Executor, key: altra.policy.ExpertKey) -> altra.policy.ExpertDemand fails { altra.policy.AdmissionError } {
+    let result = altra.policy.cache_demand(e.cache, mut e.ledger, key)?
+    if result is .Ready(b) { e.active_borrows.push(b) }
+    result
+}
+pub fn checkout_bytes(e: Executor, borrow: altra.policy.CacheBorrow) -> [u8] fails { TransferError } {
+    if !e.active_borrows.contains(borrow) { fail .StaleCheckout }
+    for p in e.payloads { if p.publication == borrow.publication { return p.data.view_of() } }
+    fail .MissingBinding
+}
+pub fn release_checkout(mut e: Executor, borrow: altra.policy.CacheBorrow,
+                        phase: altra.policy.CachePhase, consumed: bool) fails { TransferError, altra.policy.AdmissionError } {
+    if !e.active_borrows.contains(borrow) { fail .StaleCheckout }
+    altra.policy.cache_release(mut e.cache, mut e.ledger, borrow, phase, consumed)?
+    e.active_borrows.retain { b => b != borrow }
+    prune(mut e)
+}
+
+priv fn fixture_key(id: u64) -> altra.policy.ExpertKey {
+    altra.policy.ExpertKey { scope: 7, layer: 0, expert: id, bundle: 0, quant: 4, layout: 0, device: 0 }
+}
+priv fn range_a() -> RangeSpec {
+    RangeSpec { key: fixture_key(0), offset: 1, length: 5,
+        digest: [162,6,158,180,115,220,145,190,221,32,72,146,138,116,198,244,211,144,206,7,208,129,229,102,180,105,176,78,250,70,86,35] }
+}
+priv fn range_b() -> RangeSpec {
+    RangeSpec { key: fixture_key(1), offset: 6, length: 4,
+        digest: [151,92,167,43,107,223,14,147,139,204,33,71,39,201,57,247,252,100,16,158,232,241,74,221,69,90,35,100,232,209,69,31] }
+}
+priv fn limits_fixture() -> ReadLimits { ReadLimits { max_range_bytes: 5, chunk_bytes: 2 } }
+priv fn hint(priority: altra.policy.TransferPriority) -> TransferHint {
+    TransferHint { priority, deadline_ns: 100, finish_upper_ns: 50,
+        probability_ppm: 1000000, avoided_wait_ns: 1000, movement_ns: 5, contention_ns: 5 }
+}
+priv fn cost_fixture(reuses: u64) -> CostHint {
+    CostHint { reuses, uncached_ns: 100, resident_ns: 0,
+        movement_ns: 10, disruption_ns: 0, hysteresis_ns: 0 }
+}
+priv fn make_executor(cache_bytes: u64) -> Executor fails { TransferError, altra.policy.AdmissionError } {
+    let budget = altra.policy.Budget { topology: .Discrete,
+        capacity: altra.policy.Bytes { host: 20, device: 0, pinned: 0 },
+        headroom: altra.policy.zero_bytes(), mandatory_min: altra.policy.zero_bytes() }
+    executor_new(7, move budget, 4, 5, cache_bytes, 5, 2, 10, 1, 5, limits_fixture())?
+}
+priv fn dispatch_options(cancelled: bool) -> DispatchOptions {
+    DispatchOptions { allow_speculation: true, cancelled_before_io: cancelled }
+}
+
+test "S12 native positional reads validate independent digest and exact range" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("altra-transfer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("weights.bin")?
+        std.sys.Fs.write(path, std.bytes.of_str("abcdefghij"))?
+        let source = open_source(path, 7, 10)?
+        defer close_source(move source)
+        let dest = Vec.filled<u8>(5, 0)
+        let r = read_exact_verified(source, range_a(), limits_fixture(), mut dest, false)
+        assert r.status == .Exact && r.actual_bytes == 5
+        assert dest == std.bytes.of_str("bcdef")
+        let bad = range_a()
+        bad.digest[0] = 0
+        let r2 = read_exact_verified(source, bad, limits_fixture(), mut dest, false)
+        assert r2.status == .DigestMismatch && r2.actual_bytes == 5
+        assert dest == Vec.filled<u8>(5, 0)
+        let outside = range_a()
+        outside.offset = 8
+        assert read_exact_verified(source, outside, limits_fixture(), mut dest, false).status == .BadRange
+        let wrong_scope = range_a()
+        wrong_scope.key.scope = 6
+        assert read_exact_verified(source, wrong_scope, limits_fixture(), mut dest, false).status == .BadRange
+    }
+}
+test "S12 physical file mutation rejected without publishing bytes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("altra-change")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("weights.bin")?
+        std.sys.Fs.write(path, std.bytes.of_str("abcdefghij"))?
+        let source = open_source(path, 7, 10)?
+        defer close_source(move source)
+        let dest = Vec.filled<u8>(5, 9)
+        std.sys.Fs.write(path, std.bytes.of_str("abc"))?
+        let r = read_exact_verified(source, range_a(), limits_fixture(), mut dest, false)
+        assert r.status == .ChangedSource || r.status == .ShortRead
+        assert dest == Vec.filled<u8>(5, 0)
+    }
+}
+test "S11 S12 actual queue is mandatory-first and cached bytes have checked lifetime" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("altra-queue")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("weights.bin")?
+        std.sys.Fs.write(path, std.bytes.of_str("abcdefghij"))?
+        let source = open_source(path, 7, 10)?
+        defer close_source(move source)
+        let e = make_executor(10)?
+        let .Queued(_a) = enqueue(mut e, source, range_a(), hint(.Speculative), cost_fixture(2), 0, 1, true)? else { assert false
+            return }
+        let .Queued(_b) = enqueue(mut e, source, range_b(), hint(.Mandatory), cost_fixture(2), 0, 1, true)? else { assert false
+            return }
+        assert checkout(mut e, fixture_key(0))? == .ExactOnDemand
+        let .Finished { publication: _, report, cached } = execute_next(mut e, source, 10, dispatch_options(false))? else { assert false
+            return }
+        assert cached && report.actual_bytes == 4 && report.status == .Exact
+        assert payload_bytes_owned(e)? == 4
+        let .Ready(borrow) = checkout(mut e, fixture_key(1))? else { assert false
+            return }
+        assert checkout_bytes(e, borrow)? == std.bytes.of_str("ghij").view_of()
+        release_checkout(mut e, borrow, .Decode, true)?
+        assert (try checkout_bytes(e, borrow)).is_err()
+        let .Finished { publication: _, report: second, cached: second_cached } = execute_next(mut e, source, 20, dispatch_options(false))? else { assert false
+            return }
+        assert second_cached && second.actual_bytes == 5
+        let .Ready(borrow_a) = checkout(mut e, fixture_key(0))? else { assert false
+            return }
+        assert checkout_bytes(e, borrow_a)? == std.bytes.of_str("bcdef").view_of()
+        release_checkout(mut e, borrow_a, .Prefill, true)?
+        assert queue_stats(e).moved_bytes == 9 && queue_stats(e).wasted_bytes == 0
+        assert payload_bytes_owned(e)? == cache_bytes(e)? && queue_count(e) == 0
+    }
+}
+test "S12 queued cancellation and digest failure release reservations and report bytes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("altra-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("weights.bin")?
+        std.sys.Fs.write(path, std.bytes.of_str("abcdefghij"))?
+        let source = open_source(path, 7, 10)?
+        defer close_source(move source)
+        let e = make_executor(10)?
+        let .Queued(id) = enqueue(mut e, source, range_a(), hint(.Mandatory), cost_fixture(2), 0, 1, true)? else { assert false
+            return }
+        cancel_pending(mut e, id)?
+        assert queue_count(e) == 0 && cache_bytes(e)? == 0
+        assert checkout(mut e, fixture_key(0))? == .ExactOnDemand
+        let wrong = range_a()
+        wrong.digest[0] = 0
+        if enqueue(mut e, source, move wrong, hint(.Mandatory), cost_fixture(2), 0, 1, true)? is .Queued(_) {
+            let .Finished { publication: _, report, cached } = execute_next(mut e, source, 10, dispatch_options(false))? else { assert false
+                return }
+            assert !cached && report.status == .DigestMismatch && report.actual_bytes == 5
+            assert queue_stats(e).wasted_bytes == 5 && cache_bytes(e)? == 0 && payload_bytes_owned(e)? == 0
+        } else { assert false }
+        assert checkout(mut e, fixture_key(0))? == .ExactOnDemand
+        if enqueue(mut e, source, range_a(), hint(.Mandatory), cost_fixture(2), 0, 1, true)? is .Queued(_) {
+            let .Finished { publication: _, report: cancel, cached: cancel_cached } =
+                execute_next(mut e, source, 10, dispatch_options(true))? else { assert false
+                    return }
+            assert !cancel_cached && cancel.status == .Cancelled && cancel.actual_bytes == 0
+            assert queue_count(e) == 0 && cache_bytes(e)? == 0
+        } else { assert false }
+    }
+}
+test "S11 eviction drops actual old payload before new load and active borrow prevents eviction" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("altra-evict")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("weights.bin")?
+        std.sys.Fs.write(path, std.bytes.of_str("abcdefghij"))?
+        let source = open_source(path, 7, 10)?
+        defer close_source(move source)
+        let e = make_executor(5)?
+        assert enqueue(mut e, source, range_a(), hint(.Mandatory), cost_fixture(2), 0, 1, true)? is .Queued(_)
+        assert execute_next(mut e, source, 10, dispatch_options(false))? is .Finished { cached: true, .. }
+        let .Ready(borrow) = checkout(mut e, fixture_key(0))? else { assert false
+            return }
+        assert enqueue(mut e, source, range_b(), hint(.Mandatory), cost_fixture(20), 0, 1, true)? == .OnDemand
+        assert payload_bytes_owned(e)? == 5
+        release_checkout(mut e, borrow, .Decode, true)?
+        assert enqueue(mut e, source, range_b(), hint(.Mandatory), cost_fixture(20), 0, 1, true)? is .Queued(_)
+        assert payload_bytes_owned(e)? == 0 && cache_bytes(e)? == 4
+        assert execute_next(mut e, source, 10, dispatch_options(false))? is .Finished { cached: true, .. }
+        assert payload_bytes_owned(e)? == 4 && checkout(mut e, fixture_key(0))? == .ExactOnDemand
+        assert (try checkout_bytes(e, borrow)).is_err()
+    }
+}

@@ -44,6 +44,7 @@ pub struct Controller {
     pub consecutive_cool: u64
     pub last_transition_ns: u64
     pub pressure: bool
+    pub battery_saver: bool
     pub sensor_unknown: bool
     pub advice: Advice
 }
@@ -59,7 +60,7 @@ pub fn init(config: Config, sensor_name: Option<str>, now_ns: u64) -> Option<Con
         if cool >= hot || cool < -50000 || hot > 200000 || sensor_name.is_none() { return .None }
     }
     .Some(Controller {config:config, sensor_name:sensor_name.clone(), last_sample_ns:.None,
-        consecutive_hot:0, consecutive_cool:0, last_transition_ns:now_ns, pressure:false,sensor_unknown:false,
+        consecutive_hot:0, consecutive_cool:0, last_transition_ns:now_ns, pressure:false,battery_saver:false,sensor_unknown:false,
         advice:Advice {phase:.Calibrating,max_workers:config.conservative_workers,
             allow_prefetch:false,allow_draft:false,stale:true,generation:0}})
 }
@@ -87,9 +88,10 @@ pub fn record(mut ctrl: Controller, sample: Sample) -> bool {
     }
     ctrl.last_sample_ns = .Some(sample.stamp_ns)
     ctrl.pressure = sample.available_bytes.is_none() || (sample.available_bytes ?? 0) < ctrl.config.min_available_bytes
+    ctrl.battery_saver=sample.on_ac==.Some(false)
     ctrl.sensor_unknown = false
-    let hot = ctrl.pressure
-    let cool = !ctrl.pressure
+    let hot = ctrl.pressure || ctrl.battery_saver
+    let cool = !ctrl.pressure && !ctrl.battery_saver
     if ctrl.config.hot_millideg_c is .Some(high) {
         if sample.sensor_name != ctrl.sensor_name || sample.temperature_millideg_c.is_none() {
             cool = false
@@ -117,7 +119,7 @@ pub fn at_boundary(mut ctrl: Controller, now_ns: u64) -> Advice {
     }
     let phase = ctrl.advice.phase
     let dwell = now_ns >= ctrl.last_transition_ns && now_ns-ctrl.last_transition_ns >= ctrl.config.dwell_ns
-    if !fresh || ctrl.pressure || ctrl.sensor_unknown || ctrl.consecutive_hot >= ctrl.config.consecutive_threshold {
+    if !fresh || ctrl.pressure || ctrl.battery_saver || ctrl.sensor_unknown || ctrl.consecutive_hot >= ctrl.config.consecutive_threshold {
         phase = .Degraded
         // Cannot count pre-failure evidence toward recovery.
         ctrl.consecutive_cool = 0
@@ -125,7 +127,7 @@ pub fn at_boundary(mut ctrl: Controller, now_ns: u64) -> Advice {
         if phase == .Degraded { phase = .Recovering }
         else { phase = .Stable }
     }
-    let high = phase == .Stable && fresh && !ctrl.pressure
+    let high = phase == .Stable && fresh && !ctrl.pressure && !ctrl.battery_saver
     let next_workers = if high { ctrl.config.healthy_workers } else { ctrl.config.conservative_workers }
     if phase != ctrl.advice.phase || next_workers != ctrl.advice.max_workers ||
         ctrl.advice.stale != !fresh {
@@ -178,4 +180,13 @@ test "pressure or unknown memory immediately limits nonessential work" {
     assert record(mut c,fixture(4000000000,.None,.Some(5000)))
     assert record(mut c,fixture(5000000000,.None,.Some(5000)))
     assert at_boundary(mut c,5000000000).phase == .Degraded
+}
+
+test "known battery power restricts application worker budget without OS writes" {
+    let .Some(c)=init(test_config(),.Some("zone"),0) else {assert false;return}
+    let a=fixture(1000000000,.Some(70000),.Some(5000))
+    a.on_ac=.Some(false)
+    assert record(mut c,a)
+    let advice=at_boundary(mut c,1000000000)
+    assert advice.phase==.Degraded && advice.max_workers==2 && !advice.allow_draft
 }

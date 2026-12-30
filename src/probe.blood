@@ -1,6 +1,6 @@
 namespace altra.gpu_probe
 
-pub fn run_probe() needs { std.sys.Stdio, std.Unsafe, altra.gpu.Loader, altra.gpu.CL } fails { std.sys.IoError } {
+pub fn run_probe() needs { std.sys.Stdio, std.sys.Clock, std.Unsafe, altra.gpu.Loader, altra.gpu.CL } fails { std.sys.IoError } {
         let p = altra.gpu.probe()
         let label = match p.state {
             .LoaderMissing => "loader-missing"
@@ -13,6 +13,7 @@ pub fn run_probe() needs { std.sys.Stdio, std.Unsafe, altra.gpu.Loader, altra.gp
         }
         std.sys.Stdio.write_out("OpenCL status=${label}; platforms=${p.platforms}; devices=${p.devices}\n")?
         if p.state is .Available {
+            if (try altra.gpu.describe_first_gpu()) is .Ok(d) {std.sys.Stdio.write_out(altra.gpu.format_gpu_descriptor(d))?}
             let w = [1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32, 5.0_f32, 6.0_f32]
             let x = [3.0_f32, -1.0_f32, 2.0_f32]
             let y = [0.0_f32, 0.0_f32]
@@ -21,6 +22,14 @@ pub fn run_probe() needs { std.sys.Stdio, std.Unsafe, altra.gpu.Loader, altra.gp
             std.sys.Stdio.write_out("OpenCL matrix-vector status=${result}\n")?
             let q8 = altra.gpu.q8_smoke_fixture()
             std.sys.Stdio.write_out("OpenCL packed Q8_0 / serial partition fixture=${q8}\n")?
+            let persistent=altra.gpu.persistent_q8_smoke_fixture()
+            let partition=altra.gpu.persistent_partition_smoke_fixture()
+            let chunked=altra.gpu.chunked_q8_smoke_fixture()
+            std.sys.Stdio.write_out("OpenCL persistent=${persistent}; asynchronous partition fixture=${partition}; chunked=${chunked}; overlap unmeasured\n")?
+            let resident=altra.gpu.resident_cache_smoke_fixture()
+            std.sys.Stdio.write_out("OpenCL resident tensor cache fixture=${resident}\n")?
+            if (try altra.gpu.calibrate_q8_fixture(3)) is .Ok(c) {std.sys.Stdio.write_out(altra.gpu.format_gpu_calibration(c))?}
+
         }
 }
 
@@ -54,6 +63,7 @@ pub fn run_model_probe(path: str) -> u8
             if (try altra.cpu.matvec_q8_0(w,x,mut cpu)).is_err(){return 2}
             if (try altra.gpu.matvec_q8_0(w,x,64,cols.to_u32(),mut gpu,8*1024*1024)).is_err(){return 2}
             if (try altra.gpu.partitioned_q8_0(w,x,64,cols.to_u32(),32,mut mixed,8*1024*1024)).is_err(){return 2}
+            let resident=real_resident_probe(w,x,cols,cpu)
             let max_error=0.0_f32
             let ok=true
             for i in 0..64 {
@@ -61,10 +71,42 @@ pub fn run_model_probe(path: str) -> u8
                 max_error=std.num.max(max_error,err)
                 if err>0.0001*std.num.max(1.0_f32,std.f32.abs(cpu[i])) {ok=false}
             }
-            std.sys.Stdio.write_out("Actual model Q8_0 rows=64 cols=${cols}; serial partition=32+32; max_abs_error=${max_error}; parity=${ok}\n")?
-            return if ok {0} else {2}
+            std.sys.Stdio.write_out("Actual model Q8_0 rows=64 cols=${cols}; serial partition=32+32; max_abs_error=${max_error}; parity=${ok}; repeated actual resident slices=${resident}\n")?
+            return if ok && resident {0} else {2}
         }
     }
     std.sys.Stdio.eprintln("No supported Q8_0 embedding tensor.")
     2
+}
+
+// Qualifies residency over actual selected packed rows, not fake driver data.
+priv fn real_resident_probe(w:[u8],x:[f32],cols:u64,cpu:[f32]) -> bool
+    needs {altra.gpu.Loader,altra.gpu.CL} {
+    let opened=try altra.gpu.new_resident_q8_cache(8*1024*1024)
+    match move opened {
+        .Err(_) => false
+        .Ok(cache) => {
+            let half=w.len()/2
+            let a=altra.gpu.ResidentQ8Key {model_id:1,tensor_id:0,generation:1,rows:32,cols:cols.to_u32()}
+            let b=altra.gpu.ResidentQ8Key {model_id:1,tensor_id:1,generation:1,rows:32,cols:cols.to_u32()}
+            let ok=resident_actions(mut cache,a,b,w[0..half],w[half..w.len()],x,cpu)
+            let stats=altra.gpu.resident_q8_stats(cache)
+            let closed=try altra.gpu.close_resident_q8_cache(move cache)
+            ok && closed.is_ok() && !stats.poisoned && stats.successful_admissions==2 && stats.successful_dispatches==4
+        }
+    }
+}
+priv fn resident_actions(mut cache:altra.gpu.ResidentQ8Cache,a:altra.gpu.ResidentQ8Key,b:altra.gpu.ResidentQ8Key,wa:[u8],wb:[u8],x:[f32],cpu:[f32]) -> bool
+    needs {altra.gpu.Loader,altra.gpu.CL} {
+    if (try altra.gpu.admit_resident_q8(mut cache,a,wa)).ok()!=.Some(true){return false}
+    if (try altra.gpu.admit_resident_q8(mut cache,b,wb)).ok()!=.Some(true){return false}
+    for _ in 0..2 {
+        let out=Vec.filled<f32>(64,0.0)
+        if (try altra.gpu.dispatch_resident_q8(mut cache,a,x,mut out[0..32])).is_err(){return false}
+        if (try altra.gpu.dispatch_resident_q8(mut cache,b,x,mut out[32..64])).is_err(){return false}
+        for i in 0..64 {
+            if std.f32.abs(out[i]-cpu[i])>0.0001*std.num.max(1.0_f32,std.f32.abs(cpu[i])){return false}
+        }
+    }
+    true
 }

@@ -148,3 +148,60 @@ test "parallel planner requires exact parity and meaningful measured benefit" {
     assert !prefer_parallel(ParallelCalibration {sequential_ns:100,parallel_ns:70,rows:2048,workers:4,exact_match:false})
     assert !prefer_parallel(ParallelCalibration {sequential_ns:100,parallel_ns:95,rows:2048,workers:4,exact_match:true})
 }
+
+// Representative actual FFN pair, exact output comparison, alternating repeats.
+pub fn calibrate_pair(data:[u8],h:altra.gguf.ModelHeader,workers:u64) -> Option<ParallelCalibration>
+    needs {std.tasks.Tasks} {
+    if workers==0 || workers>8 {return .None}
+    let gate:Option<u64>=.None
+    let up:Option<u64>=.None
+    for t in h.tensors {
+        if t.type_code==8 && t.dims.len()==2 && t.dims[0]==2048 && t.dims[1]==10752 {
+            if t.name=="blk.0.ffn_gate.weight" {gate=.Some(t.offset)}
+            if t.name=="blk.0.ffn_up.weight" {up=.Some(t.offset)}
+        }
+    }
+    let .Some(g)=gate else {return .None}
+    let .Some(u)=up else {return .None}
+    let rows=1024
+    let len=rows*64*34
+    if g>data.len() || len>data.len()-g || u>data.len() || len>data.len()-u {return .None}
+    let a=data[g..g+len]
+    let b=data[u..u+len]
+    let x=Vec.filled<f32>(2048,0.0)
+    for i in 0..2048 {x[i]=((i%17).to_f32()-8.0)/8.0}
+    let p=Vec.filled<f32>(rows,0.0)
+    let q=Vec.filled<f32>(rows,0.0)
+    let s=Vec.filled<f32>(rows,0.0)
+    let t=Vec.filled<f32>(rows,0.0)
+    let baseline=Vec.filled<u64>(3,0)
+    let paired=Vec.filled<u64>(3,0)
+    for i in 0..3 {
+        if i%2==0 {
+            let begin=std.perf.now_ns()
+            if !two_matvec(a,b,x,mut p,mut q,workers) {return .None}
+            baseline[i]=std.perf.now_ns()-begin
+            let begin2=std.perf.now_ns()
+            if (try altra.cpu.matvec_q8_0_pair(a,b,x,mut s,mut t,workers)).is_err() {return .None}
+            paired[i]=std.perf.now_ns()-begin2
+        } else {
+            let begin2=std.perf.now_ns()
+            if (try altra.cpu.matvec_q8_0_pair(a,b,x,mut s,mut t,workers)).is_err() {return .None}
+            paired[i]=std.perf.now_ns()-begin2
+            let begin=std.perf.now_ns()
+            if !two_matvec(a,b,x,mut p,mut q,workers) {return .None}
+            baseline[i]=std.perf.now_ns()-begin
+        }
+    }
+    .Some(ParallelCalibration {sequential_ns:middle3(baseline[0],baseline[1],baseline[2]),parallel_ns:middle3(paired[0],paired[1],paired[2]),rows:rows,workers:workers,exact_match:p==s && q==t})
+}
+priv fn two_matvec(a:[u8],b:[u8],x:[f32],mut p:[f32],mut q:[f32],workers:u64) -> bool
+    needs {std.tasks.Tasks} {
+    if workers>1 {
+        if (try altra.cpu.matvec_q8_0_parallel(a,x,mut p,workers)).is_err() {return false}
+        (try altra.cpu.matvec_q8_0_parallel(b,x,mut q,workers)).is_ok()
+    } else {
+        if (try altra.cpu.matvec_q8_0_simd(a,x,mut p)).is_err() {return false}
+        (try altra.cpu.matvec_q8_0_simd(b,x,mut q)).is_ok()
+    }
+}

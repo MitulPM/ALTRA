@@ -1,0 +1,112 @@
+namespace altra.power
+
+/// Nonprivileged Linux powercap counters. A counter domain never represents
+/// the whole computer unless independently qualified. Never sum package and
+/// child domains. Missing, reset, invalid or ambiguous data stays unknown.
+pub struct Domain {
+    pub id:str
+    pub name:str
+    pub stamp_ns:u64
+    pub energy_uj:Option<u64>
+    pub range_uj:Option<u64>
+    pub max_power_uw:Option<u64>
+}
+
+priv fn read_num(path:str) -> Option<u64> needs {std.sys.Fs} {
+    let s:Option<str>=try std.sys.Fs.read_text(path)
+    if s is .Some(raw) {return try std.num.parse_u64(raw.trim())}
+    .None
+}
+
+priv fn top_level(name:str) -> bool {
+    let prefix=if name.starts_with("intel-rapl:") {"intel-rapl:"} else if name.starts_with("amd-rapl:") {"amd-rapl:"} else {return false}
+    let suffix=name[prefix.len()..name.len()]
+    if suffix.len()==0 || suffix.len()>4 {return false}
+    for i in 0..suffix.len() {
+        if suffix.byte(i)<48 || suffix.byte(i)>57 {return false}
+    }
+    true
+}
+
+pub fn sample() -> Vec<Domain> needs {std.sys.Fs,std.sys.Clock} {
+    let result=Vec.new<Domain>()
+    if (try std.sys.Fs.list("/sys/class/powercap")) is .Ok(entries) {
+        for entry in entries {
+            if result.len()>=16 {break}
+            if !top_level(entry.name) {continue}
+            let path="/sys/class/powercap/${entry.name}"
+            let label:Option<str>=try std.sys.Fs.read_text("$path/name")
+            result.push(Domain {id:entry.name.clone(),name:(label ?? "unknown").trim(),stamp_ns:std.sys.Clock.now(),
+                energy_uj:read_num("$path/energy_uj"),range_uj:read_num("$path/max_energy_range_uj"),
+                max_power_uw:read_num("$path/constraint_0_max_power_uw")})
+        }
+    }
+    result
+}
+
+pub fn format_sample(domains:[Domain]) -> str {
+    let out="Powercap top-level counter domains: ${domains.len()}; no overlapping domain sums.\n"
+    for d in domains {
+        let e=if d.energy_uj is .Some(v) {"$v"} else {"unknown"}
+        let r=if d.range_uj is .Some(v) {"$v"} else {"unknown"}
+        let p=if d.max_power_uw is .Some(v) {"$v"} else {"unknown"}
+        out.push("domain=${d.id} name=${d.name} timestamp_ns=${d.stamp_ns} energy_uj=$e range_uj=$r limit_uw=$p\n")
+    }
+    out
+}
+
+/// Compute a single-domain interval only with known same domain, sane time,
+/// consistent capacity metadata and credible maximum energy. Counter wrap is
+/// ambiguous with reset, unless the caller separately proves continuity.
+pub fn delta(a:Domain,b:Domain,continuity_proven:bool) -> Option<u64> {
+    if a.id!=b.id || a.name!=b.name || b.stamp_ns<=a.stamp_ns || a.range_uj!=b.range_uj || a.max_power_uw!=b.max_power_uw {return .None}
+    let .Some(x)=a.energy_uj else {return .None}
+    let .Some(y)=b.energy_uj else {return .None}
+    let .Some(range)=a.range_uj else {return .None}
+    let .Some(limit)=a.max_power_uw else {return .None}
+    if range==0 || limit==0 || x>=range || y>=range {return .None}
+    let elapsed=b.stamp_ns-a.stamp_ns
+    // Limit the interval and use f64 only as a conservative plausibility gate.
+    // Do not calculate exact microjoules via floating point.
+    if elapsed>60000000000 {return .None}
+    let upper=limit.to_f64()*elapsed.to_f64()/1000000000.0
+    if upper>=range.to_f64() {return .None} // more than one wrap possible
+    let measured=if y>=x {y-x} else {
+        if !continuity_proven {return .None}
+        range-x+y
+    }
+    if measured.to_f64()>upper {return .None}
+    .Some(measured)
+}
+
+pub fn format_pair(before:[Domain],after:[Domain]) -> str {
+    let out="Energy observations (domain microjoules only; reset/wrap ambiguity remains unknown):\n"
+    for a in before {
+        for b in after {
+            if a.id==b.id {
+                let e=if delta(a,b,false) is .Some(v) {"$v"} else {"unknown"}
+                out.push("domain=${a.id} delta_uj=$e\n")
+            }
+        }
+    }
+    if before.len()==0 || after.len()==0 {out.push("energy_uj=unknown\n")}
+    out
+}
+
+priv fn counter(e:u64,t:u64) -> Domain {
+    Domain {id:"test:0",name:"package",stamp_ns:t,energy_uj:.Some(e),range_uj:.Some(10000),max_power_uw:.Some(5000)}
+}
+
+test "energy delta requires same domain and plausible measured interval" {
+    assert delta(counter(1000,0),counter(3000,1000000000),false)==.Some(2000)
+    assert delta(counter(1000,0),counter(9000,1000000000),false).is_none()
+    assert delta(counter(9500,0),counter(400,1000000000),false).is_none()
+    assert delta(counter(9500,0),counter(400,1000000000),true)==.Some(900)
+    assert delta(counter(9500,0),counter(400,3000000000),true).is_none()
+}
+test "only top-level physical counter names selected" {
+    assert top_level("intel-rapl:0")
+    assert top_level("amd-rapl:1")
+    assert !top_level("intel-rapl:0:1")
+    assert !top_level("intel-rapl:../../etc")
+}

@@ -22,6 +22,7 @@ pub struct BenchmarkReport {
     pub executable_sha256: str
     pub model_sha256: str
     pub lfm: bool
+    pub prefill: bool
     pub steps: u64
     pub prompt_ids: Vec<str>
     pub repeat_count: u64
@@ -94,7 +95,8 @@ pub fn hash_file(path: str) -> Option<str> needs {std.sys.Fs, std.sys.Process} {
     .None
 }
 
-priv fn command_name(lfm: bool, fast: bool) -> str {
+priv fn command_name(lfm: bool, fast: bool, prefill:bool) -> str {
+    if prefill {return if fast {"lfm-run-ids-prefill"} else {"lfm-run-ids-fast"}}
     if lfm { if fast { "lfm-run-ids-fast" } else { "lfm-run-ids" } }
     else { if fast { "run-ids-fast" } else { "run-ids" } }
 }
@@ -110,10 +112,10 @@ priv fn error_kind(kind: std.sys.IoKind) -> ResultKind {
     .LaunchFailure
 }
 
-priv fn execute(exe: str, path: str, steps: u64, ids: [str], timeout_ns: u64, lfm: bool,
+priv fn execute(exe: str, path: str, steps: u64, ids: [str], timeout_ns: u64, lfm: bool, prefill:bool,
     phase: str, pair: u64, fast: bool) -> Observation needs {std.sys.Process, std.sys.Clock} {
     let cmd = std.sys.command(exe)
-    std.sys.arg(mut cmd, command_name(lfm, fast))
+    std.sys.arg(mut cmd, command_name(lfm, fast,prefill))
     std.sys.arg(mut cmd, path)
     std.sys.arg(mut cmd, "$steps")
     for id in ids { std.sys.arg(mut cmd, id) }
@@ -154,6 +156,15 @@ priv fn percentile(samples: [u64], rank: u64) -> Option<u64> {
 
 pub fn run(executable:str, model:str, steps:u64, ids:[str], repeats:u64, timeout_ns:u64, lfm:bool)
     -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    run_mode(executable,model,steps,ids,repeats,timeout_ns,lfm,false)
+}
+pub fn run_prefill(executable:str,model:str,steps:u64,ids:[str],repeats:u64,timeout_ns:u64)
+    -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if ids.len()<2 {return .None}
+    run_mode(executable,model,steps,ids,repeats,timeout_ns,true,true)
+}
+priv fn run_mode(executable:str,model:str,steps:u64,ids:[str],repeats:u64,timeout_ns:u64,lfm:bool,prefill:bool)
+    -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
     if !absolute_path(executable) || !absolute_path(model) || repeats < 5 || repeats > 20 ||
         steps == 0 || steps > 128 || ids.len() == 0 || ids.len() > 128 ||
         steps+ids.len() > 129 || timeout_ns < 1000000 || timeout_ns > 180000000000 { return .None }
@@ -163,12 +174,12 @@ pub fn run(executable:str, model:str, steps:u64, ids:[str], repeats:u64, timeout
     let .Some(model_hash) = hash_file(model) else { return .None }
     let host = altra.host.format_profile(altra.host.discover())
     let rows = Vec.new<Observation>()
-    rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,"warmup",0,false))
-    rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,"warmup",0,true))
+    rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,prefill,"warmup",0,false))
+    rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,prefill,"warmup",0,true))
     for pair in 0..repeats {
         let fast_first = pair % 2 != 0
-        rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,"measured",pair+1,fast_first))
-        rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,"measured",pair+1,!fast_first))
+        rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,prefill,"measured",pair+1,fast_first))
+        rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,prefill,"measured",pair+1,!fast_first))
     }
     let stable = hash_file(executable) == .Some(exe_hash.clone()) && hash_file(model) == .Some(model_hash.clone())
     let accepted = stable
@@ -181,7 +192,7 @@ pub fn run(executable:str, model:str, steps:u64, ids:[str], repeats:u64, timeout
         }
     }
     .Some(BenchmarkReport {executable: executable.clone(), model: model.clone(), executable_sha256: exe_hash, model_sha256: model_hash,
-        lfm: lfm, steps: steps, prompt_ids: ids.to_vec(), repeat_count: repeats, timeout_ns: timeout_ns,
+        lfm: lfm,prefill:prefill, steps: steps, prompt_ids: ids.to_vec(), repeat_count: repeats, timeout_ns: timeout_ns,
         host: host, input_stable: stable, accepted: accepted, observations: rows,
         scalar_p50_ns: if accepted {percentile(scalar,50)} else {.None},
         fast_p50_ns: if accepted {percentile(fast,50)} else {.None},
@@ -207,11 +218,12 @@ priv fn show_kind(k: ResultKind) -> str {
 }
 
 pub fn format_report(report: BenchmarkReport) -> str {
-    let text = "ALTRA paired process benchmark schema=1\ncomparison=internal_scalar_fast\ncache=fresh_process_os_page_cache_uncontrolled\nclock=monotonic_end_to_end\nquality=exact_greedy_token_equality\nttft=unknown\nenergy=unknown\npeak_rss=unknown\nexternal_comparator=not_run\nenvironment=inherited_not_normalized\nexecutable=${report.executable}\nexecutable_sha256=${report.executable_sha256}\nmodel=${report.model}\nmodel_sha256=${report.model_sha256}\nsteps=${report.steps}\nrepeats=${report.repeat_count}\ntimeout_ns=${report.timeout_ns}\ninput_stable=${report.input_stable}\naccepted_internal_pairing=${report.accepted}\n"
+    let mode=if report.prefill {"internal_full_head_vs_prefill_head_elision"} else {"internal_scalar_fast"}
+    let text = "ALTRA paired process benchmark schema=2\ncomparison=${mode}\ncache=fresh_process_os_page_cache_uncontrolled\nclock=monotonic_end_to_end\nquality=exact_greedy_token_equality\nttft=unknown\nenergy=unknown\npeak_rss=unknown\nexternal_comparator=not_run\nenvironment=inherited_not_normalized\nexecutable=${report.executable}\nexecutable_sha256=${report.executable_sha256}\nmodel=${report.model}\nmodel_sha256=${report.model_sha256}\nsteps=${report.steps}\nrepeats=${report.repeat_count}\ntimeout_ns=${report.timeout_ns}\ninput_stable=${report.input_stable}\naccepted_internal_pairing=${report.accepted}\n"
     text.push("prompt_ids=")
     for id in report.prompt_ids { text.push("$id ") }
-    text.push("\nscalar_command=${command_name(report.lfm,false)}\nfast_command=${command_name(report.lfm,true)}\n")
-    text.push("scalar_p50_ns=${show_optional(report.scalar_p50_ns)}\nfast_p50_ns=${show_optional(report.fast_p50_ns)}\nscalar_p95_ns=${show_optional(report.scalar_p95_ns)}\nfast_p95_ns=${show_optional(report.fast_p95_ns)}\n")
+    text.push("\nbaseline_command=${command_name(report.lfm,false,report.prefill)}\ncandidate_command=${command_name(report.lfm,true,report.prefill)}\n")
+    text.push("baseline_p50_ns=${show_optional(report.scalar_p50_ns)}\ncandidate_p50_ns=${show_optional(report.fast_p50_ns)}\nbaseline_p95_ns=${show_optional(report.scalar_p95_ns)}\ncandidate_p95_ns=${show_optional(report.fast_p95_ns)}\n")
     text.push(report.host)
     for row in report.observations {
         text.push("run phase=${row.phase} pair=${row.pair} fast=${row.fast} status=${show_kind(row.kind)} elapsed_ns=${row.duration_ns} exit=${row.exit} committed_count=${row.tokens.len()}\n")

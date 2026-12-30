@@ -857,3 +857,190 @@ test "parallel Q8 cancellation refuses publication" {
     }
 }
 
+
+// Pair two equal-shape Q8_0 projections with the same F32 activation. The
+// reduction order per matrix and block is exactly the existing SIMD kernel's.
+@derive(Copy)
+priv struct Q8PairValue {
+    a: f32
+    b: f32
+}
+
+priv fn row_q8_0_pair(a: [u8], b: [u8], input: [f32]) -> Q8PairValue fails { CpuError } {
+    let sum_a: f32 = 0.0
+    let sum_b: f32 = 0.0
+    for block in 0..(input.len() / 32) {
+        let off = block * 34
+        let scale_a = decode_f16(read_u16_le(a, off))?
+        let scale_b = decode_f16(read_u16_le(b, off))?
+        let start = block * 32
+        let accum_a = std.simd.f32x8.splat(0.0)
+        let accum_b = std.simd.f32x8.splat(0.0)
+        for j in 0..4 {
+            let qa = q8_float8(a, off + 2 + j * 8)
+            let qb = q8_float8(b, off + 2 + j * 8)
+            let x = std.simd.f32x8.load_slice(input, start + j * 8)
+            accum_a = std.simd.f32x8.fma(qa, x, accum_a)
+            accum_b = std.simd.f32x8.fma(qb, x, accum_b)
+        }
+        sum_a += scale_a * std.simd.f32x8.reduce_add(accum_a)
+        sum_b += scale_b * std.simd.f32x8.reduce_add(accum_b)
+    }
+    Q8PairValue {a: sum_a, b: sum_b}
+}
+
+priv fn q8_pair_chunk(a: [u8], b: [u8], input: [f32], row_bytes: u64,
+                      first: u64, count: u64, exceptional: bool) -> Vec<Q8PairValue> fails { CpuError } {
+    let chunk = Vec.filled<Q8PairValue>(count, Q8PairValue {a: 0.0, b: 0.0})
+    for i in 0..count {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let start = (first + i) * row_bytes
+        let wa = a[start..start + row_bytes]
+        let wb = b[start..start + row_bytes]
+        let val = if exceptional {
+            Q8PairValue {a: row_q8_0(wa, input)?, b: row_q8_0(wb, input)?}
+        } else {
+            row_q8_0_pair(wa, wb, input)?
+        }
+        if !std.f32.is_finite(val.a) || !std.f32.is_finite(val.b) {
+            fail .NonFiniteInput
+        }
+        chunk[i] = val
+    }
+    chunk
+}
+
+// Both outputs remain untouched on validation, worker or cancellation failure.
+// Worker slices are immutable; each worker owns its private result rows. One
+// bounded task group returns ordered chunks, then copies both outputs on success.
+// Callers must discard outputs on any rejected model-step transaction.
+pub fn matvec_q8_0_pair(a: [u8], b: [u8], input: [f32], mut out_a: [f32], mut out_b: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { CpuError } {
+    if workers == 0 || out_a.len() != out_b.len() { fail .Shape }
+    let row_bytes = packed_row_bytes(input.len(), 32, 34)?
+    let rows = out_a.len()
+    check_matrix(a.len(), row_bytes, rows)?
+    check_matrix(b.len(), row_bytes, rows)?
+    check_input(input)?
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let limit = std.num.max(1, std.num.min(std.num.min(workers, rows), std.num.min(std.tasks.Tasks.width(), 64)))
+    let max_abs: f64 = 0.0
+    for x in input {
+        max_abs = std.num.max(max_abs, std.f32.abs(x).to_f64())
+    }
+    let exceptional = max_abs * input.len().to_f64() * 8384512.0 > 1.0e38
+    let values: Vec<Vec<Q8PairValue>> = if limit == 1 {
+        [q8_pair_chunk(a, b, input, row_bytes, 0, rows, exceptional)?]
+    } else {
+        let chunks = std.tasks.all_n<Vec<Q8PairValue>, CpuError>(limit, limit) { worker =>
+            try {
+                let base = rows / limit
+                let extra = rows % limit
+                let first = worker * base + std.num.min(worker, extra)
+                let count = base + if worker < extra { 1 } else { 0 }
+                q8_pair_chunk(a, b, input, row_bytes, first, count, exceptional)?
+            }
+        }
+        match move chunks {
+            .Ok(v) => v
+            .Err(error) => fail error
+        }
+    }
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let pos: u64 = 0
+    for chunk in values {
+        for value in chunk {
+            out_a[pos] = value.a
+            out_b[pos] = value.b
+            pos += 1
+        }
+    }
+}
+
+test "pair Q8 projections preserve exact independent SIMD bits across irregular rows and block shapes" {
+    provide { std.tasks.PoolTasks } {
+        let shapes: Vec<u64> = [32, 96, 544, 2048]
+        let widths: Vec<u64> = [1, 2, 4, 9, 1000]
+        for cols in shapes {
+            let rows: u64 = 13
+            let a = bench_q8_weights(rows, cols)
+            let b = bench_q8_weights(rows, cols)
+            // Distinct weights and scale bytes, including negative and subnormal scales.
+            for block in 0..(b.len() / 34) {
+                let off = block * 34
+                if block % 3 == 0 {
+                    b[off] = 1
+                    b[off + 1] = 0
+                } else {
+                    b[off + 1] = 184
+                }
+                for j in 0..32 { b[off + 2 + j] = b[off + 2 + j] ^ 255 }
+            }
+            let x = bench_q8_input(cols)
+            let expected_a = Vec.filled<f32>(rows, 0.0)
+            let expected_b = Vec.filled<f32>(rows, 0.0)
+            matvec_q8_0_simd(a, x, mut expected_a)?
+            matvec_q8_0_simd(b, x, mut expected_b)?
+            for width in widths {
+                let out_a = Vec.filled<f32>(rows, 99.0)
+                let out_b = Vec.filled<f32>(rows, 101.0)
+                matvec_q8_0_pair(a,b,x,mut out_a,mut out_b,width)?
+                for i in 0..rows {
+                    assert std.f32.to_bits(out_a[i]) == std.f32.to_bits(expected_a[i])
+                    assert std.f32.to_bits(out_b[i]) == std.f32.to_bits(expected_b[i])
+                }
+            }
+        }
+    }
+}
+
+test "pair Q8 late malformed second tensor, wrong shape and worker error preserve both outputs" {
+    provide { std.tasks.PoolTasks } {
+        let rows: u64 = 13
+        let a = bench_q8_weights(rows, 96)
+        let b = bench_q8_weights(rows, 96)
+        let x = bench_q8_input(96)
+        let out_a = Vec.filled<f32>(rows, -123.0)
+        let out_b = Vec.filled<f32>(rows, -456.0)
+        assert (try matvec_q8_0_pair(a,b,x,mut out_a,mut out_b,0)) is .Err(.Shape)
+        assert (try matvec_q8_0_pair(a,b[0..b.len()-1],x,mut out_a,mut out_b,4)) is .Err(.Shape)
+        assert (try matvec_q8_0_pair(a,b,x,mut out_a,mut out_b[0..rows-1],4)) is .Err(.Shape)
+        b[b.len()-33] = 124
+        for width in 1..5 {
+            assert (try matvec_q8_0_pair(a,b,x,mut out_a,mut out_b,width)) is .Err(.NonFiniteScale)
+            for i in 0..rows {
+                assert out_a[i] == -123.0
+                assert out_b[i] == -456.0
+            }
+        }
+    }
+}
+
+test "pair Q8 cancelled caller and exceptional finite activation path" {
+    provide { std.tasks.PoolTasks } {
+        let a = bench_q8_weights(2,32)
+        let b = bench_q8_weights(2,32)
+        let x = Vec.filled<f32>(32, 0.0)
+        x[0] = 1.0e35
+        let ref_a = Vec.filled<f32>(2, 0.0)
+        let ref_b = Vec.filled<f32>(2, 0.0)
+        let out_a = Vec.filled<f32>(2, 0.0)
+        let out_b = Vec.filled<f32>(2, 0.0)
+        matvec_q8_0_simd(a,x,mut ref_a)?
+        matvec_q8_0_simd(b,x,mut ref_b)?
+        matvec_q8_0_pair(a,b,x,mut out_a,mut out_b,2)?
+        for i in 0..2 {
+            assert std.f32.to_bits(out_a[i]) == std.f32.to_bits(ref_a[i])
+            assert std.f32.to_bits(out_b[i]) == std.f32.to_bits(ref_b[i])
+        }
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let y = Vec.filled<f32>(2, 99.0)
+            let z = Vec.filled<f32>(2, 101.0)
+            assert (try matvec_q8_0_pair(a,b,x,mut y,mut z,2)) is .Err(.Cancelled)
+            assert y[0] == 99.0 && y[1] == 99.0
+            assert z[0] == 101.0 && z[1] == 101.0
+        }
+    }
+}

@@ -11,6 +11,10 @@ pub extern service CL {
     @indirect fn platforms(fp: u64, count: u32, @ptr mut ids: [u64], mut found: u32) -> i32
     @indirect fn devices(fp: u64, platform: u64, kind: u64, count: u32, @ptr mut ids: [u64], mut found: u32) -> i32
     @indirect fn device_info_u64(fp: u64, device: u64, property: u32, bytes: u64, mut result: u64, out_size: u64) -> i32
+    @indirect fn device_info_size(fp: u64, device: u64, property: u32, bytes: u64, raw_out: u64, mut actual: u64) -> i32
+    @indirect fn device_info_bytes(fp: u64, device: u64, property: u32, bytes: u64, @ptr mut data: [u8], mut actual: u64) -> i32
+    @indirect fn device_info_u32_exact(fp: u64, device: u64, property: u32, bytes: u64, mut value: u32, mut actual: u64) -> i32
+    @indirect fn device_info_u64_exact(fp: u64, device: u64, property: u32, bytes: u64, mut value: u64, mut actual: u64) -> i32
     @indirect fn create_context(fp: u64, props: u64, count: u32, mut device: u64, callback: u64, user: u64, mut err: i32) -> u64
     @indirect fn create_queue(fp: u64, context: u64, device: u64, props: u64, mut err: i32) -> u64
     @indirect fn create_program(fp: u64, context: u64, count: u32, mut source: u64, lengths: u64, mut err: i32) -> u64
@@ -22,6 +26,7 @@ pub extern service CL {
     @indirect fn set_arg_handle(fp: u64, kernel: u64, index: u32, bytes: u64, mut value: u64) -> i32
     @indirect fn set_arg_u32(fp: u64, kernel: u64, index: u32, bytes: u64, mut value: u32) -> i32
     @indirect fn enqueue(fp: u64, queue: u64, kernel: u64, dim: u32, offset: u64, mut global: u64, local: u64, events: u32, wait: u64, event: u64) -> i32
+    @indirect fn write_buffer(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr input: [f32], events: u32, wait: u64, event: u64) -> i32
     @indirect fn read_buffer(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr mut out: [f32], events: u32, wait: u64, event: u64) -> i32
     @indirect fn release(fp: u64, handle: u64) -> i32
 }
@@ -125,6 +130,13 @@ pub enum KernelError {
     NullHandle
     NonFinite
     CpuFailure
+    SessionPoisoned
+    InvalidRepeatCount
+    InvalidClock
+    NumericalMismatch
+    CacheFull
+    CacheMiss
+    StaleGeneration
 }
 
 priv fn checked_status(code: i32) fails { KernelError } {
@@ -216,7 +228,7 @@ priv fn run_matvec(handle: u64, weights: [f32], packed_weights: [u8], packed: bo
     let queue = checked_handle(queue_raw, err)?
     defer release_native(free_queue, queue)
     let dense_source = c"__kernel void altra_matvec(__global const float *w,__global const float *x,__global float *y,uint cols){size_t r=get_global_id(0); float sum=0.0f; for(uint c=0;c<cols;++c){sum+=w[r*(size_t)cols+c]*x[c];} y[r]=sum;}"
-    let packed_source = c"#pragma OPENCL FP_CONTRACT OFF\nfloat altra_half(uint h){ uint e=(h>>10)&31u; uint f=h&1023u; float v=e==0?((float)f*0x1p-24f):as_float(((e+112u)<<23)|(f<<13)); return (h&32768u)?-v:v; } __kernel void altra_matvec(__global const uchar *w,__global const float *x,__global float *y,uint cols){ size_t r=get_global_id(0); size_t nb=(size_t)(cols/32u); float total=0.0f; for(size_t b=0;b<nb;++b){ size_t o=(r*nb+b)*34u; uint h=(uint)w[o]|((uint)w[o+1]<<8); float d=altra_half(h); float sum=0.0f; for(uint c=0;c<32u;++c){ int q=(int)w[o+2u+c]; if(q>=128)q-=256; sum+=(float)q*x[b*32u+c]; } total+=d*sum; } y[r]=total; }"
+    let packed_source = packed_kernel_source()
     let source = if packed { packed_source } else { dense_source }
     let src_ptr = source.as_ptr()
     let program_raw = CL.create_program(program_fn, context, 1, mut src_ptr, 0, mut err)
@@ -322,9 +334,8 @@ priv fn validate_finite(values: [f32]) fails { KernelError } {
 
 /// Validate GGUF Q8_0 packing and finite little-endian scales before
 /// any device allocation. Input/output vectors are f32, weights 34 B/block.
-priv fn q8_row_bytes(weights: [u8], input: [f32], rows: u32, cols: u32, out_len: u64) -> u64 fails { KernelError } {
-    if rows == 0 || cols == 0 || cols % 32 != 0 ||
-        input.len() != cols.to_u64() || out_len != rows.to_u64() {
+priv fn q8_weight_stride(weights: [u8], rows: u32, cols: u32) -> u64 fails { KernelError } {
+    if rows == 0 || cols == 0 || cols % 32 != 0 {
         fail KernelError.InvalidShape
     }
     let row_bytes = (cols.to_u64() / 32) * 34
@@ -335,13 +346,18 @@ priv fn q8_row_bytes(weights: [u8], input: [f32], rows: u32, cols: u32, out_len:
         weights.len() != rows.to_u64() * row_bytes {
         fail KernelError.InvalidShape
     }
-    validate_finite(input)?
     for block in 0..(weights.len()/34) {
         let off = block * 34
         let h = weights[off].to_u16() | (weights[off+1].to_u16()<<8)
         if ((h>>10)&31) == 31 { fail KernelError.NonFinite }
     }
     row_bytes
+}
+
+priv fn q8_row_bytes(weights: [u8], input: [f32], rows: u32, cols: u32, out_len: u64) -> u64 fails { KernelError } {
+    if input.len() != cols.to_u64() || out_len != rows.to_u64() { fail KernelError.InvalidShape }
+    validate_finite(input)?
+    q8_weight_stride(weights, rows, cols)?
 }
 
 /// Cold packed-GPU operation; never expands the weight tensor on the host,
@@ -474,4 +490,1017 @@ test "Packed fixture CPU oracle independent of GPU availability" {
     let ok = try altra.cpu.matvec_q8_0(w[0..w.len()], x[0..x.len()], mut y)
     assert(ok.is_ok())
     assert(y[0] == -129.0 && y[1] == -8.0)
+}
+
+priv fn packed_kernel_source() -> std.ffi.CStr {
+    c"#pragma OPENCL FP_CONTRACT OFF\nfloat altra_half(uint h){ uint e=(h>>10)&31u; uint f=h&1023u; float v=e==0?((float)f*0x1p-24f):as_float(((e+112u)<<23)|(f<<13)); return (h&32768u)?-v:v; } __kernel void altra_matvec(__global const uchar *w,__global const float *x,__global float *y,uint cols){ size_t r=get_global_id(0); size_t nb=(size_t)(cols/32u); float total=0.0f; for(size_t b=0;b<nb;++b){ size_t o=(r*nb+b)*34u; uint h=(uint)w[o]|((uint)w[o+1]<<8); float d=altra_half(h); float sum=0.0f; for(uint c=0;c<32u;++c){ int q=(int)w[o+2u+c]; if(q>=128)q-=256; sum+=(float)q*x[b*32u+c]; } total+=d*sum; } y[r]=total; }"
+}
+
+/// A single-context, single-matrix Q8_0 device lease. BLOOD linear ownership
+/// prevents copying or abandoning handles; dispatch exclusively borrows it.
+/// The caller must close it on every exit. No native handles are exposed.
+pub linear struct Q8Session {
+    priv loader: u64
+    priv context: u64
+    priv queue: u64
+    priv program: u64
+    priv kernel: u64
+    priv packed: u64
+    priv input: u64
+    priv output: u64
+    priv write_fn: u64
+    priv enqueue_fn: u64
+    priv read_fn: u64
+    priv finish_fn: u64
+    priv flush_fn: u64
+    priv free_context: u64
+    priv free_queue: u64
+    priv free_program: u64
+    priv free_kernel: u64
+    priv free_buffer: u64
+    priv rows: u32
+    priv cols: u32
+    priv device_bytes: u64
+    priv budget_bytes: u64
+    priv staging: Vec<f32>
+    priv poisoned: bool
+    priv dispatches: u64
+}
+
+@derive(Copy)
+pub struct SessionStats {
+    pub device_buffer_bytes: u64
+    pub host_staging_bytes: u64
+    pub successful_dispatches: u64
+    pub poisoned: bool
+}
+
+pub fn q8_session_stats(session: Q8Session) -> SessionStats {
+    SessionStats {
+        device_buffer_bytes: session.device_bytes
+        host_staging_bytes: session.rows.to_u64()*4
+        successful_dispatches: session.dispatches
+        poisoned: session.poisoned
+    }
+}
+
+/// Admit actual packed bytes plus recurrent input/output device buffers and
+/// reusable host result staging under an explicit 512 MiB combined cap.
+pub fn open_q8_session(weights: [u8], rows: u32, cols: u32, budget_bytes: u64) -> Q8Session needs { Loader, CL } fails { KernelError } {
+    let _stride = q8_weight_stride(weights, rows, cols)?
+    let wbytes = weights.len()
+    let ibytes = cols.to_u64()*4
+    let obytes = rows.to_u64()*4
+    let device_bytes = wbytes+ibytes+obytes
+    if device_bytes+obytes > budget_bytes || device_bytes+obytes > 536870912 {
+        fail KernelError.BudgetExceeded
+    }
+    let loader = Loader.open(c"libOpenCL.so.1", 2)
+    if loader == 0 { fail KernelError.LoaderMissing }
+    errdefer close_native(loader)
+    let device = first_gpu(loader)?
+    let info = get_symbol(loader, c"clGetDeviceInfo")?
+    let max_alloc: u64 = 0
+    let total_mem: u64 = 0
+    checked_status(CL.device_info_u64(info, device, 0x1010, 8, mut max_alloc, 0))?
+    checked_status(CL.device_info_u64(info, device, 0x101f, 8, mut total_mem, 0))?
+    if wbytes > max_alloc || ibytes > max_alloc || obytes > max_alloc || device_bytes > total_mem {
+        fail KernelError.BudgetExceeded
+    }
+
+    let context_fn = get_symbol(loader, c"clCreateContext")?
+    let queue_fn = get_symbol(loader, c"clCreateCommandQueue")?
+    let program_fn = get_symbol(loader, c"clCreateProgramWithSource")?
+    let build_fn = get_symbol(loader, c"clBuildProgram")?
+    let kernel_fn = get_symbol(loader, c"clCreateKernel")?
+    let buffer_fn = get_symbol(loader, c"clCreateBuffer")?
+    let set_arg_fn = get_symbol(loader, c"clSetKernelArg")?
+    let write_fn = get_symbol(loader, c"clEnqueueWriteBuffer")?
+    let enqueue_fn = get_symbol(loader, c"clEnqueueNDRangeKernel")?
+    let read_fn = get_symbol(loader, c"clEnqueueReadBuffer")?
+    let finish_fn = get_symbol(loader, c"clFinish")?
+    let flush_fn = get_symbol(loader, c"clFlush")?
+    let free_context = get_symbol(loader, c"clReleaseContext")?
+    let free_queue = get_symbol(loader, c"clReleaseCommandQueue")?
+    let free_program = get_symbol(loader, c"clReleaseProgram")?
+    let free_kernel = get_symbol(loader, c"clReleaseKernel")?
+    let free_buffer = get_symbol(loader, c"clReleaseMemObject")?
+
+    let err: i32 = 0
+    let dev = device
+    let context_raw = CL.create_context(context_fn, 0, 1, mut dev, 0, 0, mut err)
+    let context = checked_handle(context_raw, err)?
+    errdefer release_native(free_context, context)
+    let queue_raw = CL.create_queue(queue_fn, context, device, 0, mut err)
+    let queue = checked_handle(queue_raw, err)?
+    errdefer release_native(free_queue, queue)
+    let source = packed_kernel_source()
+    let src_ptr = source.as_ptr()
+    let program_raw = CL.create_program(program_fn, context, 1, mut src_ptr, 0, mut err)
+    let program = checked_handle(program_raw, err)?
+    errdefer release_native(free_program, program)
+    checked_status(CL.build_program(build_fn, program, 1, mut dev, 0, 0, 0))?
+    let kernel_raw = CL.create_kernel(kernel_fn, program, c"altra_matvec", mut err)
+    let kernel = checked_handle(kernel_raw, err)?
+    errdefer release_native(free_kernel, kernel)
+    let packed_raw = CL.packed_input_buffer(buffer_fn, context, 36, wbytes, weights, mut err)
+    let packed = checked_handle(packed_raw, err)?
+    errdefer release_native(free_buffer, packed)
+    let input_raw = CL.output_buffer(buffer_fn, context, 4, ibytes, 0, mut err)
+    let input = checked_handle(input_raw, err)?
+    errdefer release_native(free_buffer, input)
+    let output_raw = CL.output_buffer(buffer_fn, context, 2, obytes, 0, mut err)
+    let output = checked_handle(output_raw, err)?
+    errdefer release_native(free_buffer, output)
+
+    let wa = packed
+    let xa = input
+    let ya = output
+    let ca = cols
+    checked_status(CL.set_arg_handle(set_arg_fn, kernel, 0, 8, mut wa))?
+    checked_status(CL.set_arg_handle(set_arg_fn, kernel, 1, 8, mut xa))?
+    checked_status(CL.set_arg_handle(set_arg_fn, kernel, 2, 8, mut ya))?
+    checked_status(CL.set_arg_u32(set_arg_fn, kernel, 3, 4, mut ca))?
+    let staging = Vec.filled<f32>(rows.to_u64(), 0.0)
+    Q8Session {
+        loader
+        context
+        queue
+        program
+        kernel
+        packed
+        input
+        output
+        write_fn
+        enqueue_fn
+        read_fn
+        finish_fn
+        flush_fn
+        free_context
+        free_queue
+        free_program
+        free_kernel
+        free_buffer
+        rows
+        cols
+        device_bytes
+        budget_bytes: std.num.min(budget_bytes, 536870912)
+        staging: move staging
+        poisoned: false
+        dispatches: 0
+    }
+}
+
+/// Blocking activation copy, asynchronous kernel launch followed by flush.
+/// No CPU/GPU overlap is claimed until a physical-device timeline measures it.
+priv fn submit_device(session: Q8Session, activation: [f32]) needs { CL } fails { KernelError } {
+    checked_status(CL.write_buffer(session.write_fn, session.queue, session.input, 1, 0, session.cols.to_u64()*4, activation, 0, 0, 0))?
+    let count = session.rows.to_u64()
+    checked_status(CL.enqueue(session.enqueue_fn, session.queue, session.kernel, 1, 0, mut count, 0, 0, 0, 0))?
+    // On a flush failure, drain any submitted work before allowing teardown.
+    errdefer release_native(session.finish_fn, session.queue)
+    checked_status(CL.release(session.flush_fn, session.queue))?
+}
+
+priv fn read_device(mut session: Q8Session) needs { CL } fails { KernelError } {
+    // Queue is always drained on failure; blocking read is the commit fence.
+    errdefer release_native(session.finish_fn, session.queue)
+    checked_status(CL.read_buffer(session.read_fn, session.queue, session.output, 1, 0, session.rows.to_u64()*4, mut session.staging[0..session.staging.len()], 0, 0, 0))?
+    checked_status(CL.release(session.finish_fn, session.queue))?
+    validate_finite(session.staging[0..session.staging.len()])?
+}
+
+/// Repeat with new f32 activations without re-uploading packed weights or
+/// rebuilding program. Driver errors poison the session; malformed input
+/// rejected before enqueue does not. No partial caller output is committed.
+pub fn dispatch_q8_session(mut session: Q8Session, activation: [f32], mut output: [f32]) needs { CL } fails { KernelError } {
+    if session.poisoned { fail KernelError.SessionPoisoned }
+    if activation.len() != session.cols.to_u64() || output.len() != session.rows.to_u64() {
+        fail KernelError.InvalidShape
+    }
+    if session.dispatches == std.u64.MAX { fail KernelError.BudgetExceeded }
+    validate_finite(activation)?
+    errdefer { session.poisoned = true }
+    submit_device(session, activation)?
+    read_device(mut session)?
+    for i in 0..output.len() { output[i] = session.staging[i] }
+    session.dispatches += 1
+}
+
+/// Release all resources even when one release fails, reporting the first
+/// error. The consumed linear owner cannot be dispatched again.
+pub fn close_q8_session(move session: Q8Session) needs { Loader, CL } fails { KernelError } {
+    let Q8Session {loader, context, queue, program, kernel, packed, input, output,
+        finish_fn, free_context, free_queue, free_program, free_kernel, free_buffer, ..} = move session
+    let first: i32 = 0
+    let statuses = [
+        CL.release(finish_fn, queue),
+        CL.release(free_buffer, output),
+        CL.release(free_buffer, input),
+        CL.release(free_buffer, packed),
+        CL.release(free_kernel, kernel),
+        CL.release(free_program, program),
+        CL.release(free_queue, queue),
+        CL.release(free_context, context),
+        Loader.close(loader)
+    ]
+    for rc in statuses {
+        if first == 0 && rc != 0 { first = rc }
+    }
+    checked_status(first)?
+}
+
+/// Physical-device witness: two dispatches over identical resident packed
+/// weights, new activation each time, malformed retry, and explicit teardown.
+pub fn persistent_q8_smoke_fixture() -> bool needs { Loader, CL } {
+    let (weights,x) = q8_fixture_data()
+    let open = try open_q8_session(weights[0..weights.len()], 2, 64, 4096)
+    match move open {
+        .Err(_) => false
+        .Ok(session) => {
+            let before = q8_session_stats(session)
+            let y = [-99.0_f32, -99.0_f32]
+            let a = try dispatch_q8_session(mut session, x[0..x.len()], mut y)
+            let first = a.is_ok() && y[0] == -129.0 && y[1] == -8.0
+            let b = try dispatch_q8_session(mut session, x[0..63], mut y)
+            let rejected = b.is_err() && y[0] == -129.0 && y[1] == -8.0
+            x[0] = -2.0
+            x[32] = 2.0
+            let c = try dispatch_q8_session(mut session, x[0..x.len()], mut y)
+            let second = c.is_ok() && y[0] == 129.0 && y[1] == 8.0
+            let after = q8_session_stats(session)
+            let closed = try close_q8_session(move session)
+            first && rejected && second && closed.is_ok() &&
+            before.device_buffer_bytes == 400 && before.host_staging_bytes == 8 &&
+            before.successful_dispatches == 0 && after.successful_dispatches == 2 &&
+            before.device_buffer_bytes == after.device_buffer_bytes && !after.poisoned
+        }
+    }
+}
+
+test "Persistent packed-weight Q8_0 session checks admission and dispatches twice on actual driver only" {
+    provide { std.Unsafe, Loader, CL } {
+        let p = probe()
+        let result = persistent_q8_smoke_fixture()
+        assert(result == (p.state is .Available))
+        let (w,x) = q8_fixture_data()
+        let small = try open_q8_session(w[0..w.len()], 2, 64, 407)
+        match move small {
+            .Ok(s) => {
+                let _closed = try close_q8_session(move s)
+                assert(false)
+            }
+            .Err(e) => assert(e is .BudgetExceeded)
+        }
+        let malformed = try open_q8_session(w[0..135], 2, 64, 4096)
+        match move malformed {
+            .Ok(s) => {
+                let _closed = try close_q8_session(move s)
+                assert(false)
+            }
+            .Err(e) => assert(e is .InvalidShape)
+        }
+        assert(x.len() == 64)
+    }
+}
+
+/// True asynchronous submission boundary for a static persistent partition.
+/// The GPU prefix is flushed before CPU suffix evaluation, then the blocking
+/// GPU read is the actual dependency/merge edge. Driver scheduling may still
+/// serialize the work; qualification must measure actual overlap. No fallback.
+/// CPU weight buffers are caller-owned; extra CPU output scratch is admitted.
+pub fn dispatch_q8_partitioned(mut session: Q8Session, cpu_weights: [u8], activation: [f32], mut output: [f32]) needs { CL } fails { KernelError } {
+    if session.poisoned { fail KernelError.SessionPoisoned }
+    let gpu_rows = session.rows.to_u64()
+    if activation.len() != session.cols.to_u64() || output.len() <= gpu_rows ||
+        output.len() - gpu_rows > std.u32.MAX.to_u64() {
+        fail KernelError.InvalidShape
+    }
+    let cpu_rows = output.len()-gpu_rows
+    let _stride = q8_weight_stride(cpu_weights, cpu_rows.to_u32(), session.cols)?
+    if session.dispatches == std.u64.MAX { fail KernelError.BudgetExceeded }
+    let all_staging = output.len()*4
+    if session.device_bytes + all_staging > session.budget_bytes {
+        fail KernelError.BudgetExceeded
+    }
+    validate_finite(activation)?
+    let cpu_stage = Vec.filled<f32>(cpu_rows, 0.0)
+    errdefer { session.poisoned = true }
+    submit_device(session, activation)?
+    errdefer release_native(session.finish_fn, session.queue)
+    // An actual flushed driver queue may be executing the independent GPU
+    // work while the host computes the suffix. Both receive identical x.
+    let cpu = try altra.cpu.matvec_q8_0(cpu_weights, activation, mut cpu_stage[0..cpu_stage.len()])
+    if cpu.is_err() { fail KernelError.CpuFailure }
+    read_device(mut session)?
+    validate_finite(cpu_stage[0..cpu_stage.len()])?
+    for i in 0..gpu_rows { output[i] = session.staging[i] }
+    for i in 0..cpu_rows { output[gpu_rows+i] = cpu_stage[i] }
+    session.dispatches += 1
+}
+
+pub fn persistent_partition_smoke_fixture() -> bool needs { Loader, CL } {
+    let (w,x) = q8_fixture_data()
+    let open = try open_q8_session(w[0..68], 1, 64, 4096)
+    match move open {
+        .Err(_) => false
+        .Ok(session) => {
+            let y = [-99.0_f32, -99.0_f32]
+            let a = try dispatch_q8_partitioned(mut session, w[68..136], x[0..x.len()], mut y)
+            let first = a.is_ok() && y[0] == -129.0 && y[1] == -8.0
+            x[0] = -2.0
+            x[32] = 2.0
+            let b = try dispatch_q8_partitioned(mut session, w[68..136], x[0..x.len()], mut y)
+            let second = b.is_ok() && y[0] == 129.0 && y[1] == 8.0
+            let after = q8_session_stats(session)
+            let closed = try close_q8_session(move session)
+            first && second && closed.is_ok() && after.successful_dispatches == 2
+        }
+    }
+}
+
+test "Persistent mixed Q8 partition actual GPU plus CPU with merge fence" {
+    provide { std.Unsafe, Loader, CL } {
+        let p = probe()
+        assert(persistent_partition_smoke_fixture() == (p.state is .Available))
+    }
+}
+
+/// Bounds for a driver's allocation and memory capacity. Capacity is not a
+/// free-memory reading; allocation failures remain authoritative.
+@derive(Copy)
+pub struct DeviceLimits {
+    pub max_allocation_bytes: u64
+    pub global_memory_bytes: u64
+}
+
+pub fn q8_device_limits() -> DeviceLimits needs { Loader, CL } fails { KernelError } {
+    let loader = Loader.open(c"libOpenCL.so.1", 2)
+    if loader == 0 { fail KernelError.LoaderMissing }
+    defer close_native(loader)
+    let device = first_gpu(loader)?
+    let info = get_symbol(loader, c"clGetDeviceInfo")?
+    let max_alloc: u64 = 0
+    let total_mem: u64 = 0
+    checked_status(CL.device_info_u64(info, device, 0x1010, 8, mut max_alloc, 0))?
+    checked_status(CL.device_info_u64(info, device, 0x101f, 8, mut total_mem, 0))?
+    DeviceLimits {max_allocation_bytes: max_alloc, global_memory_bytes: total_mem}
+}
+
+/// Pure chunk admission. The full result stage remains live during a chunk;
+/// each chunk adds packed weights, input/output device buffers and its own
+/// host result staging. A single activation must fit in one device buffer.
+pub fn q8_rows_per_chunk(cols: u32, total_rows: u32, gpu_rows: u32, budget_bytes: u64, limits: DeviceLimits) -> u32 fails { KernelError } {
+    if cols == 0 || cols % 32 != 0 || total_rows == 0 || gpu_rows == 0 || gpu_rows > total_rows {
+        fail KernelError.InvalidShape
+    }
+    let stride = (cols.to_u64()/32)*34
+    let input_bytes = cols.to_u64()*4
+    let full_stage = total_rows.to_u64()*4
+    let cap = std.num.min(budget_bytes, 536870912)
+    if cap < full_stage || cap-full_stage < input_bytes ||
+       limits.max_allocation_bytes < input_bytes || limits.global_memory_bytes < input_bytes {
+        fail KernelError.BudgetExceeded
+    }
+    let from_budget = (cap-full_stage-input_bytes)/(stride+8)
+    let from_weight = limits.max_allocation_bytes/stride
+    let from_output = limits.max_allocation_bytes/4
+    let from_device = (limits.global_memory_bytes-input_bytes)/(stride+4)
+    let n = std.num.min(gpu_rows.to_u64(), std.num.min(from_budget, std.num.min(from_weight, std.num.min(from_output, from_device))))
+    if n == 0 { fail KernelError.BudgetExceeded }
+    n.to_u32()
+}
+
+/// A matrix may be larger than any single device buffer. Validate its
+/// shape independently of the cold-session 512MiB cap; chunks receive exact
+/// contiguous packed row spans. Every chunk is explicitly closed.
+priv fn q8_full_stride(weights: [u8], input: [f32], rows: u32, cols: u32, output_len: u64) -> u64 fails { KernelError } {
+    if rows == 0 || cols == 0 || cols % 32 != 0 || input.len() != cols.to_u64() || output_len != rows.to_u64() {
+        fail KernelError.InvalidShape
+    }
+    let stride = (cols.to_u64()/32)*34
+    if rows.to_u64() > std.u64.MAX/stride || weights.len() != rows.to_u64()*stride {
+        fail KernelError.InvalidShape
+    }
+    validate_finite(input)?
+    stride
+}
+
+priv fn dispatch_chunk(weights: [u8], input: [f32], rows: u32, cols: u32, mut output: [f32], budget_bytes: u64) needs { Loader, CL } fails { KernelError } {
+    let session = open_q8_session(weights, rows, cols, budget_bytes)?
+    let result = try dispatch_q8_session(mut session, input, mut output)
+    let closed = try close_q8_session(move session)
+    if result is .Err(e) { fail e }
+    if closed is .Err(e) { fail e }
+}
+
+priv fn chunked_q8_impl(weights: [u8], input: [f32], rows: u32, cols: u32, gpu_rows: u32, mut output: [f32], budget_bytes: u64) needs { Loader, CL } fails { KernelError } {
+    if gpu_rows == 0 || gpu_rows > rows { fail KernelError.InvalidShape }
+    let stride = q8_full_stride(weights, input, rows, cols, output.len())?
+    // Even without a driver, reject a budget that cannot admit one row.
+    let _minimum = q8_rows_per_chunk(cols, rows, gpu_rows, budget_bytes, DeviceLimits {max_allocation_bytes: std.u64.MAX, global_memory_bytes: std.u64.MAX})?
+    let limits = q8_device_limits()?
+    let per_chunk = q8_rows_per_chunk(cols, rows, gpu_rows, budget_bytes, limits)?
+    let full_stage_bytes = rows.to_u64()*4
+    let chunk_budget = std.num.min(budget_bytes, 536870912)-full_stage_bytes
+    let all = Vec.filled<f32>(rows.to_u64(), 0.0)
+    let r: u32 = 0
+    while r < gpu_rows {
+        let n = std.num.min(per_chunk, gpu_rows-r)
+        let a = r.to_u64()
+        let b = a+n.to_u64()
+        dispatch_chunk(weights[a*stride..b*stride], input, n, cols, mut all[a..b], chunk_budget)?
+        r += n
+    }
+    if gpu_rows < rows {
+        let a = gpu_rows.to_u64()
+        let result = try altra.cpu.matvec_q8_0(weights[a*stride..weights.len()], input, mut all[a..all.len()])
+        if result.is_err() { fail KernelError.CpuFailure }
+    }
+    validate_finite(all[0..all.len()])?
+    for i in 0..output.len() { output[i] = all[i] }
+}
+
+/// GPU-only matrix vector split into sequential, legal device allocations.
+/// Output is transactional across the complete set of chunks. May recompile
+/// per chunk; not yet a performance-qualified resident multi-matrix cache.
+pub fn matvec_q8_0_chunked(weights: [u8], input: [f32], rows: u32, cols: u32, mut output: [f32], budget_bytes: u64) needs { Loader, CL } fails { KernelError } {
+    chunked_q8_impl(weights, input, rows, cols, rows, mut output, budget_bytes)?
+}
+
+/// Fixed GPU row prefix and CPU suffix, with GPU prefix chunked according
+/// to actual device limits and caller budget. No CPU substitution of GPU
+/// work and no partial result when an intermediate chunk fails.
+pub fn partitioned_q8_0_chunked(weights: [u8], input: [f32], rows: u32, cols: u32, gpu_rows: u32, mut output: [f32], budget_bytes: u64) needs { Loader, CL } fails { KernelError } {
+    if gpu_rows == 0 || gpu_rows >= rows { fail KernelError.InvalidShape }
+    chunked_q8_impl(weights, input, rows, cols, gpu_rows, mut output, budget_bytes)?
+}
+
+pub fn chunked_q8_smoke_fixture() -> bool needs { Loader, CL } {
+    let (w,x) = q8_fixture_data()
+    let y = Vec.filled<f32>(2, -99.0)
+    // 344 bytes allows precisely one row in a chunk with device capacities
+    // >= 256 B: full stage 8 + input 256 + packed row 68 + two results 8.
+    let a = try matvec_q8_0_chunked(w[0..w.len()], x[0..x.len()], 2, 64, mut y[0..2], 344)
+    let first = a.is_ok() && y[0] == -129.0 && y[1] == -8.0
+    let z = Vec.filled<f32>(2, -99.0)
+    let b = try partitioned_q8_0_chunked(w[0..w.len()], x[0..x.len()], 2, 64, 1, mut z[0..2], 344)
+    first && b.is_ok() && z[0] == -129.0 && z[1] == -8.0
+}
+
+test "Chunk admission obeys allocation, global memory, host stage and explicit budget" {
+    let limits = DeviceLimits {max_allocation_bytes: 4096, global_memory_bytes: 8192}
+    let a = try q8_rows_per_chunk(64, 2, 2, 344, limits)
+    assert(a.ok() == .Some(1))
+    let b = try q8_rows_per_chunk(64, 2, 2, 339, limits)
+    assert(b.is_err())
+    let constrained = DeviceLimits {max_allocation_bytes: 255, global_memory_bytes: 8192}
+    assert((try q8_rows_per_chunk(64, 2, 2, 4096, constrained)).is_err())
+    let low_global = DeviceLimits {max_allocation_bytes: 4096, global_memory_bytes: 327}
+    assert((try q8_rows_per_chunk(64, 2, 2, 4096, low_global)).is_err())
+    assert((try q8_rows_per_chunk(64, 2, 0, 4096, limits)).is_err())
+}
+
+test "Chunked packed matrix and fixed hybrid preserve caller output on unavailable GPU" {
+    provide { std.Unsafe, Loader, CL } {
+        let p = probe()
+        assert(chunked_q8_smoke_fixture() == (p.state is .Available))
+        let (w,x) = q8_fixture_data()
+        let y = Vec.filled<f32>(2, -99.0)
+        let a = try matvec_q8_0_chunked(w[0..w.len()], x[0..x.len()], 2, 64, mut y[0..2], 344)
+        if !(p.state is .Available) {
+            assert(a.is_err() && y[0] == -99.0 && y[1] == -99.0)
+        } else {
+            assert(a.is_ok() && y[0] == -129.0 && y[1] == -8.0)
+        }
+        let too_small = try matvec_q8_0_chunked(w[0..w.len()], x[0..x.len()], 2, 64, mut y[0..2], 339)
+        assert(too_small is .Err(.BudgetExceeded))
+        let z = Vec.filled<f32>(2, -88.0)
+        let b = try partitioned_q8_0_chunked(w[0..w.len()], x[0..x.len()], 2, 64, 1, mut z[0..2], 344)
+        if !(p.state is .Available) {
+            assert(b.is_err() && z[0] == -88.0 && z[1] == -88.0)
+        } else {
+            assert(b.is_ok() && z[0] == -129.0 && z[1] == -8.0)
+        }
+    }
+}
+
+/// Every field explicitly reports an unsupported/invalid/failed query.
+/// Device-reported values are capabilities, not physical-device verification.
+@derive(Copy)
+pub enum InfoError {
+    Driver(i32)
+    Oversized
+    Malformed
+}
+
+pub struct DeviceDescriptor {
+    pub name: Result<str, InfoError>
+    pub vendor: Result<str, InfoError>
+    pub driver_version: Result<str, InfoError>
+    pub global_memory_bytes: Result<u64, InfoError>
+    pub max_allocation_bytes: Result<u64, InfoError>
+    pub compute_units: Result<u32, InfoError>
+    pub host_unified_memory: Result<bool, InfoError>
+    pub compiler_available: Result<bool, InfoError>
+    pub device_available: Result<bool, InfoError>
+}
+
+priv fn info_string_value(bytes: [u8]) -> str fails { InfoError } {
+    if bytes.len() < 2 || bytes[bytes.len()-1] != 0 {
+        fail InfoError.Malformed
+    }
+    let text = bytes[0..bytes.len()-1]
+    // OpenCL device labels are textual; prevent terminal/control injection
+    // and reject embedded terminators rather than truncate identity.
+    for b in text {
+        if b < 32 || b == 127 { fail InfoError.Malformed }
+    }
+    let result = try std.text.from_utf8_slice(text)
+    let .Ok(label) = result else { fail InfoError.Malformed }
+    label
+}
+
+priv fn info_string(fp: u64, dev: u64, key: u32) -> Result<str, InfoError> needs { CL } {
+    let size: u64 = 0
+    let rc = CL.device_info_size(fp, dev, key, 0, 0, mut size)
+    if rc != 0 { return .Err(.Driver(rc)) }
+    if size > 1024 { return .Err(.Oversized) }
+    if size < 2 { return .Err(.Malformed) }
+    let raw = Vec.filled<u8>(size, 0)
+    let actual: u64 = 0
+    let status = CL.device_info_bytes(fp, dev, key, size, mut raw[0..raw.len()], mut actual)
+    if status != 0 { return .Err(.Driver(status)) }
+    if actual != size { return .Err(.Malformed) }
+    try info_string_value(raw[0..raw.len()])
+}
+
+priv fn info_u64(fp: u64, dev: u64, key: u32) -> Result<u64, InfoError> needs { CL } {
+    let value: u64 = 0
+    let actual: u64 = 0
+    let rc = CL.device_info_u64_exact(fp, dev, key, 8, mut value, mut actual)
+    if rc != 0 { return .Err(.Driver(rc)) }
+    if actual != 8 || value == 0 { return .Err(.Malformed) }
+    .Ok(value)
+}
+
+priv fn info_u32(fp: u64, dev: u64, key: u32) -> Result<u32, InfoError> needs { CL } {
+    let value: u32 = 0
+    let actual: u64 = 0
+    let rc = CL.device_info_u32_exact(fp, dev, key, 4, mut value, mut actual)
+    if rc != 0 { return .Err(.Driver(rc)) }
+    if actual != 4 { return .Err(.Malformed) }
+    .Ok(value)
+}
+
+priv fn info_bool(fp: u64, dev: u64, key: u32) -> Result<bool, InfoError> needs { CL } {
+    match info_u32(fp, dev, key) {
+        .Err(e) => .Err(e)
+        .Ok(v) => if v > 1 { .Err(.Malformed) } else { .Ok(v == 1) }
+    }
+}
+
+/// Query the same deterministic first driver-reported GPU used by the
+/// reference executor. The raw unified-memory flag is not inferred UMA
+/// topology, available memory, or proof of simultaneous host/device access.
+pub fn describe_first_gpu() -> DeviceDescriptor needs { Loader, CL } fails { KernelError } {
+    let loader = Loader.open(c"libOpenCL.so.1", 2)
+    if loader == 0 { fail KernelError.LoaderMissing }
+    defer close_native(loader)
+    let gpu = first_gpu(loader)?
+    let info = get_symbol(loader, c"clGetDeviceInfo")?
+    let units: Result<u32, InfoError> = match info_u32(info, gpu, 0x1002) {
+        .Ok(n) => if n > 0 { .Ok(n) } else { .Err(.Malformed) }
+        .Err(e) => .Err(e)
+    }
+    DeviceDescriptor {
+        name: info_string(info, gpu, 0x102b)
+        vendor: info_string(info, gpu, 0x102c)
+        driver_version: info_string(info, gpu, 0x102d)
+        global_memory_bytes: info_u64(info, gpu, 0x101f)
+        max_allocation_bytes: info_u64(info, gpu, 0x1010)
+        compute_units: units
+        host_unified_memory: info_bool(info, gpu, 0x1035)
+        compiler_available: info_bool(info, gpu, 0x1028)
+        device_available: info_bool(info, gpu, 0x1027)
+    }
+}
+
+priv fn unknown_field(error: InfoError) -> str {
+    match error {
+        .Driver(code) => "unknown(driver error ${code})"
+        .Oversized => "unknown(oversized)"
+        .Malformed => "unknown(malformed)"
+    }
+}
+
+priv fn text_info(value: Result<str, InfoError>) -> str {
+    match value {
+        .Ok(v) => v.clone()
+        .Err(e) => unknown_field(e)
+    }
+}
+
+priv fn number_info(value: Result<u64, InfoError>) -> str {
+    match value {
+        .Ok(v) => "${v}"
+        .Err(e) => unknown_field(e)
+    }
+}
+
+priv fn units_info(value: Result<u32, InfoError>) -> str {
+    match value {
+        .Ok(v) => "${v}"
+        .Err(e) => unknown_field(e)
+    }
+}
+
+priv fn bool_info(value: Result<bool, InfoError>) -> str {
+    match value {
+        .Ok(v) => if v { "true" } else { "false" }
+        .Err(e) => unknown_field(e)
+    }
+}
+
+pub fn format_gpu_descriptor(d: DeviceDescriptor) -> str {
+    "OpenCL GPU device (driver reported, hardware qualification separate)\nname=${text_info(d.name)}\nvendor=${text_info(d.vendor)}\ndriver_version=${text_info(d.driver_version)}\nglobal_memory_capacity_bytes=${number_info(d.global_memory_bytes)}\nmax_allocation_bytes=${number_info(d.max_allocation_bytes)}\ncompute_units=${units_info(d.compute_units)}\nhost_unified_memory_flag=${bool_info(d.host_unified_memory)} (not verified UMA topology)\ndevice_available=${bool_info(d.device_available)}\ncompiler_available=${bool_info(d.compiler_available)}\n"
+}
+
+test "Bounded OpenCL string identity must be valid nonempty NUL terminated text" {
+    let good = try info_string_value([71, 80, 85, 0])
+    assert(good.ok() == .Some("GPU"))
+    assert((try info_string_value([71, 0, 85, 0])).is_err())
+    assert((try info_string_value([71, 85])).is_err())
+    assert((try info_string_value([0])).is_err())
+    assert((try info_string_value([27, 71, 0])).is_err())
+    assert((try info_string_value([255, 0])).is_err())
+}
+
+test "Native OpenCL descriptor never creates device fields when platform unavailable" {
+    provide { std.Unsafe, Loader, CL } {
+        let p = probe()
+        let result = try describe_first_gpu()
+        assert(result.is_ok() == (p.state is .Available))
+    }
+}
+
+/// Tiny fixture measures API/setup overhead, not model throughput. All
+/// samples are actual wall clock observations including transfer and read.
+pub struct GpuCalibration {
+    pub rows: u32
+    pub cols: u32
+    pub cold_total_ns: Vec<u64>
+    pub persistent_open_ns: u64
+    pub persistent_dispatch_ns: Vec<u64>
+    pub persistent_close_ns: u64
+}
+
+priv fn elapsed_ns(a: u64, b: u64) -> u64 fails { KernelError } {
+    if b <= a { fail KernelError.InvalidClock }
+    b-a
+}
+
+priv fn checked_fixture_row(y: [f32], i: u32) fails { KernelError } {
+    let sign = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 }
+    if y[0] != sign*(-129.0) || y[1] != sign*(-8.0) {
+        fail KernelError.NumericalMismatch
+    }
+}
+
+priv fn persistent_samples(mut session: Q8Session, repeats: u32) -> Vec<u64> needs { CL, std.sys.Clock } fails { KernelError } {
+    let (_w,x) = q8_fixture_data()
+    let y = [0.0_f32, 0.0_f32]
+    let times = Vec.new<u64>()
+    for i in 0..repeats.to_u64() {
+        let sign = if i%2 == 0 { 1.0_f32 } else { -1.0_f32 }
+        x[0] = sign*2.0
+        x[32] = sign*(-2.0)
+        let start = std.sys.Clock.now()
+        dispatch_q8_session(mut session, x[0..x.len()], mut y)?
+        let end = std.sys.Clock.now()
+        checked_fixture_row(y, i.to_u32())?
+        times.push(elapsed_ns(start, end)?)
+    }
+    times
+}
+
+/// Fixed 2x64 Q8_0 parity-checked cold-vs-persistent calibration.
+/// No measurements are returned when the native GPU/driver is unavailable.
+pub fn calibrate_q8_fixture(repeats: u32) -> GpuCalibration needs { Loader, CL, std.sys.Clock } fails { KernelError } {
+    if repeats < 2 || repeats > 10 { fail KernelError.InvalidRepeatCount }
+    let (w,x) = q8_fixture_data()
+    let y = [0.0_f32, 0.0_f32]
+    let cold = Vec.new<u64>()
+    for i in 0..repeats.to_u64() {
+        let sign = if i%2 == 0 { 1.0_f32 } else { -1.0_f32 }
+        x[0] = sign*2.0
+        x[32] = sign*(-2.0)
+        let start = std.sys.Clock.now()
+        matvec_q8_0(w[0..w.len()], x[0..x.len()], 2, 64, mut y, 4096)?
+        let end = std.sys.Clock.now()
+        checked_fixture_row(y, i.to_u32())?
+        cold.push(elapsed_ns(start, end)?)
+    }
+    let before_open = std.sys.Clock.now()
+    let session = open_q8_session(w[0..w.len()], 2, 64, 4096)?
+    let after_open = std.sys.Clock.now()
+    let warm = try persistent_samples(mut session, repeats)
+    let before_close = std.sys.Clock.now()
+    let closed = try close_q8_session(move session)
+    let after_close = std.sys.Clock.now()
+    closed?
+    let warm_samples = warm?
+    GpuCalibration {
+        rows: 2
+        cols: 64
+        cold_total_ns: move cold
+        persistent_open_ns: elapsed_ns(before_open, after_open)?
+        persistent_dispatch_ns: move warm_samples
+        persistent_close_ns: elapsed_ns(before_close, after_close)?
+    }
+}
+
+pub fn format_gpu_calibration(calibration: GpuCalibration) -> str {
+    let out = "OpenCL tiny Q8_0 fixture (not a model throughput benchmark)\nrows=${calibration.rows}\ncols=${calibration.cols}\nopen_ns=${calibration.persistent_open_ns}\nclose_ns=${calibration.persistent_close_ns}\n"
+    for ns in calibration.cold_total_ns { out.push("cold_total_ns=${ns}\n") }
+    for ns in calibration.persistent_dispatch_ns { out.push("persistent_dispatch_ns=${ns}\n") }
+    out
+}
+
+test "GPU calibration cannot produce timings from an absent device" {
+    provide { std.Unsafe, Loader, CL, std.sys.Clock.Live } {
+        let bad = try calibrate_q8_fixture(0)
+        assert(bad.is_err())
+        let p = probe()
+        let actual = try calibrate_q8_fixture(2)
+        if p.state is .Available {
+            let .Ok(c) = actual else {
+                assert(false)
+                return
+            }
+            assert(c.cold_total_ns.len() == 2 && c.persistent_dispatch_ns.len() == 2)
+        } else {
+            assert(actual.is_err())
+        }
+    }
+}
+
+/// Callers must bind a key to immutable tensor bytes and never reuse a
+/// (model,tensor,generation) identity for changed bytes. Explicit generation
+/// changes require retiring the old resident lease before admission.
+@derive(Copy, Eq)
+pub struct ResidentQ8Key {
+    pub model_id: u64
+    pub tensor_id: u64
+    pub generation: u64
+    pub rows: u32
+    pub cols: u32
+}
+
+/// Two bounded independently owned contexts. A deliberately small cache
+/// for selected hot tensors, not an unbounded registry or inference runtime.
+pub linear struct ResidentQ8Cache {
+    priv a: Option<Q8Session>
+    priv a_key: Option<ResidentQ8Key>
+    priv b: Option<Q8Session>
+    priv b_key: Option<ResidentQ8Key>
+    priv budget: u64
+    priv bytes: u64
+    priv admissions: u64
+    priv hits: u64
+    priv poisoned: bool
+}
+
+@derive(Copy)
+pub struct ResidentQ8Stats {
+    pub reserved_bytes: u64
+    pub budget_bytes: u64
+    pub resident_count: u32
+    pub successful_admissions: u64
+    pub successful_dispatches: u64
+    pub poisoned: bool
+}
+
+pub fn new_resident_q8_cache(budget_bytes: u64) -> ResidentQ8Cache fails { KernelError } {
+    if budget_bytes == 0 || budget_bytes > 536870912 { fail KernelError.BudgetExceeded }
+    ResidentQ8Cache {
+        a: .None
+        a_key: .None
+        b: .None
+        b_key: .None
+        budget: budget_bytes
+        bytes: 0
+        admissions: 0
+        hits: 0
+        poisoned: false
+    }
+}
+
+pub fn resident_q8_stats(cache: ResidentQ8Cache) -> ResidentQ8Stats {
+    let count: u32 = (if cache.a_key.is_some() { 1 } else { 0 })+(if cache.b_key.is_some() { 1 } else { 0 })
+    ResidentQ8Stats {
+        reserved_bytes: cache.bytes
+        budget_bytes: cache.budget
+        resident_count: count
+        successful_admissions: cache.admissions
+        successful_dispatches: cache.hits
+        poisoned: cache.poisoned
+    }
+}
+
+priv fn identity_conflict(key: ResidentQ8Key, other: Option<ResidentQ8Key>) -> bool {
+    if other is .Some(k) {
+        return key.model_id == k.model_id && key.tensor_id == k.tensor_id && key != k
+    }
+    false
+}
+
+priv fn resident_bytes(k: ResidentQ8Key) -> u64 fails { KernelError } {
+    if k.model_id == 0 || k.generation == 0 || k.rows == 0 || k.cols == 0 || k.cols % 32 != 0 {
+        fail KernelError.InvalidShape
+    }
+    let stride = k.cols.to_u64()/32*34
+    if k.rows.to_u64() > 536870912/stride { fail KernelError.BudgetExceeded }
+    let packed = k.rows.to_u64()*stride
+    let all = packed+k.cols.to_u64()*4+k.rows.to_u64()*8
+    if all > 536870912 { fail KernelError.BudgetExceeded }
+    all
+}
+
+priv fn insert_slot(mut slot: Option<Q8Session>, move session: Q8Session) needs { Loader, CL } fails { KernelError } {
+    let old = move slot
+    match move old {
+        .None => { slot = .Some(move session) }
+        .Some(prior) => {
+            slot = .Some(move prior)
+            close_q8_session(move session)?
+            fail KernelError.StaleGeneration
+        }
+    }
+}
+
+/// Returns true for a new admitted tensor, false for an exact resident hit.
+/// No eviction is implicit. Caller supplies immutable key/weights contract.
+pub fn admit_resident_q8(mut cache: ResidentQ8Cache, key: ResidentQ8Key, weights: [u8]) -> bool needs { Loader, CL } fails { KernelError } {
+    if cache.poisoned { fail KernelError.SessionPoisoned }
+    let charge = resident_bytes(key)?
+    if weights.len() != stride_for_key(key)? { fail KernelError.InvalidShape }
+    if cache.a_key == .Some(key) || cache.b_key == .Some(key) { return false }
+    if identity_conflict(key, cache.a_key) || identity_conflict(key, cache.b_key) {
+        fail KernelError.StaleGeneration
+    }
+    if cache.a_key.is_some() && cache.b_key.is_some() { fail KernelError.CacheFull }
+    if charge > cache.budget-cache.bytes || cache.admissions == std.u64.MAX {
+        fail KernelError.BudgetExceeded
+    }
+    let session = open_q8_session(weights, key.rows, key.cols, cache.budget-cache.bytes)?
+    if cache.a_key.is_none() {
+        insert_slot(mut cache.a, move session)?
+        cache.a_key = .Some(key)
+    } else {
+        insert_slot(mut cache.b, move session)?
+        cache.b_key = .Some(key)
+    }
+    cache.bytes += charge
+    cache.admissions += 1
+    true
+}
+
+priv fn stride_for_key(key: ResidentQ8Key) -> u64 fails { KernelError } {
+    let _ = resident_bytes(key)?
+    key.rows.to_u64()*(key.cols.to_u64()/32*34)
+}
+
+priv fn cached_dispatch(mut slot: Option<Q8Session>, activation: [f32], mut output: [f32]) needs { CL } fails { KernelError } {
+    let current = move slot
+    match move current {
+        .None => {
+            slot = .None
+            fail KernelError.CacheMiss
+        }
+        .Some(session) => {
+            let result = try dispatch_q8_session(mut session, activation, mut output)
+            slot = .Some(move session)
+            result?
+        }
+    }
+}
+
+/// Exact identity lookup, no implicit replacement or fallback. Poisoned
+/// sessions retain their charge until explicit eviction or final close.
+pub fn dispatch_resident_q8(mut cache: ResidentQ8Cache, key: ResidentQ8Key, activation: [f32], mut output: [f32]) needs { CL } fails { KernelError } {
+    if cache.poisoned { fail KernelError.SessionPoisoned }
+    if cache.hits == std.u64.MAX { fail KernelError.BudgetExceeded }
+    if cache.a_key == .Some(key) {
+        cached_dispatch(mut cache.a, activation, mut output)?
+    } else if cache.b_key == .Some(key) {
+        cached_dispatch(mut cache.b, activation, mut output)?
+    } else {
+        fail KernelError.CacheMiss
+    }
+    cache.hits += 1
+}
+
+priv fn evict_slot(mut slot: Option<Q8Session>) needs { Loader, CL } fails { KernelError } {
+    let old = std.mem.take(mut slot)
+    let .Some(session) = move old else { fail KernelError.CacheMiss }
+    close_q8_session(move session)?
+}
+
+/// Release one resident key. Any native release failure prevents further
+/// admission/dispatch because budget recovery is then not established.
+pub fn evict_resident_q8(mut cache: ResidentQ8Cache, key: ResidentQ8Key) needs { Loader, CL } fails { KernelError } {
+    let charge = resident_bytes(key)?
+    if cache.a_key == .Some(key) {
+        cache.a_key = .None
+        errdefer { cache.poisoned = true }
+        evict_slot(mut cache.a)?
+    } else if cache.b_key == .Some(key) {
+        cache.b_key = .None
+        errdefer { cache.poisoned = true }
+        evict_slot(mut cache.b)?
+    } else {
+        fail KernelError.CacheMiss
+    }
+    cache.bytes -= charge
+}
+
+priv fn close_optional(move session: Option<Q8Session>) needs { Loader, CL } fails { KernelError } {
+    match move session {
+        .Some(s) => close_q8_session(move s)?
+        .None => {}
+    }
+}
+
+pub fn close_resident_q8_cache(move cache: ResidentQ8Cache) needs { Loader, CL } fails { KernelError } {
+    let ResidentQ8Cache {a,b,..} = move cache
+    let a_closed = try close_optional(move a)
+    let b_closed = try close_optional(move b)
+    a_closed?
+    b_closed?
+}
+
+priv fn cache_fixture_actions(mut cache: ResidentQ8Cache) -> bool needs { Loader, CL } {
+    let (w,x) = q8_fixture_data()
+    let a = ResidentQ8Key {model_id: 1, tensor_id: 10, generation: 1, rows: 1, cols: 64}
+    let b = ResidentQ8Key {model_id: 1, tensor_id: 11, generation: 1, rows: 1, cols: 64}
+    let next = ResidentQ8Key {model_id: 1, tensor_id: 10, generation: 2, rows: 1, cols: 64}
+    let before = resident_q8_stats(cache)
+    if before.resident_count != 0 { return false }
+    if (try admit_resident_q8(mut cache, a, w[0..68])).ok() != .Some(true) { return false }
+    if (try admit_resident_q8(mut cache, b, w[68..136])).ok() != .Some(true) { return false }
+    if (try admit_resident_q8(mut cache, a, w[0..68])).ok() != .Some(false) { return false }
+    let stale = try admit_resident_q8(mut cache, next, w[0..68])
+    if !(stale is .Err(.StaleGeneration)) { return false }
+    let third = ResidentQ8Key {model_id: 1, tensor_id: 12, generation: 1, rows: 1, cols: 64}
+    let full = try admit_resident_q8(mut cache, third, w[0..68])
+    if !(full is .Err(.CacheFull)) { return false }
+    let y = [-99.0_f32]
+    if (try dispatch_resident_q8(mut cache, a, x[0..x.len()], mut y)).is_err() || y[0] != -129.0 { return false }
+    if (try dispatch_resident_q8(mut cache, b, x[0..x.len()], mut y)).is_err() || y[0] != -8.0 { return false }
+    x[0] = -2.0
+    x[32] = 2.0
+    if (try dispatch_resident_q8(mut cache, a, x[0..x.len()], mut y)).is_err() || y[0] != 129.0 { return false }
+    let used = resident_q8_stats(cache)
+    if used.resident_count != 2 || used.reserved_bytes != 664 || used.successful_dispatches != 3 { return false }
+    if (try evict_resident_q8(mut cache, a)).is_err() { return false }
+    if !((try dispatch_resident_q8(mut cache, a, x[0..x.len()], mut y)) is .Err(.CacheMiss)) { return false }
+    if (try admit_resident_q8(mut cache, next, w[0..68])).ok() != .Some(true) { return false }
+    let after = resident_q8_stats(cache)
+    after.resident_count == 2 && after.reserved_bytes == 664 && after.successful_admissions == 3
+}
+
+pub fn resident_cache_smoke_fixture() -> bool needs { Loader, CL } {
+    let open = try new_resident_q8_cache(1024)
+    match move open {
+        .Err(_) => false
+        .Ok(cache) => {
+            let ok = cache_fixture_actions(mut cache)
+            let closed = try close_resident_q8_cache(move cache)
+            ok && closed.is_ok()
+        }
+    }
+}
+
+test "Resident cache budget, explicit miss and actual immutable identity reuse when GPU exists" {
+    provide { std.Unsafe, Loader, CL } {
+        let p = probe()
+        assert(resident_cache_smoke_fixture() == (p.state is .Available))
+        let open = try new_resident_q8_cache(331)
+        let .Ok(cache) = move open else {
+            assert(false)
+            return
+        }
+        let (w,x) = q8_fixture_data()
+        let k = ResidentQ8Key {model_id: 1, tensor_id: 1, generation: 1, rows: 1, cols: 64}
+        let y = [-99.0_f32]
+        let admission = try admit_resident_q8(mut cache, k, w[0..68])
+        let missing = try dispatch_resident_q8(mut cache, k, x[0..x.len()], mut y)
+        let stats = resident_q8_stats(cache)
+        let closed = try close_resident_q8_cache(move cache)
+        assert(admission is .Err(.BudgetExceeded))
+        assert(missing is .Err(.CacheMiss))
+        assert(y[0] == -99.0 && stats.reserved_bytes == 0 && stats.resident_count == 0)
+        assert(closed.is_ok())
+    }
 }

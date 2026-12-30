@@ -1,26 +1,26 @@
-# 18-spec implementation scope
+# 18-spec implementation scope — sprint 4
 
-These are estimates of current native implementation coverage, not percentages of acceptance tests passed. A partial module does not establish a complete feature; every issue remains open. The target is 75%+ per specification followed by actual qualification.
+Rounded estimates assess native implementation breadth against each original specification, not the fraction of acceptance requirements passed. The equal-weight mean is **approximately 75%** (75.6% arithmetic mean, not measured precision); 13/18 parts are estimated at 75% or more. All 18 issues remain open. GPU hardware, sustained laptop operation, measured competitor parity and full routed-model generation are not qualified.
 
 | Part | Estimate | Working scope and remaining material gap |
 |---|---:|---|
-| 01 Benchmark harness | 65% | Real internal pairs, pinned external adapter; matched external/TTFT/memory/sustained gaps |
-| 02 Hardware discovery/calibration | 55% | Read-only host, GPU probe, actual CPU calibration; device/UMA and simultaneous transfer profiling absent |
-| 03 GGUF loader | 78% | Validated packed mapping and actual models, admission and identity; shards/lifecycle breadth |
-| 04 Architecture/tokenizer | 72% | Two actual architectures, Unicode subset and simple chat; full tokenizer, multi-turn and target MoE missing |
-| 05 Unified memory | 65% | Real mapped admission, lifecycle ledger; physical GPU/UMA accounting and pressure high-water gaps |
-| 06 CPU kernels | 75% | Scalar, SIMD, parallel Q8_0 on real inference; shape/quant/batch coverage and sustained ablations |
-| 07 GPU kernels | 45% | Real OpenCL direct packed kernel source and host submit; no actual device qualification or full graph |
-| 08 Graph runtime | 55% | Fixed model graph and actual context transaction; generic compiled DAG, trace, GPU dependencies missing |
-| 09 Hybrid execution | 30% | Serial kernel row partition implementation; full-model routing, real overlap and laptop proof missing |
-| 10 Adaptive planner | 55% | Cost/feasibility primitives and CPU selection at runtime; actual hybrid critical-path calibration |
-| 11 Expert cache | 50% | Protected/probationary eviction, generation and fences; no real MoE execution |
-| 12 Predictive data movement | 40% | Bounded priority queue, deadlines and receipts; live data executor and overlap not established |
-| 13 Prefill | 55% | Actual exact prefix reuse and suffix staging; token batching/grouped experts missing |
-| 14 Attention/context | 62% | Native state, bounded migration, checkpoint/rollback; persistence/tier/long contexts not qualified |
-| 15 Speculative decoding | 55% | Target-law prompt lookup verification; no batched acceleration or stochastic mode |
-| 16 Thermal/power | 48% | Read-only discovery and hysteretic pressure/worker guard; qualified thermal/energy and sustained experiments absent |
-| 17 Runtime/distribution | 65% | Native local CLI, admission and local package tooling; install/interrupt/device recovery breadth |
-| 18 Performance qualification | 30% | Real CPU baseline and benchmark provenance; installed laptop and matched competitors remain unqualified |
+| 01 Benchmark harness | 80% | Internal paired, phase profiler and independent pinned external comparison; shared timing boundaries/sustained workload still incomplete |
+| 02 Hardware discovery/calibration | 75% | Actual host and bounded device descriptor/calibration, CPU shape sample; joint-load/UMA verification missing |
+| 03 GGUF loader | 85% | Validated packed mapping, compiled artifact owner, actual official dense and routed metadata/ranges; shards and broader formats |
+| 04 Architecture/tokenizer | 80% | Two full CPU models and real official MoE routed FFN sublayer; Unicode subset and pinned simple chat, but not full MoE or generic multi-turn |
+| 05 Unified memory | 75% | Mapped ownership, actual bounded payloads, GPU session/slot budgets and admitted workspace; physical topology/residency accounting incomplete |
+| 06 CPU kernels | 85% | Scalar, SIMD, parallel and paired Q8 matvecs, actual runtime calibration; broader quant/batching evidence missing |
+| 07 GPU kernels | 75% | Direct packed OpenCL dispatch, reusable buffers, chunking and resident cache APIs; actual driver/whole-graph qualification unavailable |
+| 08 Graph runtime | 80% | Model-bound compiled graph, state transactions, per-layer trace, DAG estimator, explicit offload; generalized scheduler and real GPU dependency proof missing |
+| 09 Hybrid execution | 65% | Streamed GPU matvec and mixed-row full-LFM graph code, asynchronous persistent partition primitive, real routed MoE sublayer; not full MoE cooperative execution or measured overlap |
+| 10 Adaptive planner | 75% | Observed scalar/SIMD/parallel/paired costs, critical-path model and pressure/AC guard; measured multi-device crossover open |
+| 11 Expert cache | 75% | Actual host payload cache, generation/fences, policy replay, actual expert span execution, resident tensor cache; cache not yet part of full MoE graph |
+| 12 Predictive data movement | 70% | Mandatory queue, deadlines, checked actual ranges, consumption and metrics; no online learned prediction or async host/GPU transfers in routed runtime |
+| 13 Prefill | 80% | Exact prefix reuse, actual suffix staging, head elision, fused FFN and paired quality-gated timing; broader token batching missing |
+| 14 Attention/context | 85% | Native state, prefix, migration, rollback, model/precision-bound durable save/restart; KV quantization/tiering and long contexts open |
+| 15 Speculative decoding | 65% | Actual greedy prompt lookup, target-law verification and checkpoint/revision semantics; batched acceleration, stochastic/adaptive draft not established |
+| 16 Thermal/power | 70% | Read-only discovery, domain energy validity, hysteretic pressure/battery guard; qualified thermal thresholds and sustained battery measurements missing |
+| 17 Runtime/distribution | 85% | Actual local build/package/install smoke, private durable checkpoint recovery, diagnostic/CLI boundaries; target laptop and signal/device-loss breadth |
+| 18 Performance qualification | 55% | Pinned CPU benchmark/quality evidence, phase/profile/RSS and ablations; external quality gate fails on one case, matched laptop/device, sustained/energy missing |
 
-The overall scope estimate is approximately 55%; 0/18 specifications have full acceptance. No percentage is a benchmark or a claim of production readiness. The next priority is actual hardware-qualified full graph execution and native routed-model/cache/transfer integration, not raising estimates using fixtures.
+The percentages express implementation judgment, not an artificial acceptance counter. See [sprint 4 evidence](evidence/sprint-04.md) and [implementation](IMPLEMENTATION.md). Next prioritize complete native MoE graph and cache executor wiring, actual hardware-qualified offload and competitive timing.
