@@ -8,7 +8,7 @@
 
 A laptop-first inference engine, written in [BLOOD](https://blood-lang.org/).
 
-[The blueprint](docs/PLAN.md) · [The arsenal](#the-arsenal) · [The gauntlet](#the-gauntlet)
+[The blueprint](docs/PLAN.md) · [The arsenal](#the-arsenal) · [The gauntlet](#the-gauntlet) · [Handbook](docs/wiki/Home.md)
 
 </div>
 
@@ -132,4 +132,6 @@ There is no install command for ALTRA yet. The first qualifying build earns that
 
 </div>
 
-<sub>Research-stage project. No bundled models, binaries, benchmark wins or public release. Third-party licenses and attribution will be reviewed before reuse and redistribution; project licensing is undecided.</sub>
+[Apache 2.0](LICENSE) · [Contributions closed](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md)
+
+<sub>Research-stage project. No bundled models, binaries, benchmark wins or public release. Third-party licenses and attribution will be reviewed before reuse and redistribution.</sub>
