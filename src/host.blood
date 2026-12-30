@@ -1,0 +1,433 @@
+namespace altra.host
+
+/// Linux procfs readings, with absence distinct from a zero reading.
+@derive(Copy)
+pub struct MemoryObservation {
+    pub total_bytes: Option<u64>
+    pub available_bytes: Option<u64>
+    pub swap_total_bytes: Option<u64>
+    pub swap_free_bytes: Option<u64>
+}
+pub struct ThermalZone {
+    pub name: str
+    pub kind: Option<str>
+    pub temperature_millideg_c: Option<i64>
+}
+pub struct HardwareProfile {
+    pub schema_version: u64
+    pub captured_ns: u64
+    pub cpu_model: Option<str>
+    pub cpu_flags_first_processor: Option<str>
+    pub logical_cpus: Option<u64>
+    pub cpu_quota_us: Option<u64>
+    pub cpu_period_us: Option<u64>
+    pub cpu_quota_unlimited: Option<bool>
+    pub host_memory: MemoryObservation
+    pub cgroup_root_limit_bytes: Option<u64>
+    pub cgroup_root_memory_unlimited: Option<bool>
+    pub cgroup_root_current_bytes: Option<u64>
+    pub available_ram_upper_bound_bytes: Option<u64>
+    pub gpu_nodes: Vec<str>
+    pub dev_listing_read: bool
+    pub thermal_zones: Vec<ThermalZone>
+    pub thermal_listing_read: bool
+    pub on_ac: Option<bool>
+}
+
+priv fn read_text_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    let content: Option<str> = try std.sys.Fs.read_text(path)
+    content
+}
+
+priv fn field_value(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        if (try line.find(":")).ok() is .Some(sep) {
+            if line[0..sep].trim() == key {
+                return .Some(line[sep+1..line.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+pub fn parse_proc_kib(text: str, key: str) -> Option<u64> {
+    if field_value(text, key) is .Some(value) {
+        if !value.ends_with(" kB") { return .None }
+        let digits = value[0..value.len()-3].trim()
+        let parsed: Option<u64> = try std.num.parse_u64(digits)
+        if parsed is .Some(kib) {
+            if kib <= std.u64.MAX / 1024 { return .Some(kib * 1024) }
+        }
+    }
+    .None
+}
+
+pub fn parse_meminfo(text: str) -> MemoryObservation {
+    MemoryObservation {
+        total_bytes: parse_proc_kib(text, "MemTotal")
+        available_bytes: parse_proc_kib(text, "MemAvailable")
+        swap_total_bytes: parse_proc_kib(text, "SwapTotal")
+        swap_free_bytes: parse_proc_kib(text, "SwapFree")
+    }
+}
+
+priv fn optional_number(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if read_text_optional(path) is .Some(raw) {
+        let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+        return parsed
+    }
+    .None
+}
+
+pub fn bounded_available(host_available: Option<u64>, limit: Option<u64>, current: Option<u64>) -> Option<u64> {
+    if host_available is .Some(host_bytes) {
+        if limit is .Some(max_bytes) {
+            if current is .Some(used_bytes) {
+                let remaining = if used_bytes >= max_bytes { 0 } else { max_bytes - used_bytes }
+                return .Some(std.num.min(host_bytes, remaining))
+            }
+            return .None
+        }
+        return .Some(host_bytes)
+    }
+    .None
+}
+
+priv fn is_number_suffix(s: str, prefix: str) -> bool {
+    if !s.starts_with(prefix) || s.len() <= prefix.len() { return false }
+    let parsed: Option<u64> = try std.num.parse_u64(s[prefix.len()..s.len()])
+    parsed.is_some()
+}
+
+priv fn observe_gpu_nodes(mut nodes: Vec<str>) -> bool needs { std.sys.Fs } {
+    let dirs = try std.sys.Fs.list("/dev")
+    if dirs is .Ok(entries) {
+        for entry in entries {
+            if is_number_suffix(entry.name, "nvidia") {
+                nodes.push("/dev/${entry.name}")
+            }
+        }
+    } else {
+        return false
+    }
+    if (try std.sys.Fs.list("/dev/dri")) is .Ok(entries) {
+        for entry in entries {
+            if is_number_suffix(entry.name, "renderD") {
+                nodes.push("/dev/dri/${entry.name}")
+            }
+        }
+    }
+    true
+}
+
+priv fn observe_thermal(mut zones: Vec<ThermalZone>) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.list("/sys/class/thermal")) is .Ok(entries) {
+        for entry in entries {
+            if zones.len() >= 64 { break }
+            if is_number_suffix(entry.name, "thermal_zone") {
+                let dir = "/sys/class/thermal/${entry.name}"
+                let temp: Option<i64> = .None
+                if read_text_optional("$dir/temp") is .Some(raw) {
+                    let parsed: Option<i64> = try std.num.parse_i64(raw.trim())
+                    temp = parsed
+                }
+                zones.push(ThermalZone {
+                    name: entry.name.clone()
+                    kind: read_text_optional("$dir/type")
+                    temperature_millideg_c: temp
+                })
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn observe_ac() -> Option<bool> needs { std.sys.Fs } {
+    let found = false
+    let unknown = false
+    if (try std.sys.Fs.list("/sys/class/power_supply")) is .Ok(entries) {
+        for entry in entries {
+            let dir = "/sys/class/power_supply/${entry.name}"
+            if read_text_optional("$dir/type") is .Some(kind) {
+                if kind.trim() == "Mains" {
+                    found = true
+                    if optional_number("$dir/online") is .Some(online) {
+                        if online == 1 { return .Some(true) }
+                        if online != 0 { unknown = true }
+                    } else { unknown = true }
+                }
+            } else { unknown = true }
+        }
+    }
+    if found && !unknown { return .Some(false) }
+    .None
+}
+
+/// Count the kernel's CPU list format only if it is ordered/nonoverlapping.
+pub fn count_cpu_list(list: str) -> Option<u64> {
+    let sum: u64 = 0
+    let previous: Option<u64> = .None
+    for part in list.split(",") {
+        let bounds = part.split("-")
+        if bounds.len() < 1 || bounds.len() > 2 { return .None }
+        let parsed_lo: Option<u64> = try std.num.parse_u64(bounds[0].trim())
+        let .Some(lo) = parsed_lo else { return .None }
+        let hi = lo
+        if bounds.len() == 2 {
+            let parsed_hi: Option<u64> = try std.num.parse_u64(bounds[1].trim())
+            let .Some(last) = parsed_hi else { return .None }
+            hi = last
+        }
+        if hi < lo || hi == std.u64.MAX { return .None }
+        if previous is .Some(p) {
+            if lo <= p { return .None }
+        }
+        let count = hi - lo + 1
+        if sum > std.u64.MAX - count { return .None }
+        sum += count
+        previous = .Some(hi)
+    }
+    if sum == 0 { return .None }
+    .Some(sum)
+}
+
+@derive(Copy)
+pub struct CpuBudget {
+    pub quota_us: Option<u64>
+    pub period_us: Option<u64>
+    pub unlimited: Option<bool>
+}
+pub fn parse_cpu_budget(text: str) -> CpuBudget {
+    let out = CpuBudget { quota_us: .None, period_us: .None, unlimited: .None }
+    let fields: Vec<str> = []
+    for part in text.trim().split(" ") {
+        if !part.is_empty() { fields.push(part.clone()) }
+    }
+    if fields.len() != 2 { return out }
+    let period: Option<u64> = try std.num.parse_u64(fields[1])
+    if period is .Some(p) {
+        if p == 0 { return out }
+        if fields[0] == "max" {
+            out.period_us = period
+            out.unlimited = .Some(true)
+        } else {
+            let quota: Option<u64> = try std.num.parse_u64(fields[0])
+            if quota is .Some(q) {
+                if q > 0 {
+                    out.period_us = period
+                    out.quota_us = quota
+                    out.unlimited = .Some(false)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Read-only profile. GPU nodes are presence evidence, never a qualified backend.
+/// cgroup root counters only when self identifies the root; nested/unknown cgroups
+/// are not guessed. Observed host RAM remains only an upper bound, never authorization.
+pub fn discover() -> HardwareProfile needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let cpuinfo = read_text_optional("/proc/cpuinfo") ?? ""
+    let memory = parse_meminfo(read_text_optional("/proc/meminfo") ?? "")
+    let limit: Option<u64> = .None
+    let current: Option<u64> = .None
+    let memory_unlimited: Option<bool> = .None
+    let quota_us: Option<u64> = .None
+    let period_us: Option<u64> = .None
+    let quota_unlimited: Option<bool> = .None
+    let cgroup = read_text_optional("/proc/self/cgroup") ?? ""
+    if cgroup.trim() == "0::/" {
+        if read_text_optional("/sys/fs/cgroup/memory.max") is .Some(raw) {
+            if raw.trim() == "max" {
+                memory_unlimited = .Some(true)
+            } else {
+                let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+                limit = parsed
+                if parsed.is_some() { memory_unlimited = .Some(false) }
+            }
+        }
+        current = optional_number("/sys/fs/cgroup/memory.current")
+        if read_text_optional("/sys/fs/cgroup/cpu.max") is .Some(raw) {
+            let budget = parse_cpu_budget(raw)
+            quota_us = budget.quota_us
+            period_us = budget.period_us
+            quota_unlimited = budget.unlimited
+        }
+    }
+    let nodes: Vec<str> = []
+    let dev_read = observe_gpu_nodes(mut nodes)
+    let zones: Vec<ThermalZone> = []
+    let thermal_read = observe_thermal(mut zones)
+    let available = bounded_available(memory.available_bytes, limit, current)
+    let status = read_text_optional("/proc/self/status") ?? ""
+    let cpus: Option<u64> = if field_value(status, "Cpus_allowed_list") is .Some(list) { count_cpu_list(list) } else { .None }
+    HardwareProfile {
+        schema_version: 1
+        captured_ns: now
+        cpu_model: field_value(cpuinfo, "model name")
+        cpu_flags_first_processor: field_value(cpuinfo, "flags")
+        logical_cpus: cpus
+        cpu_quota_us: quota_us
+        cpu_period_us: period_us
+        cpu_quota_unlimited: quota_unlimited
+        host_memory: memory
+        cgroup_root_limit_bytes: limit
+        cgroup_root_memory_unlimited: memory_unlimited
+        cgroup_root_current_bytes: current
+        available_ram_upper_bound_bytes: available
+        gpu_nodes: move nodes
+        dev_listing_read: dev_read
+        thermal_zones: move zones
+        thermal_listing_read: thermal_read
+        on_ac: observe_ac()
+    }
+}
+
+priv fn num_text(value: Option<u64>) -> str {
+    if value is .Some(n) { return "$n" }
+    "unknown"
+}
+priv fn signed_text(value: Option<i64>) -> str {
+    if value is .Some(n) { return "$n" }
+    "unknown"
+}
+priv fn bool_text(value: Option<bool>) -> str {
+    if value is .Some(b) {
+        if b { return "true" }
+        return "false"
+    }
+    "unknown"
+}
+
+pub fn format_profile(p: HardwareProfile) -> str {
+    let model = p.cpu_model.clone() ?? "unknown"
+    let result = "ALTRA host inventory schema=${p.schema_version}\ncaptured_monotonic_ns=${p.captured_ns}\ncpu_model=$model\nlogical_cpus=${num_text(p.logical_cpus)}\ncpu_quota_us=${num_text(p.cpu_quota_us)}\ncpu_period_us=${num_text(p.cpu_period_us)}\ncpu_quota_unlimited=${bool_text(p.cpu_quota_unlimited)}\nhost_total_bytes=${num_text(p.host_memory.total_bytes)}\nhost_available_bytes=${num_text(p.host_memory.available_bytes)}\nswap_total_bytes=${num_text(p.host_memory.swap_total_bytes)}\ncgroup_root_limit_bytes=${num_text(p.cgroup_root_limit_bytes)}\ncgroup_root_memory_unlimited=${bool_text(p.cgroup_root_memory_unlimited)}\ncgroup_root_current_bytes=${num_text(p.cgroup_root_current_bytes)}\nobserved_ram_upper_bound_bytes=${num_text(p.available_ram_upper_bound_bytes)}\n"
+    result.push("gpu_backend=unqualified\ngpu_node_count=${p.gpu_nodes.len()}\n/dev_listing_read=${bool_text(.Some(p.dev_listing_read))}\n")
+    for node in p.gpu_nodes { result.push("gpu_node=$node (presence only)\n") }
+    result.push("thermal_zone_count=${p.thermal_zones.len()}\nthermal_listing_read=${bool_text(.Some(p.thermal_listing_read))}\n")
+    for zone in p.thermal_zones {
+        let kind = zone.kind.clone() ?? "unknown"
+        result.push("thermal_${zone.name}=${signed_text(zone.temperature_millideg_c)} millideg_c kind=${kind.trim()}\n")
+    }
+    result.push("on_ac=${bool_text(p.on_ac)}\nenergy_uj=unknown (no qualified counter)\n")
+    result
+}
+
+pub struct CalibrationResult {
+    pub bytes_per_repeat: u64
+    pub sample_ns: Vec<u64>
+    pub p50_ns: u64
+    pub p95_ns: u64
+    pub checksum: u64
+}
+priv fn sum_stream(data: [u64]) -> u64 {
+    let sum: u64 = 0
+    for v in data { sum += v }
+    sum
+}
+
+/// Bounded CPU-only warm read rehearsal, not an inference/competitor benchmark.
+pub fn measure_memory_read(size_bytes: u64, repeats: u64) -> Option<CalibrationResult> needs { std.sys.Clock } {
+    if size_bytes < 8 || size_bytes > 67108864 || size_bytes % 8 != 0 || repeats == 0 || repeats > 100 { return .None }
+    let data = Vec.filled<u64>(size_bytes / 8, 0)
+    for i in 0..data.len() {
+        data[i] = i % 31 + 1
+    }
+    let warm = sum_stream(data)
+    let checksum: u64 = warm
+    let samples: Vec<u64> = []
+    for i in 0..repeats {
+        // Ensure every run observes distinct data before timing.
+        data[i % data.len()] = i + 1
+        let start = std.sys.Clock.now()
+        let value = sum_stream(data)
+        let end = std.sys.Clock.now()
+        checksum += value
+        if end <= start { return .None }
+        samples.push(end - start)
+    }
+    let sorted = samples.clone()
+    sorted.sort()
+    let p50 = sorted[(sorted.len()-1)/2]
+    let p95 = sorted[(sorted.len()*95+99)/100-1]
+    .Some(CalibrationResult { bytes_per_repeat: size_bytes, sample_ns: move samples, p50_ns: p50, p95_ns: p95, checksum: checksum })
+}
+
+pub fn format_calibration(r: CalibrationResult) -> str {
+    let out = "CPU-only warm checksum stream; not an inference benchmark\nbytes_per_repeat=${r.bytes_per_repeat}\nrepeats=${r.sample_ns.len()}\np50_ns=${r.p50_ns}\np95_ns=${r.p95_ns}\nchecksum=${r.checksum}\n"
+    for duration in r.sample_ns { out.push("sample_ns=$duration\n") }
+    out
+}
+
+test "meminfo parsing distinguishes zero missing and malformed" {
+    let mem = parse_meminfo("MemTotal: 16 kB\nMemAvailable: 4 kB\nSwapTotal: 0 kB\nSwapFree: invalid kB\n")
+    assert mem.total_bytes == .Some(16384)
+    assert mem.available_bytes == .Some(4096)
+    assert mem.swap_total_bytes == .Some(0)
+    assert mem.swap_free_bytes == .None
+    assert parse_proc_kib("Other: 5 kB\n", "MemTotal") == .None
+    assert parse_proc_kib("MemTotal: 18446744073709551615 kB", "MemTotal") == .None
+    assert parse_proc_kib("MemTotal: 8 B", "MemTotal") == .None
+}
+
+test "cgroup remaining memory bounds and uncertainty" {
+    assert bounded_available(.Some(1000), .Some(500), .Some(100)) == .Some(400)
+    assert bounded_available(.Some(1000), .Some(500), .Some(600)) == .Some(0)
+    assert bounded_available(.Some(1000), .Some(500), .None) == .None
+    assert bounded_available(.Some(1000), .None, .None) == .Some(1000)
+    assert bounded_available(.None, .Some(500), .Some(100)) == .None
+}
+
+test "device names match numbered nodes, not control or helper names" {
+    assert is_number_suffix("nvidia0", "nvidia")
+    assert !is_number_suffix("nvidiactl", "nvidia")
+    assert !is_number_suffix("nvidia-uvm", "nvidia")
+    assert is_number_suffix("renderD128", "renderD")
+    assert !is_number_suffix("renderD", "renderD")
+}
+
+test "bounded calibration rejects excessive allocations and zero repeats" {
+    provide { std.sys.Clock.Fixed } {
+        assert measure_memory_read(67108872, 1) is .None
+        assert measure_memory_read(64, 0) is .None
+        assert measure_memory_read(64, 1) is .None
+    }
+}
+
+
+/// Accept monotonic counter differences only from an externally qualified same epoch.
+/// Wraparound support requires exclusive counter range and a proven one-wrap bound.
+priv fn energy_delta_uj(old: u64, new: u64, range: u64, same_epoch: bool, one_wrap_bound: bool) -> Option<u64> {
+    if !same_epoch || !one_wrap_bound || range == 0 || old >= range || new >= range { return .None }
+    if new >= old { return .Some(new - old) }
+    .Some(range - old + new)
+}
+
+test "cpu affinity lists reject overlap and malformed ranges" {
+    assert count_cpu_list("0-7,10") == .Some(9)
+    assert count_cpu_list("1,5-7") == .Some(4)
+    assert count_cpu_list("0-4,4-5") == .None
+    assert count_cpu_list("3-1") == .None
+    assert count_cpu_list("not a list") == .None
+}
+
+test "cpu quota distinguishes missing unknown from unlimited" {
+    let missing = parse_cpu_budget("")
+    assert missing.quota_us == .None && missing.unlimited == .None
+    let max = parse_cpu_budget("max 100000")
+    assert max.unlimited == .Some(true) && max.period_us == .Some(100000)
+    let bound = parse_cpu_budget("20000 100000")
+    assert bound.unlimited == .Some(false) && bound.quota_us == .Some(20000)
+    assert parse_cpu_budget("20000 0").unlimited == .None
+}
+
+test "energy counter wrap requires qualified continuity and one-wrap evidence" {
+    assert energy_delta_uj(90, 7, 100, true, true) == .Some(17)
+    assert energy_delta_uj(5, 7, 100, true, true) == .Some(2)
+    assert energy_delta_uj(90, 7, 100, false, true) == .None
+    assert energy_delta_uj(90, 7, 100, true, false) == .None
+    assert energy_delta_uj(100, 7, 100, true, true) == .None
+}

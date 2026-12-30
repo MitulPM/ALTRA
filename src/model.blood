@@ -1,0 +1,522 @@
+namespace altra.model
+
+// Reference-only CPU math. No checkpoint/model-family support is implied.
+@derive(Copy)
+pub enum ModelError {
+    Shape
+    NonFinite
+    InvalidArgument
+    Overflow
+    ContextRefused
+    StaleRevision
+    IdentityMismatch
+    InvalidToken
+    InsufficientTargetLogits
+}
+
+priv fn finite(xs: [f32]) -> bool {
+    for x in xs {
+        if !std.f32.is_finite(x) { return false }
+    }
+    true
+}
+
+pub fn rms_norm(x: [f32], weights: [f32], epsilon: f32) -> Result<Vec<f32>, ModelError> {
+    if x.len() == 0 || x.len() != weights.len() { return .Err(.Shape) }
+    if !finite(x) || !finite(weights) || !std.f32.is_finite(epsilon) { return .Err(.NonFinite) }
+    if epsilon <= 0.0 { return .Err(.InvalidArgument) }
+    let sum: f64 = 0.0
+    for a in x {
+        let z = a.to_f64()
+        sum += z * z
+    }
+    let scale = 1.0 / std.f64.sqrt(sum / x.len().to_f64() + epsilon.to_f64())
+    let out = Vec.with_capacity<f32>(x.len())
+    for i in 0..x.len() {
+        let y = (x[i].to_f64() * scale * weights[i].to_f64()).to_f32()
+        if !std.f32.is_finite(y) { return .Err(.Overflow) }
+        out.push(y)
+    }
+    .Ok(move out)
+}
+
+pub fn softmax(scores: [f32]) -> Result<Vec<f32>, ModelError> {
+    if scores.len() == 0 { return .Err(.Shape) }
+    if !finite(scores) { return .Err(.NonFinite) }
+    let high = scores[0]
+    for s in scores {
+        if s > high { high = s }
+    }
+    let sum: f64 = 0.0
+    for s in scores {
+        sum += std.f64.exp(s.to_f64() - high.to_f64())
+    }
+    let out = Vec.with_capacity<f32>(scores.len())
+    for s in scores {
+        out.push((std.f64.exp(s.to_f64() - high.to_f64()) / sum).to_f32())
+    }
+    .Ok(move out)
+}
+
+pub fn greedy_argmax(logits: [f32]) -> Result<u64, ModelError> {
+    if logits.len() == 0 { return .Err(.Shape) }
+    if !finite(logits) { return .Err(.NonFinite) }
+    let best: u64 = 0
+    for i in 1..logits.len() {
+        if logits[i] > logits[best] { best = i }
+    }
+    .Ok(best)
+}
+
+// Q, K, V are row-major single-head arrays. Queries correspond to absolute
+// positions query_start..query_start+qrows in the supplied K/V prefix.
+pub fn causal_attention(q: [f32], k: [f32], v: [f32], key_dim: u64,
+    value_dim: u64, query_start: u64) -> Result<Vec<f32>, ModelError> {
+    if key_dim == 0 || value_dim == 0 { return .Err(.Shape) }
+    if q.len() == 0 || k.len() == 0 || q.len() % key_dim != 0 || k.len() % key_dim != 0
+        || v.len() % value_dim != 0 { return .Err(.Shape) }
+    let qrows = q.len() / key_dim
+    let kvrows = k.len() / key_dim
+    if v.len() / value_dim != kvrows || query_start > kvrows
+        || qrows > kvrows - query_start { return .Err(.Shape) }
+    if !finite(q) || !finite(k) || !finite(v) { return .Err(.NonFinite) }
+    let scale = 1.0 / std.f64.sqrt(key_dim.to_f64())
+    let out = Vec.with_capacity<f32>(qrows * value_dim)
+    for row in 0..qrows {
+        let visible = query_start + row + 1
+        let scores = Vec.with_capacity<f64>(visible)
+        let high: f64 = 0.0
+        for j in 0..visible {
+            let dot: f64 = 0.0
+            for d in 0..key_dim {
+                dot += q[row * key_dim + d].to_f64() * k[j * key_dim + d].to_f64()
+            }
+            let score = dot * scale
+            scores.push(score)
+            if j == 0 || score > high { high = score }
+        }
+        let sum: f64 = 0.0
+        for j in 0..visible {
+            let weight = std.f64.exp(scores[j] - high)
+            scores[j] = weight
+            sum += weight
+        }
+        for d in 0..value_dim {
+            let x: f64 = 0.0
+            for j in 0..visible {
+                x += (scores[j] / sum) * v[j * value_dim + d].to_f64()
+            }
+            let y = x.to_f32()
+            if !std.f32.is_finite(y) { return .Err(.Overflow) }
+            out.push(y)
+        }
+    }
+    .Ok(move out)
+}
+
+@derive(Copy)
+pub enum RopeLayout {
+    Interleaved
+    SplitHalf
+}
+
+// Unscaled base-theta rotary embedding; model-specific scaling is not implicit.
+pub fn rope(x: [f32], rotary_dim: u64, position: u64,
+    theta: f64, layout: RopeLayout) -> Result<Vec<f32>, ModelError> {
+    if rotary_dim == 0 || rotary_dim % 2 != 0 || rotary_dim > x.len() { return .Err(.Shape) }
+    if !finite(x) || !std.f64.is_finite(theta) { return .Err(.NonFinite) }
+    if theta <= 0.0 || position > 9007199254740992 { return .Err(.InvalidArgument) }
+    let out = x.to_vec()
+    let half = rotary_dim / 2
+    for i in 0..half {
+        let angle = position.to_f64() * std.f64.pow(theta, -(2.0 * i.to_f64() / rotary_dim.to_f64()))
+        if !std.f64.is_finite(angle) { return .Err(.Overflow) }
+        let (sin, cos) = std.f64.sin_cos(angle)
+        let a = match layout {
+            .Interleaved => i * 2
+            .SplitHalf => i
+        }
+        let b = match layout {
+            .Interleaved => a + 1
+            .SplitHalf => i + half
+        }
+        let u = x[a].to_f64()
+        let w = x[b].to_f64()
+        let r = (u * cos - w * sin).to_f32()
+        let s = (u * sin + w * cos).to_f32()
+        if !std.f32.is_finite(r) || !std.f32.is_finite(s) { return .Err(.Overflow) }
+        out[a] = r
+        out[b] = s
+    }
+    .Ok(move out)
+}
+
+pub struct Route {
+    pub expert_ids: Vec<u64>
+    pub weights: Vec<f32>
+}
+
+// Select by raw score; ties use the smaller expert index. Selected scores
+// are normalized by softmax. A family with another native combine policy
+// needs a different, qualified adapter rather than silent substitution.
+pub fn route_top_k(logits: [f32], count: u64) -> Result<Route, ModelError> {
+    if count == 0 || count > logits.len() { return .Err(.Shape) }
+    if !finite(logits) { return .Err(.NonFinite) }
+    let ids = Vec.with_capacity<u64>(count)
+    let scores = Vec.with_capacity<f32>(count)
+    let used = Vec.filled<bool>(logits.len(), false)
+    for _ in 0..count {
+        let best = logits.len()
+        for j in 0..logits.len() {
+            if !used[j] {
+                if best == logits.len() { best = j }
+                else if logits[j] > logits[best] { best = j }
+            }
+        }
+        if best == logits.len() { return .Err(.Shape) }
+        used[best] = true
+        ids.push(best)
+        scores.push(logits[best])
+    }
+    match softmax(scores) {
+        .Ok(w) => .Ok(Route { expert_ids: move ids, weights: move w })
+        .Err(e) => .Err(e)
+    }
+}
+
+// Full expert row matrix is supplied in expert ID order. No expert is
+// substituted. Allows explicit original weights; no renormalization here.
+pub fn merge_experts(route: Route, expert_rows: [f32], row_width: u64)
+    -> Result<Vec<f32>, ModelError> {
+    if row_width == 0 || expert_rows.len() % row_width != 0 || route.expert_ids.len() == 0
+        || route.expert_ids.len() != route.weights.len() { return .Err(.Shape) }
+    if !finite(expert_rows) || !finite(route.weights) { return .Err(.NonFinite) }
+    let rows = expert_rows.len() / row_width
+    let seen = Vec.filled<bool>(rows, false)
+    for id in route.expert_ids {
+        if id >= rows { return .Err(.Shape) }
+        if seen[id] { return .Err(.InvalidArgument) }
+        seen[id] = true
+    }
+    let out = Vec.with_capacity<f32>(row_width)
+    for d in 0..row_width {
+        let acc: f64 = 0.0
+        for i in 0..route.expert_ids.len() {
+            let weight = route.weights[i].to_f64()
+            if weight < 0.0 { return .Err(.InvalidArgument) }
+            acc += weight * expert_rows[route.expert_ids[i] * row_width + d].to_f64()
+        }
+        let y = acc.to_f32()
+        if !std.f32.is_finite(y) { return .Err(.Overflow) }
+        out.push(y)
+    }
+    .Ok(move out)
+}
+
+// Token-history transaction foundation. Native KV, recurrent state and RNG
+// require additional executor-owned leases before this can commit a model step.
+pub struct TokenHistory {
+    priv identity: str
+    priv tokens: Vec<u64>
+    priv context_limit: u64
+    priv vocabulary_size: u64
+    priv revision: u64
+}
+
+pub fn new_history(identity: str, context_limit: u64, vocabulary_size: u64)
+    -> Result<TokenHistory, ModelError> {
+    if identity.is_empty() || context_limit == 0 || vocabulary_size == 0 {
+        return .Err(.InvalidArgument)
+    }
+    .Ok(TokenHistory {
+        identity: identity.clone()
+        tokens: Vec.new<u64>()
+        context_limit: context_limit
+        vocabulary_size: vocabulary_size
+        revision: 0
+    })
+}
+
+pub fn history_revision(history: TokenHistory) -> u64 { history.revision }
+
+pub fn history_tokens(history: TokenHistory) -> [u64] from { history } { history.tokens.view_of() }
+
+pub fn commit_history(mut history: TokenHistory, identity: str, expected_revision: u64,
+    verified_tokens: [u64]) -> Result<u64, ModelError> {
+    if identity != history.identity { return .Err(.IdentityMismatch) }
+    if expected_revision != history.revision { return .Err(.StaleRevision) }
+    if verified_tokens.len() == 0 { return .Err(.InvalidArgument) }
+    if verified_tokens.len() > history.context_limit - history.tokens.len() {
+        return .Err(.ContextRefused)
+    }
+    if history.revision == std.u64.MAX { return .Err(.Overflow) }
+    for token in verified_tokens {
+        if token >= history.vocabulary_size { return .Err(.InvalidToken) }
+    }
+    // All checks precede mutation. This does not authenticate target correctness;
+    // the future executor must provide the actual verified commit receipt.
+    for token in verified_tokens {
+        history.tokens.push(token)
+    }
+    history.revision += 1
+    .Ok(history.revision)
+}
+
+// Exact, deterministic n-gram lookup only proposes tokens; no target law.
+pub fn lookup_draft(history: [u64], max_ngram: u64, depth: u64,
+    max_scan: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if history.len() < 2 || max_ngram == 0 || depth == 0 || max_scan == 0 { return move out }
+    let n = std.num.min(max_ngram, history.len() - 1)
+    let scans: u64 = 0
+    while n > 0 {
+        let suffix = history.len() - n
+        let start = suffix
+        while start > 0 && scans < max_scan {
+            start -= 1
+            scans += 1
+            if history[start..start+n] == history[suffix..history.len()] {
+                let from = start + n
+                let take = std.num.min(depth, history.len() - from)
+                for i in 0..take { out.push(history[from+i]) }
+                return move out
+            }
+        }
+        if scans >= max_scan { break }
+        n -= 1
+    }
+    move out
+}
+
+pub struct VerifiedGreedy {
+    pub tokens: Vec<u64>
+    pub accepted: u64
+    pub correction: Option<u64>
+    pub bonus: Option<u64>
+}
+
+// target_logits rows must be computed by the real target model conditioned
+// on the proposed prefix. This verifies choices, not target-state advancement.
+pub fn verify_greedy(target_logits: [f32], vocabulary: u64, proposal: [u64],
+    remaining: u64, eos: u64) -> Result<VerifiedGreedy, ModelError> {
+    if vocabulary == 0 || eos >= vocabulary || target_logits.len() % vocabulary != 0 {
+        return .Err(.Shape)
+    }
+    for token in proposal {
+        if token >= vocabulary { return .Err(.InvalidToken) }
+    }
+    let rows = target_logits.len() / vocabulary
+    if remaining > 0 && rows == 0 { return .Err(.InsufficientTargetLogits) }
+    let out = VerifiedGreedy {
+        tokens: Vec.new<u64>()
+        accepted: 0
+        correction: .None
+        bonus: .None
+    }
+    let n = std.num.min(proposal.len(), remaining)
+    for i in 0..n {
+        if i >= rows { return .Err(.InsufficientTargetLogits) }
+        let token = match greedy_argmax(target_logits[i*vocabulary..(i+1)*vocabulary]) {
+            .Ok(t) => t
+            .Err(e) => { return .Err(e) }
+        }
+        out.tokens.push(token)
+        if token != proposal[i] {
+            out.correction = .Some(token)
+            return .Ok(move out)
+        }
+        out.accepted += 1
+        if token == eos { return .Ok(move out) }
+    }
+    // Bonus requires a genuine supplied row and an available token budget.
+    if out.tokens.len() < remaining && out.accepted < rows {
+        let p = out.accepted
+        let token = match greedy_argmax(target_logits[p*vocabulary..(p+1)*vocabulary]) {
+            .Ok(t) => t
+            .Err(e) => { return .Err(e) }
+        }
+        out.tokens.push(token)
+        out.bonus = .Some(token)
+    }
+    .Ok(move out)
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a-b) < 0.00001 }
+
+test "rms norm shape epsilon and arithmetic" {
+    let .Ok(y) = rms_norm([3.0,4.0], [2.0,1.0], 0.5) else {
+        assert false
+        return
+    }
+    assert near(y[0], 6.0 / std.f32.sqrt(13.0))
+    assert near(y[1], 4.0 / std.f32.sqrt(13.0))
+    assert rms_norm([1.0], [], 0.5).is_err()
+    assert rms_norm([1.0], [1.0], 0.0).is_err()
+    assert rms_norm([0.0], [1.0], 0.001).is_ok()
+}
+
+test "stable softmax and deterministic tie" {
+    let .Ok(p) = softmax([10000.0,10000.0,9999.0]) else {
+        assert false
+        return
+    }
+    assert near(p[0], 1.0 / (2.0 + std.f32.exp(-1.0)))
+    assert near(p[0], p[1])
+    assert near(p[0] + p[1] + p[2], 1.0)
+    assert greedy_argmax([10.0,10.0,0.0]) is .Ok(0)
+    assert softmax([]).is_err()
+    assert greedy_argmax([]).is_err()
+}
+
+test "causal attention masks future key and supports prefix offset" {
+    let .Ok(y) = causal_attention([1.0,1.0], [0.0,1.0986123], [2.0,10.0], 1, 1, 0) else {
+        assert false
+        return
+    }
+    assert y.len() == 2
+    assert near(y[0], 2.0)
+    assert near(y[1], 8.0)
+    let .Ok(next) = causal_attention([1.0], [0.0,1.0986123], [2.0,10.0], 1, 1, 1) else {
+        assert false
+        return
+    }
+    assert next.len() == 1
+    assert near(next[0], y[1])
+    assert causal_attention([1.0], [0.0], [2.0], 0, 1, 0).is_err()
+    assert causal_attention([1.0], [0.0], [2.0], 1, 1, 1).is_err()
+    assert causal_attention([1.0], [0.0], [2.0,3.0], 1, 1, 0).is_err()
+}
+
+test "attention key dimension scale and value dimensions" {
+    let .Ok(y) = causal_attention([1.0,1.0], [0.0,0.0,1.0,1.0],
+                                  [1.0,2.0,3.0,6.0], 2, 2, 1) else {
+        assert false
+        return
+    }
+    let e = std.f32.exp(std.f32.sqrt(2.0))
+    assert near(y[0], (1.0 + 3.0 * e) / (1.0 + e))
+    assert near(y[1], (2.0 + 6.0 * e) / (1.0 + e))
+}
+
+test "rope zero position, layouts and partial dimensions" {
+    let .Ok(zero) = rope([1.0,2.0,3.0,4.0,7.0], 4, 0, 10000.0, .SplitHalf) else {
+        assert false
+        return
+    }
+    assert near(zero[0],1.0) && near(zero[1],2.0)
+    assert near(zero[2],3.0) && near(zero[3],4.0) && near(zero[4],7.0)
+    let .Ok(y) = rope([1.0,0.0,9.0], 2, 1, 10000.0, .Interleaved) else {
+        assert false
+        return
+    }
+    assert near(y[0],std.f32.cos(1.0))
+    assert near(y[1],std.f32.sin(1.0))
+    assert near(y[2],9.0)
+    let .Ok(split) = rope([1.0,2.0,0.0,0.0], 4, 1, 10000.0, .SplitHalf) else {
+        assert false
+        return
+    }
+    assert near(split[0],std.f32.cos(1.0))
+    assert near(split[2],std.f32.sin(1.0))
+    assert near(split[1],2.0*std.f32.cos(0.01))
+    assert near(split[3],2.0*std.f32.sin(0.01))
+    assert rope([1.0],1,0,10000.0,.SplitHalf).is_err()
+}
+
+test "top-k equal scores keep native selected ids and weighted merge" {
+    let .Ok(route) = route_top_k([1.0,2.0,2.0,-1.0],2) else {
+        assert false
+        return
+    }
+    assert route.expert_ids[0] == 1 && route.expert_ids[1] == 2
+    assert near(route.weights[0],0.5) && near(route.weights[1],0.5)
+    let .Ok(merged) = merge_experts(route, [100.0,100.0,2.0,4.0,6.0,8.0,99.0,99.0],2) else {
+        assert false
+        return
+    }
+    assert near(merged[0],4.0) && near(merged[1],6.0)
+    assert route_top_k([1.0],2).is_err()
+    assert route_top_k([1.0],0).is_err()
+}
+
+test "expert merge rejects alias duplicate and unsupported shape" {
+    let route = Route { expert_ids: [1,1], weights: [0.5,0.5] }
+    assert merge_experts(route,[0.0,3.0],1).is_err()
+    let missing = Route { expert_ids: [2], weights: [1.0] }
+    assert merge_experts(missing,[0.0,3.0],1).is_err()
+    let weights = Route { expert_ids: [0,1], weights: [0.25,0.25] }
+    let .Ok(y) = merge_experts(weights,[2.0,4.0],1) else {
+        assert false
+        return
+    }
+    assert near(y[0],1.5)
+}
+
+test "token history rejects stale identity and bad tokens without mutation" {
+    let .Ok(history) = new_history("unit-model",3,8) else {
+        assert false
+        return
+    }
+    assert commit_history(mut history,"unit-model",0,[1,2]) is .Ok(1)
+    assert commit_history(mut history,"unit-model",0,[3]) is .Err(.StaleRevision)
+    assert commit_history(mut history,"different",1,[3]) is .Err(.IdentityMismatch)
+    assert commit_history(mut history,"unit-model",1,[9]) is .Err(.InvalidToken)
+    assert commit_history(mut history,"unit-model",1,[3,4]) is .Err(.ContextRefused)
+    assert history_revision(history)==1
+    assert history_tokens(history)==[1,2]
+    assert commit_history(mut history,"unit-model",1,[3]) is .Ok(2)
+    assert history_tokens(history)==[1,2,3]
+}
+
+test "exact lookup finds bounded repetition only" {
+    assert lookup_draft([1,2,3,4,1,2],2,2,100)==[3,4]
+    assert lookup_draft([1,2,3],2,3,100).is_empty()
+    assert lookup_draft([1,2,3,4,1,2],2,2,1).is_empty()
+    assert lookup_draft([1,2,1,2],2,0,100).is_empty()
+}
+
+test "spec verification stops at first mismatch and uses target correction" {
+    let .Ok(result) = verify_greedy([4.0,1.0,0.0, 1.0,0.0,4.0, 0.0,4.0,1.0],3,[0,1],3,2) else {
+        assert false
+        return
+    }
+    assert result.tokens==[0,2]
+    assert result.accepted==1
+    assert result.correction is .Some(2)
+    assert result.bonus is .None
+}
+
+test "spec verification all accepted with actual bonus and budget" {
+    let rows: Vec<f32> = [4.0,0.0,1.0, 0.0,4.0,1.0, 0.0,1.0,4.0]
+    let .Ok(result) = verify_greedy(rows,3,[0,1],3,2) else {
+        assert false
+        return
+    }
+    assert result.tokens==[0,1,2]
+    assert result.accepted==2
+    assert result.bonus is .Some(2)
+    let .Ok(limited) = verify_greedy(rows,3,[0,1],1,2) else {
+        assert false
+        return
+    }
+    assert limited.tokens==[0]
+    assert limited.bonus is .None
+}
+
+test "spec EOS no bonus target-only and insufficient rows" {
+    let .Ok(result) = verify_greedy([0.0,1.0,4.0,4.0,0.0,1.0],3,[2,0],3,2) else {
+        assert false
+        return
+    }
+    assert result.tokens==[2]
+    assert result.accepted==1
+    assert result.bonus is .None
+    let .Ok(regular) = verify_greedy([0.0,4.0,1.0],3,[],2,2) else {
+        assert false
+        return
+    }
+    assert regular.tokens==[1]
+    assert verify_greedy([],3,[],2,2).is_err()
+    assert verify_greedy([4.0,0.0,1.0],3,[0,1],2,2).is_err()
+    assert verify_greedy([4.0,0.0,1.0],3,[3],2,2).is_err()
+}

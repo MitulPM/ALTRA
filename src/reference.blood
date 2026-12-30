@@ -1,0 +1,202 @@
+namespace altra.reference
+
+/// Deliberately narrow reference for the pinned 288-wide, six-layer dense
+/// TinyStories Llama GGUF test architecture. No general Llama or production
+/// model compatibility is implied. Token IDs are supplied directly.
+@derive(Copy)
+pub enum ReferenceError {
+    UnsupportedShape
+    MissingTensor
+    BadTensor
+    TokenOutOfRange
+    ContextFull
+    NonFinite
+}
+
+@derive(Copy)
+pub struct Span {
+    pub offset: u64
+    pub len: u64
+    pub type_code: u32
+}
+
+pub struct State {
+    pub position: u64
+    pub keys: Vec<f32>
+    pub values: Vec<f32>
+}
+
+priv fn expect_uint(data: [u8], header: altra.gguf.ModelHeader, key: str, expected: u64) fails { ReferenceError } {
+    let .Ok(actual) = altra.gguf.metadata_uint(data, header, key) else { fail .UnsupportedShape }
+    if actual != expected { fail .UnsupportedShape }
+}
+
+pub fn validate_model(data: [u8], header: altra.gguf.ModelHeader) fails { ReferenceError } {
+    let .Ok(arch) = altra.gguf.metadata_string(data, header, "general.architecture") else { fail .UnsupportedShape }
+    if arch != "llama" || header.tensor_count != 57 { fail .UnsupportedShape }
+    expect_uint(data, header, "llama.context_length", 128)?
+    expect_uint(data, header, "llama.embedding_length", 288)?
+    expect_uint(data, header, "llama.feed_forward_length", 768)?
+    expect_uint(data, header, "llama.attention.head_count", 6)?
+    expect_uint(data, header, "llama.block_count", 6)?
+    expect_uint(data, header, "llama.rope.dimension_count", 48)?
+    let .Ok(eps) = altra.gguf.metadata_float(data, header, "llama.attention.layer_norm_rms_epsilon") else { fail .UnsupportedShape }
+    if std.f64.abs(eps - 0.00001) > 0.000000001 { fail .UnsupportedShape }
+    // Optional values must equal the only supported native architecture.
+    if altra.gguf.metadata_index(header, "llama.attention.head_count_kv").is_some() {
+        expect_uint(data, header, "llama.attention.head_count_kv", 6)?
+    }
+    if altra.gguf.metadata_index(header, "llama.rope.freq_base").is_some() {
+        let .Ok(base) = altra.gguf.metadata_float(data, header, "llama.rope.freq_base") else { fail .UnsupportedShape }
+        if base != 10000.0 { fail .UnsupportedShape }
+    }
+}
+
+pub fn state_new() -> State {
+    State {
+        position: 0
+        keys: Vec.filled<f32>(6 * 128 * 288, 0.0)
+        values: Vec.filled<f32>(6 * 128 * 288, 0.0)
+    }
+}
+
+priv fn tensor(header: altra.gguf.ModelHeader, name: str, cols: u64, rows: u64) -> Span fails { ReferenceError } {
+    for t in header.tensors {
+        if t.name == name {
+            if rows == 1 {
+                if t.dims.len() != 1 || t.dims[0] != cols { fail .UnsupportedShape }
+            } else {
+                if t.dims.len() != 2 || t.dims[0] != cols || t.dims[1] != rows { fail .UnsupportedShape }
+            }
+            return Span { offset: t.offset, len: t.byte_len, type_code: t.type_code }
+        }
+    }
+    fail .MissingTensor
+}
+
+priv fn span(data: [u8], t: Span) -> [u8] fails { ReferenceError } {
+    if t.offset > data.len() || t.len > data.len() - t.offset { fail .BadTensor }
+    data[t.offset..t.offset + t.len]
+}
+
+priv fn multiply(data: [u8], header: altra.gguf.ModelHeader, name: str, input: [f32], rows: u64, fast: bool) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
+    let t = tensor(header, name, input.len(), rows)?
+    let result = Vec.filled<f32>(rows, 0.0)
+    if fast && t.type_code == 8 {
+        altra.cpu.matvec_q8_0_simd(span(data, t)?, input, mut result)?
+    } else {
+        altra.cpu.matvec_gguf(t.type_code, span(data, t)?, input, mut result)?
+    }
+    result
+}
+
+priv fn norm(data: [u8], header: altra.gguf.ModelHeader, name: str, x: [f32]) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
+    let t = tensor(header, name, x.len(), 1)?
+    if t.type_code != 0 { fail .BadTensor }
+    let w = Vec.filled<f32>(x.len(), 0.0)
+    altra.cpu.decode_f32_row(span(data, t)?, mut w)?
+    let .Ok(y) = altra.model.rms_norm(x, w, 0.00001) else { fail .NonFinite }
+    y
+}
+
+priv fn embed(data: [u8], header: altra.gguf.ModelHeader, token: u64) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
+    if token >= 32000 { fail .TokenOutOfRange }
+    let t = tensor(header, "token_embd.weight", 288, 32000)?
+    if t.type_code != 8 { fail .BadTensor }
+    let bytes = span(data, t)?
+    let row_bytes: u64 = 9 * 34
+    let offset = token * row_bytes
+    if offset > bytes.len() || row_bytes > bytes.len() - offset { fail .BadTensor }
+    let result = Vec.filled<f32>(288, 0.0)
+    altra.cpu.decode_q8_0_row(bytes[offset..offset + row_bytes], mut result)?
+    result
+}
+
+priv fn rotate(mut a: [f32], pos: u64) fails { ReferenceError } {
+    for h in 0..6 {
+        let begin = h * 48
+        let .Ok(rotated) = altra.model.rope(a[begin..begin+48], 48, pos, 10000.0, .Interleaved) else { fail .NonFinite }
+        for d in 0..48 { a[begin+d] = rotated[d] }
+    }
+}
+
+priv fn attention(q: [f32], k: [f32], v: [f32], layer: u64, pos: u64) -> Vec<f32> fails { ReferenceError } {
+    let out = Vec.filled<f32>(288, 0.0)
+    let layer_start = layer * 128 * 288
+    for head in 0..6 {
+        let h0 = head * 48
+        let logits = Vec.filled<f32>(pos + 1, 0.0)
+        for at in 0..pos + 1 {
+            let begin = layer_start + at * 288 + h0
+            let sum: f32 = 0.0
+            for d in 0..48 { sum += q[h0 + d] * k[begin + d] }
+            logits[at] = sum / std.f32.sqrt(48.0)
+        }
+        let .Ok(weights) = altra.model.softmax(logits) else { fail .NonFinite }
+        for at in 0..pos + 1 {
+            let weight = weights[at]
+            let begin = layer_start + at * 288 + h0
+            for d in 0..48 { out[h0 + d] += weight * v[begin + d] }
+        }
+    }
+    out
+}
+
+pub fn step(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token: u64, fast: bool) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
+    let pos = state.position
+    if pos >= 128 { fail .ContextFull }
+    if state.keys.len() != 6 * 128 * 288 || state.values.len() != 6 * 128 * 288 { fail .UnsupportedShape }
+    let x = embed(data, header, token)?
+    for layer in 0..6 {
+        let prefix = "blk.${layer}"
+        let z = norm(data, header, "${prefix}.attn_norm.weight", x)?
+        let q = multiply(data, header, "${prefix}.attn_q.weight", z, 288, fast)?
+        let k = multiply(data, header, "${prefix}.attn_k.weight", z, 288, fast)?
+        let v = multiply(data, header, "${prefix}.attn_v.weight", z, 288, fast)?
+        rotate(mut q, pos)?
+        rotate(mut k, pos)?
+        let offset = layer * 128 * 288 + pos * 288
+        for d in 0..288 {
+            state.keys[offset + d] = k[d]
+            state.values[offset + d] = v[d]
+        }
+        let a = attention(q, state.keys, state.values, layer, pos)?
+        let ao = multiply(data, header, "${prefix}.attn_output.weight", a, 288, fast)?
+        for d in 0..288 { x[d] += ao[d] }
+        let zz = norm(data, header, "${prefix}.ffn_norm.weight", x)?
+        let gate = multiply(data, header, "${prefix}.ffn_gate.weight", zz, 768, fast)?
+        let up = multiply(data, header, "${prefix}.ffn_up.weight", zz, 768, fast)?
+        for d in 0..768 { gate[d] = gate[d] / (1.0 + std.f32.exp(-gate[d])) * up[d] }
+        let down = multiply(data, header, "${prefix}.ffn_down.weight", gate, 288, fast)?
+        for d in 0..288 { x[d] += down[d] }
+    }
+    let final_x = norm(data, header, "output_norm.weight", x)?
+    let logits = multiply(data, header, "output.weight", final_x, 32000, fast)?
+    // The position is the commit boundary; tentative slots are never read by
+    // an earlier committed token and are overwritten on retry.
+    for val in logits {
+        if !std.f32.is_finite(val) { fail .NonFinite }
+    }
+    state.position += 1
+    logits
+}
+
+pub fn greedy(logits: [f32]) -> u64 fails { ReferenceError } {
+    if logits.len() == 0 { fail .UnsupportedShape }
+    let best: u64 = 0
+    for i in 0..logits.len() {
+        if !std.f32.is_finite(logits[i]) { fail .NonFinite }
+        if logits[i] > logits[best] { best = i }
+    }
+    best
+}
+
+test "greedy tie is first and target logits must be finite" {
+    assert greedy([1.0, 2.0, 2.0])? == 1
+}
+test "reference state reserves bounded per-layer context" {
+    let s = state_new()
+    assert s.position == 0
+    assert s.keys.len() == 221184
+    assert s.values.len() == 221184
+}

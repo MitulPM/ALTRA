@@ -1,0 +1,321 @@
+namespace altra.lfm
+
+// Native scalar reference for the observed LiquidAI LFM2.5-2.6B Q8_0 text
+// checkpoint. Equation sources (independent implementation):
+// llama.cpp b13368 src/models/lfm2.cpp and llama-model.cpp (MIT, ggml authors).
+// https://github.com/ggml-org/llama.cpp/blob/b13368/src/models/lfm2.cpp
+// https://github.com/ggml-org/llama.cpp/blob/b13368/src/llama-model.cpp
+// No checkpoint distribution, GPU backend, general LFM family or throughput claims.
+@derive(Copy)
+pub enum LfmError {
+    Shape
+    MissingTensor
+    BadTensor
+    NonFinite
+    ContextFull
+    TokenOutOfRange
+}
+
+@derive(Copy)
+priv struct Span {
+    offset: u64
+    len: u64
+    code: u32
+}
+
+pub struct State {
+    position: u64
+    context: u64
+    keys: Vec<f32>
+    values: Vec<f32>
+    conv: Vec<f32>
+}
+
+pub fn state_new(context: u64) -> State fails { LfmError } {
+    // Explicitly bounded reference cache; caller's laptop memory plan governs.
+    if context == 0 || context > 4096 { fail .Shape }
+    State {
+        position: 0
+        context: context
+        keys: Vec.filled<f32>(8 * context * 512, 0.0)
+        values: Vec.filled<f32>(8 * context * 512, 0.0)
+        conv: Vec.filled<f32>(30 * 2 * 2048, 0.0)
+    }
+}
+
+pub fn state_position(state: State) -> u64 { state.position }
+
+priv fn attention_layer(layer: u64) -> bool {
+    layer == 2 || layer == 5 || layer == 9 || layer == 13 ||
+    layer == 17 || layer == 21 || layer == 24 || layer == 27
+}
+
+priv fn expect_uint(data: [u8], h: altra.gguf.ModelHeader, key: str, expected: u64) fails { LfmError } {
+    let .Ok(x) = altra.gguf.metadata_uint(data, h, key) else { fail .Shape }
+    if x != expected { fail .Shape }
+}
+
+priv fn tensor(h: altra.gguf.ModelHeader, name: str, cols: u64, rows: u64, code: u32) -> Span fails { LfmError } {
+    for t in h.tensors {
+        if t.name == name {
+            if rows == 1 {
+                if t.dims.len() != 1 || t.dims[0] != cols { fail .Shape }
+            } else {
+                if t.dims.len() != 2 || t.dims[0] != cols || t.dims[1] != rows { fail .Shape }
+            }
+            if t.type_code != code { fail .BadTensor }
+            return Span { offset: t.offset, len: t.byte_len, code: code }
+        }
+    }
+    fail .MissingTensor
+}
+
+priv fn span(data: [u8], t: Span) -> [u8] fails { LfmError } {
+    if t.offset > data.len() || t.len > data.len() - t.offset { fail .BadTensor }
+    data[t.offset..t.offset + t.len]
+}
+
+priv fn require_tensor(data: [u8], h: altra.gguf.ModelHeader, name: str, cols: u64, rows: u64, code: u32) fails { LfmError } {
+    let t = tensor(h, name, cols, rows, code)?
+    let bytes = span(data, t)?
+    let row_bytes = if code == 0 { cols * 4 } else { cols / 32 * 34 }
+    if bytes.len() != row_bytes * rows { fail .BadTensor }
+}
+
+pub fn validate_model(data: [u8], h: altra.gguf.ModelHeader) fails { LfmError } {
+    let .Ok(arch) = altra.gguf.metadata_string(data, h, "general.architecture") else { fail .Shape }
+    if arch != "lfm2" || h.tensor_count != 266 { fail .Shape }
+    expect_uint(data, h, "lfm2.block_count", 30)?
+    expect_uint(data, h, "lfm2.embedding_length", 2048)?
+    expect_uint(data, h, "lfm2.feed_forward_length", 10752)?
+    expect_uint(data, h, "lfm2.attention.head_count", 32)?
+    expect_uint(data, h, "lfm2.context_length", 131072)?
+    expect_uint(data, h, "lfm2.vocab_size", 128000)?
+    expect_uint(data, h, "lfm2.shortconv.l_cache", 3)?
+    let .Ok(base) = altra.gguf.metadata_float(data, h, "lfm2.rope.freq_base") else { fail .Shape }
+    let .Ok(eps) = altra.gguf.metadata_float(data, h, "lfm2.attention.layer_norm_rms_epsilon") else { fail .Shape }
+    if base != 10000000.0 || std.f64.abs(eps - 0.00001) > 0.000000001 { fail .Shape }
+    let .Ok(kvh) = altra.gguf.metadata_i32s(data, h, "lfm2.attention.head_count_kv") else { fail .Shape }
+    if kvh.len() != 30 { fail .Shape }
+    require_tensor(data, h, "token_embd.weight", 2048, 128000, 8)?
+    require_tensor(data, h, "token_embd_norm.weight", 2048, 1, 0)?
+    for layer in 0..30 {
+        let prefix = "blk.${layer}"
+        require_tensor(data, h, "${prefix}.attn_norm.weight", 2048, 1, 0)?
+        require_tensor(data, h, "${prefix}.ffn_norm.weight", 2048, 1, 0)?
+        require_tensor(data, h, "${prefix}.ffn_gate.weight", 2048, 10752, 8)?
+        require_tensor(data, h, "${prefix}.ffn_up.weight", 2048, 10752, 8)?
+        require_tensor(data, h, "${prefix}.ffn_down.weight", 10752, 2048, 8)?
+        if attention_layer(layer) {
+            if kvh[layer] != 8 { fail .Shape }
+            require_tensor(data, h, "${prefix}.attn_q_norm.weight", 64, 1, 0)?
+            require_tensor(data, h, "${prefix}.attn_k_norm.weight", 64, 1, 0)?
+            require_tensor(data, h, "${prefix}.attn_q.weight", 2048, 2048, 8)?
+            require_tensor(data, h, "${prefix}.attn_k.weight", 2048, 512, 8)?
+            require_tensor(data, h, "${prefix}.attn_v.weight", 2048, 512, 8)?
+            require_tensor(data, h, "${prefix}.attn_output.weight", 2048, 2048, 8)?
+        } else {
+            if kvh[layer] != 0 { fail .Shape }
+            require_tensor(data, h, "${prefix}.shortconv.conv.weight", 3, 2048, 0)?
+            require_tensor(data, h, "${prefix}.shortconv.in_proj.weight", 2048, 6144, 8)?
+            require_tensor(data, h, "${prefix}.shortconv.out_proj.weight", 2048, 2048, 8)?
+        }
+    }
+}
+
+priv fn multiply(data: [u8], h: altra.gguf.ModelHeader, name: str, input: [f32], rows: u64, fast: bool) -> Vec<f32> fails { LfmError, altra.cpu.CpuError } {
+    let t = tensor(h, name, input.len(), rows, 8)?
+    let result = Vec.filled<f32>(rows, 0.0)
+    if fast { altra.cpu.matvec_q8_0_simd(span(data, t)?, input, mut result)? }
+    else { altra.cpu.matvec_gguf(t.code, span(data, t)?, input, mut result)? }
+    result
+}
+
+priv fn norm_weights(data: [u8], h: altra.gguf.ModelHeader, name: str, width: u64) -> Vec<f32> fails { LfmError, altra.cpu.CpuError } {
+    let t = tensor(h, name, width, 1, 0)?
+    let weights = Vec.filled<f32>(width, 0.0)
+    altra.cpu.decode_f32_row(span(data, t)?, mut weights)?
+    weights
+}
+
+priv fn norm(data: [u8], h: altra.gguf.ModelHeader, name: str, x: [f32]) -> Vec<f32> fails { LfmError, altra.cpu.CpuError } {
+    let w = norm_weights(data, h, name, x.len())?
+    let .Ok(y) = altra.model.rms_norm(x, w, 0.00001) else { fail .NonFinite }
+    y
+}
+
+priv fn embed(data: [u8], h: altra.gguf.ModelHeader, token: u64) -> Vec<f32> fails { LfmError, altra.cpu.CpuError } {
+    if token >= 128000 { fail .TokenOutOfRange }
+    let t = tensor(h, "token_embd.weight", 2048, 128000, 8)?
+    let bytes = span(data, t)?
+    let row_bytes: u64 = 64 * 34
+    let offset = token * row_bytes
+    if offset > bytes.len() || row_bytes > bytes.len() - offset { fail .BadTensor }
+    let result = Vec.filled<f32>(2048, 0.0)
+    altra.cpu.decode_q8_0_row(bytes[offset..offset + row_bytes], mut result)?
+    result
+}
+
+// The projected [B,C,X] chunks first gate X with B, apply causal depthwise
+// cross-correlation (oldest tap first), then gate the result with C.
+// The caller's committed cache is immutable; only proposed B*X is returned.
+pub struct ShortConv {
+    pub gated: Vec<f32>
+    pub pending: Vec<f32>
+}
+
+pub fn shortconv(bcx: [f32], taps: [f32], old: [f32], recent: [f32]) -> ShortConv fails { LfmError } {
+    let n = old.len()
+    if n == 0 || recent.len() != n || bcx.len() / 3 != n ||
+       bcx.len() % 3 != 0 || taps.len() != bcx.len() { fail .Shape }
+    let next = Vec.filled<f32>(n, 0.0)
+    let out = Vec.filled<f32>(n, 0.0)
+    for d in 0..n {
+        next[d] = bcx[d] * bcx[2*n + d]
+        out[d] = bcx[n+d] * (old[d]*taps[3*d] + recent[d]*taps[3*d+1] + next[d]*taps[3*d+2])
+        if !std.f32.is_finite(next[d]) || !std.f32.is_finite(out[d]) { fail .NonFinite }
+    }
+    ShortConv { gated: move out, pending: move next }
+}
+
+priv fn normalize_rotate(mut a: [f32], weights: [f32], pos: u64) fails { LfmError } {
+    if weights.len() != 64 || a.len() % 64 != 0 { fail .Shape }
+    for head in 0..a.len()/64 {
+        let start = head * 64
+        let .Ok(n) = altra.model.rms_norm(a[start..start+64], weights, 0.00001) else { fail .NonFinite }
+        let .Ok(r) = altra.model.rope(n, 64, pos, 10000000.0, .SplitHalf) else { fail .NonFinite }
+        for d in 0..64 { a[start+d] = r[d] }
+    }
+}
+
+// Each query group attends to its own KV head. KV arrays are time-major,
+// read-only, and contain only the visible prefix (including current position).
+pub fn gqa(q: [f32], k: [f32], v: [f32], q_heads: u64, kv_heads: u64, dim: u64) -> Vec<f32> fails { LfmError } {
+    if dim == 0 || kv_heads == 0 || q_heads == 0 || q_heads % kv_heads != 0 ||
+       q.len() % dim != 0 || q.len()/dim != q_heads ||
+       k.len() != v.len() || k.len() == 0 || k.len()%dim != 0 || (k.len()/dim)%kv_heads != 0 { fail .Shape }
+    let width = kv_heads * dim
+    let steps = k.len()/width
+    let out = Vec.filled<f32>(q.len(), 0.0)
+    let scale = 1.0/std.f32.sqrt(dim.to_f32())
+    for head in 0..q_heads {
+        let kv_start = (head / (q_heads / kv_heads)) * dim
+        let q_start = head * dim
+        let scores = Vec.filled<f32>(steps, 0.0)
+        for t in 0..steps {
+            let sum: f32 = 0.0
+            for d in 0..dim { sum += q[q_start+d]*k[t*width+kv_start+d] }
+            scores[t] = sum * scale
+        }
+        let .Ok(p) = altra.model.softmax(scores) else { fail .NonFinite }
+        for t in 0..steps {
+            for d in 0..dim { out[q_start+d] += p[t]*v[t*width+kv_start+d] }
+        }
+        for d in 0..dim { if !std.f32.is_finite(out[q_start+d]) { fail .NonFinite } }
+    }
+    out
+}
+
+pub fn step(data: [u8], h: altra.gguf.ModelHeader, mut state: State, token: u64, fast: bool) -> Vec<f32> fails { LfmError, altra.cpu.CpuError } {
+    let pos = state.position
+    if pos >= state.context { fail .ContextFull }
+    let x = embed(data, h, token)?
+    let next_conv = Vec.filled<f32>(30*2048, 0.0)
+    let attn_index: u64 = 0
+    for layer in 0..30 {
+        let prefix = "blk.${layer}"
+        let z = norm(data, h, "${prefix}.attn_norm.weight", x)?
+        if attention_layer(layer) {
+            let q = multiply(data, h, "${prefix}.attn_q.weight", z, 2048, fast)?
+            let k = multiply(data, h, "${prefix}.attn_k.weight", z, 512, fast)?
+            let v = multiply(data, h, "${prefix}.attn_v.weight", z, 512, fast)?
+            let qw = norm_weights(data, h, "${prefix}.attn_q_norm.weight", 64)?
+            let kw = norm_weights(data, h, "${prefix}.attn_k_norm.weight", 64)?
+            normalize_rotate(mut q, qw, pos)?
+            normalize_rotate(mut k, kw, pos)?
+            let base = attn_index*state.context*512
+            let current = base + pos*512
+            for d in 0..512 { state.keys[current+d] = k[d]; state.values[current+d] = v[d] }
+            let a = gqa(q, state.keys[base..current+512], state.values[base..current+512], 32, 8, 64)?
+            let o = multiply(data, h, "${prefix}.attn_output.weight", a, 2048, fast)?
+            for d in 0..2048 { x[d] += o[d] }
+            attn_index += 1
+        } else {
+            let bcx = multiply(data,h,"${prefix}.shortconv.in_proj.weight",z,6144, fast)?
+            let t = tensor(h,"${prefix}.shortconv.conv.weight",3,2048,0)?
+            let taps = Vec.filled<f32>(6144,0.0)
+            altra.cpu.decode_f32_row(span(data,t)?,mut taps)?
+            let base = layer*4096
+            let convolved = shortconv(bcx,taps,state.conv[base..base+2048],state.conv[base+2048..base+4096])?
+            let o = multiply(data,h,"${prefix}.shortconv.out_proj.weight",convolved.gated,2048, fast)?
+            for d in 0..2048 {
+                x[d] += o[d]
+                next_conv[layer*2048+d] = convolved.pending[d]
+            }
+        }
+        let ff = norm(data,h,"${prefix}.ffn_norm.weight",x)?
+        let gate = multiply(data,h,"${prefix}.ffn_gate.weight",ff,10752, fast)?
+        let up = multiply(data,h,"${prefix}.ffn_up.weight",ff,10752, fast)?
+        for d in 0..10752 {
+            let val = gate[d]
+            let silu = if val >= 0.0 { val / (1.0+std.f32.exp(-val)) } else { val*std.f32.exp(val)/(1.0+std.f32.exp(val)) }
+            gate[d] = silu*up[d]
+        }
+        let down = multiply(data,h,"${prefix}.ffn_down.weight",gate,2048, fast)?
+        for d in 0..2048 { x[d] += down[d] }
+    }
+    let final_x = norm(data,h,"token_embd_norm.weight",x)?
+    let logits = multiply(data,h,"token_embd.weight",final_x,128000, fast)?
+    for v in logits { if !std.f32.is_finite(v) { fail .NonFinite } }
+    // Only now commit short-convolution cache. Attention pending slots remain
+    // invisible after a failure and are entirely overwritten by the next attempt.
+    for layer in 0..30 {
+        if !attention_layer(layer) {
+            let base = layer*4096
+            for d in 0..2048 {
+                state.conv[base+d] = state.conv[base+2048+d]
+                state.conv[base+2048+d] = next_conv[layer*2048+d]
+            }
+        }
+    }
+    state.position += 1
+    logits
+}
+
+test "LFM causal convolution gates, distinct taps, padding, and cache immutability" {
+    let old: Vec<f32> = [0.0,0.0]
+    let recent: Vec<f32> = [0.0,0.0]
+    let taps: Vec<f32> = [1.0,2.0,3.0,4.0,5.0,6.0]
+    let a = shortconv([2.0,3.0,4.0,5.0,6.0,7.0], taps,old,recent)?
+    assert a.pending[0] == 12.0
+    assert a.pending[1] == 21.0
+    assert a.gated[0] == 144.0
+    assert a.gated[1] == 630.0
+    let b = shortconv([1.0,1.0,2.0,3.0,4.0,5.0],taps,recent,a.pending)?
+    assert b.gated[0] == 72.0
+    assert b.gated[1] == 405.0
+    assert old[0] == 0.0
+    assert recent[1] == 0.0
+    let c = shortconv([1.0,1.0,1.0,1.0,0.0,0.0],taps,a.pending,b.pending)?
+    assert c.gated[0] == 20.0
+    assert c.gated[1] == 109.0
+}
+
+test "LFM GQA maps contiguous query groups to independent KV heads" {
+    let y = gqa([0.0,0.0,0.0,0.0], [0.0,0.0,0.0,0.0], [2.0,20.0,4.0,40.0],4,2,1)?
+    assert y[0] == 3.0
+    assert y[1] == 3.0
+    assert y[2] == 30.0
+    assert y[3] == 30.0
+    assert (try gqa([1.0,1.0,1.0], [1.0,1.0], [1.0,1.0],3,2,1)).is_err()
+}
+
+test "LFM state context is bounded and starts with zero history" {
+    let state = state_new(2)?
+    assert state_position(state) == 0
+    assert state.keys.len() == 8192
+    assert state.conv.len() == 122880
+    assert state.conv[0] == 0.0
+    assert (try state_new(0)).is_err()
+    assert (try state_new(4097)).is_err()
+}

@@ -1,0 +1,733 @@
+namespace altra.cpu
+
+@derive(Copy)
+pub enum CpuError {
+    Shape
+    UnsupportedFormat
+    NonFiniteScale
+    NonFiniteInput
+}
+
+pub fn decode_f16(bits: u16) -> f32 fails { CpuError } {
+    let exponent = ((bits >> 10) & 31).to_u32()
+    let fraction = (bits & 1023).to_u32()
+    if exponent == 31 {
+        fail .NonFiniteScale
+    }
+    let sign = if (bits & 32768) == 0 { 1.0 } else { -1.0 }
+    if exponent == 0 {
+        return sign * fraction.to_f32() * 0.000000059604644775390625
+    }
+    let fb = ((exponent + 112) << 23) | (fraction << 13)
+    sign * std.f32.from_bits(fb)
+}
+
+priv fn check_input(input: [f32]) fails { CpuError } {
+    for x in input {
+        if !std.f32.is_finite(x) {
+            fail .NonFiniteInput
+        }
+    }
+}
+
+priv fn check_matrix(elements: u64, cols: u64, rows: u64) fails { CpuError } {
+    if cols == 0 || rows == 0 || rows > std.u64.MAX / cols {
+        fail .Shape
+    }
+    if elements != rows * cols {
+        fail .Shape
+    }
+}
+
+priv fn dot_ref_unchecked(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let sum: f32 = 0.0
+    for i in 0..a.len() {
+        sum += a[i] * b[i]
+    }
+    sum
+}
+
+priv fn dot_simd_unchecked(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let accum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while a.len() - i >= 8 {
+        let x = std.simd.f32x8.load_slice(a, i)
+        let y = std.simd.f32x8.load_slice(b, i)
+        accum = std.simd.f32x8.fma(x, y, accum)
+        i += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(accum)
+    while i < a.len() {
+        sum += a[i] * b[i]
+        i += 1
+    }
+    sum
+}
+
+pub fn dot_ref(a: [f32], b: [f32]) -> f32 fails { CpuError } {
+    if a.len() != b.len() {
+        fail .Shape
+    }
+    check_input(a)?
+    check_input(b)?
+    let out = dot_ref_unchecked(a, b)
+    if !std.f32.is_finite(out) {
+        fail .NonFiniteInput
+    }
+    out
+}
+
+pub fn dot_simd(a: [f32], b: [f32]) -> f32 fails { CpuError } {
+    if a.len() != b.len() {
+        fail .Shape
+    }
+    check_input(a)?
+    check_input(b)?
+    let out = dot_simd_unchecked(a, b)
+    if !std.f32.is_finite(out) {
+        fail .NonFiniteInput
+    }
+    out
+}
+
+pub fn matvec_ref(weights: [f32], input: [f32], mut output: [f32]) fails { CpuError } {
+    check_matrix(weights.len(), input.len(), output.len())?
+    check_input(input)?
+    check_input(weights)?
+    for r in 0..output.len() {
+        let start = r * input.len()
+        let v = dot_ref_unchecked(weights[start..start + input.len()], input)
+        if !std.f32.is_finite(v) {
+            fail .NonFiniteInput
+        }
+        output[r] = v
+    }
+}
+
+pub fn matvec_f32(weights: [f32], input: [f32], mut output: [f32]) fails { CpuError } {
+    check_matrix(weights.len(), input.len(), output.len())?
+    check_input(input)?
+    check_input(weights)?
+    for r in 0..output.len() {
+        let start = r * input.len()
+        let v = dot_simd_unchecked(weights[start..start + input.len()], input)
+        if !std.f32.is_finite(v) {
+            fail .NonFiniteInput
+        }
+        output[r] = v
+    }
+}
+
+priv fn read_u16_le(bytes: [u8], start: u64) -> u16 {
+    bytes[start].to_u16() | (bytes[start + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(bytes: [u8], start: u64) -> u32 {
+    bytes[start].to_u32() | (bytes[start + 1].to_u32() << 8) |
+    (bytes[start + 2].to_u32() << 16) | (bytes[start + 3].to_u32() << 24)
+}
+
+priv fn signed_byte(x: u8) -> i32 {
+    if x < 128 {
+        x.to_i32()
+    } else {
+        x.to_i32() - 256
+    }
+}
+
+priv fn packed_row_bytes(cols: u64, block_elements: u64, block_bytes: u64) -> u64 fails { CpuError } {
+    if cols == 0 || cols % block_elements != 0 {
+        fail .Shape
+    }
+    let count = cols / block_elements
+    if count > std.u64.MAX / block_bytes {
+        fail .Shape
+    }
+    count * block_bytes
+}
+
+// Q8_0: 32 values per block, 2 little-endian binary16 scale bytes + 32 signed payload bytes.
+priv fn row_q8_0(weights: [u8], input: [f32]) -> f32 fails { CpuError } {
+    let sum: f32 = 0.0
+    for block in 0..(input.len() / 32) {
+        let off = block * 34
+        let scale = decode_f16(read_u16_le(weights, off))?
+        let local: f32 = 0.0
+        for i in 0..32 {
+            local += signed_byte(weights[off + 2 + i]).to_f32() * input[block * 32 + i]
+        }
+        sum += scale * local
+    }
+    sum
+}
+
+pub fn matvec_q8_0(weights: [u8], input: [f32], mut output: [f32]) fails { CpuError } {
+    let row_bytes = packed_row_bytes(input.len(), 32, 34)?
+    check_matrix(weights.len(), row_bytes, output.len())?
+    check_input(input)?
+    for r in 0..output.len() {
+        let start = r * row_bytes
+        let v = row_q8_0(weights[start..start + row_bytes], input)?
+        if !std.f32.is_finite(v) {
+            fail .NonFiniteInput
+        }
+        output[r] = v
+    }
+}
+
+priv fn q4_k_scale(scales: [u8], group: u64) -> u32 requires group < 8 requires scales.len() == 12 {
+    if group < 4 {
+        (scales[group] & 63).to_u32()
+    } else {
+        ((scales[group + 4] & 15).to_u32()) | ((scales[group - 4] >> 6).to_u32() << 4)
+    }
+}
+
+priv fn q4_k_min(scales: [u8], group: u64) -> u32 requires group < 8 requires scales.len() == 12 {
+    if group < 4 {
+        (scales[group + 4] & 63).to_u32()
+    } else {
+        ((scales[group + 4] >> 4).to_u32()) | ((scales[group] >> 6).to_u32() << 4)
+    }
+}
+
+// Q4_K: 256 elements, 2 f16 super-block scales (d and dmin), 12 packed 6-bit scale/min bytes,
+// 128 quant bytes (8 groups of 32 elements; low/high nibbles alternate by group).
+priv fn row_q4_k(weights: [u8], input: [f32]) -> f32 fails { CpuError } {
+    let sum: f32 = 0.0
+    for block in 0..(input.len() / 256) {
+        let off = block * 144
+        let d = decode_f16(read_u16_le(weights, off))?
+        let dmin = decode_f16(read_u16_le(weights, off + 2))?
+        let scales = weights[off + 4..off + 16]
+        for group in 0..8 {
+            let scale = d * q4_k_scale(scales, group).to_f32()
+            let minimum = dmin * q4_k_min(scales, group).to_f32()
+            let start = off + 16 + (group / 2) * 32
+            for i in 0..32 {
+                let q = if group % 2 == 0 { weights[start + i] & 15 } else { weights[start + i] >> 4 }
+                sum += (scale * q.to_f32() - minimum) * input[block * 256 + group * 32 + i]
+            }
+        }
+    }
+    sum
+}
+
+pub fn matvec_q4_k(weights: [u8], input: [f32], mut output: [f32]) fails { CpuError } {
+    let row_bytes = packed_row_bytes(input.len(), 256, 144)?
+    check_matrix(weights.len(), row_bytes, output.len())?
+    check_input(input)?
+    for r in 0..output.len() {
+        let start = r * row_bytes
+        let v = row_q4_k(weights[start..start + row_bytes], input)?
+        if !std.f32.is_finite(v) {
+            fail .NonFiniteInput
+        }
+        output[r] = v
+    }
+}
+
+priv fn matvec_f32_bytes(weights: [u8], input: [f32], mut output: [f32]) fails { CpuError } {
+    let row_bytes = packed_row_bytes(input.len(), 1, 4)?
+    check_matrix(weights.len(), row_bytes, output.len())?
+    check_input(input)?
+    for r in 0..output.len() {
+        let sum: f32 = 0.0
+        let start = r * row_bytes
+        for i in 0..input.len() {
+            let w = std.f32.from_bits(read_u32_le(weights, start + i * 4))
+            if !std.f32.is_finite(w) {
+                fail .NonFiniteInput
+            }
+            sum += w * input[i]
+        }
+        if !std.f32.is_finite(sum) {
+            fail .NonFiniteInput
+        }
+        output[r] = sum
+    }
+}
+
+// GGML type ID from validated GGUF metadata. No implicit format substitution.
+// Caller owns tentative output and must discard it on any failure.
+pub fn matvec_gguf(ggml_type: u32, weights: [u8], input: [f32], mut output: [f32]) fails { CpuError } {
+    match ggml_type {
+        0 => matvec_f32_bytes(weights, input, mut output)?
+        8 => matvec_q8_0(weights, input, mut output)?
+        12 => matvec_q4_k(weights, input, mut output)?
+        _ => fail .UnsupportedFormat
+    }
+}
+
+test "binary16 finite extremes, signed zero and subnormal" {
+    assert decode_f16(0)? == 0.0
+    assert std.f32.to_bits(decode_f16(32768)?) == 2147483648
+    assert decode_f16(15360)? == 1.0
+    assert decode_f16(49152)? == -2.0
+    assert decode_f16(1)? == 0.000000059604644775390625
+    assert decode_f16(1024)? == 0.00006103515625
+    assert decode_f16(31743)? == 65504.0
+    assert (try decode_f16(31744)).is_err()
+    assert (try decode_f16(65535)).is_err()
+}
+
+test "scalar SIMD agree on all vector remainders and signed inputs" {
+    for n in 0..130 {
+        let a = Vec.filled<f32>(n, 0.0)
+        let b = Vec.filled<f32>(n, 0.0)
+        for i in 0..n {
+            a[i] = ((i % 13).to_f32() - 6.0) / 8.0
+            b[i] = ((i % 7).to_f32() - 3.0) / 4.0
+        }
+        assert std.f32.abs(dot_simd(a, b)? - dot_ref(a, b)?) < 0.0001
+    }
+}
+
+test "matrix SIMD matches independent known values and scalar reference" {
+    let w: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let x: Vec<f32> = [1.0, 2.0, 3.0]
+    let out = Vec.filled<f32>(2, 0.0)
+    matvec_f32(w, x, mut out)?
+    assert out[0] == 14.0
+    assert out[1] == 32.0
+    let cols: u64 = 1027
+    let rows: u64 = 33
+    let weights = Vec.filled<f32>(rows * cols, 0.0)
+    let input = Vec.filled<f32>(cols, 0.0)
+    for i in 0..weights.len() {
+        weights[i] = ((i % 31).to_f32() - 15.0) / 32.0
+    }
+    for i in 0..input.len() {
+        input[i] = ((i % 31).to_f32() - 15.0) / 32.0
+    }
+    let ref_out = Vec.filled<f32>(rows, 0.0)
+    let simd_out = Vec.filled<f32>(rows, 0.0)
+    matvec_ref(weights, input, mut ref_out)?
+    matvec_f32(weights, input, mut simd_out)?
+    for i in 0..rows {
+        assert std.f32.abs(ref_out[i] - simd_out[i]) < 0.0001
+    }
+}
+
+test "shape invalid input and overflow rejection" {
+    let x: Vec<f32> = [1.0, 1.0]
+    let w: Vec<f32> = [1.0]
+    let out: Vec<f32> = [99.0]
+    assert (try dot_ref(w, x)).is_err()
+    assert (try dot_simd(w, x)).is_err()
+    assert (try matvec_f32(w, x, mut out)).is_err()
+    assert out[0] == 99.0
+    assert (try check_matrix(1, std.u64.MAX, 2)).is_err()
+    assert (try packed_row_bytes(std.u64.MAX, 1, 4)).is_err()
+    let nan = std.f32.from_bits(2143289344)
+    let bad: Vec<f32> = [nan]
+    assert (try dot_simd(w, bad)).is_err()
+}
+
+priv fn write_u32_le(mut bytes: [u8], off: u64, x: u32) {
+    for i in 0..4 {
+        bytes[off + i] = ((x >> (i * 8).to_u32()) & 255).to_u8()
+    }
+}
+
+test "encoded F32 GGUF matvec known values, arbitrary row width" {
+    let vals: Vec<f32> = [1.0, -2.0, 3.0, 4.0, 5.0, -6.0]
+    let weights = Vec.filled<u8>(24, 0)
+    for i in 0..vals.len() {
+        write_u32_le(mut weights, i * 4, std.f32.to_bits(vals[i]))
+    }
+    let x: Vec<f32> = [1.0, 2.0, 3.0]
+    let out = Vec.filled<f32>(2, 0.0)
+    matvec_gguf(0, weights, x, mut out)?
+    assert out[0] == 6.0
+    assert out[1] == -4.0
+}
+
+test "Q8_0 independent signed payload oracle, mixed block scales and multiple rows" {
+    let x = Vec.filled<f32>(64, 0.0)
+    for i in 0..x.len() {
+        x[i] = ((i % 7).to_f32() - 3.0) * 0.25
+    }
+    let weights = Vec.filled<u8>(136, 0)
+    let expected = Vec.filled<f32>(2, 0.0)
+    for row in 0..2 {
+        for block in 0..2 {
+            let off = row * 68 + block * 34
+            weights[off] = 0
+            weights[off + 1] = if block == 0 { 56 } else { 64 }
+            let d = if block == 0 { 0.5 } else { 2.0 }
+            for i in 0..32 {
+                // Explicit signed range with -128 and +127 values.
+                let q = (((i * 17 + row * 3) % 256).to_i32()) - 128
+                let signed = if i == 31 { 127 } else { q }
+                weights[off + 2 + i] = if signed < 0 { (signed + 256).to_u8() } else { signed.to_u8() }
+                expected[row] += d * signed.to_f32() * x[block * 32 + i]
+            }
+        }
+    }
+    let out = Vec.filled<f32>(2, 0.0)
+    matvec_gguf(8, weights, x, mut out)?
+    assert out[0] == expected[0]
+    assert out[1] == expected[1]
+}
+
+test "Q8_0 one-hot exact signed extremes" {
+    let weights = Vec.filled<u8>(34, 0)
+    weights[1] = 60
+    weights[2] = 128
+    weights[33] = 127
+    let x = Vec.filled<f32>(32, 0.0)
+    let out = Vec.filled<f32>(1, 0.0)
+    x[0] = 1.0
+    matvec_q8_0(weights, x, mut out)?
+    assert out[0] == -128.0
+    x[0] = 0.0
+    x[31] = 1.0
+    matvec_q8_0(weights, x, mut out)?
+    assert out[0] == 127.0
+}
+
+test "Q4_K known raw scale bytes, all six-bit scale/min groups and nibble offsets" {
+    let packing: Vec<u8> = [65, 130, 131, 196, 69, 134, 199, 200, 15, 16, 47, 255]
+    let expected_scales: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 31.0, 32.0, 47.0, 63.0]
+    let expected_mins: Vec<f32> = [5.0, 6.0, 7.0, 8.0, 16.0, 33.0, 50.0, 63.0]
+    let w = Vec.filled<u8>(144, 0)
+    w[1] = 60
+    w[3] = 56
+    for i in 0..12 {
+        w[i + 4] = packing[i]
+    }
+    for i in 0..128 {
+        let lower = ((i * 3 + 1) % 16).to_u8()
+        let upper = ((i * 5 + 10) % 16).to_u8()
+        w[i + 16] = lower | (upper << 4)
+    }
+    let x = Vec.filled<f32>(256, 0.0)
+    let out = Vec.filled<f32>(1, 0.0)
+    let expected: f32 = 0.0
+    for i in 0..256 {
+        let g = i / 32
+        let packed_index = (g / 2) * 32 + i % 32
+        let q = if g % 2 == 0 { (packed_index * 3 + 1) % 16 } else { (packed_index * 5 + 10) % 16 }
+        let scalar = expected_scales[g] * q.to_f32() - 0.5 * expected_mins[g]
+        x[i] = ((i % 13).to_f32() - 6.0) / 8.0
+        expected += scalar * x[i]
+    }
+    matvec_gguf(12, w, x, mut out)?
+    assert out[0] == expected
+    // One-hot checks establish each group and both nibbles independently.
+    for g in 0..8 {
+        let single = Vec.filled<f32>(256, 0.0)
+        single[g * 32 + 5] = 1.0
+        matvec_q4_k(w, single, mut out)?
+        let packed_index = (g / 2) * 32 + 5
+        let q = if g % 2 == 0 { (packed_index * 3 + 1) % 16 } else { (packed_index * 5 + 10) % 16 }
+        assert out[0] == expected_scales[g] * q.to_f32() - 0.5 * expected_mins[g]
+    }
+}
+
+test "GGUF wrong format, bad block width and exact extent rejection" {
+    let w = Vec.filled<u8>(34, 0)
+    let x = Vec.filled<f32>(32, 1.0)
+    let out: Vec<f32> = [99.0]
+    let bad_type = try matvec_gguf(14, w, x, mut out)
+    assert bad_type is .Err(.UnsupportedFormat)
+    assert (try matvec_q8_0(w[0..33], x, mut out)).is_err()
+    assert (try matvec_q8_0(w, x[0..31], mut out)).is_err()
+    assert (try matvec_q4_k(w, x, mut out)).is_err()
+    assert out[0] == 99.0
+    w[1] = 124
+    let bad_scale = try matvec_q8_0(w, x, mut out)
+    assert bad_scale is .Err(.NonFiniteScale)
+}
+
+// Decode one checked GGUF Q8_0 row, for token embedding lookup without a matvec.
+// Output is tentative: on failure caller discards it.
+pub fn decode_q8_0_row(weights: [u8], mut output: [f32]) fails { CpuError } {
+    let expected = packed_row_bytes(output.len(), 32, 34)?
+    if weights.len() != expected {
+        fail .Shape
+    }
+    for block in 0..(output.len() / 32) {
+        let off = block * 34
+        let scale = decode_f16(read_u16_le(weights, off))?
+        for i in 0..32 {
+            output[block * 32 + i] = scale * signed_byte(weights[off + 2 + i]).to_f32()
+        }
+    }
+}
+
+pub fn decode_f32_row(weights: [u8], mut output: [f32]) fails { CpuError } {
+    let expected = packed_row_bytes(output.len(), 1, 4)?
+    if weights.len() != expected {
+        fail .Shape
+    }
+    for i in 0..output.len() {
+        let v = std.f32.from_bits(read_u32_le(weights, i * 4))
+        if !std.f32.is_finite(v) {
+            fail .NonFiniteInput
+        }
+        output[i] = v
+    }
+}
+
+pub fn decode_q4_k_row(weights: [u8], mut output: [f32]) fails { CpuError } {
+    let expected = packed_row_bytes(output.len(), 256, 144)?
+    if weights.len() != expected {
+        fail .Shape
+    }
+    for block in 0..(output.len() / 256) {
+        let off = block * 144
+        let d = decode_f16(read_u16_le(weights, off))?
+        let dmin = decode_f16(read_u16_le(weights, off + 2))?
+        let scales = weights[off + 4..off + 16]
+        for group in 0..8 {
+            let scale = d * q4_k_scale(scales, group).to_f32()
+            let minimum = dmin * q4_k_min(scales, group).to_f32()
+            let start = off + 16 + (group / 2) * 32
+            for i in 0..32 {
+                let q = if group % 2 == 0 { weights[start + i] & 15 } else { weights[start + i] >> 4 }
+                output[block * 256 + group * 32 + i] = scale * q.to_f32() - minimum
+            }
+        }
+    }
+}
+
+pub fn decode_gguf_row(ggml_type: u32, weights: [u8], mut output: [f32]) fails { CpuError } {
+    match ggml_type {
+        0 => decode_f32_row(weights, mut output)?
+        8 => decode_q8_0_row(weights, mut output)?
+        12 => decode_q4_k_row(weights, mut output)?
+        _ => fail .UnsupportedFormat
+    }
+}
+
+test "Q8_0 embedding row: exact positive, negative and signed extremes over two blocks" {
+    let w = Vec.filled<u8>(68, 0)
+    w[1] = 56
+    w[35] = 64
+    w[2] = 128
+    w[33] = 127
+    w[36] = 255
+    w[67] = 127
+    let out = Vec.filled<f32>(64, 10.0)
+    decode_gguf_row(8, w, mut out)?
+    assert out[0] == -64.0
+    assert out[31] == 63.5
+    assert out[32] == -2.0
+    assert out[63] == 254.0
+    assert out[1] == 0.0
+    assert (try decode_q8_0_row(w[0..67], mut out)).is_err()
+    assert (try decode_q8_0_row(w, mut out[0..63])).is_err()
+}
+
+test "F32 row and Q4_K row decode agree with independent expected values" {
+    let vals: Vec<f32> = [1.5, -2.0, 0.25]
+    let f32_bytes = Vec.filled<u8>(12, 0)
+    for i in 0..vals.len() {
+        write_u32_le(mut f32_bytes, i * 4, std.f32.to_bits(vals[i]))
+    }
+    let out = Vec.filled<f32>(3, 0.0)
+    decode_gguf_row(0, f32_bytes, mut out)?
+    for i in 0..out.len() {
+        assert out[i] == vals[i]
+    }
+    let q4 = Vec.filled<u8>(144, 0)
+    q4[1] = 60
+    q4[3] = 56
+    q4[4] = 65
+    q4[8] = 69
+    q4[12] = 15
+    q4[16] = 0x21
+    q4[80] = 3
+    let decoded = Vec.filled<f32>(256, 0.0)
+    decode_gguf_row(12, q4, mut decoded)?
+    // g0 scale=1 min=5; g4 scale=31 min=16.
+    assert decoded[0] == -1.5
+    assert decoded[128] == 85.0
+}
+
+// Direct eight-lane construction from packed signed byte weights; no activation quantization.
+// This version is evaluated independently and is not selected implicitly by matvec_gguf.
+priv fn q8_float8(bytes: [u8], off: u64) -> simd<f32, 8> {
+    let vals: [f32; 8] = [
+        ((bytes[off] ^ 128).to_i32() - 128).to_f32(),
+        ((bytes[off + 1] ^ 128).to_i32() - 128).to_f32(),
+        ((bytes[off + 2] ^ 128).to_i32() - 128).to_f32(),
+        ((bytes[off + 3] ^ 128).to_i32() - 128).to_f32(),
+        ((bytes[off + 4] ^ 128).to_i32() - 128).to_f32(),
+        ((bytes[off + 5] ^ 128).to_i32() - 128).to_f32(),
+        ((bytes[off + 6] ^ 128).to_i32() - 128).to_f32(),
+        ((bytes[off + 7] ^ 128).to_i32() - 128).to_f32()
+    ]
+    std.simd.f32x8.from_array(vals)
+}
+
+priv fn row_q8_0_simd(weights: [u8], input: [f32]) -> f32 fails { CpuError } {
+    let sum: f32 = 0.0
+    for block in 0..(input.len() / 32) {
+        let off = block * 34
+        let scale = decode_f16(read_u16_le(weights, off))?
+        let start = block * 32
+        let accum = std.simd.f32x8.splat(0.0)
+        for j in 0..4 {
+            let q = q8_float8(weights, off + 2 + j * 8)
+            let x = std.simd.f32x8.load_slice(input, start + j * 8)
+            accum = std.simd.f32x8.fma(q, x, accum)
+        }
+        sum += scale * std.simd.f32x8.reduce_add(accum)
+    }
+    sum
+}
+
+pub fn matvec_q8_0_simd(weights: [u8], input: [f32], mut output: [f32]) fails { CpuError } {
+    let row_bytes = packed_row_bytes(input.len(), 32, 34)?
+    check_matrix(weights.len(), row_bytes, output.len())?
+    check_input(input)?
+    // Exceptional large finite activations preserve the checked scalar behavior. Bound
+    // the per-row absolute sum conservatively across every legal binary16 scale.
+    let max_abs: f64 = 0.0
+    for x in input {
+        max_abs = std.num.max(max_abs, std.f32.abs(x).to_f64())
+    }
+    if max_abs * input.len().to_f64() * 8384512.0 > 1.0e38 {
+        matvec_q8_0(weights, input, mut output)?
+        return
+    }
+    for r in 0..output.len() {
+        let start = r * row_bytes
+        let v = row_q8_0_simd(weights[start..start + row_bytes], input)?
+        if !std.f32.is_finite(v) {
+            fail .NonFiniteInput
+        }
+        output[r] = v
+    }
+}
+
+// Frozen tolerance for this kernel profile: sum-relative absolute bound of 2e-5
+// plus 1e-6 floor against independent f64 scalar oracle. F32 FMA/reduction reorder
+// rounding relative to scalar. Activations remain F32: no bit-width change or quantization.
+test "Q8 SIMD f32 activation parity versus independent f64 oracle across shapes" {
+    let sizes: Vec<u64> = [32, 64, 96, 512, 2048, 4096]
+    let high_scale_bytes: Vec<u8> = [48, 56, 60, 64, 68, 72]
+    let exact_scales: Vec<f64> = [0.125, 0.5, 1.0, 2.0, 4.0, 8.0]
+    for cols in sizes {
+        let rows: u64 = 5
+        let blocks = cols / 32
+        let row_bytes = blocks * 34
+        let weights = Vec.filled<u8>(rows * row_bytes, 0)
+        let input = Vec.filled<f32>(cols, 0.0)
+        let expected = Vec.filled<f64>(rows, 0.0)
+        let abs_sum = Vec.filled<f64>(rows, 0.0)
+        for i in 0..cols {
+            input[i] = (((i * 173 + 41) % 983).to_f32() - 471.0) / 119.0
+        }
+        for r in 0..rows {
+            for block in 0..blocks {
+                let scale_index = (r + block) % exact_scales.len()
+                let off = r * row_bytes + block * 34
+                weights[off + 1] = high_scale_bytes[scale_index]
+                for j in 0..32 {
+                    let signed = (((r * 107 + block * 81 + j * 15) % 256).to_i32()) - 128
+                    weights[off + 2 + j] = if signed < 0 { (signed + 256).to_u8() } else { signed.to_u8() }
+                    let product = signed.to_f64() * input[block * 32 + j].to_f64() * exact_scales[scale_index]
+                    expected[r] += product
+                    abs_sum[r] += std.f64.abs(product)
+                }
+            }
+        }
+        let scalar = Vec.filled<f32>(rows, 0.0)
+        let simd = Vec.filled<f32>(rows, 0.0)
+        matvec_q8_0(weights, input, mut scalar)?
+        matvec_q8_0_simd(weights, input, mut simd)?
+        for r in 0..rows {
+            let tolerance = 2.0e-5 * abs_sum[r] + 1.0e-6
+            assert std.f64.abs(simd[r].to_f64() - expected[r]) <= tolerance
+            assert std.f64.abs(scalar[r].to_f64() - expected[r]) <= tolerance
+            assert std.f64.abs(simd[r].to_f64() - scalar[r].to_f64()) <= 2.0 * tolerance
+        }
+    }
+}
+
+test "Q8 SIMD extreme signed payload, malformed extents, nonfinite scales and fallback" {
+    let weights = Vec.filled<u8>(34, 0)
+    weights[1] = 60
+    weights[2] = 128
+    weights[33] = 127
+    let x = Vec.filled<f32>(32, 0.0)
+    let output = Vec.filled<f32>(1, 0.0)
+    x[0] = 1.0
+    matvec_q8_0_simd(weights, x, mut output)?
+    assert output[0] == -128.0
+    x[0] = 0.0
+    x[31] = 1.0
+    matvec_q8_0_simd(weights, x, mut output)?
+    assert output[0] == 127.0
+    assert (try matvec_q8_0_simd(weights[0..33], x, mut output)).is_err()
+    assert (try matvec_q8_0_simd(weights, x[0..31], mut output)).is_err()
+    x[31] = 1.0e35
+    let ref_out = Vec.filled<f32>(1, 0.0)
+    matvec_q8_0(weights, x, mut ref_out)?
+    matvec_q8_0_simd(weights, x, mut output)?
+    assert output[0] == ref_out[0]
+    weights[1] = 124
+    let err = try matvec_q8_0_simd(weights, x, mut output)
+    assert err is .Err(.NonFiniteScale)
+}
+
+priv fn bench_q8_weights(rows: u64, cols: u64) -> Vec<u8> {
+    let row_bytes = (cols / 32) * 34
+    let w = Vec.filled<u8>(rows * row_bytes, 0)
+    for block in 0..(w.len() / 34) {
+        let off = block * 34
+        w[off + 1] = 56
+        for j in 0..32 {
+            w[off + 2 + j] = ((block * 13 + j * 17) % 256).to_u8()
+        }
+    }
+    w
+}
+
+priv fn bench_q8_input(cols: u64) -> Vec<f32> {
+    let x = Vec.filled<f32>(cols, 0.0)
+    for i in 0..cols {
+        x[i] = (((i * 173 + 41) % 983).to_f32() - 471.0) / 119.0
+    }
+    x
+}
+
+pub fn bench_q8_0_scalar(mut b: std.perf.Bencher) -> u64 {
+    let rows: u64 = 2048
+    let cols: u64 = 2048
+    let weights = bench_q8_weights(rows, cols)
+    let x = bench_q8_input(cols)
+    let out = Vec.filled<f32>(rows, 0.0)
+    let turn: u64 = 0
+    let checksum: u64 = 0
+    b.set_bytes_per_iter(weights.len())
+    while b.step() {
+        x[0] = (turn % 31).to_f32() / 32.0
+        assert (try matvec_q8_0(weights, x, mut out)).is_ok()
+        checksum = checksum ^ std.f32.to_bits(out[turn % rows]).to_u64()
+        turn += 1
+    }
+    checksum
+}
+
+pub fn bench_q8_0_simd(mut b: std.perf.Bencher) -> u64 {
+    let rows: u64 = 2048
+    let cols: u64 = 2048
+    let weights = bench_q8_weights(rows, cols)
+    let x = bench_q8_input(cols)
+    let out = Vec.filled<f32>(rows, 0.0)
+    let turn: u64 = 0
+    let checksum: u64 = 0
+    b.set_bytes_per_iter(weights.len())
+    while b.step() {
+        x[0] = (turn % 31).to_f32() / 32.0
+        assert (try matvec_q8_0_simd(weights, x, mut out)).is_ok()
+        checksum = checksum ^ std.f32.to_bits(out[turn % rows]).to_u64()
+        turn += 1
+    }
+    checksum
+}

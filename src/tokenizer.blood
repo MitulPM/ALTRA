@@ -1,0 +1,120 @@
+namespace altra.tokenizer
+
+/// Only the SentencePiece-style scored BPE vocabulary of the tiny reference
+/// model is supported. No general tokenizer compatibility is claimed.
+@derive(Copy)
+pub enum TokenizerError {
+    Unsupported
+    InvalidVocabulary
+    PromptTooLong
+    InvalidToken
+}
+
+pub struct Vocabulary {
+    pub pieces: Vec<str>
+    pub scores: Vec<f32>
+    pub types: Vec<i32>
+    pub index: Map<str, u64>
+}
+
+priv fn hex_piece(n: u64) -> str {
+    let chars = "0123456789ABCDEF"
+    let h = n / 16
+    let l = n % 16
+    "<0x${chars[h..h + 1]}${chars[l..l + 1]}>"
+}
+
+pub fn load(data: [u8], header: altra.gguf.ModelHeader) -> Vocabulary fails { TokenizerError } {
+    let .Ok(model) = altra.gguf.metadata_string(data, header, "tokenizer.ggml.model") else { fail .Unsupported }
+    if model != "llama" { fail .Unsupported }
+    let .Ok(pieces) = altra.gguf.metadata_strings(data, header, "tokenizer.ggml.tokens") else { fail .InvalidVocabulary }
+    let .Ok(scores) = altra.gguf.metadata_f32s(data, header, "tokenizer.ggml.scores") else { fail .InvalidVocabulary }
+    let .Ok(types) = altra.gguf.metadata_i32s(data, header, "tokenizer.ggml.token_type") else { fail .InvalidVocabulary }
+    if pieces.len() != 32000 || scores.len() != pieces.len() || types.len() != pieces.len() { fail .InvalidVocabulary }
+    let .Ok(bos) = altra.gguf.metadata_uint(data, header, "tokenizer.ggml.bos_token_id") else { fail .InvalidVocabulary }
+    let .Ok(eos) = altra.gguf.metadata_uint(data, header, "tokenizer.ggml.eos_token_id") else { fail .InvalidVocabulary }
+    if bos != 1 || eos != 2 { fail .Unsupported }
+    for i in 0..256 {
+        if types[i + 3] != 6 || pieces[i + 3] != hex_piece(i) { fail .InvalidVocabulary }
+    }
+    let index = Map.new<str, u64>()
+    for i in 0..pieces.len() {
+        if !std.f32.is_finite(scores[i]) { fail .InvalidVocabulary }
+        if types[i] == 1 {
+            if index.contains(pieces[i]) { fail .InvalidVocabulary }
+            index.insert(move pieces[i].clone(), i)
+        }
+    }
+    Vocabulary { pieces: move pieces, scores: move scores, types: move types, index: move index }
+}
+
+pub fn encode(v: Vocabulary, prompt: str) -> Vec<u64> fails { TokenizerError } {
+    // A bounded slow reference BPE, intended for a 128-token fixture only.
+    if prompt.len() > 1024 { fail .PromptTooLong }
+    let tokens = Vec.new<u64>()
+    if !prompt.is_empty() {
+        let text = "▁"
+        text.push(prompt.replace(" ", "▁"))
+        let i: u64 = 0
+        while i < text.len() {
+            let end = i + 1
+            while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+            let piece = text[i..end]
+            if v.index.lookup(piece) is .Some(id) {
+                tokens.push(id)
+            } else {
+                for n in i..end { tokens.push(text.byte(n).to_u64() + 3) }
+            }
+            i = end
+        }
+        while tokens.len() > 1 {
+            let best_at: Option<u64> = .None
+            let best_id: u64 = 0
+            let best_score: f32 = -3.0e38
+            for j in 0..tokens.len() - 1 {
+                if v.types[tokens[j]] == 1 && v.types[tokens[j+1]] == 1 {
+                    let combined = v.pieces[tokens[j]].clone()
+                    combined.push(v.pieces[tokens[j+1]])
+                    if v.index.lookup(combined) is .Some(id) {
+                        if v.scores[id] > best_score {
+                            best_at = .Some(j)
+                            best_id = id
+                            best_score = v.scores[id]
+                        }
+                    }
+                }
+            }
+            let .Some(at) = best_at else { break }
+            let next = Vec.with_capacity<u64>(tokens.len() - 1)
+            for j in 0..tokens.len() {
+                if j == at { next.push(best_id) }
+                if j != at && j != at + 1 { next.push(tokens[j]) }
+            }
+            tokens = move next
+        }
+    }
+    if tokens.len() >= 128 { fail .PromptTooLong }
+    let result = Vec.with_capacity<u64>(tokens.len()+1)
+    result.push(1)
+    for t in tokens { result.push(t) }
+    result
+}
+
+pub fn decode(v: Vocabulary, ids: [u64]) -> std.bytes.Bytes fails { TokenizerError } {
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        if id >= v.pieces.len() { fail .InvalidToken }
+        if id >= 3 && id < 259 && v.types[id] == 6 {
+            out.push_byte((id - 3).to_u8())
+        } else {
+            if v.types[id] == 1 { out.push_str(v.pieces[id].replace("▁", " ")) }
+        }
+    }
+    out
+}
+
+test "byte fallback names match GGUF formatting" {
+    assert hex_piece(0) == "<0x00>"
+    assert hex_piece(171) == "<0xAB>"
+    assert hex_piece(255) == "<0xFF>"
+}

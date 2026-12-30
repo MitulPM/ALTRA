@@ -1,0 +1,87 @@
+namespace altra.lfmtokenizer
+
+priv fn fixture() -> LfmTokenizer fails { TokError } {
+    let tokens: Vec<str> = ["a", "b", "c", "ab", "bc", "hello", "Ġ", "Ġhello", "Ċ", "ĉ", "é", "<|bos|>", "<|eos|>"]
+    let merges: Vec<str> = ["b c", "a b"]
+    let types: Vec<i32> = Vec.filled<i32>(tokens.len(), 1)
+    types[11] = 3
+    types[12] = 3
+    build(move tokens, merges, move types, 11, 12, .None, true)?
+}
+
+test "GPT2 byte map is a bijection over all 256 bytes" {
+    let chars = byte_chars()?
+    assert chars.len() == 256
+    assert chars[32] == "Ġ"
+    assert chars[10] == "Ċ"
+    assert chars[9] == "ĉ"
+    assert chars[65] == "A"
+    assert chars[233] == "é"
+    let inverse = inverse_byte_chars(chars)
+    for i in 0..256 {
+        let rune = std.text.decode_char(chars[i], 0)
+        let cp: u32 = rune.c
+        assert inverse[cp.to_u64()] == i
+    }
+}
+
+test "LFM ASCII pretoken split order for contractions words digits punct and whitespace" {
+    let text = "I'm HELLO 1234567,\r\n  abc!!\n\t 42  "
+    let .Ok(parts) = pretokenize_ascii(text) else { assert false; return }
+    let expected: Vec<str> = ["I", "'m", " HELLO", " ", "123", "456", "7", ",\r\n",
+        " ", " abc", "!!\n", "\t", " ", "42", "  "]
+    assert parts.len() == expected.len()
+    for i in 0..parts.len() {
+        assert text[parts[i].start..parts[i].end] == expected[i]
+    }
+}
+
+test "whole token shortcut before merge and case-sensitive vocab" {
+    let tok = fixture()?
+    let .Ok(ids) = encode_ascii(tok, "hello hello", true) else { assert false; return }
+    assert ids == [11, 5, 7]
+    let .Ok(empty) = encode_ascii(tok, "", false) else { assert false; return }
+    assert empty.len() == 0
+    assert encode_ascii(tok, "HELLO", false) is .Err(.MissingVocab)
+}
+
+test "ranked pair merges choose smallest rank first and preserve output order" {
+    let tok = fixture()?
+    let .Ok(ids) = encode_ascii(tok, "abc", false) else { assert false; return }
+    assert ids == [0, 4]
+    let .Ok(ids2) = encode_ascii(tok, "abab", false) else { assert false; return }
+    assert ids2 == [3, 3]
+}
+
+test "raw byte detokenization and explicit special token behavior" {
+    let tok = fixture()?
+    let .Ok(raw) = decode_bytes(tok, [11, 5, 7, 8, 9, 10, 12], false) else { assert false; return }
+    assert raw == [104, 101, 108, 108, 111, 32, 104, 101, 108, 108, 111, 10, 9, 233]
+    let .Ok(with_special) = decode_bytes(tok, [11, 12], true) else { assert false; return }
+    assert std.text.from_utf8(with_special)? == "<|bos|><|eos|>"
+}
+
+test "unsupported Unicode control syntax and invalid IDs fail closed" {
+    let tok = fixture()?
+    assert encode_ascii(tok, "é", false) is .Err(.UnsupportedText)
+    assert encode_ascii(tok, "hello <|bos|>", false) is .Err(.UnsupportedSpecialText)
+    assert encode_ascii(tok, "<think>", false) is .Err(.UnsupportedSpecialText)
+    assert decode_bytes(tok, [99], false) is .Err(.InvalidToken)
+    assert validate_ids(tok, [0, 11, 12]).is_ok()
+    assert validate_ids(tok, [13]) is .Err(.InvalidToken)
+    let long = Vec.filled<u8>(1025, 97)
+    assert encode_ascii(tok, std.text.from_utf8(long)?, false) is .Err(.LimitExceeded)
+}
+
+test "invalid model merges and duplicate vocab reject" {
+    let tokens: Vec<str> = ["a", "a", "<|eos|>"]
+    let types: Vec<i32> = [1, 1, 3]
+    let merges: Vec<str> = []
+    let result = try build(move tokens, merges, move types, 1, 2, .None, true)
+    assert result is .Err(.DuplicateVocab)
+    let v: Vec<str> = ["a", "b", "<|eos|>"]
+    let t: Vec<i32> = [1, 1, 3]
+    let broken: Vec<str> = ["a  b"]
+    let r = try build(move v, broken, move t, 1, 2, .None, true)
+    assert r is .Err(.InvalidMerge)
+}

@@ -1,0 +1,527 @@
+namespace altra.gguf
+
+// GGUF v2/v3 little-endian container validation only.
+// Format tables: ggml/docs/gguf.md and llama.cpp/ggml/src/ggml-common.h.
+@derive(Copy, Eq)
+pub enum ParseError {
+    BadMagic
+    UnsupportedVersion
+    Truncated
+    LimitExceeded
+    Overflow
+    InvalidUtf8
+    InvalidName
+    DuplicateMetadata
+    MissingMetadata
+    MetadataTypeMismatch
+    DuplicateTensor
+    UnsupportedMetadataType
+    InvalidBoolean
+    InvalidAlignment
+    InvalidPadding
+    InvalidShape
+    UnsupportedTensorType
+    InvalidBlock
+    TensorOutOfBounds
+    OverlappingTensors
+}
+
+pub struct MetadataEntry {
+    pub key: str
+    pub type_code: u32
+    pub value_offset: u64
+    pub value_len: u64
+}
+
+pub struct TensorDesc {
+    pub name: str
+    pub dims: Vec<u64>
+    pub type_code: u32
+    pub relative_offset: u64
+    pub offset: u64
+    pub byte_len: u64
+}
+
+pub struct ModelHeader {
+    pub version: u32
+    pub tensor_count: u64
+    pub metadata_count: u64
+    pub alignment: u64
+    pub data_offset: u64
+    pub metadata: Vec<MetadataEntry>
+    pub tensors: Vec<TensorDesc>
+}
+
+@derive(Copy)
+pub struct BlockLayout {
+    pub elements: u64
+    pub bytes: u64
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+priv struct Cursor {
+    pos: u64 = 0
+    array_work: u64 = 0
+}
+
+priv const MAX_RECORDS: u64 = 262144
+priv const MAX_HEADER: u64 = 268435456
+priv const MAX_NAME: u64 = 65535
+priv const MAX_STRING: u64 = 67108864
+priv const MAX_ARRAY_ELEMENTS: u64 = 4194304
+priv const MAX_ALIGNMENT: u64 = 1048576
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { ParseError } {
+    if b > std.u64.MAX - a { fail .Overflow }
+    a + b
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { ParseError } {
+    if a != 0 && b > std.u64.MAX / a { fail .Overflow }
+    a * b
+}
+
+priv fn take(data: [u8], mut cursor: Cursor, n: u64) -> u64 fails { ParseError } {
+    let pos = cursor.pos
+    if pos > data.len() || n > data.len() - pos { fail .Truncated }
+    if pos > MAX_HEADER || n > MAX_HEADER - pos { fail .LimitExceeded }
+    cursor.pos = pos + n
+    pos
+}
+
+priv fn read_int(data: [u8], mut cursor: Cursor, n: u64) -> u64 fails { ParseError }
+requires n <= 8 {
+    let start = take(data, mut cursor, n)?
+    let result: u64 = 0
+    for i in 0..n {
+        result |= data[start + i].to_u64() << (i * 8)
+    }
+    result
+}
+
+priv fn read_u32(data: [u8], mut cursor: Cursor) -> u32 fails { ParseError } {
+    read_int(data, mut cursor, 4)?.to_u32()
+}
+
+priv fn read_u64(data: [u8], mut cursor: Cursor) -> u64 fails { ParseError } {
+    read_int(data, mut cursor, 8)?
+}
+
+priv fn read_utf8_span(data: [u8], mut cursor: Cursor, limit: u64) -> Span fails { ParseError } {
+    let n = read_u64(data, mut cursor)?
+    if n > limit { fail .LimitExceeded }
+    let start = take(data, mut cursor, n)?
+    let end = start + n
+    if !std.bytes.is_valid_utf8_range(data, start, end) { fail .InvalidUtf8 }
+    Span { start: start, end: end }
+}
+
+priv fn read_name(data: [u8], mut cursor: Cursor, metadata: bool) -> str fails { ParseError } {
+    let span = read_utf8_span(data, mut cursor, MAX_NAME)?
+    if span.start == span.end { fail .InvalidName }
+    let segment = false
+    for i in span.start..span.end {
+        let b = data[i]
+        if b == 0 { fail .InvalidName }
+        if metadata {
+            if b == 46 {
+                if !segment { fail .InvalidName }
+                segment = false
+            } else {
+                if !(b >= 97 && b <= 122) && !(b >= 48 && b <= 57) && b != 95 {
+                    fail .InvalidName
+                }
+                segment = true
+            }
+        }
+    }
+    if metadata && !segment { fail .InvalidName }
+    std.text.from_utf8_slice(data[span.start..span.end]) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+priv fn fixed_metadata_size(code: u32) -> Option<u64> {
+    match code {
+        0 | 1 => .Some(1)
+        2 | 3 => .Some(2)
+        4 | 5 | 6 => .Some(4)
+        10 | 11 | 12 => .Some(8)
+        _ => .None
+    }
+}
+
+priv fn skip_metadata(data: [u8], mut cursor: Cursor, code: u32, depth: u64) fails { ParseError } {
+    if fixed_metadata_size(code) is .Some(size) {
+        let _ = take(data, mut cursor, size)?
+        return
+    }
+    match code {
+        7 => {
+            let b = read_int(data, mut cursor, 1)?
+            if b > 1 { fail .InvalidBoolean }
+        }
+        8 => { let _ = read_utf8_span(data, mut cursor, MAX_STRING)? }
+        9 => {
+            if depth >= 4 { fail .LimitExceeded }
+            let item = read_u32(data, mut cursor)?
+            if item > 12 { fail .UnsupportedMetadataType }
+            let len = read_u64(data, mut cursor)?
+            if len > MAX_ARRAY_ELEMENTS - cursor.array_work { fail .LimitExceeded }
+            cursor.array_work += len
+            if fixed_metadata_size(item) is .Some(size) {
+                let n = checked_mul(len, size)?
+                let _ = take(data, mut cursor, n)?
+            } else {
+                for _ in 0..len {
+                    skip_metadata(data, mut cursor, item, depth + 1)?
+                }
+            }
+        }
+        _ => fail .UnsupportedMetadataType
+    }
+}
+
+// Container ABI, not a claim that an execution kernel supports every type.
+pub fn block_layout(code: u32) -> Option<BlockLayout> {
+    match code {
+        0 => .Some(BlockLayout { elements: 1, bytes: 4 })
+        1 | 30 => .Some(BlockLayout { elements: 1, bytes: 2 })
+        2 => .Some(BlockLayout { elements: 32, bytes: 18 })
+        3 => .Some(BlockLayout { elements: 32, bytes: 20 })
+        6 => .Some(BlockLayout { elements: 32, bytes: 22 })
+        7 => .Some(BlockLayout { elements: 32, bytes: 24 })
+        8 => .Some(BlockLayout { elements: 32, bytes: 34 })
+        9 => .Some(BlockLayout { elements: 32, bytes: 36 })
+        10 => .Some(BlockLayout { elements: 256, bytes: 84 })
+        11 => .Some(BlockLayout { elements: 256, bytes: 110 })
+        12 => .Some(BlockLayout { elements: 256, bytes: 144 })
+        13 => .Some(BlockLayout { elements: 256, bytes: 176 })
+        14 => .Some(BlockLayout { elements: 256, bytes: 210 })
+        15 => .Some(BlockLayout { elements: 256, bytes: 292 })
+        24 => .Some(BlockLayout { elements: 1, bytes: 1 })
+        25 => .Some(BlockLayout { elements: 1, bytes: 2 })
+        26 => .Some(BlockLayout { elements: 1, bytes: 4 })
+        27 | 28 => .Some(BlockLayout { elements: 1, bytes: 8 })
+        _ => .None
+    }
+}
+
+priv fn tensor_len(dims: [u64], code: u32) -> u64 fails { ParseError } {
+    if dims.len() == 0 || dims.len() > 4 { fail .InvalidShape }
+    let .Some(layout) = block_layout(code) else { fail .UnsupportedTensorType }
+    if dims[0] == 0 || dims[0] % layout.elements != 0 { fail .InvalidBlock }
+    let n = checked_mul(dims[0] / layout.elements, layout.bytes)?
+    let logical = dims[0]
+    for i in 1..dims.len() {
+        if dims[i] == 0 { fail .InvalidShape }
+        logical = checked_mul(logical, dims[i])?
+        n = checked_mul(n, dims[i])?
+    }
+    n
+}
+
+priv fn duplicate_names(mut names: Vec<str>) -> bool {
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { return true }
+    }
+    false
+}
+
+priv fn parse(data: [u8], file_len: u64) -> ModelHeader fails { ParseError } {
+    if data.len() > file_len { fail .TensorOutOfBounds }
+    let c = Cursor {}
+    let magic = read_int(data, mut c, 4)?
+    if magic != 1179993927 { fail .BadMagic }
+    let version = read_u32(data, mut c)?
+    if version != 2 && version != 3 { fail .UnsupportedVersion }
+    let tensor_count = read_u64(data, mut c)?
+    let metadata_count = read_u64(data, mut c)?
+    if tensor_count > MAX_RECORDS || metadata_count > MAX_RECORDS { fail .LimitExceeded }
+    // Every metadata record has at least a name length, type, and value;
+    // every tensor has at least a name length, rank, dimension, type and offset.
+    let records_min = checked_add(checked_mul(metadata_count, 13)?, checked_mul(tensor_count, 32)?)?
+    if records_min > data.len() - c.pos { fail .Truncated }
+    let metadata: Vec<MetadataEntry> = []
+    let metadata_names: Vec<str> = []
+    let alignment: u64 = 32
+    for _ in 0..metadata_count {
+        let name = read_name(data, mut c, true)?
+        let code = read_u32(data, mut c)?
+        let start = c.pos
+        if name == "general.alignment" {
+            if code != 4 { fail .InvalidAlignment }
+            alignment = read_u32(data, mut c)?.to_u64()
+            if alignment == 0 || alignment % 8 != 0 || alignment > MAX_ALIGNMENT {
+                fail .InvalidAlignment
+            }
+        } else {
+            skip_metadata(data, mut c, code, 0)?
+        }
+        metadata_names.push(name.clone())
+        metadata.push(MetadataEntry {
+            key: move name, type_code: code, value_offset: start, value_len: c.pos - start
+        })
+    }
+    if duplicate_names(mut metadata_names) { fail .DuplicateMetadata }
+    let tensors: Vec<TensorDesc> = []
+    let tensor_names: Vec<str> = []
+    for _ in 0..tensor_count {
+        let name = read_name(data, mut c, false)?
+        let rank = read_u32(data, mut c)?.to_u64()
+        if rank == 0 || rank > 4 { fail .InvalidShape }
+        let dims: Vec<u64> = []
+        for _ in 0..rank {
+            let d = read_u64(data, mut c)?
+            if d == 0 { fail .InvalidShape }
+            dims.push(d)
+        }
+        let code = read_u32(data, mut c)?
+        let rel = read_u64(data, mut c)?
+        if rel % alignment != 0 { fail .InvalidAlignment }
+        let n = tensor_len(dims, code)?
+        tensor_names.push(name.clone())
+        tensors.push(TensorDesc {
+            name: move name, dims: move dims, type_code: code,
+            relative_offset: rel, offset: 0, byte_len: n
+        })
+    }
+    if duplicate_names(mut tensor_names) { fail .DuplicateTensor }
+    let rem = c.pos % alignment
+    let pad = if rem == 0 { 0 } else { alignment - rem }
+    let start = checked_add(c.pos, pad)?
+    if tensor_count > 0 || file_len >= start {
+        let pad_at = take(data, mut c, pad)?
+        for i in pad_at..c.pos {
+            if data[i] != 0 { fail .InvalidPadding }
+        }
+    }
+    let spans: Vec<Span> = []
+    for i in 0..tensors.len() {
+        let begin = checked_add(start, tensors[i].relative_offset)?
+        let end = checked_add(begin, tensors[i].byte_len)?
+        if end > file_len { fail .TensorOutOfBounds }
+        tensors[i].offset = begin
+        spans.push(Span { start: begin, end: end })
+    }
+    spans.sort_by_key { r => r.start }
+    for i in 1..spans.len() {
+        if spans[i].start < spans[i - 1].end { fail .OverlappingTensors }
+    }
+    ModelHeader {
+        version: version, tensor_count: tensor_count, metadata_count: metadata_count,
+        alignment: alignment, data_offset: start, metadata: move metadata, tensors: move tensors
+    }
+}
+
+pub fn inspect(data: [u8]) -> Result<ModelHeader, ParseError> {
+    try parse(data, data.len())
+}
+
+// The prefix must include the complete metadata/tensor table and alignment padding.
+// Payload ranges are validated against a separately known file length; this neither
+// reads nor authenticates those payload bytes.
+pub fn inspect_header(data: [u8], file_len: u64) -> Result<ModelHeader, ParseError> {
+    try parse(data, file_len)
+}
+
+// The metadata index is bounded by inspect(); accessors also validate ranges against
+// the supplied byte prefix and never materialize a tensor payload.
+pub fn metadata_index(model: ModelHeader, key: str) -> Option<u64> {
+    for i in 0..model.metadata.len() {
+        if model.metadata[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn value_end(data: [u8], entry: MetadataEntry) -> u64 fails { ParseError } {
+    if entry.value_offset > data.len() || entry.value_len > data.len() - entry.value_offset {
+        fail .Truncated
+    }
+    entry.value_offset + entry.value_len
+}
+
+priv fn read_uint_value(data: [u8], entry: MetadataEntry) -> u64 fails { ParseError } {
+    let width: u64 = match entry.type_code {
+        0 => 1
+        2 => 2
+        4 => 4
+        10 => 8
+        _ => fail .MetadataTypeMismatch
+    }
+    if entry.value_len != width { fail .MetadataTypeMismatch }
+    let _ = value_end(data, entry)?
+    let c = Cursor { pos: entry.value_offset }
+    read_int(data, mut c, width)?
+}
+
+priv fn find_uint(data: [u8], model: ModelHeader, key: str) -> u64 fails { ParseError } {
+    let .Some(i) = metadata_index(model, key) else { fail .MissingMetadata }
+    read_uint_value(data, model.metadata[i])?
+}
+
+pub fn metadata_uint(data: [u8], model: ModelHeader, key: str) -> Result<u64, ParseError> {
+    try find_uint(data, model, key)
+}
+
+priv fn signed_bits(bits: u64, width: u64) -> i64 requires width == 1 || width == 2 || width == 4 || width == 8 {
+    let mask = if width == 8 { std.u64.MAX } else { (1u64 << (width * 8)) - 1 }
+    let sign = 1u64 << (width * 8 - 1)
+    if bits & sign == 0 {
+        bits.to_i64()
+    } else {
+        -1 - (mask - bits).to_i64()
+    }
+}
+
+priv fn find_int(data: [u8], model: ModelHeader, key: str) -> i64 fails { ParseError } {
+    let .Some(i) = metadata_index(model, key) else { fail .MissingMetadata }
+    let entry = model.metadata[i]
+    let width: u64 = match entry.type_code {
+        1 => 1
+        3 => 2
+        5 => 4
+        11 => 8
+        _ => fail .MetadataTypeMismatch
+    }
+    if entry.value_len != width { fail .MetadataTypeMismatch }
+    let _ = value_end(data, entry)?
+    let c = Cursor { pos: entry.value_offset }
+    signed_bits(read_int(data, mut c, width)?, width)
+}
+
+pub fn metadata_int(data: [u8], model: ModelHeader, key: str) -> Result<i64, ParseError> {
+    try find_int(data, model, key)
+}
+
+priv fn find_float(data: [u8], model: ModelHeader, key: str) -> f64 fails { ParseError } {
+    let .Some(i) = metadata_index(model, key) else { fail .MissingMetadata }
+    let entry = model.metadata[i]
+    let _ = value_end(data, entry)?
+    let c = Cursor { pos: entry.value_offset }
+    if entry.type_code == 6 && entry.value_len == 4 {
+        std.f32.from_bits(read_u32(data, mut c)?).to_f64()
+    } else if entry.type_code == 12 && entry.value_len == 8 {
+        std.f64.from_bits(read_u64(data, mut c)?)
+    } else {
+        fail .MetadataTypeMismatch
+    }
+}
+
+pub fn metadata_float(data: [u8], model: ModelHeader, key: str) -> Result<f64, ParseError> {
+    try find_float(data, model, key)
+}
+
+priv fn find_bool(data: [u8], model: ModelHeader, key: str) -> bool fails { ParseError } {
+    let .Some(i) = metadata_index(model, key) else { fail .MissingMetadata }
+    let entry = model.metadata[i]
+    if entry.type_code != 7 || entry.value_len != 1 { fail .MetadataTypeMismatch }
+    let _ = value_end(data, entry)?
+    let b = data[entry.value_offset]
+    if b > 1 { fail .InvalidBoolean }
+    b == 1
+}
+
+pub fn metadata_bool(data: [u8], model: ModelHeader, key: str) -> Result<bool, ParseError> {
+    try find_bool(data, model, key)
+}
+
+priv fn decode_string(data: [u8], mut c: Cursor) -> str fails { ParseError } {
+    let span = read_utf8_span(data, mut c, MAX_STRING)?
+    std.text.from_utf8_slice(data[span.start..span.end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+}
+
+priv fn find_string(data: [u8], model: ModelHeader, key: str) -> str fails { ParseError } {
+    let .Some(i) = metadata_index(model, key) else { fail .MissingMetadata }
+    let entry = model.metadata[i]
+    if entry.type_code != 8 { fail .MetadataTypeMismatch }
+    let end = value_end(data, entry)?
+    let c = Cursor { pos: entry.value_offset }
+    let s = decode_string(data[0..end], mut c)?
+    if c.pos != end { fail .MetadataTypeMismatch }
+    s
+}
+
+pub fn metadata_string(data: [u8], model: ModelHeader, key: str) -> Result<str, ParseError> {
+    try find_string(data, model, key)
+}
+
+@derive(Copy)
+pub struct ArrayDesc {
+    pub element_type: u32
+    pub count: u64
+    pub elements_offset: u64
+    pub end_offset: u64
+}
+
+priv fn find_array(data: [u8], model: ModelHeader, key: str) -> ArrayDesc fails { ParseError } {
+    let .Some(i) = metadata_index(model, key) else { fail .MissingMetadata }
+    let entry = model.metadata[i]
+    if entry.type_code != 9 { fail .MetadataTypeMismatch }
+    let end = value_end(data, entry)?
+    let c = Cursor { pos: entry.value_offset }
+    let code = read_u32(data[0..end], mut c)?
+    if code > 12 { fail .UnsupportedMetadataType }
+    let n = read_u64(data[0..end], mut c)?
+    if n > MAX_ARRAY_ELEMENTS { fail .LimitExceeded }
+    ArrayDesc {
+        element_type: code, count: n, elements_offset: c.pos, end_offset: end
+    }
+}
+
+pub fn metadata_array(data: [u8], model: ModelHeader, key: str) -> Result<ArrayDesc, ParseError> {
+    try find_array(data, model, key)
+}
+
+priv fn find_strings(data: [u8], model: ModelHeader, key: str) -> Vec<str> fails { ParseError } {
+    let a = find_array(data, model, key)?
+    if a.element_type != 8 { fail .MetadataTypeMismatch }
+    let c = Cursor { pos: a.elements_offset }
+    let out: Vec<str> = []
+    for _ in 0..a.count { out.push(decode_string(data[0..a.end_offset], mut c)?) }
+    if c.pos != a.end_offset { fail .MetadataTypeMismatch }
+    out
+}
+
+pub fn metadata_strings(data: [u8], model: ModelHeader, key: str) -> Result<Vec<str>, ParseError> {
+    try find_strings(data, model, key)
+}
+
+priv fn find_f32s(data: [u8], model: ModelHeader, key: str) -> Vec<f32> fails { ParseError } {
+    let a = find_array(data, model, key)?
+    if a.element_type != 6 { fail .MetadataTypeMismatch }
+    let size = checked_mul(a.count, 4)?
+    if a.end_offset - a.elements_offset != size { fail .MetadataTypeMismatch }
+    let c = Cursor { pos: a.elements_offset }
+    let out: Vec<f32> = []
+    for _ in 0..a.count { out.push(std.f32.from_bits(read_u32(data[0..a.end_offset], mut c)?)) }
+    out
+}
+
+pub fn metadata_f32s(data: [u8], model: ModelHeader, key: str) -> Result<Vec<f32>, ParseError> {
+    try find_f32s(data, model, key)
+}
+
+priv fn find_i32s(data: [u8], model: ModelHeader, key: str) -> Vec<i32> fails { ParseError } {
+    let a = find_array(data, model, key)?
+    if a.element_type != 5 { fail .MetadataTypeMismatch }
+    let size = checked_mul(a.count, 4)?
+    if a.end_offset - a.elements_offset != size { fail .MetadataTypeMismatch }
+    let c = Cursor { pos: a.elements_offset }
+    let out: Vec<i32> = []
+    for _ in 0..a.count {
+        out.push(signed_bits(read_int(data[0..a.end_offset], mut c, 4)?, 4).to_i32())
+    }
+    out
+}
+
+pub fn metadata_i32s(data: [u8], model: ModelHeader, key: str) -> Result<Vec<i32>, ParseError> {
+    try find_i32s(data, model, key)
+}

@@ -1,0 +1,298 @@
+namespace altra
+
+pub fn version_text() -> str {
+    "ALTRA 0.0.1 (development build)"
+}
+
+pub fn help_text() -> str {
+    """
+ALTRA — native local inference research
+
+Usage:
+  altra help
+  altra version
+  altra status
+  altra profile
+  altra calibrate
+  altra inspect <model.gguf>
+  altra tokenize <TinyStories Q8_0.gguf> <prompt>
+  altra run-ids <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
+  altra run <TinyStories Q8_0.gguf> <steps> <prompt>
+  altra run-ids-fast <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
+  altra run-fast <TinyStories Q8_0.gguf> <steps> <prompt>
+  altra lfm-run-ids <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
+  altra lfm-run-ids-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
+  altra lfm-tokenize <LFM2.5-2.6B Q8_0.gguf> <ASCII prompt>
+  altra lfm-run-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <ASCII prompt>
+
+Narrow CPU references: TinyStories Q8_0 and LFM2.5-2.6B Q8_0 raw tokens/ASCII.
+No LFM chat-template interpretation, general model compatibility or GPU qualification.
+"""
+}
+
+pub fn readiness_text() -> str {
+    "Engine status: development. Narrow CPU reference generation; general model compatibility and GPU execution are not qualified.\n"
+}
+
+priv fn inspect_model(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File {
+        std.sys.Stdio.eprintln("GGUF inspection requires a regular file.")
+        return 2
+    }
+    let cap = std.num.min(st.len, 16 * 1024 * 1024)
+    let prefix = std.sys.Fs.read_exact_at(fd, 0, cap)?
+    let after = std.sys.Fs.stat_fd(fd)?
+    if st != after {
+        std.sys.Stdio.eprintln("GGUF file changed during inspection.")
+        return 2
+    }
+    let result = altra.gguf.inspect_header(prefix, st.len)
+    if result is .Ok(h) {
+        std.sys.Stdio.write_out("GGUF v${h.version}\nMetadata: ${h.metadata_count}\nTensors: ${h.tensor_count}\nAlignment: ${h.alignment}\nData offset: ${h.data_offset}\n")?
+        for t in h.tensors {
+            std.sys.Stdio.write_out("${t.name}\ttype=${t.type_code}\tbytes=${t.byte_len}\toffset=${t.offset}\n")?
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln("Invalid/unsupported GGUF or metadata exceeds 16 MiB inspection budget.")
+    2
+}
+
+priv fn reference_file(path: str, max_bytes: u64, workspace: u64) -> std.ReadMap
+    needs { std.sys.Fs, std.sys.Clock }
+    fails {std.sys.IoError, altra.policy.AdmissionError} {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let st = std.sys.Fs.stat_fd(fd)?
+    let profile = altra.host.discover()
+    let available = profile.available_ram_upper_bound_bytes ?? 0
+    let budget = altra.policy.Budget {
+        topology: .Discrete
+        capacity: altra.policy.Bytes {host: available, device: 0, pinned: 0}
+        headroom: altra.policy.Bytes {host: 256 * 1024 * 1024, device: 0, pinned: 0}
+        mandatory_min: altra.policy.zero_bytes()
+    }
+    if st.kind != .File || st.len > max_bytes {
+        fail .NoCapacity
+    }
+    let claim = altra.policy.Bytes {host: altra.policy.add_checked(st.len, workspace)?, device: 0, pinned: 0}
+    if !altra.policy.fits(budget, claim, altra.policy.zero_bytes())? { fail .NoCapacity }
+    let mapped = std.sys.Fs.mmap_ro_fd(fd)?
+    errdefer { let _ = try std.ReadMap.close(move mapped) }
+    let after = std.sys.Fs.stat_fd(fd)?
+    if after != st || mapped.len() != st.len { fail .Stale }
+    move mapped
+}
+
+priv fn generate(data: [u8], header: altra.gguf.ModelHeader, tokens: [u64], steps: u64, fast: bool)
+    -> Vec<u64> fails {altra.reference.ReferenceError, altra.cpu.CpuError} {
+    if tokens.len() == 0 || tokens.len() > 128 || steps == 0 || steps > 128 || tokens.len() + steps > 129 {
+        fail .ContextFull
+    }
+    altra.reference.validate_model(data, header)?
+    let state = altra.reference.state_new()
+    let logits = Vec.filled<f32>(32000, 0.0)
+    for token in tokens {
+        logits = altra.reference.step(data, header, mut state, token, fast)?
+    }
+    let emitted = Vec.with_capacity<u64>(steps)
+    for i in 0..steps {
+        let next = altra.reference.greedy(logits)?
+        emitted.push(next)
+        if next == 2 || i + 1 == steps { break }
+        logits = altra.reference.step(data, header, mut state, next, fast)?
+    }
+    emitted
+}
+
+priv fn print_ids(ids: [u64]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for token in ids { std.sys.Stdio.write_out("${token}\n")? }
+}
+
+priv fn reference_run(path: str, steps: u64, ids: [str], fast: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails {std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError} {
+    let tokens = Vec.with_capacity<u64>(ids.len())
+    for id in ids {
+        let n = std.num.parse_u64(id) ?? std.u64.MAX
+        if n >= 32000 {
+            std.sys.Stdio.eprintln("Invalid token ID (expected 0..31999).")
+            return 2
+        }
+        tokens.push(n)
+    }
+    let data = reference_file(path, 64 * 1024 * 1024, 16 * 1024 * 1024)?
+    defer { let _ = try std.ReadMap.close(move data) }
+    let bytes = data.view_of()
+    let .Ok(header) = altra.gguf.inspect(bytes) else {
+        std.sys.Stdio.eprintln("Invalid or unsupported GGUF reference artifact.")
+        return 2
+    }
+    print_ids(generate(bytes, header, tokens, steps, fast)?)?
+    0
+}
+
+priv fn reference_text(path: str, steps: u64, prompt: str, only_tokenize: bool, fast: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails {std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError} {
+    let data = reference_file(path, 64 * 1024 * 1024, 16 * 1024 * 1024)?
+    defer { let _ = try std.ReadMap.close(move data) }
+    let bytes = data.view_of()
+    let .Ok(header) = altra.gguf.inspect(bytes) else {
+        std.sys.Stdio.eprintln("Invalid or unsupported GGUF reference artifact.")
+        return 2
+    }
+    altra.reference.validate_model(bytes, header)?
+    let vocab = altra.tokenizer.load(bytes, header)?
+    let ids = altra.tokenizer.encode(vocab, prompt)?
+    if only_tokenize {
+        print_ids(ids)?
+        return 0
+    }
+    let generated = generate(bytes, header, ids, steps, fast)?
+    let decoded = altra.tokenizer.decode(vocab, generated)?
+    std.sys.Stdio.write_out(decoded.view_of())?
+    std.sys.Stdio.write_out("\n")?
+    0
+}
+
+priv fn lfm_run(path: str, steps: u64, ids: [str], fast: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails {std.sys.IoError, altra.lfm.LfmError, altra.cpu.CpuError, altra.policy.AdmissionError} {
+    if steps == 0 || steps > 128 || ids.len() == 0 || ids.len() > 128 || ids.len() + steps > 129 {
+        std.sys.Stdio.eprintln("LFM reference requires a bounded 128-position prompt and generation budget.")
+        return 2
+    }
+    let tokens = Vec.with_capacity<u64>(ids.len())
+    for id in ids {
+        let n = std.num.parse_u64(id) ?? std.u64.MAX
+        if n >= 128000 {
+            std.sys.Stdio.eprintln("Invalid LFM token ID (expected 0..127999).")
+            return 2
+        }
+        tokens.push(n)
+    }
+    let data = reference_file(path, 3 * 1024 * 1024 * 1024, 256 * 1024 * 1024)?
+    defer { let _ = try std.ReadMap.close(move data) }
+    let bytes = data.view_of()
+    let .Ok(header) = altra.gguf.inspect_header(bytes, bytes.len()) else {
+        std.sys.Stdio.eprintln("Invalid or unsupported LFM GGUF artifact.")
+        return 2
+    }
+    altra.lfm.validate_model(bytes, header)?
+    let state = altra.lfm.state_new(128)?
+    let logits = Vec.filled<f32>(128000, 0.0)
+    for token in tokens { logits = altra.lfm.step(bytes, header, mut state, token, fast)? }
+    for i in 0..steps {
+        let .Ok(next) = altra.model.greedy_argmax(logits) else {
+            std.sys.Stdio.eprintln("Invalid target logits.")
+            return 2
+        }
+        std.sys.Stdio.write_out("${next}\n")?
+        if next == 124900 || i + 1 == steps { break }
+        logits = altra.lfm.step(bytes, header, mut state, next, fast)?
+    }
+    0
+}
+
+priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails {std.sys.IoError, altra.lfm.LfmError, altra.cpu.CpuError, altra.policy.AdmissionError} {
+    let data = reference_file(path, 3 * 1024 * 1024 * 1024, 256 * 1024 * 1024)?
+    defer { let _ = try std.ReadMap.close(move data) }
+    let bytes = data.view_of()
+    let .Ok(header) = altra.gguf.inspect_header(bytes, bytes.len()) else {
+        std.sys.Stdio.eprintln("Invalid or unsupported LFM GGUF artifact.")
+        return 2
+    }
+    altra.lfm.validate_model(bytes, header)?
+    let .Ok(tok) = altra.lfmtokenizer.load(bytes, header) else {
+        std.sys.Stdio.eprintln("Unsupported LFM vocabulary.")
+        return 2
+    }
+    let .Ok(ids) = altra.lfmtokenizer.encode_ascii(tok, prompt, true) else {
+        std.sys.Stdio.eprintln("LFM currently supports bounded literal ASCII prompts only.")
+        return 2
+    }
+    if only_tokenize {
+        print_ids(ids)?
+        return 0
+    }
+    if steps == 0 || steps > 128 || ids.len() == 0 || ids.len() > 128 || ids.len() + steps > 129 {
+        std.sys.Stdio.eprintln("LFM raw-text reference budget exceeds 128 positions.")
+        return 2
+    }
+    let state = altra.lfm.state_new(128)?
+    let logits = Vec.filled<f32>(128000, 0.0)
+    for id in ids { logits = altra.lfm.step(bytes, header, mut state, id, true)? }
+    let emitted = Vec.with_capacity<u64>(steps)
+    for i in 0..steps {
+        let .Ok(next) = altra.model.greedy_argmax(logits) else {
+            std.sys.Stdio.eprintln("Invalid target logits.")
+            return 2
+        }
+        emitted.push(next)
+        if next == tok.eos_id || i + 1 == steps { break }
+        logits = altra.lfm.step(bytes, header, mut state, next, true)?
+    }
+    let .Ok(decoded) = altra.lfmtokenizer.decode_bytes(tok, emitted, false) else {
+        std.sys.Stdio.eprintln("Invalid decoded token stream.")
+        return 2
+    }
+    std.sys.Stdio.write_out(decoded)?
+    std.sys.Stdio.write_out("\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
+            std.sys.Stdio.write_out(help_text())?
+            return 0
+        }
+        if args[0] == "version" || args[0] == "--version" {
+            std.sys.Stdio.write_out("${version_text()}\n")?
+            return 0
+        }
+        if args[0] == "status" {
+            std.sys.Stdio.write_out(readiness_text())?
+            return 0
+        }
+        if args[0] == "profile" && args.len() == 1 {
+            std.sys.Stdio.write_out(altra.host.format_profile(altra.host.discover()))?
+            return 0
+        }
+        if args[0] == "calibrate" && args.len() == 1 {
+            if altra.host.measure_memory_read(8 * 1024 * 1024, 5) is .Some(r) {
+                std.sys.Stdio.write_out(altra.host.format_calibration(r))?
+                return 0
+            }
+            std.sys.Stdio.eprintln("CPU calibration unavailable.")
+            return 2
+        }
+        if args[0] == "inspect" && args.len() == 2 {
+            return inspect_model(args[1])?
+        }
+        if (args[0] == "run-ids" || args[0] == "run-ids-fast") && args.len() >= 4 {
+            let steps = std.num.parse_u64(args[2]) ?? 0
+            return reference_run(args[1], steps, args[3..args.len()], args[0] == "run-ids-fast")?
+        }
+        if args[0] == "tokenize" && args.len() == 3 { return reference_text(args[1], 0, args[2], true, false)? }
+        if (args[0] == "run" || args[0] == "run-fast") && args.len() == 4 { return reference_text(args[1], std.num.parse_u64(args[2]) ?? 0, args[3], false, args[0] == "run-fast")? }
+        if (args[0] == "lfm-run-ids" || args[0] == "lfm-run-ids-fast") && args.len() >= 4 {
+            return lfm_run(args[1], std.num.parse_u64(args[2]) ?? 0, args[3..args.len()], args[0] == "lfm-run-ids-fast")?
+        }
+        if args[0] == "lfm-tokenize" && args.len() == 3 { return lfm_text(args[1],0,args[2],true)? }
+        if args[0] == "lfm-run-fast" && args.len() == 4 { return lfm_text(args[1],std.num.parse_u64(args[2]) ?? 0,args[3],false)? }
+        std.sys.Stdio.eprintln("Unknown or incomplete command. See altra help.")
+        2
+    }
+}
+
+test "CLI is honest about general generation readiness" {
+    assert readiness_text().contains("not qualified")
+}

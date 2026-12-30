@@ -1,0 +1,288 @@
+namespace altra.gguf
+
+priv fn header(tensors: u64, metadata: u64, version: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(version)
+    b.push_u64_le(tensors)
+    b.push_u64_le(metadata)
+    b
+}
+
+priv fn string_field(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn metadata_key(mut b: std.bytes.Bytes, key: str, code: u32) {
+    string_field(mut b, key)
+    b.push_u32_le(code)
+}
+
+priv fn tensor_record(mut b: std.bytes.Bytes, name: str, dims: [u64], code: u32, relative: u64) {
+    string_field(mut b, name)
+    b.push_u32_le(dims.len().to_u32())
+    for d in dims { b.push_u64_le(d) }
+    b.push_u32_le(code)
+    b.push_u64_le(relative)
+}
+
+priv fn finish(mut b: std.bytes.Bytes, align: u64, payload_bytes: u64) {
+    while b.len() % align != 0 { b.push_byte(0) }
+    for _ in 0..payload_bytes { b.push_byte(0) }
+}
+
+priv fn mixed_fixture() -> Vec<u8> {
+    let b = header(3, 5, 3)
+    metadata_key(mut b, "general.alignment", 4)
+    b.push_u32_le(64)
+    metadata_key(mut b, "general.architecture", 8)
+    string_field(mut b, "lfm2")
+    metadata_key(mut b, "tokenizer.ggml.tokens", 9)
+    b.push_u32_le(8)
+    b.push_u64_le(2)
+    string_field(mut b, "hello")
+    string_field(mut b, "世界")
+    metadata_key(mut b, "test.nested", 9)
+    b.push_u32_le(9)
+    b.push_u64_le(1)
+    b.push_u32_le(7)
+    b.push_u64_le(2)
+    b.push_byte(1)
+    b.push_byte(0)
+    metadata_key(mut b, "test.fixed", 9)
+    b.push_u32_le(10)
+    b.push_u64_le(2)
+    b.push_u64_le(123)
+    b.push_u64_le(456)
+    tensor_record(mut b, "norm", [2, 3], 0, 0)
+    tensor_record(mut b, "ffn", [256, 2], 12, 64)
+    tensor_record(mut b, "head", [256], 14, 384)
+    finish(mut b, 64, 594)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "mixed GGUF metadata and packed tensor ranges" {
+    let fixture = mixed_fixture()
+    let .Ok(model) = inspect(fixture) else { assert false; return }
+    assert model.version == 3
+    assert model.tensor_count == 3
+    assert model.metadata_count == 5
+    assert model.alignment == 64
+    assert model.data_offset % 64 == 0
+    assert model.metadata[1].key == "general.architecture"
+    assert model.metadata[1].type_code == 8
+    assert model.metadata[1].value_len == 12
+    assert model.metadata[2].value_len == 12 + 8 + 5 + 8 + 6
+    assert model.metadata[3].value_len == 12 + 12 + 2
+    assert model.metadata[4].value_len == 12 + 16
+    assert model.tensors[0].name == "norm"
+    assert model.tensors[0].byte_len == 24
+    assert model.tensors[1].type_code == 12
+    assert model.tensors[1].byte_len == 288
+    assert model.tensors[2].type_code == 14
+    assert model.tensors[2].byte_len == 210
+    assert model.tensors[2].offset == model.data_offset + 384
+    assert model.tensors[2].offset + model.tensors[2].byte_len == fixture.len()
+}
+
+test "header-only parsing validates against separately known file extent" {
+    let fixture = mixed_fixture()
+    let .Ok(whole) = inspect(fixture) else { assert false; return }
+    let prefix = fixture[0..whole.data_offset]
+    let .Ok(model) = inspect_header(prefix, fixture.len()) else { assert false; return }
+    assert model.tensors[1].offset == whole.tensors[1].offset
+    assert model.tensors[2].byte_len == whole.tensors[2].byte_len
+    assert inspect(prefix) is .Err(.TensorOutOfBounds)
+    assert inspect_header(prefix, fixture.len() - 1) is .Err(.TensorOutOfBounds)
+    assert inspect_header(fixture[0..whole.data_offset - 1], fixture.len()) is .Err(.Truncated)
+    assert inspect_header(prefix, 0) is .Err(.TensorOutOfBounds)
+}
+
+test "all strict file prefixes reject safely" {
+    let fixture = mixed_fixture()
+    for n in 0..fixture.len() {
+        assert inspect(fixture[0..n]).is_err()
+    }
+}
+
+test "unsupported version, bad magic and exabyte counts" {
+    let b = header(0, 0, 1)
+    assert inspect(b.view_of()) is .Err(.UnsupportedVersion)
+    let bad: Vec<u8> = [0, 0, 0, 0]
+    assert inspect(bad) is .Err(.BadMagic)
+    let huge = header(std.u64.MAX, 0, 3)
+    assert inspect(huge.view_of()) is .Err(.LimitExceeded)
+}
+
+test "valid v2 metadata-free tensor uses default alignment" {
+    let b = header(1, 0, 2)
+    tensor_record(mut b, "x", [32], 8, 0)
+    finish(mut b, 32, 34)
+    let .Ok(m) = inspect(b.view_of()) else { assert false; return }
+    assert m.version == 2
+    assert m.alignment == 32
+    assert m.tensors[0].byte_len == 34
+}
+
+test "invalid metadata kind, name, boolean and array limits" {
+    let b = header(0, 1, 3)
+    metadata_key(mut b, "a", 99)
+    b.push_byte(0)
+    assert inspect(b.view_of()) is .Err(.UnsupportedMetadataType)
+    let bad_name = header(0, 1, 3)
+    metadata_key(mut bad_name, "a..b", 7)
+    bad_name.push_byte(0)
+    assert inspect(bad_name.view_of()) is .Err(.InvalidName)
+    let bad_bool = header(0, 1, 3)
+    metadata_key(mut bad_bool, "a", 7)
+    bad_bool.push_byte(2)
+    assert inspect(bad_bool.view_of()) is .Err(.InvalidBoolean)
+    let huge = header(0, 1, 3)
+    metadata_key(mut huge, "a", 9)
+    huge.push_u32_le(8)
+    huge.push_u64_le(std.u64.MAX)
+    assert inspect(huge.view_of()) is .Err(.LimitExceeded)
+    let bad_item = header(0, 1, 3)
+    metadata_key(mut bad_item, "a", 9)
+    bad_item.push_u32_le(99)
+    bad_item.push_u64_le(0)
+    assert inspect(bad_item.view_of()) is .Err(.UnsupportedMetadataType)
+}
+
+test "UTF8 corruption and excessive nested arrays" {
+    let b = header(0, 1, 3)
+    metadata_key(mut b, "a", 8)
+    b.push_u64_le(1)
+    b.push_byte(255)
+    assert inspect(b.view_of()) is .Err(.InvalidUtf8)
+    let nested = header(0, 1, 3)
+    metadata_key(mut nested, "a", 9)
+    for _ in 0..5 {
+        nested.push_u32_le(9)
+        nested.push_u64_le(1)
+    }
+    assert inspect(nested.view_of()) is .Err(.LimitExceeded)
+}
+
+test "duplicate metadata and tensor names" {
+    let b = header(0, 2, 3)
+    for _ in 0..2 {
+        metadata_key(mut b, "a", 7)
+        b.push_byte(1)
+    }
+    assert inspect(b.view_of()) is .Err(.DuplicateMetadata)
+    let t = header(2, 0, 3)
+    tensor_record(mut t, "same", [1], 0, 0)
+    tensor_record(mut t, "same", [1], 0, 32)
+    finish(mut t, 32, 36)
+    assert inspect(t.view_of()) is .Err(.DuplicateTensor)
+}
+
+test "reject invalid alignment including wrong type and offset" {
+    let b = header(0, 1, 3)
+    metadata_key(mut b, "general.alignment", 4)
+    b.push_u32_le(0)
+    assert inspect(b.view_of()) is .Err(.InvalidAlignment)
+    let wrong = header(0, 1, 3)
+    metadata_key(mut wrong, "general.alignment", 7)
+    wrong.push_byte(0)
+    assert inspect(wrong.view_of()) is .Err(.InvalidAlignment)
+    let t = header(1, 0, 3)
+    tensor_record(mut t, "a", [1], 0, 1)
+    finish(mut t, 32, 10)
+    assert inspect(t.view_of()) is .Err(.InvalidAlignment)
+}
+
+test "reject invalid shape, block, unsupported types, overflow" {
+    let empty = header(1, 0, 3)
+    tensor_record(mut empty, "a", [0], 0, 0)
+    finish(mut empty, 32, 0)
+    assert inspect(empty.view_of()) is .Err(.InvalidShape)
+    let block = header(1, 0, 3)
+    tensor_record(mut block, "a", [31], 8, 0)
+    finish(mut block, 32, 0)
+    assert inspect(block.view_of()) is .Err(.InvalidBlock)
+    let unsupported = header(1, 0, 3)
+    tensor_record(mut unsupported, "a", [1], 999, 0)
+    finish(mut unsupported, 32, 0)
+    assert inspect(unsupported.view_of()) is .Err(.UnsupportedTensorType)
+    let huge = header(1, 0, 3)
+    tensor_record(mut huge, "a", [std.u64.MAX, 2], 0, 0)
+    finish(mut huge, 32, 0)
+    assert inspect(huge.view_of()) is .Err(.Overflow)
+    let off = header(1, 0, 3)
+    tensor_record(mut off, "a", [1], 0, std.u64.MAX - 31)
+    finish(mut off, 32, 0)
+    assert inspect(off.view_of()) is .Err(.Overflow)
+}
+
+test "reject overlapping payload ranges even in unsorted descriptor order" {
+    let b = header(2, 0, 3)
+    tensor_record(mut b, "late", [32], 0, 32)
+    tensor_record(mut b, "early", [32], 0, 0)
+    finish(mut b, 32, 160)
+    assert inspect(b.view_of()) is .Err(.OverlappingTensors)
+}
+
+test "reject non-zero header alignment padding" {
+    let b = header(1, 0, 3)
+    tensor_record(mut b, "p", [1], 0, 0)
+    b.push_byte(1)
+    finish(mut b, 32, 4)
+    assert inspect(b.view_of()) is .Err(.InvalidPadding)
+}
+
+test "metadata accessors validate typed values, strings and raw array descriptors" {
+    let fixture = mixed_fixture()
+    let .Ok(model) = inspect(fixture) else { assert false; return }
+    assert metadata_uint(fixture, model, "general.alignment") is .Ok(64)
+    assert metadata_string(fixture, model, "general.architecture") is .Ok("lfm2")
+    assert metadata_uint(fixture, model, "general.architecture") is .Err(.MetadataTypeMismatch)
+    assert metadata_uint(fixture, model, "missing.key") is .Err(.MissingMetadata)
+    let .Ok(array) = metadata_array(fixture, model, "tokenizer.ggml.tokens") else { assert false; return }
+    assert array.element_type == 8
+    assert array.count == 2
+    let .Ok(strings) = metadata_strings(fixture, model, "tokenizer.ggml.tokens") else { assert false; return }
+    assert strings.len() == 2
+    assert strings[0] == "hello"
+    assert strings[1] == "世界"
+    assert metadata_strings(fixture[0..array.end_offset - 1], model, "tokenizer.ggml.tokens") is .Err(.Truncated)
+}
+
+test "signed, float and boolean scalar and array accessors" {
+    let b = header(0, 6, 3)
+    metadata_key(mut b, "scalar.signed", 11)
+    b.push_u64_le(std.u64.MAX)
+    metadata_key(mut b, "scalar.float", 6)
+    b.push_u32_le(std.f32.to_bits(-2.5))
+    metadata_key(mut b, "scalar.double", 12)
+    b.push_u64_le(std.f64.to_bits(3.25))
+    metadata_key(mut b, "scalar.bool", 7)
+    b.push_byte(1)
+    metadata_key(mut b, "array.floats", 9)
+    b.push_u32_le(6)
+    b.push_u64_le(2)
+    b.push_u32_le(std.f32.to_bits(-1.5))
+    b.push_u32_le(std.f32.to_bits(0.25))
+    metadata_key(mut b, "array.ints", 9)
+    b.push_u32_le(5)
+    b.push_u64_le(2)
+    b.push_u32_le(std.u32.MAX)
+    b.push_u32_le(3)
+    finish(mut b, 32, 0)
+    let data = b.view_of()
+    let .Ok(m) = inspect(data) else { assert false; return }
+    assert metadata_int(data, m, "scalar.signed") is .Ok(-1)
+    let .Ok(f) = metadata_float(data, m, "scalar.float") else { assert false; return }
+    let .Ok(d) = metadata_float(data, m, "scalar.double") else { assert false; return }
+    assert f == -2.5
+    assert d == 3.25
+    assert metadata_bool(data, m, "scalar.bool") is .Ok(true)
+    let .Ok(floats) = metadata_f32s(data, m, "array.floats") else { assert false; return }
+    assert floats[0] == -1.5
+    assert floats[1] == 0.25
+    let .Ok(ints) = metadata_i32s(data, m, "array.ints") else { assert false; return }
+    assert ints[0] == -1
+    assert ints[1] == 3
+}

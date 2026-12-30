@@ -25,7 +25,7 @@ ALTRA is an attempt to change that.
 **Make the CPU and GPU fight as one. Make every byte count. Make the numbers speak.**
 
 > [!IMPORTANT]
-> ALTRA is in its experimental design phase. The engine and its GPU paths are not implemented yet. BLOOD's native toolchain has been verified; comparative performance is still unproven.
+> ALTRA has an experimental native CPU reference build for TinyStories Q8_0 and the official LFM2.5-2.6B Q8_0. Full model support, hybrid GPU execution and competitive qualification are still pending. See [implementation status and evidence](docs/IMPLEMENTATION.md).
 
 ## The doctrine
 
@@ -122,7 +122,7 @@ If a method loses, it gets cut. If a competitor wins, we study why.
 
 Initial target: Linux x86-64, one qualified GPU backend and one model family. Pinned experimental toolchain: BLOOD v0.0.28. Read the [BLOOD language docs](https://blood-lang.org/) and [ALTRA development notes](docs/DEVELOPMENT.md).
 
-There is no install command for ALTRA yet. The first qualifying build earns that section.
+A native development build can be compiled and exercised with the two narrow reference models. See [the build and run guide](docs/IMPLEMENTATION.md). No production installation or release is available yet.
 
 ---
 

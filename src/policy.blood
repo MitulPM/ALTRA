@@ -1,0 +1,420 @@
+namespace altra.policy
+
+/// These are planned/accounted byte claims, not observed physical allocation.
+@derive(Copy, Eq)
+pub struct Bytes {
+    pub host: u64
+    pub device: u64
+    pub pinned: u64
+}
+@derive(Copy, Eq)
+pub enum Topology {
+    Discrete
+    Unified
+}
+@derive(Eq)
+pub struct Budget {
+    pub topology: Topology
+    pub capacity: Bytes
+    pub headroom: Bytes
+    pub mandatory_min: Bytes
+}
+@derive(Copy, Eq)
+pub enum Purpose {
+    Mandatory
+    Optional
+}
+@derive(Copy, Eq)
+pub enum AdmissionError {
+    Overflow
+    InvalidBytes
+    NoCapacity
+    NoSlot
+    Stale
+    WrongStage
+    WrongTicket
+}
+@derive(Copy, Eq)
+pub enum Stage {
+    Free
+    Reserved
+    Allocated
+    Ready
+    Retired
+}
+@derive(Copy, Eq)
+pub struct LeaseId {
+    pub slot: u64
+    pub generation: u64
+}
+@derive(Copy, Eq)
+pub struct Ticket {
+    pub lease: LeaseId
+    pub serial: u64
+}
+priv struct Slot {
+    generation: u64
+    stage: Stage
+    bytes: Bytes
+    purpose: Purpose
+    reader_ids: Vec<u64>
+    fence_ids: Vec<u64>
+    next_serial: u64
+}
+pub struct Ledger {
+    priv budget: Budget
+    priv slots: Vec<Slot>
+    priv max_slots: u64
+    priv max_tickets_per_slot: u64
+}
+
+pub fn zero_bytes() -> Bytes { Bytes { host: 0, device: 0, pinned: 0 } }
+pub fn valid_bytes(bytes: Bytes) -> bool { bytes.pinned <= bytes.host }
+
+pub fn add_checked(a: u64, b: u64) -> u64 fails { AdmissionError } {
+    if b > std.u64.MAX - a { fail .Overflow }
+    a + b
+}
+pub fn mul_checked(a: u64, b: u64) -> u64 fails { AdmissionError } {
+    if a != 0 && b > std.u64.MAX / a { fail .Overflow }
+    a * b
+}
+pub fn plus(a: Bytes, b: Bytes) -> Bytes fails { AdmissionError } {
+    if !valid_bytes(a) || !valid_bytes(b) { fail .InvalidBytes }
+    Bytes { host: add_checked(a.host, b.host)?,
+            device: add_checked(a.device, b.device)?,
+            pinned: add_checked(a.pinned, b.pinned)? }
+}
+priv fn max_bytes(a: Bytes, b: Bytes) -> Bytes {
+    Bytes { host: std.num.max(a.host, b.host),
+            device: std.num.max(a.device, b.device),
+            pinned: std.num.max(a.pinned, b.pinned) }
+}
+
+/// Host and device claims are distinct physical allocations for discrete,
+/// distinct logical allocations in the same physical host pool for unified.
+/// A shared alias is represented by one claim, not two. Pinned is a subset.
+pub fn fits(budget: Budget, mandatory: Bytes, optional: Bytes) -> bool fails { AdmissionError } {
+    if !valid_bytes(budget.capacity) || !valid_bytes(budget.headroom) ||
+       !valid_bytes(budget.mandatory_min) || !valid_bytes(mandatory) ||
+       !valid_bytes(optional) { fail .InvalidBytes }
+    let b = plus(plus(max_bytes(mandatory, budget.mandatory_min), optional)?, budget.headroom)?
+    if b.device > budget.capacity.device || b.pinned > budget.capacity.pinned { return false }
+    if budget.topology == .Unified {
+        return add_checked(b.host, b.device)? <= budget.capacity.host
+    }
+    b.host <= budget.capacity.host
+}
+priv fn slot_empty() -> Slot {
+    Slot { generation: 0, stage: .Free, bytes: zero_bytes(),
+           purpose: .Optional, reader_ids: [], fence_ids: [], next_serial: 0 }
+}
+pub fn ledger_new(move budget: Budget, max_slots: u64, max_tickets_per_slot: u64) -> Ledger fails { AdmissionError } {
+    if !fits(budget, zero_bytes(), zero_bytes())? { fail .NoCapacity }
+    Ledger { budget: move budget, slots: [], max_slots, max_tickets_per_slot }
+}
+pub fn claimed(l: Ledger, purpose: Purpose) -> Bytes fails { AdmissionError } {
+    let total = zero_bytes()
+    for s in l.slots {
+        if s.stage != .Free && s.purpose == purpose {
+            total = plus(total, s.bytes)?
+        }
+    }
+    total
+}
+pub fn can_reserve(l: Ledger, bytes: Bytes, purpose: Purpose) -> bool fails { AdmissionError } {
+    if !valid_bytes(bytes) { fail .InvalidBytes }
+    let mandatory = claimed(l, .Mandatory)?
+    let optional = claimed(l, .Optional)?
+    if purpose == .Mandatory { return fits(l.budget, plus(mandatory, bytes)?, optional)? }
+    fits(l.budget, mandatory, plus(optional, bytes)?)?
+}
+pub fn set_budget(mut l: Ledger, move budget: Budget) fails { AdmissionError } {
+    // Pressure updates may reject new work, but must not silently evict live state.
+    if budget.topology != l.budget.topology { fail .InvalidBytes }
+    if !valid_bytes(budget.capacity) || !valid_bytes(budget.headroom) ||
+       !valid_bytes(budget.mandatory_min) { fail .InvalidBytes }
+    l.budget = move budget
+}
+pub fn under_pressure(l: Ledger) -> bool fails { AdmissionError } {
+    !fits(l.budget, claimed(l, .Mandatory)?, claimed(l, .Optional)?)?
+}
+pub fn reserve(mut l: Ledger, bytes: Bytes, purpose: Purpose) -> LeaseId fails { AdmissionError } {
+    if !can_reserve(l, bytes, purpose)? { fail .NoCapacity }
+    let i = l.slots.len()
+    for j in 0..l.slots.len() {
+        if l.slots[j].stage == .Free {
+            i = j
+            break
+        }
+    }
+    if i == l.slots.len() {
+        if i >= l.max_slots { fail .NoSlot }
+        l.slots.push(slot_empty())
+    }
+    let generation = add_checked(l.slots[i].generation, 1)?
+    l.slots[i] = Slot { generation, stage: .Reserved, bytes, purpose,
+                        reader_ids: [], fence_ids: [], next_serial: 0 }
+    LeaseId { slot: i, generation }
+}
+priv fn index(l: Ledger, id: LeaseId) -> u64 fails { AdmissionError } {
+    if id.slot >= l.slots.len() { fail .Stale }
+    if l.slots[id.slot].generation != id.generation || l.slots[id.slot].stage == .Free { fail .Stale }
+    id.slot
+}
+pub fn stage(l: Ledger, id: LeaseId) -> Stage fails { AdmissionError } {
+    l.slots[index(l, id)?].stage
+}
+pub fn mark_allocated(mut l: Ledger, id: LeaseId) fails { AdmissionError } {
+    let i = index(l, id)?
+    if l.slots[i].stage != .Reserved { fail .WrongStage }
+    // Caller attests its actual allocation succeeded; this is only a ledger transition.
+    l.slots[i].stage = .Allocated
+}
+pub fn mark_ready(mut l: Ledger, id: LeaseId) fails { AdmissionError } {
+    let i = index(l, id)?
+    if l.slots[i].stage != .Allocated || !l.slots[i].fence_ids.is_empty() { fail .WrongStage }
+    l.slots[i].stage = .Ready
+}
+priv fn new_ticket(mut l: Ledger, i: u64) -> u64 fails { AdmissionError } {
+    let total = add_checked(l.slots[i].reader_ids.len(), l.slots[i].fence_ids.len())?
+    if total >= l.max_tickets_per_slot { fail .NoSlot }
+    let serial = add_checked(l.slots[i].next_serial, 1)?
+    l.slots[i].next_serial = serial
+    serial
+}
+pub fn retain_read(mut l: Ledger, id: LeaseId) -> Ticket fails { AdmissionError } {
+    let i = index(l, id)?
+    if l.slots[i].stage != .Ready { fail .WrongStage }
+    let serial = new_ticket(mut l, i)?
+    l.slots[i].reader_ids.push(serial)
+    Ticket { lease: id, serial }
+}
+pub fn start_fence(mut l: Ledger, id: LeaseId) -> Ticket fails { AdmissionError } {
+    let i = index(l, id)?
+    // Allocated supports pending initialization; ready supports read work.
+    if l.slots[i].stage != .Allocated && l.slots[i].stage != .Ready { fail .WrongStage }
+    let serial = new_ticket(mut l, i)?
+    l.slots[i].fence_ids.push(serial)
+    Ticket { lease: id, serial }
+}
+priv fn remove_ticket(mut ids: Vec<u64>, serial: u64) fails { AdmissionError } {
+    if !ids.contains(serial) { fail .WrongTicket }
+    ids.retain { x => x != serial }
+}
+priv fn collect_if_retired(mut l: Ledger, i: u64) {
+    if l.slots[i].stage == .Retired &&
+       l.slots[i].reader_ids.is_empty() && l.slots[i].fence_ids.is_empty() {
+        l.slots[i].stage = .Free
+        l.slots[i].bytes = zero_bytes()
+    }
+}
+pub fn release_read(mut l: Ledger, ticket: Ticket) fails { AdmissionError } {
+    let i = index(l, ticket.lease)?
+    remove_ticket(mut l.slots[i].reader_ids, ticket.serial)?
+    collect_if_retired(mut l, i)
+}
+pub fn finish_fence(mut l: Ledger, ticket: Ticket) fails { AdmissionError } {
+    let i = index(l, ticket.lease)?
+    // Caller must witness completion/teardown in real backend. No driver call exists here.
+    remove_ticket(mut l.slots[i].fence_ids, ticket.serial)?
+    collect_if_retired(mut l, i)
+}
+pub fn retire(mut l: Ledger, id: LeaseId) fails { AdmissionError } {
+    let i = index(l, id)?
+    if l.slots[i].stage == .Retired { fail .WrongStage }
+    l.slots[i].stage = .Retired
+    collect_if_retired(mut l, i)
+}
+
+/// Conservative unhidden transfer cost is supplied by calibrated caller.
+/// No measured runtime or device operation is claimed by this cost function.
+@derive(Eq)
+pub struct Candidate {
+    pub id: u64
+    pub supported: bool
+    pub cpu_fallback: bool
+    pub claims: Bytes
+    pub dispatch_ns: u64
+    pub cpu_ns: u64
+    pub gpu_ns: u64
+    pub unhidden_transfer_ns: u64
+    pub merge_ns: u64
+    pub uncertainty_ns: u64
+}
+pub fn candidate_ns(c: Candidate) -> u64 fails { AdmissionError } {
+    let gpu_branch = add_checked(c.gpu_ns, c.unhidden_transfer_ns)?
+    let critical = std.num.max(c.cpu_ns, gpu_branch)
+    add_checked(add_checked(add_checked(c.dispatch_ns, critical)?, c.merge_ns)?, c.uncertainty_ns)?
+}
+/// Returns index into caller's bounded candidate list. Overflow or invalid
+/// inputs disqualify that candidate rather than becoming a winning score.
+pub fn choose(l: Ledger, candidates: [Candidate], max_candidates: u64, calibrated: bool) -> Option<u64> {
+    if candidates.len() > max_candidates { return .None }
+    let best: Option<u64> = .None
+    let best_ns = std.u64.MAX
+    for i in 0..candidates.len() {
+        if !candidates[i].supported || (!calibrated && !candidates[i].cpu_fallback) { continue }
+        let fit = try can_reserve(l, candidates[i].claims, .Optional)
+        if fit != .Ok(true) { continue }
+        let cost_result = try candidate_ns(candidates[i])
+        let .Ok(cost) = cost_result else { continue }
+        if best is .Some(j) {
+            if cost < best_ns || (cost == best_ns &&
+                ((candidates[i].cpu_fallback && !candidates[j].cpu_fallback) ||
+                 (candidates[i].cpu_fallback == candidates[j].cpu_fallback && candidates[i].id < candidates[j].id))) {
+                best = .Some(i)
+                best_ns = cost
+            }
+        } else {
+            best = .Some(i)
+            best_ns = cost
+        }
+    }
+    best
+}
+
+/// Value is critical-path nanoseconds avoided per byte over bounded caller horizon.
+/// Transfer/packing and eviction penalty are charged once, with overlap reflected in input.
+pub fn cache_value(reuses: u64, uncached_ns: u64, resident_ns: u64, transfer_ns: u64,
+                   disruption_ns: u64, physical_bytes: u64) -> f64 fails { AdmissionError } {
+    if physical_bytes == 0 { fail .InvalidBytes }
+    let saved = if uncached_ns > resident_ns { uncached_ns - resident_ns } else { 0 }
+    let benefit = mul_checked(reuses, saved)?
+    let cost = add_checked(transfer_ns, disruption_ns)?
+    if benefit <= cost { return 0.0 }
+    (benefit - cost).to_f64() / physical_bytes.to_f64()
+}
+
+priv fn bytes(h: u64, d: u64, p: u64) -> Bytes { Bytes { host: h, device: d, pinned: p } }
+priv fn budget(t: Topology, h: u64, d: u64, p: u64) -> Budget {
+    Budget { topology: t, capacity: bytes(h, d, p),
+             headroom: bytes(10, 5, 0), mandatory_min: bytes(20, 10, 0) }
+}
+
+test "S05 physical pools and pinning constraints are counted once" {
+    let discrete = budget(.Discrete, 100, 100, 30)
+    let unified = budget(.Unified, 100, 100, 30)
+    // Protected minimum and headroom leave 70 host; discrete device separate.
+    assert fits(discrete, zero_bytes(), bytes(40, 40, 30))?
+    assert !fits(unified, zero_bytes(), bytes(40, 40, 30))?
+    // 10+20+15+5+10+40 = 100 shared, pin is a subset of host.
+    assert fits(unified, zero_bytes(), bytes(15, 40, 15))?
+    assert !fits(unified, zero_bytes(), bytes(16, 40, 16))?
+    assert !fits(discrete, zero_bytes(), bytes(40, 40, 31))?
+    assert (try fits(discrete, zero_bytes(), bytes(1, 0, 2))).is_err()
+}
+
+test "S05 checked input and mandatory reservation pressure" {
+    assert add_checked(std.u64.MAX - 1, 1)? == std.u64.MAX
+    assert (try add_checked(std.u64.MAX, 1)).is_err()
+    assert (try mul_checked(std.u64.MAX, 2)).is_err()
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 4, 4)?
+    let a = reserve(mut l, bytes(70, 0, 0), .Optional)?
+    assert !can_reserve(l, bytes(1, 0, 0), .Optional)?
+    let m = reserve(mut l, bytes(20, 0, 0), .Mandatory)?
+    assert !can_reserve(l, bytes(1, 0, 0), .Mandatory)?
+    assert claimed(l, .Mandatory)?.host == 20
+    assert claimed(l, .Optional)?.host == 70
+    set_budget(mut l, budget(.Discrete, 95, 100, 30))?
+    assert under_pressure(l)?
+    assert claimed(l, .Mandatory)?.host == 20
+    assert stage(l, m)? == .Reserved
+    retire(mut l, a)?
+    assert !under_pressure(l)?
+    assert claimed(l, .Optional)?.host == 0
+    retire(mut l, m)?
+}
+
+test "S05 fence and reader retirement protect bytes and generation" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 1, 4)?
+    let a = reserve(mut l, bytes(40, 0, 5), .Optional)?
+    assert (try retain_read(mut l, a)).is_err()
+    mark_allocated(mut l, a)?
+    let load = start_fence(mut l, a)?
+    assert (try mark_ready(mut l, a)).is_err()
+    finish_fence(mut l, load)?
+    mark_ready(mut l, a)?
+    let reader = retain_read(mut l, a)?
+    let use_fence = start_fence(mut l, a)?
+    retire(mut l, a)?
+    assert stage(l, a)? == .Retired
+    assert (try retain_read(mut l, a)).is_err()
+    assert (try finish_fence(mut l, load)).is_err()
+    assert claimed(l, .Optional)?.host == 40
+    assert (try reserve(mut l, bytes(1, 0, 0), .Optional)).is_err()
+    release_read(mut l, reader)?
+    assert (try release_read(mut l, reader)).is_err()
+    assert claimed(l, .Optional)?.host == 40
+    finish_fence(mut l, use_fence)?
+    assert claimed(l, .Optional)?.host == 0
+    let b = reserve(mut l, bytes(1, 0, 0), .Optional)?
+    assert a.slot == b.slot && b.generation > a.generation
+    assert (try retire(mut l, a)).is_err()
+    assert (try finish_fence(mut l, use_fence)).is_err()
+    retire(mut l, b)?
+}
+
+test "S05 bounded ticket count and cancellation of incomplete allocation" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 2, 1)?
+    let a = reserve(mut l, bytes(5, 0, 0), .Optional)?
+    mark_allocated(mut l, a)?
+    let pending = start_fence(mut l, a)?
+    assert (try start_fence(mut l, a)).is_err()
+    retire(mut l, a)?
+    assert claimed(l, .Optional)?.host == 5
+    finish_fence(mut l, pending)?
+    assert claimed(l, .Optional)?.host == 0
+    let failed_alloc = reserve(mut l, bytes(5, 0, 0), .Optional)?
+    retire(mut l, failed_alloc)?
+    assert claimed(l, .Optional)?.host == 0
+    assert (try mark_allocated(mut l, failed_alloc)).is_err()
+}
+
+priv fn cand(id: u64, supported: bool, cpu: bool, host: u64, device: u64,
+             cpu_ns: u64, gpu_ns: u64, transfer: u64) -> Candidate {
+    Candidate { id, supported, cpu_fallback: cpu, claims: bytes(host, device, 0),
+                dispatch_ns: 5, cpu_ns, gpu_ns, unhidden_transfer_ns: transfer,
+                merge_ns: 5, uncertainty_ns: 2 }
+}
+
+test "S10 cost aware selection pressure and fallback" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 4, 4)?
+    let cs: Vec<Candidate> = [
+        cand(1, true, true, 5, 0, 100, 0, 0),
+        cand(2, true, false, 5, 20, 45, 35, 20),
+        cand(3, true, false, 5, 99, 1, 1, 1),
+        cand(4, false, false, 1, 1, 0, 1, 0),
+        cand(5, true, false, 1, 1, 0, std.u64.MAX, 1),
+    ]
+    assert candidate_ns(cs[1])? == 67
+    assert choose(l, cs, 5, true) == .Some(1)
+    assert choose(l, cs, 5, false) == .Some(0)
+    assert choose(l, cs, 4, true).is_none()
+    let u = ledger_new(budget(.Unified, 50, 100, 30), 4, 4)?
+    assert choose(u, cs, 5, true) == .Some(0)
+}
+
+test "S10 deterministic ties and refusal" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 4, 4)?
+    let cs: Vec<Candidate> = [
+        cand(8, true, false, 1, 0, 30, 0, 0),
+        cand(6, true, true, 1, 0, 30, 0, 0),
+        cand(5, true, true, 1, 0, 30, 0, 0),
+    ]
+    assert choose(l, cs, 3, true) == .Some(2)
+    assert choose(l, cs, 3, false) == .Some(2)
+    let impossible: Vec<Candidate> = [cand(0, true, false, 0, 0, 0, std.u64.MAX, 1)]
+    assert choose(l, impossible, 1, true).is_none()
+    let no_cpu: Vec<Candidate> = [cand(0, true, false, 0, 0, 0, 1, 1)]
+    assert choose(l, no_cpu, 1, false).is_none()
+}
+
+test "S11 value should measure avoidable stalls not hit count" {
+    assert cache_value(3, 30, 10, 20, 10, 10)? == 3.0
+    assert cache_value(100, 10, 10, 0, 0, 10)? == 0.0
+    assert cache_value(2, 25, 5, 40, 10, 1)? == 0.0
+    assert cache_value(1, 20, 0, 0, 0, 4)? > cache_value(1, 20, 0, 0, 0, 20)?
+    assert (try cache_value(1, 20, 0, 0, 0, 0)).is_err()
+    assert (try cache_value(std.u64.MAX, 20, 0, 0, 0, 1)).is_err()
+}

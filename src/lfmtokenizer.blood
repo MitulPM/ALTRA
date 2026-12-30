@@ -1,0 +1,369 @@
+namespace altra.lfmtokenizer
+
+
+// Supported tokenizer: GGUF gpt2 / lfm2, plain literal ASCII subset.
+// Source: llama.cpp src/llama-vocab.cpp (lfm2 -> llama3 pre-tokenization,
+// whole-pretoken lookup first, then ranked merges, no cleanup).
+// No chat template, Unicode pre-tokenization or implicit special-token parsing.
+@derive(Copy, Eq)
+pub enum TokError {
+    UnsupportedTokenizer
+    MissingMetadata
+    InvalidMetadata
+    DuplicateVocab
+    DuplicateMerge
+    InvalidMerge
+    UnsupportedText
+    UnsupportedSpecialText
+    LimitExceeded
+    MissingVocab
+    InvalidToken
+    InvalidByteToken
+}
+
+priv const MAX_TEXT: u64 = 16384
+priv const MAX_PIECE: u64 = 1024
+priv const MAX_VOCAB: u64 = 524288
+priv const MAX_MERGES: u64 = 1048576
+priv const NONE_INDEX: u64 = std.u64.MAX
+
+priv struct IndexEntry {
+    key: str
+    value: u64
+}
+
+priv struct Symbol {
+    text: str
+    next: u64
+}
+
+pub struct LfmTokenizer {
+    pub tokens: Vec<str>
+    pub token_types: Vec<i32>
+    pub bos_id: u64
+    pub eos_id: u64
+    pub pad_id: Option<u64>
+    pub default_bos: bool
+    priv vocab: Vec<IndexEntry>
+    priv ranks: Vec<IndexEntry>
+    priv byte_chars: Vec<str>
+    priv inverse_bytes: Vec<u64>
+}
+
+@derive(Copy)
+pub struct Piece {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn kept_byte(b: u64) -> bool {
+    (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+}
+
+priv fn byte_chars() -> Vec<str> fails { TokError } {
+    let out: Vec<str> = []
+    let extra: u32 = 256
+    for b in 0..256 {
+        let cp = if kept_byte(b) { b.to_u32() } else { extra }
+        if !kept_byte(b) { extra += 1 }
+        let buffer = Vec.filled<u8>(4, 0)
+        let n = std.bytes.encode_utf8_at(mut buffer, 0, cp) catch {
+            std.Malformed { .. } => fail .InvalidMetadata
+        }
+        let s = std.text.from_utf8_slice(buffer[0..n]) catch {
+            std.Malformed { .. } => fail .InvalidMetadata
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn inverse_byte_chars(chars: [str]) -> Vec<u64> {
+    // All GPT2 byte encodings are below U+0200.
+    let inverse = Vec.filled<u64>(512, NONE_INDEX)
+    for i in 0..chars.len() {
+        let rune = std.text.decode_char(chars[i], 0)
+        let cp: u32 = rune.c
+        inverse[cp.to_u64()] = i
+    }
+    inverse
+}
+
+priv fn lookup(index: [IndexEntry], key: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = index.len()
+    while lo < hi {
+        let m = lo + (hi - lo) / 2
+        match std.text.cmp(index[m].key, key) {
+            .Less => lo = m + 1
+            .Greater => hi = m
+            .Equal => return .Some(index[m].value)
+        }
+    }
+    .None
+}
+
+priv fn valid_merge_key(s: str) -> bool {
+    // A merge contains exactly one literal separating space. Byte strings
+    // encode source space as U+0120, not a literal ASCII space.
+    let seen = false
+    for i in 0..s.len() {
+        if s.byte(i) == 32 {
+            if seen || i == 0 || i + 1 == s.len() { return false }
+            seen = true
+        }
+    }
+    seen
+}
+
+priv fn build(move tokens: Vec<str>, merges: [str], move token_types: Vec<i32>,
+    bos: u64, eos: u64, pad: Option<u64>, default_bos: bool) -> LfmTokenizer fails { TokError } {
+    let n = tokens.len()
+    if n == 0 || n > MAX_VOCAB || merges.len() > MAX_MERGES { fail .LimitExceeded }
+    if token_types.len() != n || bos >= n || eos >= n { fail .InvalidMetadata }
+    if pad is .Some(id) {
+        if id >= n { fail .InvalidMetadata }
+    }
+    let vocab: Vec<IndexEntry> = []
+    for i in 0..n {
+        if tokens[i].is_empty() { fail .InvalidMetadata }
+        vocab.push(IndexEntry { key: tokens[i].clone(), value: i })
+    }
+    vocab.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    for i in 1..vocab.len() {
+        if vocab[i].key == vocab[i - 1].key { fail .DuplicateVocab }
+    }
+    let ranks: Vec<IndexEntry> = []
+    for i in 0..merges.len() {
+        if !valid_merge_key(merges[i]) { fail .InvalidMerge }
+        ranks.push(IndexEntry { key: merges[i].clone(), value: i })
+    }
+    ranks.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    for i in 1..ranks.len() {
+        if ranks[i].key == ranks[i - 1].key { fail .DuplicateMerge }
+    }
+    let chars = byte_chars()?
+    let inverse = inverse_byte_chars(chars)
+    LfmTokenizer {
+        tokens: move tokens, token_types: move token_types,
+        bos_id: bos, eos_id: eos, pad_id: pad, default_bos: default_bos,
+        vocab: move vocab, ranks: move ranks, byte_chars: move chars,
+        inverse_bytes: move inverse
+    }
+}
+
+priv fn from_header(data: [u8], model: altra.gguf.ModelHeader) -> LfmTokenizer fails { TokError } {
+    let .Ok(kind) = altra.gguf.metadata_string(data, model, "tokenizer.ggml.model") else { fail .MissingMetadata }
+    let .Ok(pre) = altra.gguf.metadata_string(data, model, "tokenizer.ggml.pre") else { fail .MissingMetadata }
+    if kind != "gpt2" || pre != "lfm2" { fail .UnsupportedTokenizer }
+    let .Ok(tokens) = altra.gguf.metadata_strings(data, model, "tokenizer.ggml.tokens") else { fail .MissingMetadata }
+    let .Ok(merges) = altra.gguf.metadata_strings(data, model, "tokenizer.ggml.merges") else { fail .MissingMetadata }
+    let .Ok(token_types) = altra.gguf.metadata_i32s(data, model, "tokenizer.ggml.token_type") else { fail .MissingMetadata }
+    let .Ok(bos) = altra.gguf.metadata_uint(data, model, "tokenizer.ggml.bos_token_id") else { fail .MissingMetadata }
+    let .Ok(eos) = altra.gguf.metadata_uint(data, model, "tokenizer.ggml.eos_token_id") else { fail .MissingMetadata }
+    let pad: Option<u64> = .None
+    if altra.gguf.metadata_index(model, "tokenizer.ggml.padding_token_id").is_some() {
+        let .Ok(id) = altra.gguf.metadata_uint(data, model, "tokenizer.ggml.padding_token_id") else { fail .InvalidMetadata }
+        pad = .Some(id)
+    }
+    let add_bos = true
+    if altra.gguf.metadata_index(model, "tokenizer.ggml.add_bos_token").is_some() {
+        let .Ok(flag) = altra.gguf.metadata_bool(data, model, "tokenizer.ggml.add_bos_token") else { fail .InvalidMetadata }
+        add_bos = flag
+    }
+    // This literal-text subset has no implicit added EOS mode.
+    if altra.gguf.metadata_index(model, "tokenizer.ggml.add_eos_token").is_some() {
+        let .Ok(flag) = altra.gguf.metadata_bool(data, model, "tokenizer.ggml.add_eos_token") else { fail .InvalidMetadata }
+        if flag { fail .UnsupportedTokenizer }
+    }
+    build(move tokens, merges, move token_types, bos, eos, pad, add_bos)?
+}
+
+pub fn load(data: [u8], model: altra.gguf.ModelHeader) -> Result<LfmTokenizer, TokError> {
+    try from_header(data, model)
+}
+
+pub fn token_id(tok: LfmTokenizer, raw_token: str) -> Option<u64> {
+    lookup(tok.vocab, raw_token)
+}
+
+priv fn alpha(b: u8) -> bool { std.text.is_ascii_alpha(b) }
+priv fn digit(b: u8) -> bool { std.text.is_ascii_digit(b) }
+priv fn space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+priv fn newline(b: u8) -> bool { b == 10 || b == 13 }
+priv fn punct(b: u8) -> bool { !space(b) && !alpha(b) && !digit(b) }
+priv fn lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn contraction_end(text: str, start: u64) -> u64 {
+    let n = text.len()
+    if text.byte(start) != 39 || start + 1 >= n { return start }
+    let a = lower(text.byte(start + 1))
+    if a == 115 || a == 116 || a == 109 || a == 100 { return start + 2 }
+    if start + 2 >= n { return start }
+    let b = lower(text.byte(start + 2))
+    if (a == 114 && b == 101) || (a == 118 && b == 101) || (a == 108 && b == 108) {
+        return start + 3
+    }
+    start
+}
+
+priv fn split_ascii(text: str) -> Vec<Piece> fails { TokError } {
+    let n = text.len()
+    if n > MAX_TEXT { fail .LimitExceeded }
+    for i in 0..n {
+        let b = text.byte(i)
+        if !(b >= 32 && b <= 126) && b != 9 && b != 10 && b != 13 {
+            fail .UnsupportedText
+        }
+    }
+    let out: Vec<Piece> = []
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let b = text.byte(i)
+        let cend = contraction_end(text, i)
+        if cend > i {
+            i = cend
+        } else if alpha(b) || (!newline(b) && !alpha(b) && !digit(b) && i + 1 < n && alpha(text.byte(i + 1))) {
+            if !alpha(b) { i += 1 }
+            while i < n && alpha(text.byte(i)) { i += 1 }
+        } else if digit(b) {
+            i += 1
+            while i < n && i - start < 3 && digit(text.byte(i)) { i += 1 }
+        } else if punct(b) || (b == 32 && i + 1 < n && punct(text.byte(i + 1))) {
+            if b == 32 { i += 1 }
+            while i < n && punct(text.byte(i)) { i += 1 }
+            while i < n && newline(text.byte(i)) { i += 1 }
+        } else {
+            let last_nl = NONE_INDEX
+            while i < n && space(text.byte(i)) {
+                if newline(text.byte(i)) { last_nl = i }
+                i += 1
+            }
+            if last_nl != NONE_INDEX {
+                i = last_nl + 1
+            } else if i < n && i - start > 1 {
+                // Greedy whitespace lookahead backtracks one before a nonspace.
+                i -= 1
+            }
+        }
+        if i <= start { fail .UnsupportedText }
+        if i - start > MAX_PIECE { fail .LimitExceeded }
+        out.push(Piece { start: start, end: i })
+    }
+    out
+}
+
+pub fn pretokenize_ascii(text: str) -> Result<Vec<Piece>, TokError> {
+    try split_ascii(text)
+}
+
+priv fn ordinary_type(kind: i32) -> bool { kind == 1 || kind == 6 }
+
+priv fn push_encoded_token(tok: LfmTokenizer, mut out: Vec<u64>, raw: str) fails { TokError } {
+    let .Some(id) = lookup(tok.vocab, raw) else { fail .MissingVocab }
+    if !ordinary_type(tok.token_types[id]) { fail .UnsupportedSpecialText }
+    out.push(id)
+}
+
+priv fn encode_piece(tok: LfmTokenizer, text: str, piece: Piece, mut out: Vec<u64>) fails { TokError } {
+    let symbols: Vec<Symbol> = []
+    let whole = ""
+    for i in piece.start..piece.end {
+        let unit = tok.byte_chars[text.byte(i).to_u64()].clone()
+        whole.push(unit)
+        let next = symbols.len() + 1
+        symbols.push(Symbol { text: move unit, next: next })
+    }
+    // LFM2's llama.cpp mode takes an exact vocab hit for the whole pretoken.
+    if lookup(tok.vocab, whole) is .Some(id) {
+        if !ordinary_type(tok.token_types[id]) { fail .UnsupportedSpecialText }
+        out.push(id)
+        return
+    }
+    let stop = symbols.len()
+    while true {
+        let best_rank = NONE_INDEX
+        let best = NONE_INDEX
+        let i: u64 = 0
+        while i < stop {
+            let j = symbols[i].next
+            if j >= stop { break }
+            let key = symbols[i].text.clone()
+            key.push(" ")
+            key.push(symbols[j].text)
+            if lookup(tok.ranks, key) is .Some(rank) {
+                if rank < best_rank {
+                    best_rank = rank
+                    best = i
+                }
+            }
+            i = j
+        }
+        if best == NONE_INDEX { break }
+        let right = symbols[best].next
+        let tail = symbols[right].text.clone()
+        let merged = symbols[best].text.clone()
+        merged.push(tail)
+        symbols[best].text = move merged
+        symbols[best].next = symbols[right].next
+    }
+    let i: u64 = 0
+    while i < stop {
+        push_encoded_token(tok, mut out, symbols[i].text)?
+        i = symbols[i].next
+    }
+}
+
+priv fn encode(tok: LfmTokenizer, text: str, add_bos: bool) -> Vec<u64> fails { TokError } {
+    let pieces = split_ascii(text)?
+    // No parse-special or chat-template syntax in the plain-text path.
+    if text.contains("<|") || text.contains("|>") ||
+        text.contains("<think>") || text.contains("</think>") { fail .UnsupportedSpecialText }
+    let out: Vec<u64> = []
+    if add_bos { out.push(tok.bos_id) }
+    for p in pieces { encode_piece(tok, text, p, mut out)? }
+    out
+}
+
+pub fn encode_ascii(tok: LfmTokenizer, text: str, add_bos: bool) -> Result<Vec<u64>, TokError> {
+    try encode(tok, text, add_bos)
+}
+
+pub fn validate_ids(tok: LfmTokenizer, ids: [u64]) -> Result<(), TokError> {
+    for id in ids {
+        if id >= tok.tokens.len() { return .Err(.InvalidToken) }
+    }
+    .Ok(())
+}
+
+// Output is raw bytes: one model token may carry only part of a UTF-8 sequence.
+priv fn decode(tok: LfmTokenizer, ids: [u64], include_special: bool) -> Vec<u8> fails { TokError } {
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        if id >= tok.tokens.len() { fail .InvalidToken }
+        let s = tok.tokens[id]
+        if !ordinary_type(tok.token_types[id]) {
+            if include_special { out.push_str(s) }
+            continue
+        }
+        let p: u64 = 0
+        while p < s.len() {
+            let rune = std.text.decode_char(s, p)
+            let cp: u32 = rune.c
+            let i = cp.to_u64()
+            if i >= tok.inverse_bytes.len() || tok.inverse_bytes[i] == NONE_INDEX {
+                fail .InvalidByteToken
+            }
+            out.push_byte(tok.inverse_bytes[i].to_u8())
+            p += rune.len
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_bytes(tok: LfmTokenizer, ids: [u64], include_special: bool) -> Result<Vec<u8>, TokError> {
+    try decode(tok, ids, include_special)
+}
