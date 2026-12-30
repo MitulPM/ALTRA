@@ -6,6 +6,7 @@ pub enum CpuError {
     UnsupportedFormat
     NonFiniteScale
     NonFiniteInput
+    Cancelled
 }
 
 pub fn decode_f16(bits: u16) -> f32 fails { CpuError } {
@@ -731,3 +732,128 @@ pub fn bench_q8_0_simd(mut b: std.perf.Bencher) -> u64 {
     }
     checksum
 }
+
+// Caller provides a physical-core-budgeted worker count and a shared PoolTasks layer.
+// No model/activation copies: workers borrow immutable slices, own their output chunks,
+// and join before output is copied into the caller's tentative buffer.
+pub fn matvec_q8_0_parallel(weights: [u8], input: [f32], mut output: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { CpuError } {
+    if workers == 0 {
+        fail .Shape
+    }
+    let row_bytes = packed_row_bytes(input.len(), 32, 34)?
+    check_matrix(weights.len(), row_bytes, output.len())?
+    check_input(input)?
+    if std.tasks.scope_cancelled() {
+        fail .Cancelled
+    }
+    let rows = output.len()
+    let limit = std.num.max(1, std.num.min(std.num.min(workers, rows), std.num.min(std.tasks.Tasks.width(), 64)))
+    let max_abs: f64 = 0.0
+    for x in input {
+        max_abs = std.num.max(max_abs, std.f32.abs(x).to_f64())
+    }
+    let exceptional = max_abs * input.len().to_f64() * 8384512.0 > 1.0e38
+    let chunks = std.tasks.all_n<Vec<f32>, CpuError>(limit, limit) { worker =>
+        try {
+            // Difference between end and start at most one row; use division/remainder
+            // instead of rows*worker which could overflow for externally supplied sizes.
+            let base = rows / limit
+            let extra = rows % limit
+            let first = worker * base + std.num.min(worker, extra)
+            let count = base + if worker < extra { 1 } else { 0 }
+            let chunk = Vec.filled<f32>(count, 0.0)
+            for i in 0..count {
+                if std.tasks.scope_cancelled() {
+                    fail .Cancelled
+                }
+                let start = (first + i) * row_bytes
+                let v = if exceptional {
+                    row_q8_0(weights[start..start + row_bytes], input)?
+                } else {
+                    row_q8_0_simd(weights[start..start + row_bytes], input)?
+                }
+                if !std.f32.is_finite(v) {
+                    fail .NonFiniteInput
+                }
+                chunk[i] = v
+            }
+            chunk
+        }
+    }
+    let values = match move chunks {
+        .Ok(v) => v
+        .Err(error) => fail error
+    }
+    // No output mutation on worker error; also refuse if caller cancelled before publication.
+    if std.tasks.scope_cancelled() {
+        fail .Cancelled
+    }
+    let pos: u64 = 0
+    for chunk in values {
+        for value in chunk {
+            output[pos] = value
+            pos += 1
+        }
+    }
+}
+
+test "parallel Q8 exact SIMD per-row parity at bounded worker counts and irregular partitions" {
+    provide { std.tasks.PoolTasks } {
+        let rows: u64 = 17
+        let cols: u64 = 544
+        let weights = bench_q8_weights(rows, cols)
+        let input = bench_q8_input(cols)
+        let expected = Vec.filled<f32>(rows, 0.0)
+        matvec_q8_0_simd(weights, input, mut expected)?
+        let widths: Vec<u64> = [1, 2, 4, 9, 1000]
+        for width in widths {
+            let out = Vec.filled<f32>(rows, -100.0)
+            matvec_q8_0_parallel(weights, input, mut out, width)?
+            for i in 0..rows {
+                assert std.f32.to_bits(out[i]) == std.f32.to_bits(expected[i])
+            }
+        }
+    }
+}
+
+test "parallel Q8 failures leave output unchanged even after sibling rows execute" {
+    provide { std.tasks.PoolTasks } {
+        let rows: u64 = 13
+        let cols: u64 = 96
+        let row_bytes = cols / 32 * 34
+        let weights = bench_q8_weights(rows, cols)
+        let input = bench_q8_input(cols)
+        let output = Vec.filled<f32>(rows, -12345.0)
+        let zero = try matvec_q8_0_parallel(weights, input, mut output, 0)
+        assert zero is .Err(.Shape)
+        let invalid = try matvec_q8_0_parallel(weights[0..weights.len() - 1], input, mut output, 4)
+        assert invalid is .Err(.Shape)
+        weights[(rows - 1) * row_bytes + 1] = 124
+        for width in 1..5 {
+            let error = try matvec_q8_0_parallel(weights, input, mut output, width)
+            assert error is .Err(.NonFiniteScale)
+            for i in 0..rows {
+                assert output[i] == -12345.0
+            }
+        }
+    }
+}
+
+test "parallel Q8 cancellation refuses publication" {
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let weights = bench_q8_weights(13, 64)
+            let input = bench_q8_input(64)
+            let out = Vec.filled<f32>(13, 17.0)
+            let result = try matvec_q8_0_parallel(weights, input, mut out, 4)
+            assert result is .Err(.Cancelled)
+            for v in out {
+                assert v == 17.0
+            }
+        }
+    }
+}
+

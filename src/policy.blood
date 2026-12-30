@@ -418,3 +418,742 @@ test "S11 value should measure avoidable stalls not hit count" {
     assert (try cache_value(1, 20, 0, 0, 0, 0)).is_err()
     assert (try cache_value(std.u64.MAX, 20, 0, 0, 0, 1)).is_err()
 }
+
+/// One model scope is a loader-assigned, non-reused identity; the caller must
+/// bind it to the exact immutable artifact. Keys also distinguish representation.
+@derive(Copy, Eq)
+pub struct ExpertKey {
+    pub scope: u64
+    pub layer: u64
+    pub expert: u64
+    pub bundle: u64
+    pub quant: u64
+    pub layout: u64
+    pub device: u64
+}
+@derive(Copy, Eq)
+pub struct CacheRef {
+    pub slot: u64
+    pub generation: u64
+}
+@derive(Copy, Eq)
+pub enum CacheStage {
+    Empty
+    Reserved
+    Loading
+    Ready
+    Retiring
+}
+@derive(Copy, Eq)
+pub enum CacheTier {
+    Probation
+    Protected
+}
+@derive(Copy, Eq)
+pub enum CachePhase {
+    Prefill
+    Decode
+}
+priv struct CacheEntry {
+    generation: u64
+    stage: CacheStage
+    key: ExpertKey
+    lease: LeaseId
+    bytes: Bytes
+    transfer_bytes: u64
+    score: f64
+    tier: CacheTier
+    prefill_hits: u64
+    decode_hits: u64
+    load_fence: Option<Ticket>
+}
+pub struct ExpertCache {
+    priv scope: u64
+    priv max_slots: u64
+    priv max_bytes: u64
+    priv protected_bytes: u64
+    priv entries: Vec<CacheEntry>
+    priv enabled: bool
+}
+@derive(Copy, Eq)
+pub struct CacheBorrow {
+    pub publication: CacheRef
+    pub ticket: Ticket
+}
+@derive(Copy, Eq)
+pub enum ExpertDemand {
+    Ready { borrow: CacheBorrow }
+    ExactOnDemand
+}
+@derive(Copy, Eq)
+pub struct CacheLoadReceipt {
+    pub publication: CacheRef
+    pub fence: Ticket
+    pub loaded_bytes: u64
+    pub success: bool
+}
+priv fn cache_empty() -> CacheEntry {
+    CacheEntry { generation: 0, stage: .Empty, key: ExpertKey { scope: 0, layer: 0, expert: 0,
+        bundle: 0, quant: 0, layout: 0, device: 0 }, lease: LeaseId { slot: 0, generation: 0 },
+        bytes: zero_bytes(), transfer_bytes: 0, score: 0.0, tier: .Probation,
+        prefill_hits: 0, decode_hits: 0, load_fence: .None }
+}
+pub fn cache_new(scope: u64, max_slots: u64, max_bytes: u64, protected_bytes: u64) -> ExpertCache fails { AdmissionError } {
+    if protected_bytes > max_bytes { fail .InvalidBytes }
+    ExpertCache { scope, max_slots, max_bytes, protected_bytes, entries: [], enabled: true }
+}
+pub fn cache_set_enabled(mut c: ExpertCache, enabled: bool) { c.enabled = enabled }
+priv fn physical_sum(b: Bytes) -> u64 fails { AdmissionError } { add_checked(b.host, b.device)? }
+pub fn cache_claimed(c: ExpertCache) -> u64 fails { AdmissionError } {
+    let total: u64 = 0
+    for e in c.entries {
+        if e.stage != .Empty { total = add_checked(total, physical_sum(e.bytes)?)? }
+    }
+    total
+}
+pub fn cache_protected_claimed(c: ExpertCache) -> u64 fails { AdmissionError } {
+    let total: u64 = 0
+    for e in c.entries {
+        if e.stage == .Ready && e.tier == .Protected { total = add_checked(total, physical_sum(e.bytes)?)? }
+    }
+    total
+}
+priv fn cache_index(c: ExpertCache, r: CacheRef) -> u64 fails { AdmissionError } {
+    if r.slot >= c.entries.len() { fail .Stale }
+    if c.entries[r.slot].generation != r.generation || c.entries[r.slot].stage == .Empty { fail .Stale }
+    r.slot
+}
+pub fn cache_stage(c: ExpertCache, r: CacheRef) -> CacheStage fails { AdmissionError } {
+    c.entries[cache_index(c, r)?].stage
+}
+pub fn cache_tier(c: ExpertCache, r: CacheRef) -> CacheTier fails { AdmissionError } {
+    c.entries[cache_index(c, r)?].tier
+}
+pub fn cache_lookup(c: ExpertCache, key: ExpertKey) -> Option<CacheRef> {
+    if !c.enabled || c.scope != key.scope { return .None }
+    for i in 0..c.entries.len() {
+        if c.entries[i].stage != .Empty && c.entries[i].stage != .Retiring && c.entries[i].key == key {
+            return .Some(CacheRef { slot: i, generation: c.entries[i].generation })
+        }
+    }
+    .None
+}
+priv fn eligible(c: ExpertCache, l: Ledger, i: u64) -> bool {
+    if c.entries[i].stage != .Ready { return false }
+    let idx_result = try index(l, c.entries[i].lease)
+    let .Ok(j) = idx_result else { return false }
+    l.slots[j].stage == .Ready && l.slots[j].reader_ids.is_empty() && l.slots[j].fence_ids.is_empty()
+}
+priv fn cache_victim(c: ExpertCache, l: Ledger, excluded: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..c.entries.len() {
+        if !eligible(c, l, i) || excluded.contains(i) { continue }
+        if best is .Some(j) {
+            // Protected is soft: evict probation first, then lowest score per byte.
+            let prior = c.entries[j].tier
+            let candidate = c.entries[i].tier
+            if (prior == .Protected && candidate == .Probation) ||
+               (prior == candidate && (c.entries[i].score < c.entries[j].score ||
+                (c.entries[i].score == c.entries[j].score && i < j))) { best = .Some(i) }
+        } else { best = .Some(i) }
+    }
+    best
+}
+priv fn minus(a: Bytes, b: Bytes) -> Bytes fails { AdmissionError } {
+    if a.host < b.host || a.device < b.device || a.pinned < b.pinned { fail .InvalidBytes }
+    Bytes { host: a.host - b.host, device: a.device - b.device, pinned: a.pinned - b.pinned }
+}
+priv fn can_fit_cache(c: ExpertCache, l: Ledger, b: Bytes, victims: [u64]) -> bool fails { AdmissionError } {
+    let removed = zero_bytes()
+    let cache_free: u64 = 0
+    let ledger_free: u64 = 0
+    for e in c.entries { if e.stage == .Empty { cache_free += 1 } }
+    for s in l.slots { if s.stage == .Free { ledger_free += 1 } }
+    for i in victims {
+        removed = plus(removed, c.entries[i].bytes)?
+    }
+    if cache_free + victims.len() == 0 && c.entries.len() >= c.max_slots { return false }
+    if ledger_free + victims.len() == 0 && l.slots.len() >= l.max_slots { return false }
+    let new_total = add_checked(cache_claimed(c)? - physical_sum(removed)?, physical_sum(b)?)?
+    if new_total > c.max_bytes { return false }
+    fits(l.budget, claimed(l, .Mandatory)?, plus(minus(claimed(l, .Optional)?, removed)?, b)?)?
+}
+priv fn clear_entry(mut c: ExpertCache, i: u64) {
+    let generation = c.entries[i].generation
+    c.entries[i] = cache_empty()
+    c.entries[i].generation = generation
+}
+/// Reap after owner retirement and completion of every reader/fence.
+pub fn cache_reap(mut c: ExpertCache, l: Ledger) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].stage == .Retiring {
+            let id = c.entries[i].lease
+            if id.slot < l.slots.len() {
+                if l.slots[id.slot].generation != id.generation || l.slots[id.slot].stage == .Free {
+                    clear_entry(mut c, i)
+                }
+            }
+        }
+    }
+}
+pub fn cache_retire(mut c: ExpertCache, mut l: Ledger, r: CacheRef) fails { AdmissionError } {
+    let i = cache_index(c, r)?
+    if c.entries[i].stage == .Retiring { fail .WrongStage }
+    retire(mut l, c.entries[i].lease)?
+    c.entries[i].stage = .Retiring
+    cache_reap(mut c, l)
+}
+/// Admission is serialized under exclusive cache and ledger borrows. Score is
+/// computed from caller-supplied measured costs; it is never hardware evidence.
+pub fn cache_promote(mut c: ExpertCache, mut l: Ledger, key: ExpertKey, b: Bytes,
+                     transfer_bytes: u64, reuses: u64, uncached_ns: u64,
+                     resident_ns: u64, movement_ns: u64, disruption_ns: u64,
+                     hysteresis_ns: u64) -> Option<CacheRef> fails { AdmissionError } {
+    if key.scope != c.scope { fail .Stale }
+    if !c.enabled { return .None }
+    if cache_lookup(c, key) is .Some(existing) {
+        let e = c.entries[existing.slot]
+        if e.bytes != b || e.transfer_bytes != transfer_bytes { fail .InvalidBytes }
+        return .Some(existing)
+    }
+    if !valid_bytes(b) || transfer_bytes == 0 { fail .InvalidBytes }
+    let physical = physical_sum(b)?
+    let score = cache_value(reuses, uncached_ns, resident_ns, movement_ns, disruption_ns, physical)?
+    if score <= 0.0 || physical > c.max_bytes { return .None }
+    cache_reap(mut c, l)
+    let victims: Vec<u64> = []
+    let cost: f64 = 0.0
+    while !can_fit_cache(c, l, b, victims)? {
+        let .Some(i) = cache_victim(c, l, victims) else { return .None }
+        victims.push(i)
+        cost += c.entries[i].score * physical_sum(c.entries[i].bytes)?.to_f64()
+    }
+    if !victims.is_empty() && score * physical.to_f64() <= cost + hysteresis_ns.to_f64() { return .None }
+    // Plan feasible replacement before any eviction. Check generations before changing either manager.
+    let selected = c.entries.len()
+    for i in 0..c.entries.len() {
+        if c.entries[i].stage == .Empty || victims.contains(i) { selected = i
+            break }
+    }
+    let generation = if selected == c.entries.len() { 1 } else { add_checked(c.entries[selected].generation, 1)? }
+    let ledger_selected = l.slots.len()
+    for j in 0..l.slots.len() {
+        let freeing = l.slots[j].stage == .Free
+        for v in victims { if c.entries[v].lease.slot == j { freeing = true } }
+        if freeing { ledger_selected = j
+            break }
+    }
+    if ledger_selected < l.slots.len() && l.slots[ledger_selected].generation == std.u64.MAX { return .None }
+    for i in victims {
+        let r = CacheRef { slot: i, generation: c.entries[i].generation }
+        cache_retire(mut c, mut l, r)?
+    }
+    let lease = reserve(mut l, b, .Optional)?
+    let entry = CacheEntry { generation, stage: .Reserved, key, lease, bytes: b,
+        transfer_bytes, score, tier: .Probation, prefill_hits: 0, decode_hits: 0, load_fence: .None }
+    if selected == c.entries.len() { c.entries.push(move entry) }
+    else { c.entries[selected] = move entry }
+    .Some(CacheRef { slot: selected, generation })
+}
+/// Caller must attest backing allocation success before this call, register
+/// the returned fence prior to issuing backend work, and retire on submission failure.
+pub fn cache_begin_load(mut c: ExpertCache, mut l: Ledger, r: CacheRef) -> Ticket fails { AdmissionError } {
+    let i = cache_index(c, r)?
+    if c.entries[i].stage != .Reserved { fail .WrongStage }
+    let lease = c.entries[i].lease
+    mark_allocated(mut l, lease)?
+    let result = try start_fence(mut l, lease)
+    match result {
+        .Ok(ticket) => {
+            c.entries[i].load_fence = .Some(ticket)
+            c.entries[i].stage = .Loading
+            ticket
+        }
+        .Err(err) => {
+            cache_retire(mut c, mut l, r)?
+            fail err
+        }
+    }
+}
+/// Receipt attests actual completion/confirmed teardown; no GPU execution is performed here.
+pub fn cache_complete(mut c: ExpertCache, mut l: Ledger, receipt: CacheLoadReceipt) -> bool fails { AdmissionError } {
+    let i = cache_index(c, receipt.publication)?
+    if c.entries[i].load_fence != .Some(receipt.fence) { fail .WrongTicket }
+    if c.entries[i].stage != .Loading && c.entries[i].stage != .Retiring { fail .WrongStage }
+    let lease = c.entries[i].lease
+    let ledger_slot = index(l, lease)?
+    let publish = c.enabled && c.entries[i].stage == .Loading && receipt.success &&
+        receipt.loaded_bytes == c.entries[i].transfer_bytes &&
+        l.slots[ledger_slot].fence_ids.len() == 1
+    if !publish && c.entries[i].stage == .Loading { cache_retire(mut c, mut l, receipt.publication)? }
+    finish_fence(mut l, receipt.fence)?
+    if publish {
+        mark_ready(mut l, lease)?
+        c.entries[i].stage = .Ready
+        c.entries[i].load_fence = .None
+        return true
+    }
+    cache_reap(mut c, l)
+    false
+}
+/// On misses/pending/disabled or a saturated borrow path, use exact original
+/// weights on legal on-demand backend. No substitute expert is returned.
+pub fn cache_demand(c: ExpertCache, mut l: Ledger, key: ExpertKey) -> ExpertDemand fails { AdmissionError } {
+    if key.scope != c.scope { fail .Stale }
+    if cache_lookup(c, key) is .Some(r) {
+        if c.entries[r.slot].stage == .Ready {
+            let result = try retain_read(mut l, c.entries[r.slot].lease)
+            if result is .Ok(ticket) { return .Ready(CacheBorrow { publication: r, ticket }) }
+        }
+    }
+    .ExactOnDemand
+}
+pub fn cache_release(mut c: ExpertCache, mut l: Ledger, b: CacheBorrow, phase: CachePhase,
+                     consumed: bool) fails { AdmissionError } {
+    let i = cache_index(c, b.publication)?
+    if c.entries[i].lease != b.ticket.lease { fail .WrongTicket }
+    release_read(mut l, b.ticket)?
+    if consumed && c.entries[i].stage == .Ready {
+        if phase == .Prefill { if c.entries[i].prefill_hits < std.u64.MAX { c.entries[i].prefill_hits += 1 } }
+        else { if c.entries[i].decode_hits < std.u64.MAX { c.entries[i].decode_hits += 1 } }
+        if c.entries[i].tier == .Probation &&
+            (c.entries[i].prefill_hits >= 2 || c.entries[i].decode_hits >= 2 ||
+             (c.entries[i].prefill_hits > 0 && c.entries[i].decode_hits > 0)) {
+            let total = add_checked(cache_protected_claimed(c)?, physical_sum(c.entries[i].bytes)?)?
+            if total <= c.protected_bytes { c.entries[i].tier = .Protected }
+        }
+    }
+    cache_reap(mut c, l)
+}
+/// Revalue at a measured policy window. A nonpositive benefit demotes a
+/// protected entry without invalidating outstanding leases.
+pub fn cache_revalue(mut c: ExpertCache, r: CacheRef, reuses: u64, uncached_ns: u64,
+                     resident_ns: u64, movement_ns: u64, disruption_ns: u64) fails { AdmissionError } {
+    let i = cache_index(c, r)?
+    if c.entries[i].stage == .Retiring { fail .WrongStage }
+    let score = cache_value(reuses, uncached_ns, resident_ns, movement_ns, disruption_ns,
+                            physical_sum(c.entries[i].bytes)?)?
+    c.entries[i].score = score
+    if score <= 0.0 {
+        c.entries[i].tier = .Probation
+        c.entries[i].prefill_hits = 0
+        c.entries[i].decode_hits = 0
+    }
+}
+pub fn cache_trim_pressure(mut c: ExpertCache, mut l: Ledger) -> bool fails { AdmissionError } {
+    cache_reap(mut c, l)
+    let excluded: Vec<u64> = []
+    while under_pressure(l)? {
+        let .Some(i) = cache_victim(c, l, excluded) else { return false }
+        cache_retire(mut c, mut l, CacheRef { slot: i, generation: c.entries[i].generation })?
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum TransferPriority {
+    Mandatory
+    Speculative
+}
+@derive(Copy, Eq)
+pub struct TransferId {
+    pub slot: u64
+    pub generation: u64
+}
+pub struct TransferRequest {
+    pub publication: CacheRef
+    pub bytes: u64
+    pub priority: TransferPriority
+    pub deadline_ns: u64
+    pub finish_upper_ns: u64
+    pub probability_ppm: u64
+    pub avoided_wait_ns: u64
+    pub movement_ns: u64
+    pub contention_ns: u64
+}
+@derive(Copy, Eq)
+pub enum TransferStage {
+    Free
+    Pending
+    Dispatched
+    Obsolete
+}
+@derive(Copy)
+priv struct TransferSlot {
+    generation: u64
+    stage: TransferStage
+    publication: CacheRef
+    bytes: u64
+    priority: TransferPriority
+    deadline_ns: u64
+    finish_upper_ns: u64
+    serial: u64
+}
+@derive(Copy, Eq)
+pub struct TransferDispatch {
+    pub id: TransferId
+    pub publication: CacheRef
+    pub bytes: u64
+    pub priority: TransferPriority
+}
+@derive(Copy, Eq)
+pub enum DispatchDecision {
+    Empty
+    Expired { transfer: TransferDispatch }
+    Work { transfer: TransferDispatch }
+}
+@derive(Copy, Eq)
+pub struct TransferReceipt {
+    pub id: TransferId
+    pub publication: CacheRef
+    pub actual_bytes: u64
+    pub success: bool
+}
+@derive(Copy, Eq)
+pub struct TransferSettlement {
+    pub publication: CacheRef
+    pub exact_ready_eligible: bool
+    pub moved_bytes: u64
+    pub wasted_bytes: u64
+}
+@derive(Copy, Eq)
+pub struct QueueStats {
+    pub completed: u64
+    pub cancelled_pending: u64
+    pub expired_pending: u64
+    pub moved_bytes: u64
+    pub wasted_bytes: u64
+}
+pub struct TransferQueue {
+    priv max_slots: u64
+    priv max_bytes: u64
+    priv reserve_mandatory_slots: u64
+    priv reserve_mandatory_bytes: u64
+    priv next_serial: u64
+    priv entries: Vec<TransferSlot>
+    priv stats: QueueStats
+}
+pub fn queue_new(max_slots: u64, max_bytes: u64, mandatory_slots: u64,
+                 mandatory_bytes: u64) -> TransferQueue fails { AdmissionError } {
+    if mandatory_slots > max_slots || mandatory_bytes > max_bytes { fail .InvalidBytes }
+    TransferQueue { max_slots, max_bytes, reserve_mandatory_slots: mandatory_slots,
+        reserve_mandatory_bytes: mandatory_bytes, next_serial: 0, entries: [],
+        stats: QueueStats { completed: 0, cancelled_pending: 0, expired_pending: 0, moved_bytes: 0, wasted_bytes: 0 } }
+}
+pub fn queue_stats(q: TransferQueue) -> QueueStats { q.stats }
+pub fn queue_outstanding_bytes(q: TransferQueue) -> u64 fails { AdmissionError } {
+    let total: u64 = 0
+    for e in q.entries { if e.stage != .Free { total = add_checked(total, e.bytes)? } }
+    total
+}
+pub fn queue_outstanding_count(q: TransferQueue) -> u64 {
+    let count: u64 = 0
+    for e in q.entries { if e.stage != .Free { count += 1 } }
+    count
+}
+priv fn transfer_index(q: TransferQueue, id: TransferId) -> u64 fails { AdmissionError } {
+    if id.slot >= q.entries.len() { fail .Stale }
+    if q.entries[id.slot].generation != id.generation || q.entries[id.slot].stage == .Free { fail .Stale }
+    id.slot
+}
+pub fn queue_stage(q: TransferQueue, id: TransferId) -> TransferStage fails { AdmissionError } {
+    q.entries[transfer_index(q, id)?].stage
+}
+/// Positive value is verified from finite integer inputs; no speculative
+/// admission can displace mandatory reservation headroom.
+pub fn queue_enqueue(mut q: TransferQueue, req: TransferRequest, now_ns: u64,
+                     margin_ns: u64, allow_speculation: bool) -> Option<TransferId> fails { AdmissionError } {
+    if req.bytes == 0 || req.probability_ppm > 1000000 { fail .InvalidBytes }
+    for i in 0..q.entries.len() {
+        if q.entries[i].stage != .Free && q.entries[i].publication == req.publication {
+            if q.entries[i].bytes != req.bytes || q.entries[i].stage == .Obsolete { fail .WrongStage }
+            if req.priority == .Mandatory {
+                q.entries[i].priority = .Mandatory
+                q.entries[i].deadline_ns = std.num.min(q.entries[i].deadline_ns, req.deadline_ns)
+            }
+            return .Some(TransferId { slot: i, generation: q.entries[i].generation })
+        }
+    }
+    let n = add_checked(queue_outstanding_count(q), 1)?
+    let b = add_checked(queue_outstanding_bytes(q)?, req.bytes)?
+    if n > q.max_slots || b > q.max_bytes { return .None }
+    if req.priority == .Speculative {
+        if !allow_speculation || n > q.max_slots - q.reserve_mandatory_slots ||
+            b > q.max_bytes - q.reserve_mandatory_bytes { return .None }
+        if req.finish_upper_ns < now_ns ||
+            add_checked(req.finish_upper_ns, margin_ns)? >= req.deadline_ns { return .None }
+        let expected = mul_checked(req.probability_ppm, req.avoided_wait_ns)? / 1000000
+        if expected <= add_checked(add_checked(req.movement_ns, req.contention_ns)?, margin_ns)? { return .None }
+    }
+    let serial = add_checked(q.next_serial, 1)?
+    let i = q.entries.len()
+    for j in 0..q.entries.len() { if q.entries[j].stage == .Free { i = j
+        break } }
+    let generation = if i == q.entries.len() { 1 } else { add_checked(q.entries[i].generation, 1)? }
+    let entry = TransferSlot { generation, stage: .Pending, publication: req.publication, bytes: req.bytes,
+        priority: req.priority, deadline_ns: req.deadline_ns, finish_upper_ns: req.finish_upper_ns, serial }
+    if i == q.entries.len() { q.entries.push(move entry) }
+    else { q.entries[i] = move entry }
+    q.next_serial = serial
+    .Some(TransferId { slot: i, generation })
+}
+priv fn dispatch_ref(q: TransferQueue, i: u64) -> TransferDispatch {
+    TransferDispatch { id: TransferId { slot: i, generation: q.entries[i].generation },
+        publication: q.entries[i].publication, bytes: q.entries[i].bytes, priority: q.entries[i].priority }
+}
+/// Caller must retire the cache reservation for an Expired result. Work
+/// remains accounted and cannot be reused until a verified receipt settles it.
+pub fn queue_next(mut q: TransferQueue, now_ns: u64, allow_speculation: bool) -> DispatchDecision fails { AdmissionError } {
+    let best: Option<u64> = .None
+    for i in 0..q.entries.len() {
+        if q.entries[i].stage != .Pending { continue }
+        if best is .Some(j) {
+            let a = q.entries[i].priority
+            let b = q.entries[j].priority
+            if (a == .Mandatory && b == .Speculative) ||
+                (a == b && (q.entries[i].deadline_ns < q.entries[j].deadline_ns ||
+                 (q.entries[i].deadline_ns == q.entries[j].deadline_ns && q.entries[i].serial < q.entries[j].serial))) {
+                best = .Some(i)
+            }
+        } else { best = .Some(i) }
+    }
+    let .Some(i) = best else { return .Empty }
+    let dispatch = dispatch_ref(q, i)
+    if dispatch.priority == .Speculative &&
+        (!allow_speculation || now_ns >= q.entries[i].deadline_ns || now_ns > q.entries[i].finish_upper_ns) {
+        q.stats.expired_pending = add_checked(q.stats.expired_pending, 1)?
+        q.entries[i].stage = .Free
+        return .Expired(dispatch)
+    }
+    q.entries[i].stage = .Dispatched
+    .Work(dispatch)
+}
+/// Returns publication only for work that was never submitted. Caller retires
+/// it. Dispatched work is obsolete but remains charged until completion.
+pub fn queue_cancel(mut q: TransferQueue, id: TransferId) -> Option<CacheRef> fails { AdmissionError } {
+    let i = transfer_index(q, id)?
+    if q.entries[i].stage == .Pending {
+        q.stats.cancelled_pending = add_checked(q.stats.cancelled_pending, 1)?
+        q.entries[i].stage = .Free
+        return .Some(q.entries[i].publication)
+    }
+    if q.entries[i].stage != .Dispatched { fail .WrongStage }
+    q.entries[i].stage = .Obsolete
+    .None
+}
+/// Receipt must be witnessed by caller/backend. Exact bytes and active
+/// generation are required before a cache publication may become ready.
+pub fn queue_settle(mut q: TransferQueue, receipt: TransferReceipt) -> TransferSettlement fails { AdmissionError } {
+    let i = transfer_index(q, receipt.id)?
+    if q.entries[i].publication != receipt.publication { fail .WrongTicket }
+    if q.entries[i].stage != .Dispatched && q.entries[i].stage != .Obsolete { fail .WrongStage }
+    let exact = q.entries[i].stage == .Dispatched && receipt.success && receipt.actual_bytes == q.entries[i].bytes
+    let wasted = if exact { 0 } else { receipt.actual_bytes }
+    let total_moved = add_checked(q.stats.moved_bytes, receipt.actual_bytes)?
+    let total_wasted = add_checked(q.stats.wasted_bytes, wasted)?
+    let completed = add_checked(q.stats.completed, 1)?
+    q.stats.moved_bytes = total_moved
+    q.stats.wasted_bytes = total_wasted
+    q.stats.completed = completed
+    q.entries[i].stage = .Free
+    TransferSettlement { publication: receipt.publication, exact_ready_eligible: exact,
+                         moved_bytes: receipt.actual_bytes, wasted_bytes: wasted }
+}
+
+/// Cache-aware queue entry validates immutable publication and byte contract.
+pub fn enqueue_cache_transfer(mut q: TransferQueue, c: ExpertCache, req: TransferRequest,
+                              now_ns: u64, margin_ns: u64, allow_speculation: bool) -> Option<TransferId> fails { AdmissionError } {
+    let i = cache_index(c, req.publication)?
+    if c.entries[i].transfer_bytes != req.bytes { fail .InvalidBytes }
+    if c.entries[i].stage != .Reserved && c.entries[i].stage != .Loading { fail .WrongStage }
+    queue_enqueue(mut q, req, now_ns, margin_ns, allow_speculation && c.enabled)?
+}
+/// Binds queue settlement to the cache/ledger fence. Caller has independently
+/// witnessed completion or confirmed teardown; this does not inspect backend state.
+pub fn settle_cache_transfer(mut q: TransferQueue, mut c: ExpertCache, mut l: Ledger,
+                             receipt: TransferReceipt, fence: Ticket) -> bool fails { AdmissionError } {
+    let qi = transfer_index(q, receipt.id)?
+    let ci = cache_index(c, receipt.publication)?
+    if q.entries[qi].publication != receipt.publication ||
+       c.entries[ci].load_fence != .Some(fence) { fail .WrongTicket }
+    let completed = queue_settle(mut q, receipt)?
+    cache_complete(mut c, mut l, CacheLoadReceipt {
+        publication: completed.publication, fence, loaded_bytes: completed.moved_bytes,
+        success: completed.exact_ready_eligible })?
+}
+
+priv fn expert(scope: u64, id: u64) -> ExpertKey {
+    ExpertKey { scope, layer: 1, expert: id, bundle: 1, quant: 4, layout: 1, device: 1 }
+}
+priv fn admit_test(mut c: ExpertCache, mut l: Ledger, id: u64, size: u64, value: u64) -> CacheRef fails { AdmissionError } {
+    let .Some(r) = cache_promote(mut c, mut l, expert(7, id), bytes(0, size, 0),
+        size, value, 100, 0, 0, 0, 0)? else { fail .NoCapacity }
+    r
+}
+priv fn ready_test(mut c: ExpertCache, mut l: Ledger, r: CacheRef, size: u64) fails { AdmissionError } {
+    let t = cache_begin_load(mut c, mut l, r)?
+    if !cache_complete(mut c, mut l, CacheLoadReceipt { publication: r, fence: t, loaded_bytes: size, success: true })? {
+        fail .WrongStage
+    }
+}
+priv fn borrow_test(c: ExpertCache, mut l: Ledger, key: ExpertKey) -> CacheBorrow fails { AdmissionError } {
+    let .Ready(b) = cache_demand(c, mut l, key)? else { fail .WrongStage }
+    b
+}
+test "S11 cache pending is exact fallback and stale completion cannot publish" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 5, 5)?
+    let c = cache_new(7, 1, 60, 40)?
+    let a = admit_test(mut c, mut l, 1, 30, 5)?
+    assert cache_demand(c, mut l, expert(7, 1))? == .ExactOnDemand
+    let duplicate = admit_test(mut c, mut l, 1, 30, 5)?
+    assert duplicate == a && cache_claimed(c)? == 30
+    let t = cache_begin_load(mut c, mut l, a)?
+    assert cache_demand(c, mut l, expert(7, 1))? == .ExactOnDemand
+    cache_retire(mut c, mut l, a)?
+    assert cache_stage(c, a)? == .Retiring && cache_claimed(c)? == 30
+    assert !cache_complete(mut c, mut l, CacheLoadReceipt { publication: a, fence: t, loaded_bytes: 30, success: true })?
+    assert cache_claimed(c)? == 0
+    let b = admit_test(mut c, mut l, 1, 30, 5)?
+    assert b.generation > a.generation && b.slot == a.slot
+    assert (try cache_complete(mut c, mut l, CacheLoadReceipt { publication: a, fence: t, loaded_bytes: 30, success: true })).is_err()
+    assert cache_stage(c, b)? == .Reserved
+    assert (try cache_demand(c, mut l, expert(8, 1))).is_err()
+}
+test "S11 protected probation replacement, no eviction on nonpositive gain" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 5, 5)?
+    let c = cache_new(7, 2, 60, 30)?
+    let a = admit_test(mut c, mut l, 1, 30, 4)?
+    let b = admit_test(mut c, mut l, 2, 30, 3)?
+    ready_test(mut c, mut l, a, 30)?
+    ready_test(mut c, mut l, b, 30)?
+    for _i in 0..2 {
+        let borrow = borrow_test(c, mut l, expert(7, 1))?
+        cache_release(mut c, mut l, borrow, .Decode, true)?
+    }
+    assert cache_tier(c, a)? == .Protected && cache_tier(c, b)? == .Probation
+    assert cache_promote(mut c, mut l, expert(7, 3), bytes(0, 30, 0), 30, 1, 100, 0, 0, 0, 0)?.is_none()
+    assert cache_claimed(c)? == 60 && cache_lookup(c, expert(7, 2)).is_some()
+    let d = admit_test(mut c, mut l, 4, 30, 8)?
+    assert d.slot == b.slot && d.generation > b.generation
+    assert cache_lookup(c, expert(7, 1)).is_some() && cache_lookup(c, expert(7, 2)).is_none()
+    assert cache_claimed(c)? == 60
+}
+test "S11 active reader prevents eviction and pressure preserves committed state" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 5, 5)?
+    let c = cache_new(7, 1, 60, 30)?
+    let a = admit_test(mut c, mut l, 1, 30, 4)?
+    ready_test(mut c, mut l, a, 30)?
+    let borrow = borrow_test(c, mut l, expert(7, 1))?
+    assert cache_promote(mut c, mut l, expert(7, 2), bytes(0, 30, 0), 30, 100, 100, 0, 0, 0, 0)?.is_none()
+    set_budget(mut l, budget(.Discrete, 100, 30, 30))?
+    assert !cache_trim_pressure(mut c, mut l)?
+    assert cache_stage(c, a)? == .Ready
+    cache_release(mut c, mut l, borrow, .Decode, false)?
+    assert cache_trim_pressure(mut c, mut l)?
+    assert cache_claimed(c)? == 0
+}
+test "S11 failure short copy and disable never produce ready expert" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 5, 5)?
+    let c = cache_new(7, 2, 60, 30)?
+    let a = admit_test(mut c, mut l, 1, 20, 4)?
+    let t = cache_begin_load(mut c, mut l, a)?
+    assert !cache_complete(mut c, mut l, CacheLoadReceipt { publication: a, fence: t, loaded_bytes: 19, success: true })?
+    assert cache_claimed(c)? == 0
+    let b = admit_test(mut c, mut l, 2, 20, 4)?
+    let pending = cache_begin_load(mut c, mut l, b)?
+    cache_set_enabled(mut c, false)
+    assert !cache_complete(mut c, mut l, CacheLoadReceipt { publication: b, fence: pending, loaded_bytes: 20, success: true })?
+    assert cache_demand(c, mut l, expert(7, 2))? == .ExactOnDemand
+}
+priv fn transfer(r: CacheRef, n: u64, priority: TransferPriority) -> TransferRequest {
+    TransferRequest { publication: r, bytes: n, priority, deadline_ns: 1000, finish_upper_ns: 500,
+        probability_ppm: 1000000, avoided_wait_ns: 100, movement_ns: 10, contention_ns: 10 }
+}
+test "S12 mandatory headroom priority and exact queue generation" {
+    let q = queue_new(2, 100, 1, 50)?
+    let a = CacheRef { slot: 0, generation: 1 }
+    let b = CacheRef { slot: 1, generation: 1 }
+    let .Some(i) = queue_enqueue(mut q, transfer(a, 50, .Speculative), 0, 1, true)? else { assert false
+        return }
+    assert queue_enqueue(mut q, transfer(b, 1, .Speculative), 0, 1, true)?.is_none()
+    let .Some(j) = queue_enqueue(mut q, transfer(b, 50, .Mandatory), 0, 1, true)? else { assert false
+        return }
+    let .Work(d) = queue_next(mut q, 10, true)? else { assert false
+        return }
+    assert d.id == j
+    assert queue_outstanding_bytes(q)? == 100
+    assert queue_settle(mut q, TransferReceipt { id: j, publication: b, actual_bytes: 50, success: true })?.exact_ready_eligible
+    let .Work(s) = queue_next(mut q, 20, true)? else { assert false
+        return }
+    assert s.id == i
+    assert queue_cancel(mut q, i)?.is_none()
+    assert queue_stage(q, i)? == .Obsolete && queue_outstanding_count(q) == 1
+    let settlement = queue_settle(mut q, TransferReceipt { id: i, publication: a, actual_bytes: 50, success: true })?
+    assert !settlement.exact_ready_eligible && settlement.wasted_bytes == 50
+    assert queue_stats(q).wasted_bytes == 50 && queue_stats(q).moved_bytes == 100
+    assert (try queue_settle(mut q, TransferReceipt { id: i, publication: a, actual_bytes: 50, success: true })).is_err()
+}
+
+test "S12 speculative deadline and cancellation are bounded" {
+    let q = queue_new(2, 100, 1, 50)?
+    let a = CacheRef { slot: 0, generation: 1 }
+    assert queue_enqueue(mut q, transfer(a, 50, .Speculative), 0, 500, true)?.is_none()
+    assert queue_enqueue(mut q, transfer(a, 50, .Speculative), 0, 1, false)?.is_none()
+    let .Some(i) = queue_enqueue(mut q, transfer(a, 50, .Speculative), 0, 1, true)? else { assert false
+        return }
+    let .Expired(d) = queue_next(mut q, 1000, true)? else { assert false
+        return }
+    assert d.publication == a && d.id == i && queue_stats(q).expired_pending == 1
+    assert queue_outstanding_count(q) == 0
+    let .Some(j) = queue_enqueue(mut q, transfer(a, 50, .Mandatory), 1000, 1, false)? else { assert false
+        return }
+    assert j.generation > i.generation
+    assert queue_cancel(mut q, j)? == .Some(a)
+    assert queue_outstanding_count(q) == 0
+}
+test "S11 S12 exact receipt integrated with generation fence and short read" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 5, 5)?
+    let c = cache_new(7, 2, 60, 30)?
+    let q = queue_new(2, 100, 1, 50)?
+    let a = admit_test(mut c, mut l, 1, 20, 8)?
+    assert (try enqueue_cache_transfer(mut q, c, transfer(a, 19, .Mandatory), 0, 1, true)).is_err()
+    let .Some(i) = enqueue_cache_transfer(mut q, c, transfer(a, 20, .Speculative), 0, 1, true)? else { assert false
+        return }
+    let .Some(upgraded) = enqueue_cache_transfer(mut q, c, transfer(a, 20, .Mandatory), 10, 1, true)? else { assert false
+        return }
+    assert i == upgraded
+    let .Work(d) = queue_next(mut q, 10, true)? else { assert false
+        return }
+    assert d.id == i && d.priority == .Mandatory
+    let fence = cache_begin_load(mut c, mut l, a)?
+    assert settle_cache_transfer(mut q, mut c, mut l, TransferReceipt {
+        id: i, publication: a, actual_bytes: 20, success: true }, fence)?
+    let borrow = borrow_test(c, mut l, expert(7, 1))?
+    cache_release(mut c, mut l, borrow, .Prefill, true)?
+    let b = admit_test(mut c, mut l, 2, 20, 8)?
+    let .Some(j) = enqueue_cache_transfer(mut q, c, transfer(b, 20, .Mandatory), 10, 1, true)? else { assert false
+        return }
+    let .Work(_d) = queue_next(mut q, 10, true)? else { assert false
+        return }
+    let f2 = cache_begin_load(mut c, mut l, b)?
+    assert !settle_cache_transfer(mut q, mut c, mut l, TransferReceipt {
+        id: j, publication: b, actual_bytes: 19, success: true }, f2)?
+    assert queue_stats(q).moved_bytes == 39 && queue_stats(q).wasted_bytes == 19
+    assert cache_demand(c, mut l, expert(7, 2))? == .ExactOnDemand
+    assert cache_claimed(c)? == 20
+}
+
+test "S11 measured revalue demotes zero gain protected entry" {
+    let l = ledger_new(budget(.Discrete, 100, 100, 30), 5, 5)?
+    let c = cache_new(7, 1, 60, 30)?
+    let a = admit_test(mut c, mut l, 1, 30, 8)?
+    ready_test(mut c, mut l, a, 30)?
+    for _i in 0..2 {
+        let borrow = borrow_test(c, mut l, expert(7, 1))?
+        cache_release(mut c, mut l, borrow, .Decode, true)?
+    }
+    assert cache_tier(c, a)? == .Protected
+    cache_revalue(mut c, a, 8, 100, 100, 1, 1)?
+    assert cache_tier(c, a)? == .Probation && cache_protected_claimed(c)? == 0
+    assert cache_stage(c, a)? == .Ready
+}

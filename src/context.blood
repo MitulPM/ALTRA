@@ -1,0 +1,268 @@
+namespace altra.context
+
+// Reference-only in-process state management; no persistent checkpoint format,
+// GPU state migration, asynchronous abort, or speculative throughput assertion.
+@derive(Copy)
+pub enum ContextError {
+    InvalidModel
+    IdentityMismatch
+    StaleRevision
+    InvalidPrefix
+    TokenOutOfRange
+    ContextFull
+    Cancelled
+    MissingLogits
+    InvalidLogits
+    BudgetRefused
+}
+
+pub linear struct BoundModel {
+    bytes: altra.session.MappedModel
+    header: altra.gguf.ModelHeader
+    digest: [u8; 32]
+}
+
+// Take ownership of the already admitted read-only model mapping. The digest
+// binds all context and checkpoint operations. Host must keep mapped file
+// immutable for this mapping's lifetime (same invariant as the reference CLI).
+pub fn bind(move bytes: altra.session.MappedModel) -> BoundModel fails { ContextError, altra.lfm.LfmError } {
+    errdefer { let cleanup: Option<()> = try altra.session.close(move bytes) }
+    let view = altra.session.view_of(bytes)
+    if view.len() > 3 * 1024 * 1024 * 1024 { fail .InvalidModel }
+    let .Ok(header) = altra.gguf.inspect_header(view, view.len()) else { fail .InvalidModel }
+    altra.lfm.validate_model(view, header)?
+    let digest = std.crypto.sha256(view)
+    BoundModel {bytes: move bytes, header: move header, digest: digest}
+}
+
+pub fn close(move model: BoundModel) fails {std.os.Errno, altra.policy.AdmissionError} {
+    let BoundModel {bytes, header: _, digest: _} = move model
+    altra.session.close(move bytes)?
+}
+
+pub fn view_of(model: BoundModel) -> [u8] from {model} { altra.session.view_of(model.bytes) }
+
+pub struct Session {
+    digest: [u8;32]
+    // Versioned in-process representation. Numerical modes may not share state.
+    fast: bool
+    revision: u64
+    state: altra.lfm.State
+    tokens: Vec<u64>
+    logits: Vec<f32>
+}
+
+pub struct Snapshot {
+    digest: [u8;32]
+    fast: bool
+    revision: u64
+    state: altra.lfm.State
+    tokens: Vec<u64>
+    logits: Vec<f32>
+}
+
+// All byte caps are caller-admitted payload budgets, not system RSS claims.
+// Reserve bytes for BOTH the retained state and any new snapshot/migration.
+priv fn payload(context: u64) -> u64 fails {altra.lfm.LfmError} {
+    altra.lfm.state_payload_bytes(context)? + context * 8 + 128000 * 4
+}
+
+pub fn session_new(model: BoundModel, context: u64, fast: bool, max_bytes: u64) -> Session
+    fails {ContextError, altra.lfm.LfmError} {
+    if payload(context)? > max_bytes { fail .BudgetRefused }
+    Session {
+        digest: model.digest
+        fast: fast
+        revision: 0
+        state: altra.lfm.state_new(context)?
+        tokens: Vec.with_capacity<u64>(context)
+        logits: Vec.new<f32>()
+    }
+}
+
+pub fn revision(s: Session) -> u64 { s.revision }
+pub fn position(s: Session) -> u64 { altra.lfm.state_position(s.state) }
+pub fn tokens(s: Session) -> [u64] from {s} { s.tokens }
+pub fn target_logits(s: Session) -> [f32] from {s} { s.logits }
+pub fn snapshot_revision(s: Snapshot) -> u64 { s.revision }
+
+priv fn authorize(model: BoundModel, s: Session, expected: u64) fails {ContextError} {
+    if model.digest != s.digest { fail .IdentityMismatch }
+    if s.revision != expected || expected == std.u64.MAX { fail .StaleRevision }
+}
+
+priv fn clone_budget(s: Session, context: u64, max_bytes: u64) fails {ContextError, altra.lfm.LfmError} {
+    let current = payload(altra.lfm.state_capacity(s.state))?
+    let staged = payload(context)?
+    if current > max_bytes || staged > max_bytes - current { fail .BudgetRefused }
+}
+
+pub fn checkpoint(s: Session, max_bytes: u64) -> Snapshot fails {ContextError, altra.lfm.LfmError} {
+    let n = altra.lfm.state_capacity(s.state)
+    clone_budget(s,n,max_bytes)?
+    Snapshot {
+        digest: s.digest
+        fast: s.fast
+        revision: s.revision
+        state: altra.lfm.state_migrate(s.state,n)?
+        tokens: s.tokens[0..s.tokens.len()].to_vec()
+        logits: s.logits[0..s.logits.len()].to_vec()
+    }
+}
+
+// Restore into an existing session only with compatible model, mode and exact
+// desired tokens, and current expected generation. Old checkpoints cannot
+// reset the monotonic revision. Original state remains valid if copying fails.
+pub fn restore(model: BoundModel, mut s: Session, cp: Snapshot,
+    expected: u64, exact_prefix: [u64], max_bytes: u64, cancelled: bool)
+    fails {ContextError, altra.lfm.LfmError} {
+    authorize(model,s,expected)?
+    if cancelled { fail ContextError.Cancelled }
+    if s.digest != cp.digest || s.fast != cp.fast { fail .IdentityMismatch }
+    if exact_prefix != cp.tokens { fail .InvalidPrefix }
+    let n = altra.lfm.state_capacity(s.state)
+    let retained = payload(altra.lfm.state_capacity(cp.state))?
+    if retained > max_bytes { fail .BudgetRefused }
+    clone_budget(s,n,max_bytes-retained)?
+    let staged = altra.lfm.state_migrate(cp.state,n)?
+    let new_tokens = cp.tokens[0..cp.tokens.len()].to_vec()
+    let new_logits = cp.logits[0..cp.logits.len()].to_vec()
+    s.state = move staged
+    s.tokens = move new_tokens
+    s.logits = move new_logits
+    s.revision += 1
+}
+
+pub fn resize(model: BoundModel, mut s: Session, expected: u64, context: u64,
+    max_bytes: u64, cancelled: bool) fails {ContextError, altra.lfm.LfmError} {
+    authorize(model,s,expected)?
+    if cancelled { fail ContextError.Cancelled }
+    clone_budget(s,context,max_bytes)?
+    let staged = altra.lfm.state_migrate(s.state,context)?
+    let new_tokens = Vec.with_capacity<u64>(context)
+    for token in s.tokens { new_tokens.push(token) }
+    s.state = move staged
+    s.tokens = move new_tokens
+    s.revision += 1
+}
+
+priv fn check_prefix(existing: [u64], proposed: [u64]) fails {ContextError} {
+    if proposed.len() < existing.len() || proposed[0..existing.len()] != existing { fail .InvalidPrefix }
+    for id in proposed { if id >= 128000 { fail ContextError.TokenOutOfRange } }
+}
+
+@derive(Copy)
+pub struct PrefillResult {
+    pub reused: u64
+    pub computed: u64
+    pub revision: u64
+}
+
+// Exact prefix only: mismatches must create a new session or restore a compatible
+// checkpoint. All suffix steps execute in a staged state, committing together.
+// Cancellation is accepted at call/token batch boundaries, not asynchronously
+// during the synchronous native graph.
+pub fn prefill(model: BoundModel, mut s: Session, expected: u64, prompt: [u64],
+    max_bytes: u64, cancelled: bool) -> PrefillResult
+    needs {std.tasks.Tasks} fails {ContextError, altra.lfm.LfmError, altra.cpu.CpuError} {
+    authorize(model,s,expected)?
+    if cancelled { fail ContextError.Cancelled }
+    check_prefix(s.tokens,prompt)?
+    let prior = s.tokens.len()
+    let n = altra.lfm.state_capacity(s.state)
+    if prompt.len() > n { fail ContextError.ContextFull }
+    if prior == prompt.len() {
+        return PrefillResult {reused: prior, computed: 0, revision: s.revision}
+    }
+    clone_budget(s,n,max_bytes)?
+    let pending = altra.lfm.state_migrate(s.state,n)?
+    let logits = Vec.new<f32>()
+    for token in prompt[prior..prompt.len()] {
+        logits = altra.lfm.step(altra.session.view_of(model.bytes),model.header,mut pending,token,s.fast,0)?
+    }
+    let new_tokens = prompt.to_vec()
+    s.state = move pending
+    s.tokens = move new_tokens
+    s.logits = move logits
+    s.revision += 1
+    PrefillResult {reused: prior, computed: prompt.len()-prior, revision: s.revision}
+}
+
+pub fn propose(s: Session, max_ngram: u64, depth: u64, max_scan: u64) -> Vec<u64> {
+    // Hard limits apply even when caller asks for arbitrarily large work.
+    altra.model.lookup_draft(s.tokens,std.num.min(max_ngram,8),std.num.min(depth,8),std.num.min(max_scan,4096))
+}
+
+pub struct DraftResult {
+    pub emitted: Vec<u64>
+    pub accepted: u64
+    pub correction: Option<u64>
+    pub bonus: Option<u64>
+    pub revision: u64
+}
+
+pub fn greedy_next(s: Session) -> u64 fails {ContextError} {
+    if s.logits.len() != 128000 { fail .MissingLogits }
+    let .Ok(next) = altra.model.greedy_argmax(s.logits) else { fail .InvalidLogits }
+    next
+}
+
+// Scalar target-law verification. No batched acceleration is claimed. It
+// never executes a mismatching draft token. Each selected token is advanced
+// through actual LFM step before it becomes visible. Atomic commit publishes
+// neither state nor emitted output if any target step fails.
+pub fn verify_draft(model: BoundModel, mut s: Session, expected: u64,
+    proposal: [u64], remaining: u64, eos: u64, max_bytes: u64, cancelled: bool)
+    -> DraftResult needs {std.tasks.Tasks} fails {ContextError, altra.lfm.LfmError, altra.cpu.CpuError} {
+    authorize(model,s,expected)?
+    if cancelled { fail ContextError.Cancelled }
+    if proposal.len() > 8 || eos >= 128000 { fail ContextError.TokenOutOfRange }
+    for token in proposal { if token >= 128000 { fail ContextError.TokenOutOfRange } }
+    let emitted = Vec.new<u64>()
+    let accepted: u64 = 0
+    let correction: Option<u64> = .None
+    let bonus: Option<u64> = .None
+    let n = altra.lfm.state_capacity(s.state)
+    let budget = std.num.min(remaining,n-s.tokens.len())
+    if remaining > 0 && budget == 0 { fail ContextError.ContextFull }
+    if budget == 0 || (s.tokens.len() > 0 && s.tokens[s.tokens.len()-1] == eos) {
+        return DraftResult {emitted:move emitted,accepted:accepted,correction:correction,bonus:bonus,revision:s.revision}
+    }
+    let _ = greedy_next(s)?
+    clone_budget(s,n,max_bytes)?
+    let pending = altra.lfm.state_migrate(s.state,n)?
+    let logits = s.logits[0..s.logits.len()].to_vec()
+    for i in 0..std.num.min(budget,proposal.len()+1) {
+        let .Ok(next) = altra.model.greedy_argmax(logits) else { fail .InvalidLogits }
+        let stop = false
+        if i >= proposal.len() {
+            bonus = .Some(next)
+            stop = true
+        } else if next == proposal[i] {
+            accepted += 1
+        } else {
+            correction = .Some(next)
+            stop = true
+        }
+        logits = altra.lfm.step(altra.session.view_of(model.bytes),model.header,mut pending,next,s.fast,0)?
+        emitted.push(next)
+        if stop || next == eos { break }
+    }
+    if emitted.len() > 0 {
+        let new_tokens = Vec.with_capacity<u64>(n)
+        for id in s.tokens { new_tokens.push(id) }
+        for id in emitted { new_tokens.push(id) }
+        s.state = move pending
+        s.logits = move logits
+        s.tokens = move new_tokens
+        s.revision += 1
+    }
+    DraftResult {emitted:move emitted,accepted:accepted,correction:correction,bonus:bonus,revision:s.revision}
+}
+
+test "exact prefix rejects edits, truncation and invalid IDs" {
+    check_prefix([1,2],[1,2,3])?
+    assert (try check_prefix([1,2],[1,3])).is_err()
+    assert (try check_prefix([1,2],[1])).is_err()
+    assert (try check_prefix([1,2],[1,2,128000])).is_err()
+}

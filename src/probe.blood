@@ -1,0 +1,70 @@
+namespace altra.gpu_probe
+
+pub fn run_probe() needs { std.sys.Stdio, std.Unsafe, altra.gpu.Loader, altra.gpu.CL } fails { std.sys.IoError } {
+        let p = altra.gpu.probe()
+        let label = match p.state {
+            .LoaderMissing => "loader-missing"
+            .SymbolMissing => "symbol-missing"
+            .NoPlatform => "no-platform"
+            .NoGpu => "no-gpu"
+            .ApiError(code) => "api-error ${code}"
+            .TooManyPlatforms => "too-many-platforms"
+            .Available => "driver-reports-gpu (hardware qualification separate)"
+        }
+        std.sys.Stdio.write_out("OpenCL status=${label}; platforms=${p.platforms}; devices=${p.devices}\n")?
+        if p.state is .Available {
+            let w = [1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32, 5.0_f32, 6.0_f32]
+            let x = [3.0_f32, -1.0_f32, 2.0_f32]
+            let y = [0.0_f32, 0.0_f32]
+            let run = try altra.gpu.matvec_f32(w, x, 2, 3, mut y, 1024)
+            let result = if run.is_ok() && y[0] == 7.0_f32 && y[1] == 19.0_f32 { "fixture parity passed" } else { "fixture parity failed/unavailable" }
+            std.sys.Stdio.write_out("OpenCL matrix-vector status=${result}\n")?
+            let q8 = altra.gpu.q8_smoke_fixture()
+            std.sys.Stdio.write_out("OpenCL packed Q8_0 / serial partition fixture=${q8}\n")?
+        }
+}
+
+// Hardware qualification hook over actual immutable GGUF rows; never reports
+// an unavailable backend as CPU/GPU parity. The two paths are serial, not overlap.
+pub fn run_model_probe(path: str) -> u8
+    needs {std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.Unsafe,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError} {
+    let p=altra.gpu.probe()
+    if !(p.state is .Available) {
+        std.sys.Stdio.eprintln("No available OpenCL GPU; real model GPU test not run.")
+        return 2
+    }
+    let model=altra.session.open(path,3*1024*1024*1024,16*1024*1024)?
+    defer {let cleanup:Option<()> = try altra.session.close(move model)
+        if cleanup.is_none() {std.sys.Stdio.eprintln("Mapping cleanup failed.")}
+    }
+    let data=altra.session.view_of(model)
+    let .Ok(header)=altra.gguf.inspect_header(data,data.len()) else {return 2}
+    for t in header.tensors {
+        if t.name=="token_embd.weight" && t.type_code==8 && t.dims.len()==2 && t.dims[0]%32==0 && t.dims[0]>0 && t.dims[0]<=8192 && t.dims[1]>=64 {
+            let cols=t.dims[0]
+            let size=64*(cols/32)*34
+            if t.offset>data.len() || size>data.len()-t.offset {return 2}
+            let w=data[t.offset..t.offset+size]
+            let x=Vec.filled<f32>(cols,0.0)
+            for i in 0..cols {x[i]=((i%17).to_f32()-8.0)/8.0}
+            let cpu=Vec.filled<f32>(64,0.0)
+            let gpu=Vec.filled<f32>(64,0.0)
+            let mixed=Vec.filled<f32>(64,0.0)
+            if (try altra.cpu.matvec_q8_0(w,x,mut cpu)).is_err(){return 2}
+            if (try altra.gpu.matvec_q8_0(w,x,64,cols.to_u32(),mut gpu,8*1024*1024)).is_err(){return 2}
+            if (try altra.gpu.partitioned_q8_0(w,x,64,cols.to_u32(),32,mut mixed,8*1024*1024)).is_err(){return 2}
+            let max_error=0.0_f32
+            let ok=true
+            for i in 0..64 {
+                let err=std.num.max(std.f32.abs(cpu[i]-gpu[i]),std.f32.abs(cpu[i]-mixed[i]))
+                max_error=std.num.max(max_error,err)
+                if err>0.0001*std.num.max(1.0_f32,std.f32.abs(cpu[i])) {ok=false}
+            }
+            std.sys.Stdio.write_out("Actual model Q8_0 rows=64 cols=${cols}; serial partition=32+32; max_abs_error=${max_error}; parity=${ok}\n")?
+            return if ok {0} else {2}
+        }
+    }
+    std.sys.Stdio.eprintln("No supported Q8_0 embedding tensor.")
+    2
+}

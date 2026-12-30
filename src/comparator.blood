@@ -1,0 +1,125 @@
+namespace altra.comparator
+
+/// Pinned external synthetic compute baseline. These samples are not end-to-end ALTRA timing.
+pub struct BenchRow {
+    pub build_commit: str
+    pub model_filename: str
+    pub prompt_count: u64
+    pub generation_count: u64
+    pub threads: u64
+    pub raw_samples_ns: Vec<u64>
+}
+
+pub struct ExternalReport {
+    pub model: str
+    pub bench_executable: str
+    pub bench_sha256: str
+    pub model_sha256: str
+    pub prompt_count: u64
+    pub generation_count: u64
+    pub repeats: u64
+    pub timeout_ns: u64
+    pub process_ns: u64
+    pub row: Option<BenchRow>
+    pub status: str
+    pub stable_hashes: bool
+    pub stdout_hex: str
+    pub stderr_hex: str
+}
+
+priv fn number(json:std.json.Value,key:str) -> Option<u64> {
+    if (try json.get(key)) is .Ok(v) { return v.as_u64() }
+    .None
+}
+priv fn string_field(json:std.json.Value,key:str) -> Option<str> {
+    if (try json.get(key)) is .Ok(v) { return v.as_str() }
+    .None
+}
+
+/// Parse only pinned schema and exact intended configuration. Fail closed on unsupported output.
+pub fn parse_row(raw:[u8], model:str, prompt:u64, gen:u64, repeats:u64) -> Option<BenchRow> {
+    let parsed = try std.json.Value.parse_bytes(raw)
+    let .Ok(j) = parsed else { return .None }
+    if string_field(j,"build_commit") != .Some("7b923e60a") ||
+       number(j,"build_number") != .Some(13368) || string_field(j,"backends") != .Some("CPU") ||
+       string_field(j,"model_filename") != .Some(model.clone()) ||
+       string_field(j,"type_k") != .Some("f32") || string_field(j,"type_v") != .Some("f32") ||
+       number(j,"n_threads") != .Some(1) || number(j,"n_gpu_layers") != .Some(0) ||
+       number(j,"n_batch") != .Some(1) || number(j,"n_ubatch") != .Some(1) ||
+       number(j,"flash_attn") != .Some(0) || number(j,"n_depth") != .Some(0) ||
+       number(j,"n_prompt") != .Some(prompt) || number(j,"n_gen") != .Some(gen) { return .None }
+    let .Ok(samples) = (try j.get("samples_ns")) else { return .None }
+    if !samples.is_array() || samples.len() != repeats || repeats < 5 { return .None }
+    let durations = Vec.new<u64>()
+    for i in 0..samples.len() {
+        let .Ok(v) = (try samples.at(i)) else { return .None }
+        let .Some(ns) = v.as_u64() else { return .None }
+        if ns == 0 { return .None }
+        durations.push(ns)
+    }
+    .Some(BenchRow {build_commit:"7b923e60a",model_filename:model.clone(),prompt_count:prompt,
+        generation_count:gen,threads:1,raw_samples_ns:durations})
+}
+
+pub fn run(bench:str,model:str,prompt:u64,gen:u64,repeats:u64,timeout_ns:u64) -> Option<ExternalReport>
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !altra.bench.absolute_path(bench) || !altra.bench.absolute_path(model) ||
+       prompt == 0 || gen == 0 || prompt > 128 || gen > 128 || prompt+gen > 129 ||
+       repeats < 5 || repeats > 20 || timeout_ns < 1000000 || timeout_ns > 180000000000 { return .None }
+    let .Some(bench_hash) = altra.bench.hash_file(bench) else { return .None }
+    let .Some(model_hash) = altra.bench.hash_file(model) else { return .None }
+    let cmd = std.sys.command(bench)
+    cmd.env = .Some(["LC_ALL=C","PATH=/usr/bin:/bin"])
+    for arg in ["-m",model.clone(),"--offline","-p","0","-n","0","-pg","$prompt,$gen","-r","$repeats",
+         "-t","1","-ngl","0","-ctk","f32","-ctv","f32","-fa","off","-b","1","-ub","1","-o","jsonl"] {
+        std.sys.arg(mut cmd,arg)
+    }
+    std.sys.timeout(mut cmd,timeout_ns)
+    let start = std.sys.Clock.now()
+    let result = try std.sys.run_bytes(cmd,262144)
+    let end = std.sys.Clock.now()
+    let row: Option<BenchRow> = .None
+    let stdout = ""
+    let stderr = ""
+    let status = "invalid_clock"
+    if result is .Err(err) { status = "io_error:${err.kind}" }
+    if result is .Ok(out) {
+        stdout = std.enc.hex_str(out.stdout)
+        stderr = std.enc.hex_str(out.stderr)
+        if out.timed_out { status = "timeout" }
+        else if out.truncated { status = "truncated" }
+        else if out.spawn.is_some() { status = "spawn_failure" }
+        else if out.status != (.Code {code:0}) { status = "nonzero:${out.status}" }
+        else if end > start {
+            row = parse_row(out.stdout,model,prompt,gen,repeats)
+            status = if row.is_some() {"external_synthetic_only"} else {"invalid_or_unmatched_schema"}
+        }
+    }
+    let stable = altra.bench.hash_file(bench) == .Some(bench_hash.clone()) && altra.bench.hash_file(model) == .Some(model_hash.clone())
+    if !stable { status = "changed_input"
+        row = .None }
+    .Some(ExternalReport {model:model.clone(),bench_executable:bench.clone(),bench_sha256:bench_hash,model_sha256:model_hash,
+        prompt_count:prompt,generation_count:gen,repeats:repeats,timeout_ns:timeout_ns,process_ns:if end > start {end-start} else {0},
+        row:row,status:status,stable_hashes:stable,stdout_hex:stdout,stderr_hex:stderr})
+}
+
+pub fn format_report(report:ExternalReport) -> str {
+    let msg = "llama.cpp official b13368 synthetic baseline schema=1\nstatus=${report.status}\ncomparison=NOT_MATCHED\nreason=synthetic token IDs not user prompt, timed compute phases differ from ALTRA fresh process, quality not measured by llama-bench\nwithin_process_compute_internal_warmup=true\nprocess_ns=${report.process_ns}\nexecutable=${report.bench_executable}\nsha256=${report.bench_sha256}\nmodel=${report.model}\nmodel_sha256=${report.model_sha256}\ninput_stable=${report.stable_hashes}\ntimeout_ns=${report.timeout_ns}\nargv=-m <model> --offline -p 0 -n 0 -pg ${report.prompt_count},${report.generation_count} -r ${report.repeats} -t 1 -ngl 0 -ctk f32 -ctv f32 -fa off -b 1 -ub 1 -o jsonl\nenvironment=LC_ALL=C PATH=/usr/bin:/bin\n"
+    if report.row is .Some(row) {
+        for sample in row.raw_samples_ns { msg.push("synthetic_compute_sample_ns=$sample\n") }
+    }
+    msg.push("stdout_hex=${report.stdout_hex}\nstderr_hex=${report.stderr_hex}\n")
+    msg
+}
+
+test "pinned JSON validation rejects incorrect settings and sample count" {
+    let good = """
+{"build_commit":"7b923e60a","build_number":13368,"backends":"CPU","model_filename":"/m","type_k":"f32","type_v":"f32","n_threads":1,"n_gpu_layers":0,"n_batch":1,"n_ubatch":1,"flash_attn":0,"n_depth":0,"n_prompt":2,"n_gen":2,"samples_ns":[1,2,3,4,5]}
+"""
+    let parsed = parse_row(std.bytes.of_str(good),"/m",2,2,5)
+    assert parsed.is_some()
+    assert parse_row(std.bytes.of_str(good),"/other",2,2,5).is_none()
+    assert parse_row(std.bytes.of_str(good),"/m",2,2,6).is_none()
+    assert parse_row(std.bytes.of_str(good.replace("13368","13369")),"/m",2,2,5).is_none()
+    assert parse_row(std.bytes.of_str(good.replace("[1,2,3,4,5]","[0,2,3,4,5]")),"/m",2,2,5).is_none()
+}

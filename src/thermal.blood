@@ -1,0 +1,181 @@
+namespace altra.thermal
+
+/// Application-level budget advice only. Never changes hardware or OS settings.
+@derive(Copy, Eq)
+pub enum Phase { Calibrating, Stable, Degraded, Recovering }
+
+@derive(Copy)
+pub struct Config {
+    pub sample_period_ns: u64
+    pub stale_after_ns: u64
+    pub dwell_ns: u64
+    pub consecutive_threshold: u64
+    pub healthy_workers: u64
+    pub conservative_workers: u64
+    pub min_available_bytes: u64
+    // Must be explicitly calibrated for the named sensor; absent disables temperature control.
+    pub hot_millideg_c: Option<i64>
+    pub cool_millideg_c: Option<i64>
+}
+
+pub struct Sample {
+    pub stamp_ns: u64
+    pub available_bytes: Option<u64>
+    pub sensor_name: Option<str>
+    pub temperature_millideg_c: Option<i64>
+    pub on_ac: Option<bool>
+}
+
+@derive(Copy)
+pub struct Advice {
+    pub phase: Phase
+    pub max_workers: u64
+    pub allow_prefetch: bool
+    pub allow_draft: bool
+    pub stale: bool
+    pub generation: u64
+}
+
+pub struct Controller {
+    pub config: Config
+    pub sensor_name: Option<str>
+    pub last_sample_ns: Option<u64>
+    pub consecutive_hot: u64
+    pub consecutive_cool: u64
+    pub last_transition_ns: u64
+    pub pressure: bool
+    pub sensor_unknown: bool
+    pub advice: Advice
+}
+
+pub fn init(config: Config, sensor_name: Option<str>, now_ns: u64) -> Option<Controller> {
+    if config.sample_period_ns < 100000000 || config.stale_after_ns < config.sample_period_ns ||
+       config.dwell_ns < config.sample_period_ns || config.consecutive_threshold < 2 ||
+       config.consecutive_threshold > 100 || config.conservative_workers == 0 ||
+       config.healthy_workers < config.conservative_workers || config.healthy_workers > 1024 { return .None }
+    if config.hot_millideg_c.is_some() || config.cool_millideg_c.is_some() {
+        let .Some(hot) = config.hot_millideg_c else { return .None }
+        let .Some(cool) = config.cool_millideg_c else { return .None }
+        if cool >= hot || cool < -50000 || hot > 200000 || sensor_name.is_none() { return .None }
+    }
+    .Some(Controller {config:config, sensor_name:sensor_name.clone(), last_sample_ns:.None,
+        consecutive_hot:0, consecutive_cool:0, last_transition_ns:now_ns, pressure:false,sensor_unknown:false,
+        advice:Advice {phase:.Calibrating,max_workers:config.conservative_workers,
+            allow_prefetch:false,allow_draft:false,stale:true,generation:0}})
+}
+
+/// Capture one profile outside the token loop. Do not aggregate unrelated thermal zones.
+pub fn from_profile(profile: altra.host.HardwareProfile, sensor_name: Option<str>) -> Sample {
+    let temp: Option<i64> = .None
+    if sensor_name is .Some(name) {
+        for zone in profile.thermal_zones {
+            if zone.name == name { temp = zone.temperature_millideg_c }
+        }
+    }
+    Sample {stamp_ns:profile.captured_ns,available_bytes:profile.available_ram_upper_bound_bytes,
+        sensor_name:sensor_name.clone(),temperature_millideg_c:temp,on_ac:profile.on_ac}
+}
+
+/// Accept only ordered, coarse samples from the chosen sensor. Unknown memory is never treated as ample.
+pub fn record(mut ctrl: Controller, sample: Sample) -> bool {
+    if ctrl.last_sample_ns is .Some(last) {
+        if sample.stamp_ns <= last || sample.stamp_ns-last < ctrl.config.sample_period_ns { return false }
+        if sample.stamp_ns-last > ctrl.config.stale_after_ns {
+            ctrl.consecutive_hot = 0
+            ctrl.consecutive_cool = 0
+        }
+    }
+    ctrl.last_sample_ns = .Some(sample.stamp_ns)
+    ctrl.pressure = sample.available_bytes.is_none() || (sample.available_bytes ?? 0) < ctrl.config.min_available_bytes
+    ctrl.sensor_unknown = false
+    let hot = ctrl.pressure
+    let cool = !ctrl.pressure
+    if ctrl.config.hot_millideg_c is .Some(high) {
+        if sample.sensor_name != ctrl.sensor_name || sample.temperature_millideg_c.is_none() {
+            cool = false
+            ctrl.sensor_unknown = true
+        } else if sample.temperature_millideg_c is .Some(t) {
+            if t < -50000 || t > 200000 { cool = false
+                ctrl.sensor_unknown = true }
+            else {
+                hot = hot || t >= high
+                cool = cool && t <= (ctrl.config.cool_millideg_c ?? high)
+            }
+        }
+    }
+    ctrl.consecutive_hot = if hot {std.num.min(ctrl.consecutive_hot+1,ctrl.config.consecutive_threshold)} else {0}
+    ctrl.consecutive_cool = if cool {std.num.min(ctrl.consecutive_cool+1,ctrl.config.consecutive_threshold)} else {0}
+    true
+}
+
+/// Caller invokes only at a legal scheduler boundary. Safety constraints override dwell;
+/// lifting restrictions requires successive qualifying samples and a full dwell period.
+pub fn at_boundary(mut ctrl: Controller, now_ns: u64) -> Advice {
+    let fresh = false
+    if ctrl.last_sample_ns is .Some(stamp) {
+        fresh = now_ns >= stamp && now_ns-stamp <= ctrl.config.stale_after_ns
+    }
+    let phase = ctrl.advice.phase
+    let dwell = now_ns >= ctrl.last_transition_ns && now_ns-ctrl.last_transition_ns >= ctrl.config.dwell_ns
+    if !fresh || ctrl.pressure || ctrl.sensor_unknown || ctrl.consecutive_hot >= ctrl.config.consecutive_threshold {
+        phase = .Degraded
+        // Cannot count pre-failure evidence toward recovery.
+        ctrl.consecutive_cool = 0
+    } else if ctrl.consecutive_cool >= ctrl.config.consecutive_threshold && dwell {
+        if phase == .Degraded { phase = .Recovering }
+        else { phase = .Stable }
+    }
+    let high = phase == .Stable && fresh && !ctrl.pressure
+    let next_workers = if high { ctrl.config.healthy_workers } else { ctrl.config.conservative_workers }
+    if phase != ctrl.advice.phase || next_workers != ctrl.advice.max_workers ||
+        ctrl.advice.stale != !fresh {
+        if phase != ctrl.advice.phase || next_workers != ctrl.advice.max_workers { ctrl.last_transition_ns = now_ns }
+        ctrl.advice = Advice { phase:phase,max_workers:next_workers,allow_prefetch:high,allow_draft:high,
+            stale:!fresh,generation:ctrl.advice.generation+1 }
+        if phase == .Recovering { ctrl.consecutive_cool = 0 }
+    }
+    ctrl.advice
+}
+
+priv fn test_config() -> Config {
+    Config {sample_period_ns:1000000000, stale_after_ns:3000000000, dwell_ns:2000000000,
+        consecutive_threshold:2, healthy_workers:8, conservative_workers:2,
+        min_available_bytes:1000, hot_millideg_c:.Some(85000),cool_millideg_c:.Some(75000)}
+}
+priv fn fixture(t:u64, temp:Option<i64>, memory:Option<u64>) -> Sample {
+    Sample {stamp_ns:t,available_bytes:memory,sensor_name:.Some("zone"),temperature_millideg_c:temp,on_ac:.None}
+}
+test "coarse evidence and dwell prevent single sample transitions; stale data is conservative" {
+    let .Some(c) = init(test_config(),.Some("zone"),0) else { assert false
+        return }
+    assert record(mut c,fixture(1000000000,.Some(70000),.Some(5000)))
+    assert at_boundary(mut c,1000000000).phase == .Calibrating
+    assert !record(mut c,fixture(1500000000,.Some(70000),.Some(5000)))
+    assert record(mut c,fixture(2000000000,.Some(70000),.Some(5000)))
+    assert at_boundary(mut c,2000000000).phase == .Stable
+    assert record(mut c,fixture(3000000000,.Some(90000),.Some(5000)))
+    assert at_boundary(mut c,3000000000).phase == .Stable
+    assert record(mut c,fixture(4000000000,.Some(90000),.Some(5000)))
+    assert at_boundary(mut c,4000000000).phase == .Degraded
+    assert record(mut c,fixture(5000000000,.Some(70000),.Some(5000)))
+    assert record(mut c,fixture(6000000000,.Some(70000),.Some(5000)))
+    assert at_boundary(mut c,6000000000).phase == .Recovering
+    assert record(mut c,fixture(7000000000,.Some(70000),.Some(5000)))
+    assert record(mut c,fixture(8000000000,.Some(70000),.Some(5000)))
+    assert at_boundary(mut c,8000000000).phase == .Stable
+    assert at_boundary(mut c,12000000000).stale
+    assert c.advice.max_workers == 2
+}
+test "pressure or unknown memory immediately limits nonessential work" {
+    let .Some(c) = init(test_config(),.Some("zone"),0) else { assert false
+        return }
+    assert record(mut c,fixture(1000000000,.Some(70000),.Some(5000)))
+    assert record(mut c,fixture(2000000000,.Some(70000),.Some(5000)))
+    assert at_boundary(mut c,2000000000).allow_prefetch
+    assert record(mut c,fixture(3000000000,.Some(70000),.None))
+    let advice = at_boundary(mut c,3000000000)
+    assert advice.phase == .Degraded && !advice.allow_prefetch && !advice.allow_draft
+    assert record(mut c,fixture(4000000000,.None,.Some(5000)))
+    assert record(mut c,fixture(5000000000,.None,.Some(5000)))
+    assert at_boundary(mut c,5000000000).phase == .Degraded
+}

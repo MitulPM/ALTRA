@@ -1,0 +1,54 @@
+namespace altra.session
+
+/// A single synchronous CPU model mapping plus conservatively admitted
+/// workspace. The lease tracks the actual mapping lifetime, not merely plans.
+/// The operating system may still page mapped weights; this is not a resident
+/// memory guarantee. Input model files must not be mutated while mapped.
+pub linear struct MappedModel {
+    priv map: std.ReadMap
+    priv ledger: altra.policy.Ledger
+    priv lease: altra.policy.LeaseId
+    priv reader: altra.policy.Ticket
+}
+
+pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
+    needs { std.sys.Fs, std.sys.Clock }
+    fails {std.sys.IoError, altra.policy.AdmissionError} {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.len > limit { fail .NoCapacity }
+    let profile = altra.host.discover()
+    let available = profile.available_ram_upper_bound_bytes ?? 0
+    let budget = altra.policy.Budget {
+        topology: .Discrete
+        capacity: altra.policy.Bytes {host: available, device: 0, pinned: 0}
+        headroom: altra.policy.Bytes {host: 256 * 1024 * 1024, device: 0, pinned: 0}
+        mandatory_min: altra.policy.zero_bytes()
+    }
+    let ledger = altra.policy.ledger_new(move budget, 2, 2)?
+    let claim = altra.policy.Bytes {host: altra.policy.add_checked(st.len, workspace)?, device: 0, pinned: 0}
+    let lease = altra.policy.reserve(mut ledger, claim, .Mandatory)?
+    let mapped = std.sys.Fs.mmap_ro_fd(fd)?
+    errdefer { let _ = try std.ReadMap.close(move mapped) }
+    let after = std.sys.Fs.stat_fd(fd)?
+    if after != st || mapped.len() != st.len { fail .Stale }
+    altra.policy.mark_allocated(mut ledger, lease)?
+    altra.policy.mark_ready(mut ledger, lease)?
+    let reader = altra.policy.retain_read(mut ledger, lease)?
+    MappedModel {map: move mapped, ledger: move ledger, lease, reader}
+}
+
+pub fn view_of(model: MappedModel) -> [u8] from { model } {
+    model.map.view_of()
+}
+
+pub fn close(move model: MappedModel)
+    fails { std.os.Errno, altra.policy.AdmissionError } {
+    let MappedModel {map, ledger, lease, reader} = move model
+    // At this point the caller cannot hold a live borrowed slice. Map
+    // teardown actually happens before the accounting entry is retired.
+    std.ReadMap.close(move map)?
+    altra.policy.release_read(mut ledger, reader)?
+    altra.policy.retire(mut ledger, lease)?
+}

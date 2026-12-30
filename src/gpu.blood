@@ -1,0 +1,477 @@
+namespace altra.gpu
+
+/// Optional Linux x86-64 OpenCL ICD, never selected as a CPU fallback.
+pub extern service Loader {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn close(handle: u64) -> i32 = "dlclose"
+}
+
+pub extern service CL {
+    @indirect fn platforms(fp: u64, count: u32, @ptr mut ids: [u64], mut found: u32) -> i32
+    @indirect fn devices(fp: u64, platform: u64, kind: u64, count: u32, @ptr mut ids: [u64], mut found: u32) -> i32
+    @indirect fn device_info_u64(fp: u64, device: u64, property: u32, bytes: u64, mut result: u64, out_size: u64) -> i32
+    @indirect fn create_context(fp: u64, props: u64, count: u32, mut device: u64, callback: u64, user: u64, mut err: i32) -> u64
+    @indirect fn create_queue(fp: u64, context: u64, device: u64, props: u64, mut err: i32) -> u64
+    @indirect fn create_program(fp: u64, context: u64, count: u32, mut source: u64, lengths: u64, mut err: i32) -> u64
+    @indirect fn build_program(fp: u64, program: u64, count: u32, mut device: u64, options: u64, notify: u64, user: u64) -> i32
+    @indirect fn create_kernel(fp: u64, program: u64, name: std.ffi.CStr, mut err: i32) -> u64
+    @indirect fn input_buffer(fp: u64, context: u64, flags: u64, bytes: u64, @ptr data: [f32], mut err: i32) -> u64
+    @indirect fn packed_input_buffer(fp: u64, context: u64, flags: u64, bytes: u64, @ptr data: [u8], mut err: i32) -> u64
+    @indirect fn output_buffer(fp: u64, context: u64, flags: u64, bytes: u64, data: u64, mut err: i32) -> u64
+    @indirect fn set_arg_handle(fp: u64, kernel: u64, index: u32, bytes: u64, mut value: u64) -> i32
+    @indirect fn set_arg_u32(fp: u64, kernel: u64, index: u32, bytes: u64, mut value: u32) -> i32
+    @indirect fn enqueue(fp: u64, queue: u64, kernel: u64, dim: u32, offset: u64, mut global: u64, local: u64, events: u32, wait: u64, event: u64) -> i32
+    @indirect fn read_buffer(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr mut out: [f32], events: u32, wait: u64, event: u64) -> i32
+    @indirect fn release(fp: u64, handle: u64) -> i32
+}
+
+@derive(Copy)
+pub enum State {
+    LoaderMissing
+    SymbolMissing
+    NoPlatform
+    NoGpu
+    ApiError(i32)
+    TooManyPlatforms
+    Available
+}
+
+@derive(Copy)
+pub struct Probe {
+    pub state: State
+    pub platforms: u32
+    pub devices: u32
+}
+
+priv fn inspect(handle: u64) -> Probe needs { Loader, CL } {
+    let platform_fn = Loader.symbol(handle, c"clGetPlatformIDs")
+    let device_fn = Loader.symbol(handle, c"clGetDeviceIDs")
+    if platform_fn == 0 || device_fn == 0 {
+        return Probe { state: .SymbolMissing, platforms: 0, devices: 0 }
+    }
+    let ids = Vec.new<u64>()
+    for _ in 0..32 {
+        ids.push(0)
+    }
+    let found: u32 = 0
+    let err = CL.platforms(platform_fn, 32, mut ids[0..ids.len()], mut found)
+    if err == -1001 {
+        return Probe { state: .NoPlatform, platforms: 0, devices: 0 }
+    }
+    if err != 0 {
+        return Probe { state: .ApiError(err), platforms: 0, devices: 0 }
+    }
+    if found == 0 {
+        return Probe { state: .NoPlatform, platforms: 0, devices: 0 }
+    }
+    if found > 32 {
+        return Probe { state: .TooManyPlatforms, platforms: found, devices: 0 }
+    }
+    let devices = Vec.new<u64>()
+    devices.push(0)
+    let total: u32 = 0
+    for i in 0..found.to_u64() {
+        let n: u32 = 0
+        let rc = CL.devices(device_fn, ids[i], 4, 1, mut devices[0..devices.len()], mut n)
+        if rc == 0 {
+            if n > std.u32.MAX - total {
+                return Probe { state: .ApiError(-30), platforms: found, devices: total }
+            }
+            total = total + n
+        } else if rc != -1 {
+            return Probe { state: .ApiError(rc), platforms: found, devices: total }
+        }
+    }
+    let state = if total == 0 { State.NoGpu } else { State.Available }
+    Probe { state: state, platforms: found, devices: total }
+}
+
+pub fn probe() -> Probe needs { Loader, CL } {
+    let handle = Loader.open(c"libOpenCL.so.1", 2)
+    if handle == 0 {
+        return Probe { state: .LoaderMissing, platforms: 0, devices: 0 }
+    }
+    let result = inspect(handle)
+    let closed = Loader.close(handle)
+    if closed != 0 {
+        return Probe { state: .ApiError(closed), platforms: result.platforms, devices: result.devices }
+    }
+    result
+}
+
+test "OpenCL discovery does not invent GPUs" {
+    provide { std.Unsafe, Loader, CL } {
+        let result = probe()
+        assert(result.devices == 0 || result.platforms > 0)
+        match result.state {
+            .Available => assert(result.devices > 0)
+            .NoPlatform => assert(result.platforms == 0 && result.devices == 0)
+            .NoGpu => assert(result.devices == 0)
+            _ => {}
+        }
+    }
+}
+
+/// Checked reference GPU operation; GPU execution is never replaced by CPU work.
+@derive(Copy)
+pub enum KernelError {
+    InvalidShape
+    BudgetExceeded
+    LoaderMissing
+    MissingSymbol
+    NoGpu
+    Driver(i32)
+    NullHandle
+    NonFinite
+    CpuFailure
+}
+
+priv fn checked_status(code: i32) fails { KernelError } {
+    if code != 0 { fail KernelError.Driver(code) }
+}
+
+priv fn checked_handle(ptr: u64, status: i32) -> u64 fails { KernelError } {
+    checked_status(status)?
+    if ptr == 0 { fail KernelError.NullHandle }
+    ptr
+}
+
+priv fn get_symbol(handle: u64, name: std.ffi.CStr) -> u64 needs { Loader } fails { KernelError } {
+    let sym = Loader.symbol(handle, name)
+    if sym == 0 { fail KernelError.MissingSymbol }
+    sym
+}
+
+priv fn first_gpu(handle: u64) -> u64 needs { Loader, CL } fails { KernelError } {
+    let platform_fn = get_symbol(handle, c"clGetPlatformIDs")?
+    let device_fn = get_symbol(handle, c"clGetDeviceIDs")?
+    let ids = Vec.new<u64>()
+    for _ in 0..32 { ids.push(0) }
+    let found: u32 = 0
+    let err = CL.platforms(platform_fn, 32, mut ids[0..ids.len()], mut found)
+    if err == -1001 { fail KernelError.NoGpu }
+    checked_status(err)?
+    if found > 32 { fail KernelError.BudgetExceeded }
+    let devices = Vec.new<u64>()
+    devices.push(0)
+    for i in 0..found.to_u64() {
+        let n: u32 = 0
+        let rc = CL.devices(device_fn, ids[i], 4, 1, mut devices[0..devices.len()], mut n)
+        if rc == 0 {
+            if n > 0 && devices[0] != 0 { return devices[0] }
+        } else if rc != -1 {
+            fail KernelError.Driver(rc)
+        }
+    }
+    fail KernelError.NoGpu
+}
+
+priv fn release_native(function: u64, object: u64) needs { CL } {
+    // Cleanup runs even on early failures. The only externally owned object
+    // is returned data, never a driver handle.
+    let _status = CL.release(function, object)
+}
+
+/// Host and device allocation limits are checked before any submit.
+/// Each row writes one independent output. No relaxed-math build option.
+priv fn run_matvec(handle: u64, weights: [f32], packed_weights: [u8], packed: bool, input: [f32], rows: u32, cols: u32, mut output: [f32], budget: u64) needs { Loader, CL } fails { KernelError } {
+    let device = first_gpu(handle)?
+    let info = get_symbol(handle, c"clGetDeviceInfo")?
+    let max_alloc: u64 = 0
+    let total_mem: u64 = 0
+    checked_status(CL.device_info_u64(info, device, 0x1010, 8, mut max_alloc, 0))?
+    checked_status(CL.device_info_u64(info, device, 0x101f, 8, mut total_mem, 0))?
+    let wbytes = if packed { packed_weights.len() } else { weights.len() * 4 }
+    let ibytes = input.len() * 4
+    let obytes = output.len() * 4
+    if wbytes > max_alloc || ibytes > max_alloc || obytes > max_alloc ||
+        wbytes + ibytes + obytes > total_mem || wbytes + ibytes + obytes > budget {
+        fail KernelError.BudgetExceeded
+    }
+
+    // Resolve the entire operation before acquiring any resources.
+    let context_fn = get_symbol(handle, c"clCreateContext")?
+    let queue_fn = get_symbol(handle, c"clCreateCommandQueue")?
+    let program_fn = get_symbol(handle, c"clCreateProgramWithSource")?
+    let build_fn = get_symbol(handle, c"clBuildProgram")?
+    let kernel_fn = get_symbol(handle, c"clCreateKernel")?
+    let buffer_fn = get_symbol(handle, c"clCreateBuffer")?
+    let set_arg_fn = get_symbol(handle, c"clSetKernelArg")?
+    let enqueue_fn = get_symbol(handle, c"clEnqueueNDRangeKernel")?
+    let read_fn = get_symbol(handle, c"clEnqueueReadBuffer")?
+    let finish_fn = get_symbol(handle, c"clFinish")?
+    let free_context = get_symbol(handle, c"clReleaseContext")?
+    let free_queue = get_symbol(handle, c"clReleaseCommandQueue")?
+    let free_program = get_symbol(handle, c"clReleaseProgram")?
+    let free_kernel = get_symbol(handle, c"clReleaseKernel")?
+    let free_buffer = get_symbol(handle, c"clReleaseMemObject")?
+
+    let err: i32 = 0
+    let dev = device
+    let ctx_raw = CL.create_context(context_fn, 0, 1, mut dev, 0, 0, mut err)
+    let context = checked_handle(ctx_raw, err)?
+    defer release_native(free_context, context)
+    let queue_raw = CL.create_queue(queue_fn, context, device, 0, mut err)
+    let queue = checked_handle(queue_raw, err)?
+    defer release_native(free_queue, queue)
+    let dense_source = c"__kernel void altra_matvec(__global const float *w,__global const float *x,__global float *y,uint cols){size_t r=get_global_id(0); float sum=0.0f; for(uint c=0;c<cols;++c){sum+=w[r*(size_t)cols+c]*x[c];} y[r]=sum;}"
+    let packed_source = c"#pragma OPENCL FP_CONTRACT OFF\nfloat altra_half(uint h){ uint e=(h>>10)&31u; uint f=h&1023u; float v=e==0?((float)f*0x1p-24f):as_float(((e+112u)<<23)|(f<<13)); return (h&32768u)?-v:v; } __kernel void altra_matvec(__global const uchar *w,__global const float *x,__global float *y,uint cols){ size_t r=get_global_id(0); size_t nb=(size_t)(cols/32u); float total=0.0f; for(size_t b=0;b<nb;++b){ size_t o=(r*nb+b)*34u; uint h=(uint)w[o]|((uint)w[o+1]<<8); float d=altra_half(h); float sum=0.0f; for(uint c=0;c<32u;++c){ int q=(int)w[o+2u+c]; if(q>=128)q-=256; sum+=(float)q*x[b*32u+c]; } total+=d*sum; } y[r]=total; }"
+    let source = if packed { packed_source } else { dense_source }
+    let src_ptr = source.as_ptr()
+    let program_raw = CL.create_program(program_fn, context, 1, mut src_ptr, 0, mut err)
+    let program = checked_handle(program_raw, err)?
+    defer release_native(free_program, program)
+    checked_status(CL.build_program(build_fn, program, 1, mut dev, 0, 0, 0))?
+    let kernel_raw = CL.create_kernel(kernel_fn, program, c"altra_matvec", mut err)
+    let kernel = checked_handle(kernel_raw, err)?
+    defer release_native(free_kernel, kernel)
+    let w_raw = if packed {
+        CL.packed_input_buffer(buffer_fn, context, 36, wbytes, packed_weights, mut err)
+    } else {
+        CL.input_buffer(buffer_fn, context, 36, wbytes, weights, mut err)
+    }
+    let wb = checked_handle(w_raw, err)?
+    defer release_native(free_buffer, wb)
+    let x_raw = CL.input_buffer(buffer_fn, context, 36, ibytes, input, mut err)
+    let xb = checked_handle(x_raw, err)?
+    defer release_native(free_buffer, xb)
+    let y_raw = CL.output_buffer(buffer_fn, context, 2, obytes, 0, mut err)
+    let yb = checked_handle(y_raw, err)?
+    defer release_native(free_buffer, yb)
+
+    let w_arg = wb
+    let x_arg = xb
+    let y_arg = yb
+    let c_arg = cols
+    checked_status(CL.set_arg_handle(set_arg_fn, kernel, 0, 8, mut w_arg))?
+    checked_status(CL.set_arg_handle(set_arg_fn, kernel, 1, 8, mut x_arg))?
+    checked_status(CL.set_arg_handle(set_arg_fn, kernel, 2, 8, mut y_arg))?
+    checked_status(CL.set_arg_u32(set_arg_fn, kernel, 3, 4, mut c_arg))?
+    let global_count = rows.to_u64()
+    checked_status(CL.enqueue(enqueue_fn, queue, kernel, 1, 0, mut global_count, 0, 0, 0, 0))?
+    // Always complete outstanding commands before releasing their resources.
+    defer release_native(finish_fn, queue)
+    checked_status(CL.read_buffer(read_fn, queue, yb, 1, 0, obytes, mut output, 0, 0, 0))?
+    checked_status(CL.release(finish_fn, queue))?
+}
+
+pub fn matvec_f32(weights: [f32], input: [f32], rows: u32, cols: u32, mut output: [f32], budget_bytes: u64) needs { Loader, CL } fails { KernelError } {
+    if rows == 0 || cols == 0 || rows.to_u64() * cols.to_u64() != weights.len() ||
+       input.len() != cols.to_u64() || output.len() != rows.to_u64() {
+        fail KernelError.InvalidShape
+    }
+    // Input buffers use host copies. Bound sum and individual sizes; cap any
+    // single cold submission to 512MiB until profiling qualifies more.
+    if weights.len() > 134217728 || input.len() > 134217728 || output.len() > 134217728 {
+        fail KernelError.BudgetExceeded
+    }
+    let cells = weights.len() + input.len() + output.len()
+    if cells > 134217728 || cells + output.len() > budget_bytes / 4 {
+        fail KernelError.BudgetExceeded
+    }
+    validate_finite(weights)?
+    validate_finite(input)?
+    let handle = Loader.open(c"libOpenCL.so.1", 2)
+    if handle == 0 { fail KernelError.LoaderMissing }
+    defer close_native(handle)
+    // Caller's output remains untouched if driver reports a failed submit.
+    let staging = Vec.new<f32>()
+    for _ in 0..output.len() { staging.push(0.0) }
+    let no_packed: [u8] = []
+    run_matvec(handle, weights, no_packed, false, input, rows, cols, mut staging[0..staging.len()], budget_bytes - output.len() * 4)?
+    validate_finite(staging[0..staging.len()])?
+    for i in 0..output.len() { output[i] = staging[i] }
+}
+
+priv fn close_native(handle: u64) needs { Loader } {
+    let _status = Loader.close(handle)
+}
+
+test "GPU matvec never silently substitutes CPU work; native submit when driver exposes GPU" {
+    provide { std.Unsafe, Loader, CL } {
+        let weights = [1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32, 5.0_f32, 6.0_f32]
+        let input = [3.0_f32, -1.0_f32, 2.0_f32]
+        let output = [-99.0_f32, -99.0_f32]
+        let status = probe()
+        let result = try matvec_f32(weights, input, 2, 3, mut output, 1024)
+        match status.state {
+            .Available => {
+                // Actual native GPU driver execution, not a CPU fixture.
+                assert(result.is_ok())
+                assert(output[0] == 7.0_f32)
+                assert(output[1] == 19.0_f32)
+            }
+            _ => {
+                assert(result.is_err())
+                assert(output[0] == -99.0_f32 && output[1] == -99.0_f32)
+            }
+        }
+        let invalid = try matvec_f32(weights, input, 2, 2, mut output, 1024)
+        assert(invalid.is_err())
+        let overbudget = try matvec_f32(weights, input, 2, 3, mut output, 4)
+        assert(overbudget.is_err())
+    }
+}
+
+priv fn validate_finite(values: [f32]) fails { KernelError } {
+    for x in values {
+        if !std.f32.is_finite(x) { fail KernelError.NonFinite }
+    }
+}
+
+/// Validate GGUF Q8_0 packing and finite little-endian scales before
+/// any device allocation. Input/output vectors are f32, weights 34 B/block.
+priv fn q8_row_bytes(weights: [u8], input: [f32], rows: u32, cols: u32, out_len: u64) -> u64 fails { KernelError } {
+    if rows == 0 || cols == 0 || cols % 32 != 0 ||
+        input.len() != cols.to_u64() || out_len != rows.to_u64() {
+        fail KernelError.InvalidShape
+    }
+    let row_bytes = (cols.to_u64() / 32) * 34
+    if row_bytes > 536870912 || weights.len() > 536870912 {
+        fail KernelError.BudgetExceeded
+    }
+    if rows.to_u64() > 536870912 / row_bytes ||
+        weights.len() != rows.to_u64() * row_bytes {
+        fail KernelError.InvalidShape
+    }
+    validate_finite(input)?
+    for block in 0..(weights.len()/34) {
+        let off = block * 34
+        let h = weights[off].to_u16() | (weights[off+1].to_u16()<<8)
+        if ((h>>10)&31) == 31 { fail KernelError.NonFinite }
+    }
+    row_bytes
+}
+
+/// Cold packed-GPU operation; never expands the weight tensor on the host,
+/// and dequantizes each scalar within the GPU row's accumulation loop.
+/// Budget accounts for device weights/input/output plus host result staging.
+pub fn matvec_q8_0(weights: [u8], input: [f32], rows: u32, cols: u32, mut output: [f32], budget_bytes: u64) needs { Loader, CL } fails { KernelError } {
+    let _stride = q8_row_bytes(weights, input, rows, cols, output.len())?
+    let staging_bytes = rows.to_u64() * 4
+    let device_bytes = weights.len() + input.len() * 4 + staging_bytes
+    if device_bytes + staging_bytes > budget_bytes || device_bytes + staging_bytes > 536870912 {
+        fail KernelError.BudgetExceeded
+    }
+    let handle = Loader.open(c"libOpenCL.so.1", 2)
+    if handle == 0 { fail KernelError.LoaderMissing }
+    defer close_native(handle)
+    let stage = Vec.new<f32>()
+    for _ in 0..output.len() { stage.push(0.0) }
+    let no_dense: [f32] = []
+    run_matvec(handle, no_dense, weights, true, input, rows, cols, mut stage[0..stage.len()], budget_bytes-staging_bytes)?
+    validate_finite(stage[0..stage.len()])?
+    for i in 0..output.len() { output[i] = stage[i] }
+}
+
+/// Partition Q8_0 rows at a fixed legal boundary; no overlap or speed
+/// is claimed by this serial reference. GPU prefix runs through the actual
+/// driver, CPU suffix through the existing exact scalar Q8_0 engine.
+/// A missing GPU or either branch failure leaves caller output unchanged.
+pub fn partitioned_q8_0(weights: [u8], input: [f32], rows: u32, cols: u32, gpu_rows: u32, mut output: [f32], budget_bytes: u64) needs { Loader, CL } fails { KernelError } {
+    if gpu_rows == 0 || gpu_rows >= rows { fail KernelError.InvalidShape }
+    let row_bytes = q8_row_bytes(weights, input, rows, cols, output.len())?
+    let gpu_bytes = row_bytes * gpu_rows.to_u64()
+    let device_bytes = gpu_bytes + input.len() * 4 + gpu_rows.to_u64() * 4
+    let stage_bytes = rows.to_u64() * 4
+    if device_bytes + stage_bytes > budget_bytes || device_bytes + stage_bytes > 536870912 {
+        fail KernelError.BudgetExceeded
+    }
+    let handle = Loader.open(c"libOpenCL.so.1", 2)
+    if handle == 0 { fail KernelError.LoaderMissing }
+    defer close_native(handle)
+    let all = Vec.new<f32>()
+    for _ in 0..output.len() { all.push(0.0) }
+    let no_dense: [f32] = []
+    run_matvec(handle, no_dense, weights[0..gpu_bytes], true, input, gpu_rows, cols, mut all[0..gpu_rows.to_u64()], budget_bytes-stage_bytes)?
+    let cpu_result = try altra.cpu.matvec_q8_0(weights[gpu_bytes..weights.len()], input, mut all[gpu_rows.to_u64()..all.len()])
+    if cpu_result.is_err() { fail KernelError.CpuFailure }
+    validate_finite(all[0..all.len()])?
+    for i in 0..output.len() { output[i] = all[i] }
+}
+
+/// Small mixed-scale 2x64 Q8_0 fixture; both a CPU and a genuine GPU
+/// implementation must agree with the independently calculated outputs.
+priv fn q8_fixture_data() -> (Vec<u8>, Vec<f32>) {
+    let w = Vec.new<u8>()
+    for _ in 0..136 { w.push(0) }
+    w[1] = 60
+    w[2] = 128
+    w[35] = 184
+    w[36] = 127
+    w[69] = 64
+    w[70] = 255
+    w[103] = 52
+    w[104] = 8
+    let x = Vec.new<f32>()
+    for _ in 0..64 { x.push(0.0) }
+    x[0] = 2.0
+    x[32] = -2.0
+    (move w, move x)
+}
+
+pub fn q8_smoke_fixture() -> bool needs { Loader, CL } {
+    let (w,x) = q8_fixture_data()
+    let y = [-99.0_f32, -99.0_f32]
+    let q = try matvec_q8_0(w[0..w.len()], x[0..x.len()], 2, 64, mut y, 4096)
+    if q.is_err() || y[0] != -129.0 || y[1] != -8.0 { return false }
+    let z = [-99.0_f32, -99.0_f32]
+    let mixed = try partitioned_q8_0(w[0..w.len()], x[0..x.len()], 2, 64, 1, mut z, 4096)
+    mixed.is_ok() && z[0] == -129.0 && z[1] == -8.0
+}
+
+test "Packed Q8_0 signed extremes, multiple block scales and exact split; native GPU when available" {
+    provide { std.Unsafe, Loader, CL } {
+        let p = probe()
+        let ok = q8_smoke_fixture()
+        assert(ok == (p.state is .Available))
+
+        let w = Vec.new<u8>()
+        for _ in 0..68 { w.push(0) }
+        w[1] = 60
+        w[2] = 128
+        w[35] = 64
+        w[36] = 127
+        let x = Vec.new<f32>()
+        for _ in 0..32 { x.push(0.0) }
+        x[0] = 1.0
+        let y = [-99.0_f32, -99.0_f32]
+        let result = try matvec_q8_0(w[0..w.len()], x[0..x.len()], 2, 32, mut y, 4096)
+        if p.state is .Available {
+            assert(result.is_ok())
+            assert(y[0] == -128.0 && y[1] == 254.0)
+        } else {
+            assert(result.is_err())
+            assert(y[0] == -99.0 && y[1] == -99.0)
+        }
+        let z = [-77.0_f32, -77.0_f32]
+        let mixed = try partitioned_q8_0(w[0..w.len()], x[0..x.len()], 2, 32, 1, mut z, 4096)
+        if p.state is .Available {
+            assert(mixed.is_ok())
+            assert(z[0] == -128.0 && z[1] == 254.0)
+        } else {
+            assert(mixed.is_err())
+            assert(z[0] == -77.0 && z[1] == -77.0)
+        }
+
+        let bad = try matvec_q8_0(w[0..67], x[0..x.len()], 2, 32, mut y, 4096)
+        assert(bad.is_err())
+        let no_budget = try matvec_q8_0(w[0..w.len()], x[0..x.len()], 2, 32, mut y, 16)
+        assert(no_budget.is_err())
+        let no_split = try partitioned_q8_0(w[0..w.len()], x[0..x.len()], 2, 32, 2, mut y, 4096)
+        assert(no_split.is_err())
+        w[35] = 124
+        let nonfinite = try matvec_q8_0(w[0..w.len()], x[0..x.len()], 2, 32, mut y, 4096)
+        assert(nonfinite.is_err())
+    }
+}
+
+
+test "Packed fixture CPU oracle independent of GPU availability" {
+    let (w,x) = q8_fixture_data()
+    let y = [0.0_f32, 0.0_f32]
+    let ok = try altra.cpu.matvec_q8_0(w[0..w.len()], x[0..x.len()], mut y)
+    assert(ok.is_ok())
+    assert(y[0] == -129.0 && y[1] == -8.0)
+}

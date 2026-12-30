@@ -1,0 +1,241 @@
+namespace altra.bench
+
+/// Short, fresh-process scalar/fast comparison; not phase-separated or a laptop qualification.
+@derive(Copy, Eq)
+pub enum ResultKind { Success, Timeout, LaunchFailure, NonzeroExit, Truncated, InvalidTokens, InvalidClock }
+
+pub struct Observation {
+    pub phase: str
+    pub pair: u64
+    pub fast: bool
+    pub duration_ns: u64
+    pub exit: str
+    pub kind: ResultKind
+    pub tokens: Vec<u64>
+    pub raw_stdout_hex: str
+    pub raw_stderr_hex: str
+}
+
+pub struct BenchmarkReport {
+    pub executable: str
+    pub model: str
+    pub executable_sha256: str
+    pub model_sha256: str
+    pub lfm: bool
+    pub steps: u64
+    pub prompt_ids: Vec<str>
+    pub repeat_count: u64
+    pub timeout_ns: u64
+    pub host: str
+    pub input_stable: bool
+    pub accepted: bool
+    pub observations: Vec<Observation>
+    pub scalar_p50_ns: Option<u64>
+    pub fast_p50_ns: Option<u64>
+    pub scalar_p95_ns: Option<u64>
+    pub fast_p95_ns: Option<u64>
+}
+
+pub fn absolute_path(path: str) -> bool {
+    if !path.starts_with("/") || path.len() > 4096 { return false }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn decimal_id(text: str, vocab: u64) -> Option<u64> {
+    if text.len() == 0 || text.len() > 10 { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    let value: Option<u64> = try std.num.parse_u64(text)
+    if value is .Some(v) {
+        if v < vocab { return .Some(v) }
+    }
+    .None
+}
+
+pub fn parse_tokens(bytes: [u8], steps: u64, vocab: u64, eos: u64) -> Option<Vec<u64>> {
+    let raw: Option<str> = try std.text.from_utf8_slice(bytes)
+    let .Some(text) = raw else { return .None }
+    let lines = text.lines()
+    let ids = Vec.new<u64>()
+    for line in lines {
+        let .Some(id) = decimal_id(line, vocab) else { return .None }
+        if ids.len() >= steps { return .None }
+        if ids.len() > 0 && ids[ids.len()-1] == eos { return .None }
+        ids.push(id)
+    }
+    if ids.len() == 0 || (ids.len() < steps && ids[ids.len()-1] != eos) { return .None }
+    .Some(ids)
+}
+
+pub fn hash_file(path: str) -> Option<str> needs {std.sys.Fs, std.sys.Process} {
+    let before: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = before else { return .None }
+    if st.kind != .File { return .None }
+    let cmd = std.sys.command("/usr/bin/sha256sum")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, 120000000000)
+    let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 8192)
+    let .Some(output) = result else { return .None }
+    if output.status != (.Code {code: 0}) || output.truncated || output.timed_out || output.spawn.is_some() { return .None }
+    let after: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if after != before { return .None }
+    if output.stdout.len() < 66 { return .None }
+    let digest: Option<str> = try std.text.from_utf8_slice(output.stdout[0..64])
+    if digest is .Some(hex) {
+        let decoded: Option<Vec<u8>> = try std.enc.hex_decode_vec(hex)
+        if decoded.is_some() { return .Some(hex) }
+    }
+    .None
+}
+
+priv fn command_name(lfm: bool, fast: bool) -> str {
+    if lfm { if fast { "lfm-run-ids-fast" } else { "lfm-run-ids" } }
+    else { if fast { "run-ids-fast" } else { "run-ids" } }
+}
+
+priv fn observation(phase: str, pair: u64, fast: bool, duration: u64, exit: str, kind: ResultKind,
+    ids: Vec<u64>, stdout: str, stderr: str) -> Observation {
+    Observation { phase: phase.clone(), pair: pair, fast: fast, duration_ns: duration, exit: exit.clone(), kind: kind,
+        tokens: ids.clone(), raw_stdout_hex: stdout.clone(), raw_stderr_hex: stderr.clone() }
+}
+
+priv fn error_kind(kind: std.sys.IoKind) -> ResultKind {
+    if kind == .TimedOut { return .Timeout }
+    .LaunchFailure
+}
+
+priv fn execute(exe: str, path: str, steps: u64, ids: [str], timeout_ns: u64, lfm: bool,
+    phase: str, pair: u64, fast: bool) -> Observation needs {std.sys.Process, std.sys.Clock} {
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, command_name(lfm, fast))
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "$steps")
+    for id in ids { std.sys.arg(mut cmd, id) }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let start = std.sys.Clock.now()
+    let result = try std.sys.run_bytes(cmd, 65536)
+    let end = std.sys.Clock.now()
+    let duration = if end > start { end - start } else { 0 }
+    if result is .Err(err) {
+        let kind = error_kind(err.kind)
+        return observation(phase,pair,fast,duration,"io_error:${err.kind}",kind,[],"","")
+    }
+    let .Ok(out) = result else {
+        return observation(phase,pair,fast,duration,"io_error",.LaunchFailure,[],"","")
+    }
+    let raw_out = std.enc.hex_str(out.stdout)
+    let raw_err = std.enc.hex_str(out.stderr)
+    let exit = "${out.status}"
+    if out.spawn.is_some() { return observation(phase, pair, fast, duration, exit, .LaunchFailure, [], raw_out, raw_err) }
+    if out.timed_out { return observation(phase, pair, fast, duration, exit, .Timeout, [], raw_out, raw_err) }
+    if out.truncated { return observation(phase, pair, fast, duration, exit, .Truncated, [], raw_out, raw_err) }
+    if out.status != (.Code {code: 0}) { return observation(phase, pair, fast, duration, exit, .NonzeroExit, [], raw_out, raw_err) }
+    if duration == 0 { return observation(phase, pair, fast, duration, exit, .InvalidClock, [], raw_out, raw_err) }
+    let vocab: u64 = if lfm { 128000 } else { 32000 }
+    let eos: u64 = if lfm { 124900 } else { 2 }
+    let .Some(tokens) = parse_tokens(out.stdout, steps, vocab, eos) else {
+        return observation(phase, pair, fast, duration, exit, .InvalidTokens, [], raw_out, raw_err)
+    }
+    observation(phase, pair, fast, duration, exit, .Success, tokens, raw_out, raw_err)
+}
+
+priv fn percentile(samples: [u64], rank: u64) -> Option<u64> {
+    if samples.len() == 0 || rank == 0 || rank > 100 { return .None }
+    let sorted = samples.to_vec()
+    sorted.sort()
+    .Some(sorted[(sorted.len()*rank+99)/100-1])
+}
+
+pub fn run(executable:str, model:str, steps:u64, ids:[str], repeats:u64, timeout_ns:u64, lfm:bool)
+    -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if !absolute_path(executable) || !absolute_path(model) || repeats < 5 || repeats > 20 ||
+        steps == 0 || steps > 128 || ids.len() == 0 || ids.len() > 128 ||
+        steps+ids.len() > 129 || timeout_ns < 1000000 || timeout_ns > 180000000000 { return .None }
+    let vocab: u64 = if lfm { 128000 } else { 32000 }
+    for id in ids { if decimal_id(id,vocab).is_none() { return .None } }
+    let .Some(exe_hash) = hash_file(executable) else { return .None }
+    let .Some(model_hash) = hash_file(model) else { return .None }
+    let host = altra.host.format_profile(altra.host.discover())
+    let rows = Vec.new<Observation>()
+    rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,"warmup",0,false))
+    rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,"warmup",0,true))
+    for pair in 0..repeats {
+        let fast_first = pair % 2 != 0
+        rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,"measured",pair+1,fast_first))
+        rows.push(execute(executable,model,steps,ids,timeout_ns,lfm,"measured",pair+1,!fast_first))
+    }
+    let stable = hash_file(executable) == .Some(exe_hash.clone()) && hash_file(model) == .Some(model_hash.clone())
+    let accepted = stable
+    let scalar = Vec.new<u64>()
+    let fast = Vec.new<u64>()
+    for row in rows {
+        if row.kind != .Success || row.tokens != rows[0].tokens { accepted = false }
+        if row.phase == "measured" && row.kind == .Success {
+            if row.fast { fast.push(row.duration_ns) } else { scalar.push(row.duration_ns) }
+        }
+    }
+    .Some(BenchmarkReport {executable: executable.clone(), model: model.clone(), executable_sha256: exe_hash, model_sha256: model_hash,
+        lfm: lfm, steps: steps, prompt_ids: ids.to_vec(), repeat_count: repeats, timeout_ns: timeout_ns,
+        host: host, input_stable: stable, accepted: accepted, observations: rows,
+        scalar_p50_ns: if accepted {percentile(scalar,50)} else {.None},
+        fast_p50_ns: if accepted {percentile(fast,50)} else {.None},
+        scalar_p95_ns: if accepted {percentile(scalar,95)} else {.None},
+        fast_p95_ns: if accepted {percentile(fast,95)} else {.None} })
+}
+
+priv fn show_optional(v: Option<u64>) -> str {
+    if v is .Some(n) { return "$n" }
+    "unknown"
+}
+
+priv fn show_kind(k: ResultKind) -> str {
+    match k {
+        .Success => "success"
+        .Timeout => "timeout"
+        .LaunchFailure => "launch_failure"
+        .NonzeroExit => "nonzero_exit"
+        .Truncated => "truncated"
+        .InvalidTokens => "invalid_tokens"
+        .InvalidClock => "invalid_clock"
+    }
+}
+
+pub fn format_report(report: BenchmarkReport) -> str {
+    let text = "ALTRA paired process benchmark schema=1\ncomparison=internal_scalar_fast\ncache=fresh_process_os_page_cache_uncontrolled\nclock=monotonic_end_to_end\nquality=exact_greedy_token_equality\nttft=unknown\nenergy=unknown\npeak_rss=unknown\nexternal_comparator=not_run\nenvironment=inherited_not_normalized\nexecutable=${report.executable}\nexecutable_sha256=${report.executable_sha256}\nmodel=${report.model}\nmodel_sha256=${report.model_sha256}\nsteps=${report.steps}\nrepeats=${report.repeat_count}\ntimeout_ns=${report.timeout_ns}\ninput_stable=${report.input_stable}\naccepted_internal_pairing=${report.accepted}\n"
+    text.push("prompt_ids=")
+    for id in report.prompt_ids { text.push("$id ") }
+    text.push("\nscalar_command=${command_name(report.lfm,false)}\nfast_command=${command_name(report.lfm,true)}\n")
+    text.push("scalar_p50_ns=${show_optional(report.scalar_p50_ns)}\nfast_p50_ns=${show_optional(report.fast_p50_ns)}\nscalar_p95_ns=${show_optional(report.scalar_p95_ns)}\nfast_p95_ns=${show_optional(report.fast_p95_ns)}\n")
+    text.push(report.host)
+    for row in report.observations {
+        text.push("run phase=${row.phase} pair=${row.pair} fast=${row.fast} status=${show_kind(row.kind)} elapsed_ns=${row.duration_ns} exit=${row.exit} committed_count=${row.tokens.len()}\n")
+        text.push("stdout_hex=${row.raw_stdout_hex}\nstderr_hex=${row.raw_stderr_hex}\n")
+    }
+    text
+}
+
+test "bounded parser rejects malformed early output and permits actual EOS" {
+    assert parse_tokens(std.bytes.of_str("123\n2\n"),4,32000,2) == .Some([123,2])
+    assert parse_tokens(std.bytes.of_str("123\n"),4,32000,2).is_none()
+    assert parse_tokens(std.bytes.of_str("2\n4\n"),2,32000,2).is_none()
+    assert parse_tokens(std.bytes.of_str("+1\n"),1,32000,2).is_none()
+    assert parse_tokens(std.bytes.of_str("99999\n"),1,32000,2).is_none()
+    assert parse_tokens(std.bytes.of_str("32\n58\n"),2,32000,2) == .Some([32,58])
+}
+test "typed process timeout is not a launch failure" {
+    assert error_kind(.TimedOut) == .Timeout
+    assert error_kind(.NotFound) == .LaunchFailure
+}
+test "literal arguments and nearest rank summary" {
+    assert absolute_path("/tmp/a model;not shell")
+    assert !absolute_path("../model")
+    assert !absolute_path("/tmp/a\nb")
+    assert percentile([90,20,60,30,40],50) == .Some(40)
+    assert percentile([90,20,60,30,40],95) == .Some(90)
+}

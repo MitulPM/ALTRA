@@ -85,3 +85,42 @@ test "invalid model merges and duplicate vocab reject" {
     let r = try build(move v, broken, move t, 1, 2, .None, true)
     assert r is .Err(.InvalidMerge)
 }
+
+test "selected Unicode general-category pretokenization and byte offsets" {
+    let text = "éclair Ελληνικά １２３４ 日本語🙂"
+    let .Ok(parts) = pretokenize_unicode_subset(text) else { assert false; return }
+    let expected: Vec<str> = ["éclair", " Ελληνικά", " ", "１２３", "４", " 日本語", "🙂"]
+    assert parts.len() == expected.len()
+    for i in 0..parts.len() {
+        assert text[parts[i].start..parts[i].end] == expected[i]
+    }
+    let .Ok(indic) = pretokenize_unicode_subset("हिन्दी") else { assert false; return }
+    let text2 = "हिन्दी"
+    let expected2: Vec<str> = ["ह", "िन", "्द", "ी"]
+    assert indic.len() == expected2.len()
+    for i in 0..indic.len() {
+        assert text2[indic[i].start..indic[i].end] == expected2[i]
+    }
+}
+
+test "Unicode exact number versus alphabetic-derived property and whitespace" {
+    let text = "a²b ⅧIX hello"
+    let .Ok(parts) = pretokenize_unicode_subset(text) else { assert false; return }
+    let expected: Vec<str> = ["a", "²", "b", " ", "Ⅷ", "IX", " hello"]
+    assert parts.len() == expected.len()
+    for i in 0..parts.len() { assert text[parts[i].start..parts[i].end] == expected[i] }
+}
+
+test "Unicode subset byte encoding and strict rejection beyond covered scalar ranges" {
+    let tokens: Vec<str> = ["Ã", "©", "Ã©", "é", "<|bos|>", "<|eos|>"]
+    let merges: Vec<str> = []
+    let types: Vec<i32> = [1, 1, 1, 1, 3, 3]
+    let tok = build(move tokens, merges, move types, 4, 5, .None, true)?
+    let .Ok(ids) = encode_unicode_subset(tok, "é", false) else { assert false; return }
+    assert ids == [2]
+    let .Ok(bytes) = decode_bytes(tok, ids, false) else { assert false; return }
+    assert bytes == [195, 169]
+    assert encode_unicode_subset(tok, "𐐀", false) is .Err(.UnsupportedText)
+    assert encode_unicode_subset(tok, "<|bos|>", false) is .Err(.UnsupportedSpecialText)
+    assert encode_simple_chat(tok, "", "hello", true) is .Err(.UnsupportedTemplate)
+}

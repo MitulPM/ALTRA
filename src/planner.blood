@@ -1,0 +1,150 @@
+namespace altra.planner
+
+/// Current CPU-only calibration. GPU transfer/overlap and thermal feedback
+/// become legal schedule candidates only after their own device qualification.
+pub struct CpuCalibration {
+    pub scalar_ns: u64
+    pub vector_ns: u64
+    pub compared_rows: u64
+    pub input_width: u64
+    pub numeric_match: bool
+}
+
+priv fn middle3(a: u64, b: u64, c: u64) -> u64 {
+    std.num.max(std.num.min(a,b), std.num.min(std.num.max(a,b),c))
+}
+
+pub fn calibrate_embedding(data: [u8], h: altra.gguf.ModelHeader, width: u64) -> Option<CpuCalibration> {
+    if width == 0 || width % 32 != 0 || width > 8192 { return .None }
+    let offset: Option<u64> = .None
+    let n: u64 = 0
+    for t in h.tensors {
+        if t.name == "token_embd.weight" && t.type_code == 8 && t.dims.len() == 2 && t.dims[0] == width {
+            offset = .Some(t.offset)
+            n = std.num.min(t.dims[1], 256)
+        }
+    }
+    let .Some(start) = offset else { return .None }
+    if n == 0 { return .None }
+    let len = n * (width / 32) * 34
+    if start > data.len() || len > data.len() - start { return .None }
+    let w = data[start..start+len]
+    let input = Vec.filled<f32>(width, 0.0)
+    for i in 0..width { input[i] = ((i%17).to_f32()-8.0)/8.0 }
+    let s = Vec.filled<f32>(n, 0.0)
+    let v = Vec.filled<f32>(n, 0.0)
+    let scalar_times = Vec.filled<u64>(3,0)
+    let vector_times = Vec.filled<u64>(3,0)
+    for i in 0..3 {
+        if i%2 == 0 {
+            let t = std.perf.now_ns()
+            let result = try altra.cpu.matvec_q8_0(w, input, mut s)
+            if result.is_err() { return .None }
+            scalar_times[i] = std.perf.now_ns()-t
+            let t2 = std.perf.now_ns()
+            let result2 = try altra.cpu.matvec_q8_0_simd(w, input, mut v)
+            if result2.is_err() { return .None }
+            vector_times[i] = std.perf.now_ns()-t2
+        } else {
+            let t = std.perf.now_ns()
+            let result = try altra.cpu.matvec_q8_0_simd(w, input, mut v)
+            if result.is_err() { return .None }
+            vector_times[i] = std.perf.now_ns()-t
+            let t2 = std.perf.now_ns()
+            let result2 = try altra.cpu.matvec_q8_0(w, input, mut s)
+            if result2.is_err() { return .None }
+            scalar_times[i] = std.perf.now_ns()-t2
+        }
+    }
+    let matches = true
+    for i in 0..n {
+        if std.f32.abs(s[i]-v[i]) > 0.0001*std.num.max(std.f32.abs(s[i]),1.0) {
+            matches = false
+        }
+    }
+    .Some(CpuCalibration {
+        scalar_ns: middle3(scalar_times[0],scalar_times[1],scalar_times[2])
+        vector_ns: middle3(vector_times[0],vector_times[1],vector_times[2])
+        compared_rows: n
+        input_width: width
+        numeric_match: matches
+    })
+}
+
+pub fn prefer_vector(c: CpuCalibration) -> bool {
+    c.numeric_match && c.scalar_ns > 0 && c.vector_ns > 0 &&
+    c.vector_ns.to_f64() < c.scalar_ns.to_f64() * 0.95
+}
+
+test "CPU planner only selects numerically matching measurable benefit" {
+    let good = CpuCalibration {scalar_ns:1000, vector_ns:400, compared_rows:32,input_width:32,numeric_match:true}
+    assert prefer_vector(good)
+    let uncertain = CpuCalibration {scalar_ns:1000, vector_ns:975, compared_rows:32,input_width:32,numeric_match:true}
+    assert !prefer_vector(uncertain)
+    let wrong = CpuCalibration {scalar_ns:1000,vector_ns:1,compared_rows:32,input_width:32,numeric_match:false}
+    assert !prefer_vector(wrong)
+}
+
+/// Compare representative real packed weights under the same activation values.
+/// This is a bounded setup observation; it does not qualify all shapes.
+pub struct ParallelCalibration {
+    pub sequential_ns: u64
+    pub parallel_ns: u64
+    pub rows: u64
+    pub workers: u64
+    pub exact_match: bool
+}
+
+pub fn calibrate_parallel(data: [u8], h: altra.gguf.ModelHeader, width: u64, workers: u64)
+    -> Option<ParallelCalibration> needs {std.tasks.Tasks} {
+    if workers < 2 || workers > 8 || width == 0 || width % 32 != 0 || width > 8192 { return .None }
+    let offset: Option<u64> = .None
+    let n: u64 = 0
+    for t in h.tensors {
+        if t.name == "token_embd.weight" && t.type_code == 8 && t.dims.len() == 2 && t.dims[0] == width {
+            offset = .Some(t.offset)
+            n = std.num.min(t.dims[1],2048)
+        }
+    }
+    let .Some(start) = offset else {return .None}
+    if n == 0 {return .None}
+    let len = n * (width/32) * 34
+    if start > data.len() || len > data.len()-start {return .None}
+    let weights = data[start..start+len]
+    let input = Vec.filled<f32>(width,0.0)
+    for i in 0..width {input[i]=((i%17).to_f32()-8.0)/8.0}
+    let a = Vec.filled<f32>(n,0.0)
+    let b = Vec.filled<f32>(n,0.0)
+    let at = Vec.filled<u64>(3,0)
+    let bt = Vec.filled<u64>(3,0)
+    for i in 0..3 {
+        if i%2 == 0 {
+            let t=std.perf.now_ns()
+            if (try altra.cpu.matvec_q8_0_simd(weights,input,mut a)).is_err() {return .None}
+            at[i]=std.perf.now_ns()-t
+            let q=std.perf.now_ns()
+            if (try altra.cpu.matvec_q8_0_parallel(weights,input,mut b,workers)).is_err() {return .None}
+            bt[i]=std.perf.now_ns()-q
+        } else {
+            let q=std.perf.now_ns()
+            if (try altra.cpu.matvec_q8_0_parallel(weights,input,mut b,workers)).is_err() {return .None}
+            bt[i]=std.perf.now_ns()-q
+            let t=std.perf.now_ns()
+            if (try altra.cpu.matvec_q8_0_simd(weights,input,mut a)).is_err() {return .None}
+            at[i]=std.perf.now_ns()-t
+        }
+    }
+    let exact=true
+    for i in 0..n {if a[i]!=b[i] {exact=false}}
+    .Some(ParallelCalibration {sequential_ns:middle3(at[0],at[1],at[2]),parallel_ns:middle3(bt[0],bt[1],bt[2]),rows:n,workers:workers,exact_match:exact})
+}
+
+pub fn prefer_parallel(c: ParallelCalibration) -> bool {
+    c.exact_match && c.sequential_ns>0 && c.parallel_ns>0 && c.parallel_ns.to_f64() < c.sequential_ns.to_f64()*0.85
+}
+
+test "parallel planner requires exact parity and meaningful measured benefit" {
+    assert prefer_parallel(ParallelCalibration {sequential_ns:100,parallel_ns:70,rows:2048,workers:4,exact_match:true})
+    assert !prefer_parallel(ParallelCalibration {sequential_ns:100,parallel_ns:70,rows:2048,workers:4,exact_match:false})
+    assert !prefer_parallel(ParallelCalibration {sequential_ns:100,parallel_ns:95,rows:2048,workers:4,exact_match:true})
+}

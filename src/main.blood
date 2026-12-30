@@ -14,19 +14,29 @@ Usage:
   altra status
   altra profile
   altra calibrate
+  altra gpu-probe
+  altra gpu-model-probe <model.gguf>
+  altra bench <absolute-binary> <absolute-model> <steps> <repeats>=5 <token IDs...>
+  altra external-bench <absolute-llama-bench-b13368> <absolute-model> <prompt-count> <generation-count> <repeats>=5
+  altra lfm-bench <absolute-binary> <absolute-LFM-model> <steps> <repeats>=5 <token IDs...>
   altra inspect <model.gguf>
   altra tokenize <TinyStories Q8_0.gguf> <prompt>
   altra run-ids <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra run <TinyStories Q8_0.gguf> <steps> <prompt>
   altra run-ids-fast <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra run-fast <TinyStories Q8_0.gguf> <steps> <prompt>
+  altra run-auto <TinyStories Q8_0.gguf> <steps> <prompt>
   altra lfm-run-ids <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
+  altra lfm-run-ids-parallel <LFM model> <steps> <workers> <prompt token IDs...>
   altra lfm-run-ids-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
-  altra lfm-tokenize <LFM2.5-2.6B Q8_0.gguf> <ASCII prompt>
-  altra lfm-run-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <ASCII prompt>
+  altra lfm-chat <LFM model> <steps> <system (or empty)> <user>
+  altra lfm-context <LFM model> <steps> <prompt token IDs...>
+  altra lfm-tokenize <LFM2.5-2.6B Q8_0.gguf> <supported Unicode prompt>
+  altra lfm-run-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <supported Unicode prompt>
+  altra lfm-run-auto <LFM2.5-2.6B Q8_0.gguf> <steps> <supported Unicode prompt>
 
-Narrow CPU references: TinyStories Q8_0 and LFM2.5-2.6B Q8_0 raw tokens/ASCII.
-No LFM chat-template interpretation, general model compatibility or GPU qualification.
+Narrow CPU references: TinyStories Q8_0 and LFM2.5-2.6B Q8_0 raw tokens, bounded Unicode subset and pinned simple-chat branch.
+No general model compatibility, generic chat-template interpreter or GPU qualification.
 """
 }
 
@@ -61,31 +71,6 @@ priv fn inspect_model(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
     2
 }
 
-priv fn reference_file(path: str, max_bytes: u64, workspace: u64) -> std.ReadMap
-    needs { std.sys.Fs, std.sys.Clock }
-    fails {std.sys.IoError, altra.policy.AdmissionError} {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer { std.sys.Fs.close_quiet(move fd) }
-    let st = std.sys.Fs.stat_fd(fd)?
-    let profile = altra.host.discover()
-    let available = profile.available_ram_upper_bound_bytes ?? 0
-    let budget = altra.policy.Budget {
-        topology: .Discrete
-        capacity: altra.policy.Bytes {host: available, device: 0, pinned: 0}
-        headroom: altra.policy.Bytes {host: 256 * 1024 * 1024, device: 0, pinned: 0}
-        mandatory_min: altra.policy.zero_bytes()
-    }
-    if st.kind != .File || st.len > max_bytes {
-        fail .NoCapacity
-    }
-    let claim = altra.policy.Bytes {host: altra.policy.add_checked(st.len, workspace)?, device: 0, pinned: 0}
-    if !altra.policy.fits(budget, claim, altra.policy.zero_bytes())? { fail .NoCapacity }
-    let mapped = std.sys.Fs.mmap_ro_fd(fd)?
-    errdefer { let _ = try std.ReadMap.close(move mapped) }
-    let after = std.sys.Fs.stat_fd(fd)?
-    if after != st || mapped.len() != st.len { fail .Stale }
-    move mapped
-}
 
 priv fn generate(data: [u8], header: altra.gguf.ModelHeader, tokens: [u64], steps: u64, fast: bool)
     -> Vec<u64> fails {altra.reference.ReferenceError, altra.cpu.CpuError} {
@@ -124,9 +109,12 @@ priv fn reference_run(path: str, steps: u64, ids: [str], fast: bool) -> u8
         }
         tokens.push(n)
     }
-    let data = reference_file(path, 64 * 1024 * 1024, 16 * 1024 * 1024)?
-    defer { let _ = try std.ReadMap.close(move data) }
-    let bytes = data.view_of()
+    let data = altra.session.open(path, 64 * 1024 * 1024, 16 * 1024 * 1024)?
+    defer {
+        let cleanup: Option<()> = try altra.session.close(move data)
+        if cleanup.is_none() { std.sys.Stdio.eprintln("Warning: model mapping cleanup failed.") }
+    }
+    let bytes = altra.session.view_of(data)
     let .Ok(header) = altra.gguf.inspect(bytes) else {
         std.sys.Stdio.eprintln("Invalid or unsupported GGUF reference artifact.")
         return 2
@@ -135,12 +123,15 @@ priv fn reference_run(path: str, steps: u64, ids: [str], fast: bool) -> u8
     0
 }
 
-priv fn reference_text(path: str, steps: u64, prompt: str, only_tokenize: bool, fast: bool) -> u8
+priv fn reference_text(path: str, steps: u64, prompt: str, only_tokenize: bool, fast: bool, auto: bool) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
     fails {std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError} {
-    let data = reference_file(path, 64 * 1024 * 1024, 16 * 1024 * 1024)?
-    defer { let _ = try std.ReadMap.close(move data) }
-    let bytes = data.view_of()
+    let data = altra.session.open(path, 64 * 1024 * 1024, 16 * 1024 * 1024)?
+    defer {
+        let cleanup: Option<()> = try altra.session.close(move data)
+        if cleanup.is_none() { std.sys.Stdio.eprintln("Warning: model mapping cleanup failed.") }
+    }
+    let bytes = altra.session.view_of(data)
     let .Ok(header) = altra.gguf.inspect(bytes) else {
         std.sys.Stdio.eprintln("Invalid or unsupported GGUF reference artifact.")
         return 2
@@ -152,15 +143,16 @@ priv fn reference_text(path: str, steps: u64, prompt: str, only_tokenize: bool, 
         print_ids(ids)?
         return 0
     }
-    let generated = generate(bytes, header, ids, steps, fast)?
+    let use_fast = if auto { select_vector(bytes, header, 288) } else { fast }
+    let generated = generate(bytes, header, ids, steps, use_fast)?
     let decoded = altra.tokenizer.decode(vocab, generated)?
     std.sys.Stdio.write_out(decoded.view_of())?
     std.sys.Stdio.write_out("\n")?
     0
 }
 
-priv fn lfm_run(path: str, steps: u64, ids: [str], fast: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+priv fn lfm_run(path: str, steps: u64, ids: [str], fast: bool, workers: u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails {std.sys.IoError, altra.lfm.LfmError, altra.cpu.CpuError, altra.policy.AdmissionError} {
     if steps == 0 || steps > 128 || ids.len() == 0 || ids.len() > 128 || ids.len() + steps > 129 {
         std.sys.Stdio.eprintln("LFM reference requires a bounded 128-position prompt and generation budget.")
@@ -175,9 +167,12 @@ priv fn lfm_run(path: str, steps: u64, ids: [str], fast: bool) -> u8
         }
         tokens.push(n)
     }
-    let data = reference_file(path, 3 * 1024 * 1024 * 1024, 256 * 1024 * 1024)?
-    defer { let _ = try std.ReadMap.close(move data) }
-    let bytes = data.view_of()
+    let data = altra.session.open(path, 3 * 1024 * 1024 * 1024, 256 * 1024 * 1024)?
+    defer {
+        let cleanup: Option<()> = try altra.session.close(move data)
+        if cleanup.is_none() { std.sys.Stdio.eprintln("Warning: model mapping cleanup failed.") }
+    }
+    let bytes = altra.session.view_of(data)
     let .Ok(header) = altra.gguf.inspect_header(bytes, bytes.len()) else {
         std.sys.Stdio.eprintln("Invalid or unsupported LFM GGUF artifact.")
         return 2
@@ -185,7 +180,12 @@ priv fn lfm_run(path: str, steps: u64, ids: [str], fast: bool) -> u8
     altra.lfm.validate_model(bytes, header)?
     let state = altra.lfm.state_new(128)?
     let logits = Vec.filled<f32>(128000, 0.0)
-    for token in tokens { logits = altra.lfm.step(bytes, header, mut state, token, fast)? }
+    let profile = altra.host.discover()
+    let logical = profile.logical_cpus ?? 1
+    let quota = if profile.cpu_quota_us.is_some() && (profile.cpu_period_us ?? 0) > 0 { std.num.max(1,(profile.cpu_quota_us ?? 0)/(profile.cpu_period_us ?? 1)) } else { logical }
+    let count = std.num.min(workers,std.num.min(logical,quota))
+    if workers > 1 { std.sys.Stdio.eprintln("CPU parallel worker cap: ${count}") }
+    for token in tokens { logits = altra.lfm.step(bytes, header, mut state, token, fast,count)? }
     for i in 0..steps {
         let .Ok(next) = altra.model.greedy_argmax(logits) else {
             std.sys.Stdio.eprintln("Invalid target logits.")
@@ -193,17 +193,20 @@ priv fn lfm_run(path: str, steps: u64, ids: [str], fast: bool) -> u8
         }
         std.sys.Stdio.write_out("${next}\n")?
         if next == 124900 || i + 1 == steps { break }
-        logits = altra.lfm.step(bytes, header, mut state, next, fast)?
+        logits = altra.lfm.step(bytes, header, mut state, next, fast,count)?
     }
     0
 }
 
-priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool, auto: bool, chat: bool, system: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails {std.sys.IoError, altra.lfm.LfmError, altra.cpu.CpuError, altra.policy.AdmissionError} {
-    let data = reference_file(path, 3 * 1024 * 1024 * 1024, 256 * 1024 * 1024)?
-    defer { let _ = try std.ReadMap.close(move data) }
-    let bytes = data.view_of()
+    let data = altra.session.open(path, 3 * 1024 * 1024 * 1024, 256 * 1024 * 1024)?
+    defer {
+        let cleanup: Option<()> = try altra.session.close(move data)
+        if cleanup.is_none() { std.sys.Stdio.eprintln("Warning: model mapping cleanup failed.") }
+    }
+    let bytes = altra.session.view_of(data)
     let .Ok(header) = altra.gguf.inspect_header(bytes, bytes.len()) else {
         std.sys.Stdio.eprintln("Invalid or unsupported LFM GGUF artifact.")
         return 2
@@ -213,8 +216,9 @@ priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool) -> u8
         std.sys.Stdio.eprintln("Unsupported LFM vocabulary.")
         return 2
     }
-    let .Ok(ids) = altra.lfmtokenizer.encode_ascii(tok, prompt, true) else {
-        std.sys.Stdio.eprintln("LFM currently supports bounded literal ASCII prompts only.")
+    let encoded = if chat { altra.lfmtokenizer.encode_simple_chat(tok, system, prompt, true) } else { altra.lfmtokenizer.encode_unicode_subset(tok, prompt, true) }
+    let .Ok(ids) = encoded else {
+        std.sys.Stdio.eprintln("Unsupported prompt or chat template; input must be within the qualified Unicode subset.")
         return 2
     }
     if only_tokenize {
@@ -225,9 +229,27 @@ priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool) -> u8
         std.sys.Stdio.eprintln("LFM raw-text reference budget exceeds 128 positions.")
         return 2
     }
+    let fast = if auto { select_vector(bytes, header, 2048) } else { true }
     let state = altra.lfm.state_new(128)?
     let logits = Vec.filled<f32>(128000, 0.0)
-    for id in ids { logits = altra.lfm.step(bytes, header, mut state, id, true)? }
+    let profile = altra.host.discover()
+    let logical = profile.logical_cpus ?? 1
+    let quota = if profile.cpu_quota_us.is_some() && (profile.cpu_period_us ?? 0)>0 {std.num.max(1,(profile.cpu_quota_us ?? 0)/(profile.cpu_period_us ?? 1))} else {logical}
+    let max_workers = std.num.min(4,std.num.min(logical,quota))
+    let candidate = 1
+    if auto && fast && max_workers>1 && (profile.available_ram_upper_bound_bytes ?? 0)>512*1024*1024 {
+        if altra.planner.calibrate_parallel(bytes,header,2048,max_workers) is .Some(c) {
+            if altra.planner.prefer_parallel(c) {candidate=max_workers}
+            std.sys.Stdio.eprintln("Parallel calibration: sequential=${c.sequential_ns}ns parallel=${c.parallel_ns}ns exact=${c.exact_match}; worker ceiling=${candidate}")
+        }
+    }
+    let thermal_config = altra.thermal.Config {sample_period_ns:1000000000, stale_after_ns:5000000000,dwell_ns:2000000000,consecutive_threshold:2,healthy_workers:candidate,conservative_workers:1,min_available_bytes:512*1024*1024,hot_millideg_c:.None,cool_millideg_c:.None}
+    let .Some(control) = altra.thermal.init(thermal_config,.None,profile.captured_ns) else {return 2}
+    let _ = altra.thermal.record(mut control,altra.thermal.from_profile(profile,.None))
+    for id in ids {
+        let count = worker_boundary(mut control)
+        logits = altra.lfm.step(bytes,header,mut state,id,fast,count)?
+    }
     let emitted = Vec.with_capacity<u64>(steps)
     for i in 0..steps {
         let .Ok(next) = altra.model.greedy_argmax(logits) else {
@@ -236,7 +258,7 @@ priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool) -> u8
         }
         emitted.push(next)
         if next == tok.eos_id || i + 1 == steps { break }
-        logits = altra.lfm.step(bytes, header, mut state, next, true)?
+        logits = altra.lfm.step(bytes, header, mut state, next, fast,worker_boundary(mut control))?
     }
     let .Ok(decoded) = altra.lfmtokenizer.decode_bytes(tok, emitted, false) else {
         std.sys.Stdio.eprintln("Invalid decoded token stream.")
@@ -247,8 +269,66 @@ priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool) -> u8
     0
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError } {
-    provide { std.sys.Host } {
+// At committed token boundaries, refresh only coarse read-only pressure telemetry.
+// No physical temperature thresholds are invented for unknown sensors.
+priv fn worker_boundary(mut control: altra.thermal.Controller) -> u64 needs {std.sys.Fs,std.sys.Clock} {
+    let now=std.sys.Clock.now()
+    if control.last_sample_ns.is_none() || now >= (control.last_sample_ns ?? 0)+control.config.sample_period_ns {
+        let profile=altra.host.discover()
+        let _=altra.thermal.record(mut control,altra.thermal.from_profile(profile,.None))
+    }
+    altra.thermal.at_boundary(mut control,std.sys.Clock.now()).max_workers
+}
+
+priv fn lfm_context(path: str, steps: u64, ids: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails {std.sys.IoError, altra.policy.AdmissionError, altra.lfm.LfmError, altra.cpu.CpuError, altra.context.ContextError} {
+    if steps == 0 || ids.len() == 0 || steps > 128 || ids.len() > 128 || ids.len()+steps > 128 { return 2 }
+    let prompt = Vec.with_capacity<u64>(ids.len())
+    for id in ids {
+        let n = std.num.parse_u64(id) ?? std.u64.MAX
+        if n >= 128000 { return 2 }
+        prompt.push(n)
+    }
+    let data = altra.session.open(path, 3*1024*1024*1024, 256*1024*1024)?
+    let bound = altra.context.bind(move data)?
+    defer { let cleanup: Option<()> = try altra.context.close(move bound)
+        if cleanup.is_none() { std.sys.Stdio.eprintln("Warning: context mapping cleanup failed.") }
+    }
+    let cap = 128*1024*1024
+    let s = altra.context.session_new(bound,ids.len()+steps,true,cap)?
+    let first = altra.context.prefill(bound,mut s,0,prompt,cap,false)?
+    let reused = altra.context.prefill(bound,mut s,first.revision,prompt,cap,false)?
+    std.sys.Stdio.eprintln("Context prefill: computed=${first.computed}; exact-prefix reused=${reused.reused}")
+    let remaining = steps
+    while remaining > 0 {
+        let proposal = altra.context.propose(s,4,4,128)
+        let rev = altra.context.revision(s)
+        let result = altra.context.verify_draft(bound,mut s,rev,proposal,remaining,124900,cap,false)?
+        if result.emitted.len() == 0 { break }
+        let stop = false
+        for token in result.emitted {
+            std.sys.Stdio.write_out("${token}\n")?
+            remaining -= 1
+            if token == 124900 { stop = true }
+        }
+        if stop { break }
+    }
+    0
+}
+
+priv fn select_vector(data: [u8], header: altra.gguf.ModelHeader, width: u64) -> bool needs { std.sys.Stdio } {
+    if altra.planner.calibrate_embedding(data, header, width) is .Some(c) {
+        let fast = altra.planner.prefer_vector(c)
+        std.sys.Stdio.eprintln("CPU calibration: scalar=${c.scalar_ns}ns vector=${c.vector_ns}ns matched=${c.numeric_match}; vector selected=${fast}")
+        return fast
+    }
+    std.sys.Stdio.eprintln("CPU calibration unavailable; selecting scalar reference.")
+    false
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError, altra.context.ContextError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
             std.sys.Stdio.write_out(help_text())?
@@ -274,6 +354,33 @@ pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, alt
             std.sys.Stdio.eprintln("CPU calibration unavailable.")
             return 2
         }
+        if args[0] == "gpu-probe" && args.len() == 1 {
+            provide { std.Unsafe, altra.gpu.Loader, altra.gpu.CL } { altra.gpu_probe.run_probe()? }
+            return 0
+        }
+        if args[0] == "gpu-model-probe" && args.len() == 2 {
+            provide {std.Unsafe,altra.gpu.Loader,altra.gpu.CL} { return altra.gpu_probe.run_model_probe(args[1])? }
+        }
+        if args[0] == "external-bench" && args.len() == 6 {
+            let p=std.num.parse_u64(args[3]) ?? 0
+            let g=std.num.parse_u64(args[4]) ?? 0
+            let r=std.num.parse_u64(args[5]) ?? 0
+            if altra.comparator.run(args[1],args[2],p,g,r,180000000000) is .Some(report) {
+                std.sys.Stdio.write_out(altra.comparator.format_report(report))?
+                return if report.row.is_some() {0} else {2}
+            }
+            return 2
+        }
+        if (args[0] == "bench" || args[0] == "lfm-bench") && args.len() >= 6 {
+            let steps = std.num.parse_u64(args[3]) ?? 0
+            let repeats = std.num.parse_u64(args[4]) ?? 0
+            if altra.bench.run(args[1], args[2], steps, args[5..args.len()], repeats, 180000000000, args[0] == "lfm-bench") is .Some(r) {
+                std.sys.Stdio.write_out(altra.bench.format_report(r))?
+                return if r.accepted {0} else {2}
+            }
+            std.sys.Stdio.eprintln("Benchmark refused: check absolute paths, input limits and model identity.")
+            return 2
+        }
         if args[0] == "inspect" && args.len() == 2 {
             return inspect_model(args[1])?
         }
@@ -281,13 +388,16 @@ pub fn main() -> u8 fails { std.sys.IoError, altra.reference.ReferenceError, alt
             let steps = std.num.parse_u64(args[2]) ?? 0
             return reference_run(args[1], steps, args[3..args.len()], args[0] == "run-ids-fast")?
         }
-        if args[0] == "tokenize" && args.len() == 3 { return reference_text(args[1], 0, args[2], true, false)? }
-        if (args[0] == "run" || args[0] == "run-fast") && args.len() == 4 { return reference_text(args[1], std.num.parse_u64(args[2]) ?? 0, args[3], false, args[0] == "run-fast")? }
+        if args[0] == "tokenize" && args.len() == 3 { return reference_text(args[1], 0, args[2], true, false, false)? }
+        if (args[0] == "run" || args[0] == "run-fast" || args[0] == "run-auto") && args.len() == 4 { return reference_text(args[1], std.num.parse_u64(args[2]) ?? 0, args[3], false, args[0] == "run-fast", args[0] == "run-auto")? }
         if (args[0] == "lfm-run-ids" || args[0] == "lfm-run-ids-fast") && args.len() >= 4 {
-            return lfm_run(args[1], std.num.parse_u64(args[2]) ?? 0, args[3..args.len()], args[0] == "lfm-run-ids-fast")?
+            return lfm_run(args[1], std.num.parse_u64(args[2]) ?? 0, args[3..args.len()], args[0] == "lfm-run-ids-fast",0)?
         }
-        if args[0] == "lfm-tokenize" && args.len() == 3 { return lfm_text(args[1],0,args[2],true)? }
-        if args[0] == "lfm-run-fast" && args.len() == 4 { return lfm_text(args[1],std.num.parse_u64(args[2]) ?? 0,args[3],false)? }
+        if args[0] == "lfm-run-ids-parallel" && args.len() >= 5 { return lfm_run(args[1],std.num.parse_u64(args[2]) ?? 0,args[4..args.len()],true,std.num.min(std.num.parse_u64(args[3]) ?? 1,64))? }
+        if args[0] == "lfm-tokenize" && args.len() == 3 { return lfm_text(args[1],0,args[2],true,false,false,"")? }
+        if (args[0] == "lfm-run-fast" || args[0] == "lfm-run-auto") && args.len() == 4 { return lfm_text(args[1],std.num.parse_u64(args[2]) ?? 0,args[3],false,args[0] == "lfm-run-auto",false,"")? }
+        if args[0] == "lfm-chat" && args.len() == 5 { return lfm_text(args[1],std.num.parse_u64(args[2]) ?? 0,args[4],false,true,true,args[3])? }
+        if args[0] == "lfm-context" && args.len() >= 4 { return lfm_context(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])? }
         std.sys.Stdio.eprintln("Unknown or incomplete command. See altra help.")
         2
     }

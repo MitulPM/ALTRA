@@ -4,7 +4,8 @@ namespace altra.lfmtokenizer
 // Supported tokenizer: GGUF gpt2 / lfm2, plain literal ASCII subset.
 // Source: llama.cpp src/llama-vocab.cpp (lfm2 -> llama3 pre-tokenization,
 // whole-pretoken lookup first, then ranked merges, no cleanup).
-// No chat template, Unicode pre-tokenization or implicit special-token parsing.
+// Verified bounded Unicode subset and one pinned-template simple chat path are below.
+// No claim of full Unicode, general Jinja, tools or arbitrary chat history support.
 @derive(Copy, Eq)
 pub enum TokError {
     UnsupportedTokenizer
@@ -15,12 +16,14 @@ pub enum TokError {
     InvalidMerge
     UnsupportedText
     UnsupportedSpecialText
+    UnsupportedTemplate
     LimitExceeded
     MissingVocab
     InvalidToken
     InvalidByteToken
 }
 
+priv const SIMPLE_TEMPLATE_SHA: str = "ea663864491de7ade391839479860ca95541f892f72665c73251fbd4643b1bef"
 priv const MAX_TEXT: u64 = 16384
 priv const MAX_PIECE: u64 = 1024
 priv const MAX_VOCAB: u64 = 524288
@@ -44,6 +47,10 @@ pub struct LfmTokenizer {
     pub eos_id: u64
     pub pad_id: Option<u64>
     pub default_bos: bool
+    pub simple_chat_supported: bool
+    priv im_start_id: Option<u64>
+    priv im_end_id: Option<u64>
+    priv think_id: Option<u64>
     priv vocab: Vec<IndexEntry>
     priv ranks: Vec<IndexEntry>
     priv byte_chars: Vec<str>
@@ -147,6 +154,7 @@ priv fn build(move tokens: Vec<str>, merges: [str], move token_types: Vec<i32>,
     LfmTokenizer {
         tokens: move tokens, token_types: move token_types,
         bos_id: bos, eos_id: eos, pad_id: pad, default_bos: default_bos,
+        simple_chat_supported: false, im_start_id: .None, im_end_id: .None, think_id: .None,
         vocab: move vocab, ranks: move ranks, byte_chars: move chars,
         inverse_bytes: move inverse
     }
@@ -176,7 +184,28 @@ priv fn from_header(data: [u8], model: altra.gguf.ModelHeader) -> LfmTokenizer f
         let .Ok(flag) = altra.gguf.metadata_bool(data, model, "tokenizer.ggml.add_eos_token") else { fail .InvalidMetadata }
         if flag { fail .UnsupportedTokenizer }
     }
-    build(move tokens, merges, move token_types, bos, eos, pad, add_bos)?
+    let tok = build(move tokens, merges, move token_types, bos, eos, pad, add_bos)?
+    if altra.gguf.metadata_string(data, model, "tokenizer.chat_template") is .Ok(tpl) {
+        // Template compatibility fingerprint only, never model authentication.
+        // Expected digest independently checked using Python hashlib on verified artifact.
+        if tpl.len() == 5443 && std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(tpl))) == SIMPLE_TEMPLATE_SHA {
+            if lookup(tok.vocab, "<|im_start|>") is .Some(start) {
+                if lookup(tok.vocab, "<|im_end|>") is .Some(end) {
+                    if lookup(tok.vocab, "<think>") is .Some(think) {
+                        if end == tok.eos_id && tok.tokens[tok.bos_id] == "<|startoftext|>" &&
+                            tok.token_types[tok.bos_id] == 3 && tok.token_types[start] == 3 &&
+                            tok.token_types[end] == 3 && tok.token_types[think] == 4 {
+                            tok.simple_chat_supported = true
+                            tok.im_start_id = .Some(start)
+                            tok.im_end_id = .Some(end)
+                            tok.think_id = .Some(think)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tok
 }
 
 pub fn load(data: [u8], model: altra.gguf.ModelHeader) -> Result<LfmTokenizer, TokError> {
@@ -366,4 +395,582 @@ priv fn decode(tok: LfmTokenizer, ids: [u64], include_special: bool) -> Vec<u8> 
 
 pub fn decode_bytes(tok: LfmTokenizer, ids: [u64], include_special: bool) -> Result<Vec<u8>, TokError> {
     try decode(tok, ids, include_special)
+}
+// Selected exact category ranges from llama.cpp tag b13368 src/unicode-data.cpp.
+// Derived fact table, no inferred characters. Class 1=Letter, 2=Number, 3=Whitespace, 4=Other.
+// Source SHA256 83e7563f59fd92b6a08e09bff60dca3a4909e291a23ad88e06e867990c04e7ee
+// Full Unicode deliberately unsupported; uncovered and unassigned scalars reject.
+priv fn unicode_subset_table() -> Vec<u32> {
+    [
+        0x9, 0xd, 3,
+        0x20, 0x20, 3,
+        0x21, 0x2f, 4,
+        0x30, 0x39, 2,
+        0x3a, 0x40, 4,
+        0x41, 0x5a, 1,
+        0x5b, 0x60, 4,
+        0x61, 0x7a, 1,
+        0x7b, 0x7e, 4,
+        0x85, 0x85, 3,
+        0xa0, 0xa0, 3,
+        0xa1, 0xa9, 4,
+        0xaa, 0xaa, 1,
+        0xab, 0xac, 4,
+        0xae, 0xb1, 4,
+        0xb2, 0xb3, 2,
+        0xb4, 0xb4, 4,
+        0xb5, 0xb5, 1,
+        0xb6, 0xb8, 4,
+        0xb9, 0xb9, 2,
+        0xba, 0xba, 1,
+        0xbb, 0xbb, 4,
+        0xbc, 0xbe, 2,
+        0xbf, 0xbf, 4,
+        0xc0, 0xd6, 1,
+        0xd7, 0xd7, 4,
+        0xd8, 0xf6, 1,
+        0xf7, 0xf7, 4,
+        0xf8, 0x24f, 1,
+        0x300, 0x36f, 4,
+        0x370, 0x374, 1,
+        0x375, 0x375, 4,
+        0x376, 0x377, 1,
+        0x37a, 0x37d, 1,
+        0x37e, 0x37e, 4,
+        0x37f, 0x37f, 1,
+        0x384, 0x385, 4,
+        0x386, 0x386, 1,
+        0x387, 0x387, 4,
+        0x388, 0x38a, 1,
+        0x38c, 0x38c, 1,
+        0x38e, 0x3a1, 1,
+        0x3a3, 0x3f5, 1,
+        0x3f6, 0x3f6, 4,
+        0x3f7, 0x481, 1,
+        0x482, 0x489, 4,
+        0x48a, 0x52f, 1,
+        0x591, 0x5c7, 4,
+        0x5d0, 0x5ea, 1,
+        0x5ef, 0x5f2, 1,
+        0x5f3, 0x5f4, 4,
+        0x606, 0x61b, 4,
+        0x61d, 0x61f, 4,
+        0x620, 0x64a, 1,
+        0x64b, 0x65f, 4,
+        0x660, 0x669, 2,
+        0x66a, 0x66d, 4,
+        0x66e, 0x66f, 1,
+        0x670, 0x670, 4,
+        0x671, 0x6d3, 1,
+        0x6d4, 0x6d4, 4,
+        0x6d5, 0x6d5, 1,
+        0x6d6, 0x6dc, 4,
+        0x6de, 0x6e4, 4,
+        0x6e5, 0x6e6, 1,
+        0x6e7, 0x6ed, 4,
+        0x6ee, 0x6ef, 1,
+        0x6f0, 0x6f9, 2,
+        0x6fa, 0x6fc, 1,
+        0x6fd, 0x6fe, 4,
+        0x6ff, 0x6ff, 1,
+        0x750, 0x77f, 1,
+        0x900, 0x903, 4,
+        0x904, 0x939, 1,
+        0x93a, 0x93c, 4,
+        0x93d, 0x93d, 1,
+        0x93e, 0x94f, 4,
+        0x950, 0x950, 1,
+        0x951, 0x957, 4,
+        0x958, 0x961, 1,
+        0x962, 0x965, 4,
+        0x966, 0x96f, 2,
+        0x970, 0x970, 4,
+        0x971, 0x980, 1,
+        0x981, 0x983, 4,
+        0x985, 0x98c, 1,
+        0x98f, 0x990, 1,
+        0x993, 0x9a8, 1,
+        0x9aa, 0x9b0, 1,
+        0x9b2, 0x9b2, 1,
+        0x9b6, 0x9b9, 1,
+        0x9bc, 0x9bc, 4,
+        0x9bd, 0x9bd, 1,
+        0x9be, 0x9c4, 4,
+        0x9c7, 0x9c8, 4,
+        0x9cb, 0x9cd, 4,
+        0x9ce, 0x9ce, 1,
+        0x9d7, 0x9d7, 4,
+        0x9dc, 0x9dd, 1,
+        0x9df, 0x9e1, 1,
+        0x9e2, 0x9e3, 4,
+        0x9e6, 0x9ef, 2,
+        0x9f0, 0x9f1, 1,
+        0x9f2, 0x9f3, 4,
+        0x9f4, 0x9f9, 2,
+        0x9fa, 0x9fb, 4,
+        0x9fc, 0x9fc, 1,
+        0x9fd, 0x9fe, 4,
+        0xa01, 0xa03, 4,
+        0xa05, 0xa0a, 1,
+        0xa0f, 0xa10, 1,
+        0xa13, 0xa28, 1,
+        0xa2a, 0xa30, 1,
+        0xa32, 0xa33, 1,
+        0xa35, 0xa36, 1,
+        0xa38, 0xa39, 1,
+        0xa3c, 0xa3c, 4,
+        0xa3e, 0xa42, 4,
+        0xa47, 0xa48, 4,
+        0xa4b, 0xa4d, 4,
+        0xa51, 0xa51, 4,
+        0xa59, 0xa5c, 1,
+        0xa5e, 0xa5e, 1,
+        0xa66, 0xa6f, 2,
+        0xa70, 0xa71, 4,
+        0xa72, 0xa74, 1,
+        0xa75, 0xa76, 4,
+        0xa81, 0xa83, 4,
+        0xa85, 0xa8d, 1,
+        0xa8f, 0xa91, 1,
+        0xa93, 0xaa8, 1,
+        0xaaa, 0xab0, 1,
+        0xab2, 0xab3, 1,
+        0xab5, 0xab9, 1,
+        0xabc, 0xabc, 4,
+        0xabd, 0xabd, 1,
+        0xabe, 0xac5, 4,
+        0xac7, 0xac9, 4,
+        0xacb, 0xacd, 4,
+        0xad0, 0xad0, 1,
+        0xae0, 0xae1, 1,
+        0xae2, 0xae3, 4,
+        0xae6, 0xaef, 2,
+        0xaf0, 0xaf1, 4,
+        0xaf9, 0xaf9, 1,
+        0xafa, 0xaff, 4,
+        0xb01, 0xb03, 4,
+        0xb05, 0xb0c, 1,
+        0xb0f, 0xb10, 1,
+        0xb13, 0xb28, 1,
+        0xb2a, 0xb30, 1,
+        0xb32, 0xb33, 1,
+        0xb35, 0xb39, 1,
+        0xb3c, 0xb3c, 4,
+        0xb3d, 0xb3d, 1,
+        0xb3e, 0xb44, 4,
+        0xb47, 0xb48, 4,
+        0xb4b, 0xb4d, 4,
+        0xb55, 0xb57, 4,
+        0xb5c, 0xb5d, 1,
+        0xb5f, 0xb61, 1,
+        0xb62, 0xb63, 4,
+        0xb66, 0xb6f, 2,
+        0xb70, 0xb70, 4,
+        0xb71, 0xb71, 1,
+        0xb72, 0xb77, 2,
+        0xb82, 0xb82, 4,
+        0xb83, 0xb83, 1,
+        0xb85, 0xb8a, 1,
+        0xb8e, 0xb90, 1,
+        0xb92, 0xb95, 1,
+        0xb99, 0xb9a, 1,
+        0xb9c, 0xb9c, 1,
+        0xb9e, 0xb9f, 1,
+        0xba3, 0xba4, 1,
+        0xba8, 0xbaa, 1,
+        0xbae, 0xbb9, 1,
+        0xbbe, 0xbc2, 4,
+        0xbc6, 0xbc8, 4,
+        0xbca, 0xbcd, 4,
+        0xbd0, 0xbd0, 1,
+        0xbd7, 0xbd7, 4,
+        0xbe6, 0xbf2, 2,
+        0xbf3, 0xbfa, 4,
+        0xc00, 0xc04, 4,
+        0xc05, 0xc0c, 1,
+        0xc0e, 0xc10, 1,
+        0xc12, 0xc28, 1,
+        0xc2a, 0xc39, 1,
+        0xc3c, 0xc3c, 4,
+        0xc3d, 0xc3d, 1,
+        0xc3e, 0xc44, 4,
+        0xc46, 0xc48, 4,
+        0xc4a, 0xc4d, 4,
+        0xc55, 0xc56, 4,
+        0xc58, 0xc5a, 1,
+        0xc5d, 0xc5d, 1,
+        0xc60, 0xc61, 1,
+        0xc62, 0xc63, 4,
+        0xc66, 0xc6f, 2,
+        0xc77, 0xc77, 4,
+        0xc78, 0xc7e, 2,
+        0xc7f, 0xc7f, 4,
+        0xc80, 0xc80, 1,
+        0xc81, 0xc84, 4,
+        0xc85, 0xc8c, 1,
+        0xc8e, 0xc90, 1,
+        0xc92, 0xca8, 1,
+        0xcaa, 0xcb3, 1,
+        0xcb5, 0xcb9, 1,
+        0xcbc, 0xcbc, 4,
+        0xcbd, 0xcbd, 1,
+        0xcbe, 0xcc4, 4,
+        0xcc6, 0xcc8, 4,
+        0xcca, 0xccd, 4,
+        0xcd5, 0xcd6, 4,
+        0xcdd, 0xcde, 1,
+        0xce0, 0xce1, 1,
+        0xce2, 0xce3, 4,
+        0xce6, 0xcef, 2,
+        0xcf1, 0xcf2, 1,
+        0xcf3, 0xcf3, 4,
+        0xd00, 0xd03, 4,
+        0xd04, 0xd0c, 1,
+        0xd0e, 0xd10, 1,
+        0xd12, 0xd3a, 1,
+        0xd3b, 0xd3c, 4,
+        0xd3d, 0xd3d, 1,
+        0xd3e, 0xd44, 4,
+        0xd46, 0xd48, 4,
+        0xd4a, 0xd4d, 4,
+        0xd4e, 0xd4e, 1,
+        0xd4f, 0xd4f, 4,
+        0xd54, 0xd56, 1,
+        0xd57, 0xd57, 4,
+        0xd58, 0xd5e, 2,
+        0xd5f, 0xd61, 1,
+        0xd62, 0xd63, 4,
+        0xd66, 0xd78, 2,
+        0xd79, 0xd79, 4,
+        0xd7a, 0xd7f, 1,
+        0xd81, 0xd83, 4,
+        0xd85, 0xd96, 1,
+        0xd9a, 0xdb1, 1,
+        0xdb3, 0xdbb, 1,
+        0xdbd, 0xdbd, 1,
+        0xdc0, 0xdc6, 1,
+        0xdca, 0xdca, 4,
+        0xdcf, 0xdd4, 4,
+        0xdd6, 0xdd6, 4,
+        0xdd8, 0xddf, 4,
+        0xde6, 0xdef, 2,
+        0xdf2, 0xdf4, 4,
+        0xe01, 0xe30, 1,
+        0xe31, 0xe31, 4,
+        0xe32, 0xe33, 1,
+        0xe34, 0xe3a, 4,
+        0xe3f, 0xe3f, 4,
+        0xe40, 0xe46, 1,
+        0xe47, 0xe4f, 4,
+        0xe50, 0xe59, 2,
+        0xe5a, 0xe5b, 4,
+        0x1680, 0x1680, 3,
+        0x2000, 0x200a, 3,
+        0x200c, 0x200d, 4,
+        0x2010, 0x2027, 4,
+        0x2028, 0x2029, 3,
+        0x202f, 0x202f, 3,
+        0x2030, 0x205e, 4,
+        0x205f, 0x205f, 3,
+        0x20a0, 0x20c0, 4,
+        0x20d0, 0x20f0, 4,
+        0x2100, 0x2101, 4,
+        0x2102, 0x2102, 1,
+        0x2103, 0x2106, 4,
+        0x2107, 0x2107, 1,
+        0x2108, 0x2109, 4,
+        0x210a, 0x2113, 1,
+        0x2114, 0x2114, 4,
+        0x2115, 0x2115, 1,
+        0x2116, 0x2118, 4,
+        0x2119, 0x211d, 1,
+        0x211e, 0x2123, 4,
+        0x2124, 0x2124, 1,
+        0x2125, 0x2125, 4,
+        0x2126, 0x2126, 1,
+        0x2127, 0x2127, 4,
+        0x2128, 0x2128, 1,
+        0x2129, 0x2129, 4,
+        0x212a, 0x212d, 1,
+        0x212e, 0x212e, 4,
+        0x212f, 0x2139, 1,
+        0x213a, 0x213b, 4,
+        0x213c, 0x213f, 1,
+        0x2140, 0x2144, 4,
+        0x2145, 0x2149, 1,
+        0x214a, 0x214d, 4,
+        0x214e, 0x214e, 1,
+        0x214f, 0x214f, 4,
+        0x2150, 0x2182, 2,
+        0x2183, 0x2184, 1,
+        0x2185, 0x2189, 2,
+        0x218a, 0x218b, 4,
+        0x2190, 0x2426, 4,
+        0x2440, 0x244a, 4,
+        0x2460, 0x249b, 2,
+        0x249c, 0x24e9, 4,
+        0x24ea, 0x24ff, 2,
+        0x2500, 0x2775, 4,
+        0x2776, 0x2793, 2,
+        0x2794, 0x27bf, 4,
+        0x3000, 0x3000, 3,
+        0x3001, 0x3004, 4,
+        0x3005, 0x3006, 1,
+        0x3007, 0x3007, 2,
+        0x3008, 0x3020, 4,
+        0x3021, 0x3029, 2,
+        0x302a, 0x3030, 4,
+        0x3031, 0x3035, 1,
+        0x3036, 0x3037, 4,
+        0x3038, 0x303a, 2,
+        0x303b, 0x303c, 1,
+        0x303d, 0x303f, 4,
+        0x3041, 0x3096, 1,
+        0x3099, 0x309c, 4,
+        0x309d, 0x309f, 1,
+        0x30a0, 0x30a0, 4,
+        0x30a1, 0x30fa, 1,
+        0x30fb, 0x30fb, 4,
+        0x30fc, 0x30ff, 1,
+        0x3400, 0x4dbf, 1,
+        0x4e00, 0x9fff, 1,
+        0xac00, 0xd7a3, 1,
+        0xfe00, 0xfe0f, 4,
+        0xff01, 0xff0f, 4,
+        0xff10, 0xff19, 2,
+        0xff1a, 0xff20, 4,
+        0xff21, 0xff3a, 1,
+        0xff3b, 0xff40, 4,
+        0xff41, 0xff5a, 1,
+        0xff5b, 0xff65, 4,
+        0xff66, 0xffbe, 1,
+        0xffc2, 0xffc7, 1,
+        0xffca, 0xffcf, 1,
+        0xffd2, 0xffd7, 1,
+        0xffda, 0xffdc, 1,
+        0xffe0, 0xffe6, 4,
+        0xffe8, 0xffee, 4,
+        0x1f1e6, 0x1f1ff, 4,
+        0x1f300, 0x1f6d7, 4,
+        0x1f6dc, 0x1f6ec, 4,
+        0x1f6f0, 0x1f6fc, 4,
+        0x1f700, 0x1f776, 4,
+        0x1f77b, 0x1f7d9, 4,
+        0x1f7e0, 0x1f7eb, 4,
+        0x1f7f0, 0x1f7f0, 4,
+        0x1f800, 0x1f80b, 4,
+        0x1f810, 0x1f847, 4,
+        0x1f850, 0x1f859, 4,
+        0x1f860, 0x1f887, 4,
+        0x1f890, 0x1f8ad, 4,
+        0x1f8b0, 0x1f8b1, 4,
+        0x1f900, 0x1fa53, 4,
+        0x1fa60, 0x1fa6d, 4,
+        0x1fa70, 0x1fa7c, 4,
+        0x1fa80, 0x1fa88, 4,
+        0x1fa90, 0x1fabd, 4,
+        0x1fabf, 0x1fac5, 4,
+        0x1face, 0x1fadb, 4,
+        0x1fae0, 0x1fae8, 4,
+        0x1faf0, 0x1faf8, 4,
+    ]
+}
+
+// All supported classification facts are from the pinned llama.cpp Unicode table,
+// not BLOOD's broader Alphabetic/Alphanumeric derived properties.
+@derive(Copy)
+priv struct Scalar {
+    cp: u32
+    kind: u32
+    start: u64
+    end: u64
+}
+
+priv fn unicode_class(table: [u32], cp: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = table.len() / 3
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let i = mid * 3
+        if cp < table[i] {
+            hi = mid
+        } else if cp > table[i + 1] {
+            lo = mid + 1
+        } else {
+            return .Some(table[i + 2])
+        }
+    }
+    .None
+}
+
+priv fn unicode_contraction_end(cps: [Scalar], start: u64) -> u64 {
+    let n = cps.len()
+    if cps[start].cp != 39 || start + 1 >= n { return start }
+    // Upstream lower mappings into these seven contraction characters
+    // are exclusively ASCII within our selected codepoint ranges.
+    let a = cps[start + 1].cp
+    let a = if a >= 65 && a <= 90 { a + 32 } else { a }
+    if a == 115 || a == 116 || a == 109 || a == 100 { return start + 2 }
+    if start + 2 >= n { return start }
+    let b = cps[start + 2].cp
+    let b = if b >= 65 && b <= 90 { b + 32 } else { b }
+    if (a == 114 && b == 101) || (a == 118 && b == 101) || (a == 108 && b == 108) {
+        return start + 3
+    }
+    start
+}
+
+priv fn split_unicode_subset(text: str) -> Vec<Piece> fails { TokError } {
+    if text.len() > MAX_TEXT { fail .LimitExceeded }
+    let table = unicode_subset_table()
+    let cps: Vec<Scalar> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let rune = std.text.decode_char(text, at)
+        let cp: u32 = rune.c
+        let .Some(kind) = unicode_class(table, cp) else { fail .UnsupportedText }
+        let end = at + rune.len
+        cps.push(Scalar { cp: cp, kind: kind, start: at, end: end })
+        at = end
+    }
+    let n = cps.len()
+    let out: Vec<Piece> = []
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let c = cps[i]
+        let cend = unicode_contraction_end(cps, i)
+        if cend > i {
+            i = cend
+        } else if c.kind == 1 || (c.cp != 13 && c.cp != 10 && c.kind != 2 &&
+            i + 1 < n && cps[i + 1].kind == 1) {
+            if c.kind != 1 { i += 1 }
+            while i < n && cps[i].kind == 1 { i += 1 }
+        } else if c.kind == 2 {
+            i += 1
+            while i < n && i - start < 3 && cps[i].kind == 2 { i += 1 }
+        } else if c.kind == 4 || (c.cp == 32 && i + 1 < n && cps[i + 1].kind == 4) {
+            if c.cp == 32 { i += 1 }
+            while i < n && cps[i].kind == 4 { i += 1 }
+            while i < n && (cps[i].cp == 13 || cps[i].cp == 10) { i += 1 }
+        } else {
+            let last_nl = NONE_INDEX
+            while i < n && cps[i].kind == 3 {
+                if cps[i].cp == 13 || cps[i].cp == 10 { last_nl = i }
+                i += 1
+            }
+            if last_nl != NONE_INDEX {
+                i = last_nl + 1
+            } else if i < n && i - start > 1 {
+                i -= 1
+            }
+        }
+        if i <= start { fail .UnsupportedText }
+        let begin = cps[start].start
+        let end = cps[i - 1].end
+        if end - begin > MAX_PIECE { fail .LimitExceeded }
+        out.push(Piece { start: begin, end: end })
+    }
+    out
+}
+
+pub fn pretokenize_unicode_subset(text: str) -> Result<Vec<Piece>, TokError> {
+    try split_unicode_subset(text)
+}
+
+priv fn reject_special_literal(tok: LfmTokenizer, text: str) fails { TokError } {
+    if text.len() > MAX_TEXT { fail .LimitExceeded }
+    if text.contains("<|") || text.contains("|>") ||
+        text.contains("<think>") || text.contains("</think>") { fail .UnsupportedSpecialText }
+    // Avoid injecting any model-native special/control/user-defined token.
+    for i in 0..tok.tokens.len() {
+        if !ordinary_type(tok.token_types[i]) && text.contains(tok.tokens[i]) {
+            fail .UnsupportedSpecialText
+        }
+    }
+}
+
+priv fn encode_subset(tok: LfmTokenizer, text: str, add_bos: bool) -> Vec<u64> fails { TokError } {
+    reject_special_literal(tok, text)?
+    let pieces = split_unicode_subset(text)?
+    let out: Vec<u64> = []
+    if add_bos { out.push(tok.bos_id) }
+    for p in pieces { encode_piece(tok, text, p, mut out)? }
+    out
+}
+
+pub fn encode_unicode_subset(tok: LfmTokenizer, text: str, add_bos: bool) -> Result<Vec<u64>, TokError> {
+    try encode_subset(tok, text, add_bos)
+}
+
+priv fn validate_simple_chat(tok: LfmTokenizer, system: str, user: str) fails { TokError } {
+    if !tok.simple_chat_supported { fail .UnsupportedTemplate }
+    if user.len() > MAX_TEXT || system.len() > MAX_TEXT - user.len() { fail .LimitExceeded }
+    reject_special_literal(tok, system)?
+    reject_special_literal(tok, user)?
+    let _ = split_unicode_subset(system)?
+    let _ = split_unicode_subset(user)?
+}
+
+// Exact restricted rendering of the pinned 5,443-byte LFM2.5 template.
+// The generation prefix includes the template-mandated literal <think> marker.
+// This API does not accept tools, arbitrary roles/history or reasoning settings.
+priv fn render_chat(tok: LfmTokenizer, system: str, user: str, generation_prompt: bool)
+    -> str fails { TokError } {
+    validate_simple_chat(tok, system, user)?
+    let out = tok.tokens[tok.bos_id].clone()
+    if !system.is_empty() {
+        out.push("<|im_start|>system\n")
+        out.push(system)
+        out.push("<|im_end|>\n")
+    }
+    out.push("<|im_start|>user\n")
+    out.push(user)
+    out.push("<|im_end|>\n")
+    if generation_prompt { out.push("<|im_start|>assistant\n<think>") }
+    out
+}
+
+pub fn render_simple_chat(tok: LfmTokenizer, system: str, user: str, generation_prompt: bool)
+    -> Result<str, TokError> {
+    try render_chat(tok, system, user, generation_prompt)
+}
+
+priv fn push_literal_segment(tok: LfmTokenizer, mut out: Vec<u64>, text: str) fails { TokError } {
+    let pieces = split_unicode_subset(text)?
+    for p in pieces { encode_piece(tok, text, p, mut out)? }
+}
+
+priv fn encode_chat(tok: LfmTokenizer, system: str, user: str, generation_prompt: bool)
+    -> Vec<u64> fails { TokError } {
+    validate_simple_chat(tok, system, user)?
+    let .Some(start) = tok.im_start_id else { fail .UnsupportedTemplate }
+    let .Some(end) = tok.im_end_id else { fail .UnsupportedTemplate }
+    let .Some(think) = tok.think_id else { fail .UnsupportedTemplate }
+    let out: Vec<u64> = [tok.bos_id]
+    if !system.is_empty() {
+        out.push(start)
+        let segment = "system\n"
+        segment.push(system)
+        push_literal_segment(tok, mut out, segment)?
+        out.push(end)
+        push_literal_segment(tok, mut out, "\n")?
+    }
+    out.push(start)
+    let segment = "user\n"
+    segment.push(user)
+    push_literal_segment(tok, mut out, segment)?
+    out.push(end)
+    push_literal_segment(tok, mut out, "\n")?
+    if generation_prompt {
+        out.push(start)
+        push_literal_segment(tok, mut out, "assistant\n")?
+        out.push(think)
+    }
+    out
+}
+
+pub fn encode_simple_chat(tok: LfmTokenizer, system: str, user: str, generation_prompt: bool)
+    -> Result<Vec<u64>, TokError> {
+    try encode_chat(tok, system, user, generation_prompt)
 }

@@ -25,7 +25,7 @@ ALTRA is an attempt to change that.
 **Make the CPU and GPU fight as one. Make every byte count. Make the numbers speak.**
 
 > [!IMPORTANT]
-> ALTRA has an experimental native CPU reference build for TinyStories Q8_0 and the official LFM2.5-2.6B Q8_0. Full model support, hybrid GPU execution and competitive qualification are still pending. See [implementation status and evidence](docs/IMPLEMENTATION.md).
+> ALTRA has an experimental native CPU reference build for TinyStories Q8_0 and the official LFM2.5-2.6B Q8_0. Full model support, hybrid GPU execution and competitive qualification are still pending. See [implementation status and evidence](docs/IMPLEMENTATION.md) and [18-spec progress](docs/PROGRESS.md).
 
 ## The doctrine
 
