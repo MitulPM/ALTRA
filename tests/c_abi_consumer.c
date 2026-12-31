@@ -33,7 +33,7 @@ static void row_roundtrip(void) {
     memset(packed,77,sizeof packed);
     assert(altra_encode_row_v1(8,input,64,packed,sizeof packed)==ABI_INVALID_VALUE);
     for(size_t i=0;i<sizeof packed;i++) assert(packed[i]==77);
-    assert(altra_encode_row_v1(12,input,64,packed,sizeof packed)==ABI_UNSUPPORTED);
+    assert(altra_encode_row_v1(20,input,64,packed,sizeof packed)==ABI_UNSUPPORTED);
     assert(altra_decode_row_v1(8,NULL,0,NULL,0)==ABI_SHAPE);
     assert(altra_v1_last_trap_code()==0);
 }
@@ -86,10 +86,18 @@ int main(int argc,char **argv) {
     assert(argc==2);
     assert(altra_abi_version_v1()==0x00010000);
     assert(altra_engine_version_v1()==1);
-    assert(altra_codec_flags_v1(8)==3 && altra_codec_flags_v1(12)==1 && altra_codec_flags_v1(4)==0);
+    assert(altra_codec_flags_v1(8)==3 && altra_codec_flags_v1(12)==3 && altra_codec_flags_v1(20)==1 && altra_codec_flags_v1(4)==0);
     assert(altra_row_bytes_v1(8,64)==68 && altra_row_bytes_v1(8,63)==0);
     assert(altra_row_bytes_v1(4,32)==0 && altra_row_bytes_v1(0,UINT64_MAX)==0);
     row_roundtrip();
+    // Newly admitted K-block row codecs traverse the same ABI.
+    float k_input[256],k_output[256];
+    uint8_t k_packed[144];
+    for(size_t i=0;i<256;i++) k_input[i]=1.0f;
+    assert(altra_row_bytes_v1(12,256)==sizeof k_packed);
+    assert(altra_encode_row_v1(12,k_input,256,k_packed,sizeof k_packed)==ABI_OK);
+    assert(altra_decode_row_v1(12,k_packed,sizeof k_packed,k_output,256)==ABI_OK);
+    for(size_t i=0;i<256;i++) assert(fabsf(k_output[i]-1.0f)<0.05f);
     size_t over=1048577;
     float *large=malloc(over*sizeof(float));
     uint8_t tiny[34]={0};

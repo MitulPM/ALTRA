@@ -27,6 +27,11 @@ pub fn probe(path:str,capacity:u64)->u8
 pub fn run(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_only:bool)->u8
     needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals}
     fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError} {
+    run_verified(path,capacity,steps,rawmode,raw,score_only,.None)?
+}
+pub fn run_verified(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_only:bool,expected:Option<str>)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals}
+    fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError} {
     if raw.len()==0 || raw.len()>8192 || capacity==0 || capacity>8192 || steps>8192 ||
         raw.len()>capacity || (!score_only && (steps==0 || steps-1>capacity-raw.len())){return 2}
     let .Some(m)=mode(rawmode) else{return 2}
@@ -41,6 +46,7 @@ pub fn run(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_only:bool
     defer{let _=try std.sys.Signals.close(move w)}
     let start=std.sys.Clock.now()
     let p=admit(path,capacity)?
+    if expected is .Some(sha){if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha{let _:Option<()>=try altra.llama_dense.close(move p);return 2}}
     let vocab=altra.llama_dense.shape(p).vocab
     let eos=altra.llama_dense.shape(p).eos
     for t in tokens{if t>=vocab{let _:Option<()>=try altra.llama_dense.close(move p);return 2}}

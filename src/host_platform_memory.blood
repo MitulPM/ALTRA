@@ -1,0 +1,184 @@
+namespace altra.host
+
+// Native, read-only desktop memory observers. Never infer availability from
+// physical RAM capacity. Callers still retain the existing headroom/admission
+// gate. All numeric observations are instantaneous, not a reservation.
+//
+// macOS 15 (XNU xnu-11215.1.10):
+// https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.1.10/bsd/sys/sysctl.h
+// https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.1.10/bsd/kern/kern_mib.c
+// https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.1.10/bsd/vm/vm_unix.c
+// https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.1.10/osfmk/vm/vm_pageout.c
+// Windows:
+// https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-globalmemorystatusex
+// https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex
+//
+// Using read-only sysctlbyname avoids Mach host-port ownership/leak issues.
+// Exact ABI: int sysctlbyname(const char*, void*, size_t*, void*, size_t).
+// The aligned u64 output buffer supports exact 4-byte and 8-byte results on
+// the supported little-endian macOS x64/AArch64 targets. newp is actual NULL.
+pub shareable extern service MemoryIo {
+    fn mac_query(name:std.ffi.CStr,@ptr mut out:[u64],mut size:std.ffi.CSize,newp:Option<std.ffi.Ptr<u8>>,newlen:std.ffi.CSize)->i32 = "sysctlbyname"
+    fn win_query(@ptr mut out:[u64])->i32 = "GlobalMemoryStatusEx"
+}
+
+// MEMORYSTATUSEX: two DWORDs followed by seven DWORDLONGs; 64 bytes,
+// 8-byte-aligned. The first DWORD is dwLength=64, second dwMemoryLoad.
+// BOOL WINAPI GlobalMemoryStatusEx(LPMEMORYSTATUSEX).
+// Windows x64 and ARM64 share the native 64-bit calling convention; no
+// x86 32-bit ABI claim. Buffer is an aligned [u64;8], not a byte vector.
+
+@derive(Copy)
+priv struct PlatformMemory {
+    total:u64
+    available:u64
+    admission_upper:u64
+}
+
+priv fn mac_value(name:std.ffi.CStr,width:u64)->Option<u64>
+    needs {MemoryIo} {
+    if !(std.os.target() is .MacOs){return .None}
+    if width!=4 && width!=8 {return .None}
+    let value:[u64;1]=[0]
+    let len=std.ffi.CSize.from_u64(width)
+    let rc=MemoryIo.mac_query(name,mut value,mut len,.None,std.ffi.CSize.from_u64(0))
+    if rc!=0 || len.to_u64()!=width {return .None}
+    // Exact byte widths: 32-bit counters must not have nonzero upper bits.
+    if width==4 && value[0]>4294967295 {return .None}
+    .Some(value[0])
+}
+
+priv fn mac_observation(total:u64,usable:Option<u64>,page_size:u64,
+    free_pages:u64,cleaned_pages:Option<u64>)->Option<PlatformMemory> {
+    if total==0 || page_size<4096 || page_size>65536 || page_size&(page_size-1)!=0 {return .None}
+    let cap=usable??total
+    if cap==0 || cap>total {return .None}
+    // XNU exposes free and cleaned queue counters as separate u32 values.
+    // Its pageout free-target policy adds these two counters. Do not add
+    // speculative, inactive/dirty, purgeable, compressor, or swap counts:
+    // those have different semantics and may overlap or require IO.
+    let clean=cleaned_pages??0
+    if free_pages>4294967295 || clean>4294967295 {return .None}
+    let pages=free_pages+clean
+    if pages>cap/page_size {return .None}
+    let available=pages*page_size
+    .Some(PlatformMemory {total:total,available:available,admission_upper:available})
+}
+
+priv fn mac_memory()->Option<PlatformMemory> needs {MemoryIo} {
+    if !(std.os.target() is .MacOs){return .None}
+    {
+        let .Some(total)=mac_value(c"hw.memsize",8) else {return .None}
+        let usable=mac_value(c"hw.memsize_usable",8)
+        // vm.pagesize is the kernel VM page size, matching vm page counters.
+        // Do not use process/translated hw.pagesize on mixed-page-size hosts.
+        let .Some(page)=mac_value(c"vm.pagesize",4) else {return .None}
+        let .Some(free)=mac_value(c"vm.page_free_count",4) else {return .None}
+        let clean=mac_value(c"vm.page_cleaned_count",4)
+        mac_observation(total,usable,page,free,clean)
+    }
+}
+
+priv fn win_observation(ok:i32,words:[u64])->Option<PlatformMemory> {
+    if ok==0 || words.len()!=8 {return .None}
+    let length=words[0]&4294967295
+    let load=words[0]>>32
+    if length!=64 || load>100 {return .None}
+    let total=words[1]
+    let avail=words[2]
+    let commit_total=words[3]
+    let commit_avail=words[4]
+    let virtual_total=words[5]
+    let virtual_avail=words[6]
+    if total==0 || avail>total || commit_avail>commit_total || virtual_avail>virtual_total {return .None}
+    // ullAvailPageFile is process/system commit headroom, NOT swap capacity.
+    // Bound admission by physical, commit and address-space availability.
+    let budget=std.num.min(avail,std.num.min(commit_avail,virtual_avail))
+    .Some(PlatformMemory {total:total,available:avail,admission_upper:budget})
+}
+
+priv fn win_memory()->Option<PlatformMemory> needs {MemoryIo} {
+    if !(std.os.target() is .Windows){return .None}
+    {
+        let words:[u64;8]=[64,0,0,0,0,0,0,0]
+        let ok=MemoryIo.win_query(mut words)
+        win_observation(ok,words)
+    }
+}
+
+// Non-Linux targets start from the explicitly unavailable profile and fill
+// only fields backed by validated native observations. No CPU count, ISA,
+// cgroup, energy, GPU, swap or thermal estimates are invented here.
+priv fn platform_profile(now:u64)->HardwareProfile needs {MemoryIo} {
+    let p=unavailable(now)
+    let result:Option<PlatformMemory>=if std.os.target() is .MacOs{mac_memory()}else if std.os.target() is .Windows{win_memory()}else{.None}
+    if result is .Some(m) {
+        p.host_memory=MemoryObservation {
+            total_bytes:.Some(m.total),available_bytes:.Some(m.available),
+            swap_total_bytes:.None,swap_free_bytes:.None
+        }
+        p.available_ram_upper_bound_bytes=.Some(m.admission_upper)
+    }
+    p
+}
+
+test "macOS exact page count and byte widths, zero free valid, contradictions rejected" {
+    let .Some(a)=mac_observation(17179869184,.Some(15032385536),16384,32768,.Some(256)) else{assert false;return}
+    assert a.total==17179869184
+    assert a.available==541065216 && a.admission_upper==541065216
+    let .Some(b)=mac_observation(8589934592,.None,4096,0,.None) else{assert false;return}
+    assert b.available==0 && b.admission_upper==0
+    assert mac_observation(1,.None,4096,1,.None).is_none()
+    assert mac_observation(8589934592,.Some(9000000000),4096,10,.None).is_none()
+    assert mac_observation(8589934592,.None,12345,10,.None).is_none()
+    assert mac_observation(8589934592,.None,4096,4294967296,.None).is_none()
+    assert mac_observation(8589934592,.None,4096,1,.Some(4294967296)).is_none()
+}
+
+test "Windows MEMORYSTATUSEX exact DWORD and DWORDLONG gates, commit bound" {
+    let words:[u64;8]=[64+(40u64<<32),17179869184,8589934592,20000000000,4000000000,100000000000,3000000000,0]
+    let .Some(m)=win_observation(1,words) else{assert false;return}
+    assert m.total==17179869184 && m.available==8589934592
+    assert m.admission_upper==3000000000
+    assert win_observation(0,words).is_none()
+    assert win_observation(1,words[0..7]).is_none()
+    let bad=words
+    bad[0]=63
+    assert win_observation(1,bad).is_none()
+    bad[0]=64+(101u64<<32)
+    assert win_observation(1,bad).is_none()
+    bad[0]=64
+    bad[2]=bad[1]+1
+    assert win_observation(1,bad).is_none()
+    bad[2]=0;bad[4]=bad[3]+1
+    assert win_observation(1,bad).is_none()
+    bad[4]=0;bad[6]=bad[5]+1
+    assert win_observation(1,bad).is_none()
+    bad[6]=0
+    let .Some(empty)=win_observation(1,bad) else{assert false;return}
+    assert empty.admission_upper==0
+}
+
+test "nonmatching native platform APIs are never invoked" {
+    provide {std.Unsafe,MemoryIo} {
+        if !std.os.macos(){assert mac_memory().is_none()}
+        if !std.os.windows(){assert win_memory().is_none()}
+    }
+}
+
+// Standalone installed proof entry point. This can be wired before host
+// admission consumes the new observations on each physically tested OS.
+pub fn memory_probe()->u8 needs {MemoryIo,std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError} {
+    let method=if std.os.target() is .MacOs{"xnu-free-plus-cleaned-pages"}else if std.os.target() is .Windows{"windows-physical-commit-virtual"}else{"unsupported-target"}
+    let p=platform_profile(std.sys.Clock.now())
+    let total=p.host_memory.total_bytes
+    let available=p.host_memory.available_bytes
+    let upper=p.available_ram_upper_bound_bytes
+    let observed=total.is_some()&&available.is_some()&&upper.is_some()
+    let status=if observed{"observed"}else{"unavailable"}
+    let t=if total is .Some(n) {"$n"}else{"null"}
+    let a=if available is .Some(n) {"$n"}else{"null"}
+    let u=if upper is .Some(n) {"$n"}else{"null"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":${std.json.encode(status)},\"method\":${std.json.encode(method)},\"total_bytes\":$t,\"available_bytes\":$a,\"admission_upper_bound_bytes\":$u,\"sampled_monotonic_ns\":${p.captured_ns},\"runtime_admitted\":false,\"reservation_guaranteed\":false}\n")?
+    if observed{0}else{2}
+}

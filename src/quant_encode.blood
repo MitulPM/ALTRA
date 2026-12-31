@@ -4,7 +4,7 @@
 namespace altra.quant_encode
 
 pub fn can_encode(code:u32)->bool {
-    code==0||code==1||code==30||code==2||code==3||code==6||code==7||code==8||code==9
+    altra.quant_kencode.supported(code)||code==0||code==1||code==30||code==2||code==3||code==6||code==7||code==8||code==9
 }
 pub struct Estimate {
     pub input_fp32_bytes:u64
@@ -75,6 +75,7 @@ pub fn encode_block(code:u32,input:[f32],mut out:[u8]) fails {altra.cpu.CpuError
     let .Some(l)=altra.quant_formats.layout(code) else{fail .UnsupportedFormat}
     if input.len()!=l.elements||out.len()!=l.bytes{fail .Shape}
     for x in input{if !std.f32.is_finite(x){fail .NonFiniteInput}}
+    if altra.quant_kencode.supported(code){altra.quant_kencode.encode_block(code,input,mut out)?;return}
     if code==0{put_u32(mut out,0,std.f32.to_bits(input[0]));return}
     if code==1{put_u16(mut out,0,fp16_bits(input[0])?);return}
     if code==30{put_u16(mut out,0,bf16_bits(input[0])?);return}

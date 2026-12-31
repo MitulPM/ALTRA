@@ -74,6 +74,18 @@ jobs:
           "$bin" config-save exact "$RUNNER_TEMP/altra-profile-dir/exact.altra-profile"
           "$bin" config-show "$RUNNER_TEMP/altra-profile-dir/exact.altra-profile"
           "$bin" catalog-official | python3 -m json.tool >/dev/null
+          "$bin" catalog-init "$RUNNER_TEMP/altra-catalog"
+          "$bin" catalog-add-reference "$RUNNER_TEMP/altra-catalog" tiny "$model" 2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6
+          "$bin" catalog-generate "$RUNNER_TEMP/altra-catalog" tiny --max-tokens 2 --ids 1 > "$RUNNER_TEMP/catalog.ids"
+          printf '%s\n' 9038 2501 > "$RUNNER_TEMP/catalog.expected"
+          cmp "$RUNNER_TEMP/catalog.expected" "$RUNNER_TEMP/catalog.ids"
+          if "$bin" generate --model "$model" --sha256 "$(printf '0%.0s' {1..64})" --max-tokens 2 --ids 1 > "$RUNNER_TEMP/bad-digest.ids"; then exit 1; fi
+          test ! -s "$RUNNER_TEMP/bad-digest.ids"
+          "$bin" requantize-gguf "$model" "$RUNNER_TEMP/tiny-requant.gguf" 2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6 2 allow-lossy all-linear
+          echo "7f97716f475b25e2966cc9db78ee08751b89fcd61dc298899bf43a760ea141ef  $RUNNER_TEMP/tiny-requant.gguf" | sha256sum -c -
+          "$bin" llama-run-ids "$RUNNER_TEMP/tiny-requant.gguf" 128 8 scalar 1 > "$RUNNER_TEMP/requant.ids"
+          printf '%s\n' 9038 2501 263 931 29892 727 471 263 > "$RUNNER_TEMP/requant.expected"
+          cmp "$RUNNER_TEMP/requant.expected" "$RUNNER_TEMP/requant.ids"
           python3 tests/verify_cancel.py --binary "$bin" --model "$model" --output "$RUNNER_TEMP/cancel.json"
           python3 tests/verify_package.py --package-script scripts/package-linux.sh --binary "$bin" --model "$model" --output "$RUNNER_TEMP/package.json"
           for kind in shared static; do

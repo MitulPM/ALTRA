@@ -1,0 +1,105 @@
+namespace altra.lfmtokenizer
+
+// Exact plain ChatML template branch from the official HF SmolLM 135M
+// Instruct v0.2 Q8_0 artifact, revision 53066c72a815622e28d006aefbe32df6dd4b1835.
+// No generic Jinja execution, FIM, tools, multimodal fields or reasoning mode.
+priv const SMOL_CHAT_SHA:str="153280e3ff55d19da1398bdb3914ee2a51b80429bfaedde11d7d216c39db80f3"
+priv const SMOL_CHAT_LEN:u64=196
+
+pub struct SmolChat { priv tokenizer:SmolTokenizer }
+priv fn load_chat(data:[u8],h:altra.gguf.ModelHeader)->SmolChat fails {TokError}{
+    let .Ok(tpl)=altra.gguf.metadata_string(data,h,"tokenizer.chat_template") else{fail .UnsupportedTemplate}
+    if tpl.len()!=SMOL_CHAT_LEN || std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(tpl)))!=SMOL_CHAT_SHA {
+        fail .UnsupportedTemplate
+    }
+    // The tokenizer's own exact vocabulary, merges, types, special ID and
+    // normalization metadata gate remains separate and unchanged.
+    let t=smol_load(data,h)?
+    if t.inner.default_bos || t.inner.bos_id!=1 || t.inner.eos_id!=2 ||
+        t.inner.tokens[t.inner.bos_id]!="<|im_start|>" || t.inner.tokens[t.inner.eos_id]!="<|im_end|>"{
+        fail .UnsupportedTemplate
+    }
+    SmolChat{tokenizer:move t}
+}
+pub fn load_smol_chat(data:[u8],h:altra.gguf.ModelHeader)->Result<SmolChat,TokError>{try load_chat(data,h)}
+
+priv fn validate_smol_chat(t:SmolChat,messages:[ChatMessage],generation:bool) fails {TokError}{
+    if messages.len()==0{fail .InvalidConversation}
+    if messages.len()>MAX_MESSAGES{fail .LimitExceeded}
+    let first=if messages[0].role==.System{1}else{0}
+    if first==messages.len(){fail .InvalidConversation}
+    let expected:ChatRole=.User
+    let total:u64=0
+    for i in 0..messages.len(){
+        let m=messages[i]
+        // Rendered delimiters, role name and two line breaks count towards
+        // the bounded text budget, not just visible message content.
+        let overhead=("<|im_start|><|im_end|>\n\n").len()+role_name(m.role).len()
+        if overhead>MAX_TEXT-total || m.content.len()>MAX_TEXT-total-overhead{fail .LimitExceeded}
+        total+=overhead+m.content.len()
+        reject_special_literal(t.tokenizer.inner,m.content)?
+        if i>=first{
+            if m.role!=expected{fail .InvalidConversation}
+            expected=if expected==.User{.Assistant}else{.User}
+        }
+    }
+    if generation{
+        if messages[messages.len()-1].role!=.User{fail .InvalidConversation}
+        if ("<|im_start|>assistant\n").len()>MAX_TEXT-total{fail .LimitExceeded}
+    }
+}
+priv fn render_smol_chat_inner(t:SmolChat,messages:[ChatMessage],generation:bool)->str fails {TokError}{
+    validate_smol_chat(t,messages,generation)?
+    let out=""
+    // Unlike the LFM template, SmolLM does not insert a leading standalone
+    // BOS and does not skip an explicitly supplied empty system message.
+    for m in messages{
+        out.push("<|im_start|>")
+        out.push(role_name(m.role));out.push("\n")
+        out.push(m.content)
+        out.push("<|im_end|>\n")
+    }
+    if generation{out.push("<|im_start|>assistant\n")}
+    out
+}
+pub fn render_smol_chat(t:SmolChat,messages:[ChatMessage],generation:bool)->Result<str,TokError>{
+    try render_smol_chat_inner(t,messages,generation)
+}
+priv fn smol_plain_segment(tok:SmolTokenizer,mut out:Vec<u64>,text:str) fails {TokError}{
+    for p in smol_split(text)?{smol_piece(tok.inner,text,p,mut out)?}
+}
+priv fn encode_smol_chat_inner(t:SmolChat,messages:[ChatMessage],generation:bool)->Vec<u64> fails {TokError}{
+    validate_smol_chat(t,messages,generation)?
+    let ids=Vec.new<u64>()
+    let start=t.tokenizer.inner.bos_id
+    let end=t.tokenizer.inner.eos_id
+    for m in messages{
+        ids.push(start)
+        // Role + newline + content form one ordinary BPE segment; splitting
+        // them independently would change some whitespace/merge boundaries.
+        let payload=role_name(m.role)
+        payload.push("\n");payload.push(m.content)
+        smol_plain_segment(t.tokenizer,mut ids,payload)?
+        ids.push(end)
+        smol_plain_segment(t.tokenizer,mut ids,"\n")?
+    }
+    if generation{
+        ids.push(start)
+        smol_plain_segment(t.tokenizer,mut ids,"assistant\n")?
+    }
+    ids
+}
+pub fn encode_smol_chat(t:SmolChat,messages:[ChatMessage],generation:bool)->Result<Vec<u64>,TokError>{
+    try encode_smol_chat_inner(t,messages,generation)
+}
+pub fn smol_chat_eos(t:SmolChat)->u64 {t.tokenizer.inner.eos_id}
+pub fn smol_chat_vocab_size(t:SmolChat)->u64 {t.tokenizer.inner.tokens.len()}
+pub fn smol_chat_template_sha()->str {SMOL_CHAT_SHA}
+pub fn smol_chat_output_allowed(t:SmolChat,id:u64)->bool{
+    id<t.tokenizer.inner.tokens.len() &&
+        (id==t.tokenizer.inner.eos_id || t.tokenizer.inner.token_types[id]==1)
+}
+pub fn decode_smol_chat(t:SmolChat,ids:[u64])->Result<Vec<u8>,TokError>{
+    for id in ids{if !smol_chat_output_allowed(t,id){return .Err(.InvalidToken)}}
+    decode_smol(t.tokenizer,ids,false)
+}

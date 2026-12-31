@@ -167,11 +167,14 @@ satisfy part of a G/C row, but does not silently close its broader acceptance:
   CI passed. Mac/Windows IR generation is compile-only. Physical GPU,
   laptop sustained/thermal/energy, full-context/task and speed comparison
   remain open.
-- Full official MoE: an explicit one-shot hosted qualification workflow is
-  prepared to acquire the exact pinned official file only in a disposable
-  public-standard Linux runner if storage permits. No model weights are
-  uploaded to the repo or released. Run outcome must be recorded separately;
-  workflow definition is not a pass.
+- Full official MoE: actual [hosted CPU smoke](https://github.com/MitulPM/ALTRA/actions/runs/52914157047)
+  verified all 8,868,428,480 official bytes and generated real tokens from
+  the complete pinned model. BOS [1] matched b13368 [37009,535,835]; the
+  frozen short-raw [1,10] diverged ([768,5571,2018] vs [32692,792,6780]) in
+  warmup and measured pairs. The workflow fails intentionally on mismatch;
+  actual full-weight source run established, quality gate still open.
+  [Retained raw report](evidence/sprint-09-moe-comparator-raw.json). No
+  model weights uploaded, no GPU or performance claim.
 
 See the [expanded sprint 01](expansion/SPRINT-01.md),
 [02](expansion/SPRINT-02.md), [03](expansion/SPRINT-03.md) and

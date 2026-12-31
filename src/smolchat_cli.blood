@@ -1,0 +1,132 @@
+namespace altra.smolchat_cli
+
+pub fn usage()->str{
+    "smol-chat-render <model.gguf> <generate|complete> <role> <message>...\nsmol-chat-tokenize <model.gguf> <generate|complete> <role> <message>...\nsmol-chat <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4> <role> <message>...\nsmol-chat-ids <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4> <role> <message>..."
+}
+priv fn messages(raw:[str])->Option<Vec<altra.lfmtokenizer.ChatMessage>>{
+    if raw.len()==0 || raw.len()%2!=0 || raw.len()>512{return .None}
+    let out=Vec.with_capacity<altra.lfmtokenizer.ChatMessage>(raw.len()/2)
+    for i in 0..raw.len()/2{
+        let role:altra.lfmtokenizer.ChatRole=match raw[i*2] {
+            "system"=>.System,"user"=>.User,"assistant"=>.Assistant,_=>return .None
+        }
+        out.push(altra.lfmtokenizer.ChatMessage{role:role,content:raw[i*2+1].clone()})
+    }
+    .Some(move out)
+}
+priv fn reason(e:altra.lfmtokenizer.TokError)->str{
+    match e{
+        .UnsupportedTemplate=>"unsupported_template",
+        .UnsupportedTokenizer=>"unsupported_tokenizer",
+        .InvalidConversation=>"invalid_conversation",
+        .UnsupportedSpecialText=>"unsupported_control_literal",
+        .LimitExceeded=>"limit_exceeded",
+        .MissingVocab=>"missing_vocab",
+        _=>"invalid_tokenizer_or_input"
+    }
+}
+pub fn format(path:str,genmode:str,raw:[str],token_only:bool)->u8
+    needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if genmode!="generate" && genmode!="complete"{return 2}
+    let .Some(msgs)=messages(raw) else{std.sys.Stdio.eprintln("SmolLM accepts only system/user/assistant role-content pairs.");return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    let loaded=altra.lfmtokenizer.load_smol_chat(h.bytes,h.model)
+    if loaded is .Err(e){std.sys.Stdio.eprintln("SmolLM chat refused: ${reason(e)}");return 2}
+    let .Ok(t)=loaded else{return 2}
+    if token_only{
+        let result=altra.lfmtokenizer.encode_smol_chat(t,msgs,genmode=="generate")
+        if result is .Err(e){std.sys.Stdio.eprintln("SmolLM chat refused: ${reason(e)}");return 2}
+        let .Ok(ids)=result else{return 2}
+        for id in ids{std.sys.Stdio.write_out("$id\n")?}
+    }else{
+        let result=altra.lfmtokenizer.render_smol_chat(t,msgs,genmode=="generate")
+        if result is .Err(e){std.sys.Stdio.eprintln("SmolLM chat refused: ${reason(e)}");return 2}
+        let .Ok(text)=result else{return 2}
+        std.sys.Stdio.write_out(text)?
+    }
+    0
+}
+priv fn execution_mode(raw:str)->Option<altra.llama_dense.Mode>{
+    match raw{"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"q8a"=>.Some(.Q8Activation),
+        "q8compat"=>.Some(.Q8Compat),"q8zen4"=>.Some(.Q8Zen4),_=>.None}
+}
+pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:bool)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if capacity==0 || capacity>altra.kv.MAX_CONTEXT || steps==0 || steps>=capacity{return 2}
+    let .Some(msgs)=messages(raw) else{return 2}
+    let .Some(m)=execution_mode(rawmode) else{return 2}
+    let watcher=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watcher)}
+    let start=std.sys.Clock.now()
+    if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"loading",0)}
+    let f=altra.llama_dense.preflight(path,capacity)?
+    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes)?
+    let p=altra.llama_dense.compile(move map,capacity)?
+    // Load the tokenizer + exact template from the same retained model
+    // mapping that the generic Llama runtime consumes, not a second path.
+    let loaded=altra.lfmtokenizer.load_smol_chat(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p))
+    if loaded is .Err(e){
+        std.sys.Stdio.eprintln("SmolLM chat refused: ${reason(e)}")
+        let _:Option<()>=try altra.llama_dense.close(move p)
+        return 2
+    }
+    let .Ok(t)=loaded else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let encoded=altra.lfmtokenizer.encode_smol_chat(t,msgs,true)
+    if encoded is .Err(e){
+        std.sys.Stdio.eprintln("SmolLM chat refused: ${reason(e)}")
+        let _:Option<()>=try altra.llama_dense.close(move p)
+        return 2
+    }
+    let .Ok(ids)=encoded else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let eos=altra.lfmtokenizer.smol_chat_eos(t)
+    if ids.len()==0 || ids.len()>capacity-steps || eos!=altra.llama_dense.shape(p).eos ||
+        altra.lfmtokenizer.smol_chat_vocab_size(t)!=altra.llama_dense.shape(p).vocab{
+        std.sys.Stdio.eprintln("SmolLM chat refused: context or tokenizer/graph mismatch.")
+        let _:Option<()>=try altra.llama_dense.close(move p)
+        return 2
+    }
+    let digest=std.enc.hex_32(altra.llama_dense.model_sha256(p))
+    let r=altra.llama_dense.start(move p,m)?
+    defer {let closed:Option<()>=try altra.llama_dense.runtime_close(move r);if closed.is_none(){std.sys.Stdio.eprintln("SmolLM chat runtime close failed.")}}
+    std.sys.Stdio.eprintln("SmolLM chat template_sha=${altra.lfmtokenizer.smol_chat_template_sha()} model_sha=$digest prompt_tokens=${ids.len()} context=$capacity mode=$rawmode")
+    let logits=Vec.new<f32>()
+    for id in ids{
+        if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"prefill",0)}
+        logits=altra.llama_dense.step(mut r,id)?
+        if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"prefill",0)}
+    }
+    let out=Vec.with_capacity<u64>(steps)
+    for i in 0..steps{
+        if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"decode",0)}
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
+        if !altra.lfmtokenizer.smol_chat_output_allowed(t,next){
+            // No tools or control token behavior, no hidden removal of a generated
+            // role delimiter. The text/IDs remain buffered, no partial response.
+            std.sys.Stdio.eprintln("SmolLM chat refused: unsupported generated control token.")
+            return 2
+        }
+        out.push(next)
+        if next==eos || i+1==steps{break}
+        logits=altra.llama_dense.step(mut r,next)?
+    }
+    if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"decode",0)}
+    if ids_only{for id in out{std.sys.Stdio.write_out("$id\n")?}}
+    else{
+        let .Ok(bytes)=altra.lfmtokenizer.decode_smol_chat(t,out) else{return 2}
+        if !std.bytes.is_valid_utf8_range(bytes,0,bytes.len()){
+            std.sys.Stdio.eprintln("Generated bytes are incomplete UTF-8; inspect exact IDs instead of lossy replacement.")
+            return 2
+        }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    std.sys.Stdio.eprintln("SmolLM finish=${if out[out.len()-1]==eos {"eos"}else{"length"}} generated_tokens=${out.len()} state_position=${altra.llama_dense.runtime_position(r)}")
+    0
+}
+test "smol chat CLI accepts role-content pairs only, rejects tool/reasoning/FIM and unknown forms" {
+    assert messages(["user","Hello"]).is_some()
+    assert messages(["system","","user","Hello","assistant","Hi","user","Next"]).is_some()
+    assert messages(["tool","result"]).is_none() && messages(["reasoning","x"]).is_none()
+    assert messages(["fim","x"]).is_none() && messages(["developer","x"]).is_none()
+    assert messages(["user"]).is_none()
+}

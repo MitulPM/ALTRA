@@ -1,0 +1,291 @@
+namespace altra.gguf_merge
+
+// Explicit, bounded Q8_0 -> smaller native GGML weight rows. Preserves
+// unselected tensor bytes and metadata except the stale global file-type
+// hint; adds source digest/target manifest. No quality or universal-runtime
+// claim. Source remains read-only, destination kernel no-replace publication.
+priv const REQUANT_CAP:u64=512*1024*1024
+priv const REQUANT_COLS:u64=32768
+
+@derive(Copy,Eq)
+pub enum RequantError {
+    UnsupportedTarget
+    SourceLimit
+    SourceHash
+    Selection
+    PriorQuantization
+    Changed
+    VerifyFailed
+    Cancelled
+}
+pub struct RequantResult {
+    pub path:str
+    pub input_sha256:str
+    pub sha256:str
+    pub input_bytes:u64
+    pub output_bytes:u64
+    pub changed_tensors:u64
+    pub preserved_tensors:u64
+    pub target:u32
+    pub durable:bool
+    pub temp_clean:bool
+}
+priv struct RequantTensor {
+    selected:bool
+    code:u32
+    relative:u64
+    bytes:u64
+}
+priv struct RequantPlan {
+    header:Vec<u8>
+    tensors:Vec<RequantTensor>
+    payload:u64
+    changed:u64
+    metadata_count:u64
+}
+pub fn requant_target(code:u32)->bool {
+    code==2||code==3||code==6||code==7||code==10||code==11||code==12||code==13||code==14
+}
+priv fn eligible(t:altra.gguf.TensorDesc,target:u32)->bool{
+    // Preserve token embeddings, normalization, biases, non-weight tensors
+    // and all non-Q8 rows. Explicit selectors cannot override this policy.
+    if t.type_code!=8||t.dims.len()!=2||t.dims[0]>REQUANT_COLS||
+       !t.name.ends_with(".weight")||t.name.contains("norm")||t.name.contains("embd")||
+       t.name.contains("embed")||t.name.contains("bias"){return false}
+    let .Some(dst)=altra.quant_formats.row_bytes(target,t.dims[0]) else{return false}
+    let .Some(src)=altra.quant_formats.row_bytes(8,t.dims[0]) else{return false}
+    dst<src
+}
+priv fn raw_candidate(t:altra.gguf.TensorDesc)->bool{
+    t.type_code==8&&t.dims.len()==2&&t.name.ends_with(".weight")&&
+      !t.name.contains("norm")&&!t.name.contains("embd")&&!t.name.contains("embed")&&!t.name.contains("bias")
+}
+// Similar to the catalog contract: the operator controls trusted ancestors;
+// reject symlink components and recheck before publication.
+priv fn requant_plain_ancestors(path:str)->bool needs {std.sys.Fs}{
+    if !altra.model_catalog.valid_path(path){return false}
+    for i in 1..path.len(){
+        if path.byte(i)==47{
+            let .Ok(st)=try std.sys.Fs.lstat(path[0..i]) else{return false}
+            if st.kind!=.Dir{return false}
+        }
+    }
+    true
+}
+priv fn digest_fd(fd:std.os.Fd,n:u64)->str needs {std.sys.Fs} fails {std.sys.IoError,RequantError}{
+    let sha=std.crypto.Sha256.new()
+    let pos:u64=0
+    while pos<n{
+        if std.tasks.scope_cancelled(){fail .Cancelled}
+        let bytes=std.sys.Fs.read_exact_at(fd,pos,std.num.min(n-pos,COPY_CHUNK))?
+        sha.update(bytes);pos+=bytes.len()
+    }
+    std.enc.hex_str(sha.finish())
+}
+priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str])->RequantPlan
+    fails {RequantError,MergeError}{
+    if !requant_target(target)||!altra.quant_encode.can_encode(target){fail RequantError.UnsupportedTarget}
+    if selectors.len()==0||selectors.len()>262144{fail RequantError.Selection}
+    let all=selectors.len()==1&&selectors[0]=="all-linear"
+    if !all{
+        let names=Vec.with_capacity<str>(selectors.len())
+        for n in selectors{if n.len()==0{fail RequantError.Selection};names.push(n.clone())}
+        names.sort()
+        for i in 1..names.len(){if names[i]==names[i-1]{fail RequantError.Selection}}
+    }
+    let h=source.h
+    if h.big_endian{fail MergeError.BigEndian}
+    let changed:u64=0
+    let relative:u64=0
+    let plans=Vec.with_capacity<RequantTensor>(h.tensors.len())
+    for t in h.tensors{
+        let wanted=if all{raw_candidate(t)}else{false}
+        if !all{for key in selectors{if key==t.name{wanted=true}}}
+        if wanted&&!eligible(t,target){fail RequantError.Selection}
+        let code=if wanted{target}else{t.type_code}
+        let size=t.byte_len
+        if wanted{
+            let .Some(stride)=altra.quant_formats.row_bytes(target,t.dims[0]) else{fail RequantError.Selection}
+            if t.dims[1]>std.sys.MAX_FILE_LEN/stride{fail MergeError.Overflow}
+            size=stride*t.dims[1]
+            changed+=1
+        }
+        relative=align_up(relative,h.alignment)?
+        plans.push(RequantTensor{selected:wanted,code:code,relative:relative,bytes:size})
+        relative=checked_add(relative,size)?
+    }
+    if changed==0||(!all&&changed!=selectors.len()){fail RequantError.Selection}
+    let payload=align_up(relative,h.alignment)?
+    let qversion_missing=altra.gguf.metadata_index(h,"general.quantization_version").is_none()
+    if !qversion_missing&&altra.gguf.metadata_uint(source.prefix,h,"general.quantization_version")!=.Ok(2){fail RequantError.PriorQuantization}
+    let count:u64=2+if qversion_missing{1}else{0}
+    let header_bytes:u64=24+12+"altra.requant.source_sha256".len()+8+expected.len()+12+"altra.requant.target_type".len()+4
+    if qversion_missing{header_bytes=checked_add(header_bytes,12+"general.quantization_version".len()+4)?}
+    for m in h.metadata{
+        if m.key.starts_with("altra.requant."){fail RequantError.PriorQuantization}
+        if m.key=="general.file_type"{continue}
+        count+=1
+        header_bytes=checked_add(header_bytes,checked_add(12+m.key.len(),m.value_len)?)?
+    }
+    for t in h.tensors{header_bytes=checked_add(header_bytes,24+t.name.len()+t.dims.len()*8)?}
+    header_bytes=align_up(header_bytes,h.alignment)?
+    if header_bytes>MAX_HEADER||checked_add(header_bytes,payload)?>REQUANT_CAP{fail RequantError.SourceLimit}
+    let b=std.bytes.Bytes.with_capacity(header_bytes)
+    b.push_str("GGUF");b.push_u32_le(h.version);b.push_u64_le(h.tensor_count);b.push_u64_le(count)
+    for m in h.metadata{
+        if m.key=="general.file_type"{continue}
+        write_string(mut b,m.key);b.push_u32_le(m.type_code)
+        if m.value_offset>source.prefix.len()||m.value_len>source.prefix.len()-m.value_offset{fail RequantError.VerifyFailed}
+        b.push_bytes(source.prefix[m.value_offset..m.value_offset+m.value_len])
+    }
+    if qversion_missing{write_string(mut b,"general.quantization_version");b.push_u32_le(4);b.push_u32_le(2)}
+    write_string(mut b,"altra.requant.source_sha256");b.push_u32_le(8);write_string(mut b,expected)
+    write_string(mut b,"altra.requant.target_type");b.push_u32_le(4);b.push_u32_le(target)
+    for i in 0..h.tensors.len(){
+        let t=h.tensors[i];let p=plans[i]
+        write_string(mut b,t.name);b.push_u32_le(t.dims.len().to_u32())
+        for d in t.dims{b.push_u64_le(d)}
+        b.push_u32_le(p.code);b.push_u64_le(p.relative)
+    }
+    while b.len()%h.alignment!=0{b.push_byte(0)}
+    if b.len()!=header_bytes{fail RequantError.VerifyFailed}
+    RequantPlan{header:std.bytes.Bytes.into_vec(move b),tensors:move plans,payload:payload,changed:changed,metadata_count:count}
+}
+// Shared deterministic encoder; independent post-write pass recomputes each
+// selected source row, compares encoded bytes, and dequantizes every block.
+priv fn encode_q8_row(src:[u8],target:u32,mut row:[f32],mut packed:[u8])
+    fails {altra.cpu.CpuError}{
+    altra.cpu.decode_q8_0_row(src,mut row)?
+    altra.quant_encode.encode_row(target,row,mut packed)?
+}
+priv fn stream_payload(source_fd:std.os.Fd,out_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPlan,mut sha:std.crypto.Sha256)
+    needs {std.sys.Fs} fails {std.sys.IoError,altra.cpu.CpuError,RequantError,MergeError}{
+    let pos:u64=0
+    for i in 0..h.tensors.len(){
+        let t=h.tensors[i];let dst=p.tensors[i]
+        pad(out_fd,mut sha,dst.relative-pos)?
+        pos=dst.relative
+        if dst.selected{
+            let .Some(src_stride)=altra.quant_formats.row_bytes(8,t.dims[0]) else{fail RequantError.Selection}
+            let .Some(dst_stride)=altra.quant_formats.row_bytes(dst.code,t.dims[0]) else{fail RequantError.Selection}
+            let row=Vec.filled<f32>(t.dims[0],0.0)
+            let packed=Vec.filled<u8>(dst_stride,0)
+            for r in 0..t.dims[1]{
+                if std.tasks.scope_cancelled(){fail RequantError.Cancelled}
+                let raw=std.sys.Fs.read_exact_at(source_fd,t.offset+r*src_stride,src_stride)?
+                encode_q8_row(raw,dst.code,mut row,mut packed)?
+                write_digest(out_fd,mut sha,packed)?
+            }
+        }else{
+            let written:u64=0
+            while written<t.byte_len{
+                if std.tasks.scope_cancelled(){fail RequantError.Cancelled}
+                let bytes=std.sys.Fs.read_exact_at(source_fd,t.offset+written,std.num.min(COPY_CHUNK,t.byte_len-written))?
+                write_digest(out_fd,mut sha,bytes)?;written+=bytes.len()
+            }
+        }
+        pos=checked_add(pos,dst.bytes)?
+    }
+    pad(out_fd,mut sha,p.payload-pos)?
+}
+priv fn verify_requant(source_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPlan,temp:std.path.OsPath,sha:str)
+    needs {std.sys.Fs} fails {std.sys.IoError,RequantError,MergeError,altra.cpu.CpuError}{
+    let fd=std.sys.Fs.open_os(temp,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    let size=checked_add(p.header.len(),p.payload)?
+    if st.kind!=.File||st.len!=size{fail RequantError.VerifyFailed}
+    let prefix=std.sys.Fs.read_exact_at(fd,0,p.header.len())?
+    if prefix!=p.header{fail RequantError.VerifyFailed}
+    let .Ok(out)=altra.gguf.inspect_header(prefix,size) else{fail RequantError.VerifyFailed}
+    if out.tensor_count!=h.tensor_count||out.metadata_count!=p.metadata_count||out.data_offset!=prefix.len()||
+      altra.gguf.metadata_index(out,"general.file_type").is_some(){fail RequantError.VerifyFailed}
+    for i in 0..h.tensors.len(){
+        let t=h.tensors[i];let planned=p.tensors[i];let written=out.tensors[i]
+        if written.name!=t.name||written.dims!=t.dims||written.type_code!=planned.code||
+           written.byte_len!=planned.bytes||written.relative_offset!=planned.relative{fail RequantError.VerifyFailed}
+        if planned.selected{
+            let .Some(src_stride)=altra.quant_formats.row_bytes(8,t.dims[0]) else{fail RequantError.VerifyFailed}
+            let .Some(dst_stride)=altra.quant_formats.row_bytes(planned.code,t.dims[0]) else{fail RequantError.VerifyFailed}
+            let .Some(layout)=altra.quant_formats.layout(planned.code) else{fail RequantError.VerifyFailed}
+            let row=Vec.filled<f32>(t.dims[0],0.0)
+            let packed=Vec.filled<u8>(dst_stride,0)
+            let decoded=Vec.filled<f32>(layout.elements,0.0)
+            for r in 0..t.dims[1]{
+                if std.tasks.scope_cancelled(){fail RequantError.Cancelled}
+                let raw=std.sys.Fs.read_exact_at(source_fd,t.offset+r*src_stride,src_stride)?
+                let generated=std.sys.Fs.read_exact_at(fd,written.offset+r*dst_stride,dst_stride)?
+                encode_q8_row(raw,planned.code,mut row,mut packed)?
+                if generated!=packed{fail RequantError.VerifyFailed}
+                for block in 0..t.dims[0]/layout.elements{
+                    altra.quant_formats.decode_block(planned.code,generated[block*layout.bytes..(block+1)*layout.bytes],mut decoded)?
+                }
+            }
+        }else{
+            let pos:u64=0
+            while pos<t.byte_len{
+                if std.tasks.scope_cancelled(){fail RequantError.Cancelled}
+                let n=std.num.min(COPY_CHUNK,t.byte_len-pos)
+                let a=std.sys.Fs.read_exact_at(source_fd,t.offset+pos,n)?
+                let b=std.sys.Fs.read_exact_at(fd,written.offset+pos,n)?
+                if a!=b{fail RequantError.VerifyFailed}
+                pos+=n
+            }
+        }
+    }
+    if digest_fd(fd,size)?!=sha||std.sys.Fs.stat_fd(fd)?!=st{fail RequantError.VerifyFailed}
+}
+pub fn requantize(input:str,output:str,expected:str,target:u32,selectors:[str])->RequantResult
+    needs {std.sys.Fs} fails {std.sys.IoError,RequantError,MergeError,altra.cpu.CpuError}{
+    if !altra.local_artifact.valid_sha(expected)||!requant_plain_ancestors(input)||!requant_plain_ancestors(output)||input==output{fail RequantError.Selection}
+    let parent=output_parent(output)?
+    let identity=std.sys.Fs.lstat(parent)?
+    let src=std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move src)}
+    let st=std.sys.Fs.stat_fd(src)?
+    if st.kind!=.File||st.len==0||st.len>REQUANT_CAP{fail RequantError.SourceLimit}
+    ensure_same(input,src,st)?
+    let source=read_source(src,st.len)?
+    let p=requant_plan(source,target,expected,selectors)?
+    let input_hash=digest_fd(src,st.len)?
+    if input_hash!=expected{fail RequantError.SourceHash}
+    ensure_same(input,src,st)?
+    let temp=std.sys.AtomicFile.create(output,384)?
+    let (tp,fd)=std.sys.AtomicFile.into_parts(move temp)
+    errdefer{let _:Option<()>=try std.sys.Fs.remove_os(tp)}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let sha=std.crypto.Sha256.new()
+    write_digest(fd,mut sha,p.header)?
+    stream_payload(src,fd,source.h,p,mut sha)?
+    std.sys.Fs.sync(fd,.Stable)?
+    let hash=std.enc.hex_str(sha.finish())
+    verify_requant(src,source.h,p,tp,hash)?
+    ensure_same(input,src,st)?
+    // Rehash source after every payload comparison; same FD exact digest.
+    if digest_fd(src,st.len)?!=input_hash{fail RequantError.Changed}
+    ensure_same(input,src,st)?
+    if !requant_plain_ancestors(input)||!requant_plain_ancestors(output){fail RequantError.Changed}
+    let current=std.sys.Fs.lstat(parent)?
+    if current.kind!=.Dir||current.dev!=identity.dev||current.inode!=identity.inode||current.inode_hi!=identity.inode_hi||current.mode&18!=0{fail RequantError.Changed}
+    let written=std.sys.Fs.stat_fd(fd)?
+    if written.kind!=.File||std.sys.Fs.stat_os(tp)?!=written{fail RequantError.Changed}
+    std.sys.Fs.link_os(tp,std.path.OsPath.from_str(output))?
+    let cleaned:Option<()>=try std.sys.Fs.remove_os(tp)
+    let synced:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+    RequantResult{path:output.clone(),input_sha256:input_hash,sha256:hash,input_bytes:st.len,
+      output_bytes:p.header.len()+p.payload,changed_tensors:p.changed,preserved_tensors:source.h.tensor_count-p.changed,
+      target:target,durable:synced.is_some(),temp_clean:cleaned.is_some()}
+}
+pub fn run_requant(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    // <absolute-input> <absolute-new-output> <expected-source-sha>
+    // <target-type> allow-lossy <all-linear | exact tensor names...>
+    if args.len()<6||args[4]!="allow-lossy"{return 2}
+    let target=std.num.parse_u64(args[3])??std.u64.MAX
+    if target>std.u32.MAX.to_u64(){return 2}
+    let result:Option<RequantResult>=try requantize(args[0],args[1],args[2],target.to_u32(),args[5..args.len()])
+    let .Some(r)=result else{
+        std.sys.Stdio.eprintln("Requantization refused; check source digest, supported target, compatible exact tensor selection, path or existing output.");return 2
+    }
+    std.sys.Stdio.write_out("{\"schema\":1,\"lossy_requantization\":true,\"input_sha256\":${std.json.encode(r.input_sha256)},\"output_sha256\":${std.json.encode(r.sha256)},\"input_bytes\":${r.input_bytes},\"output_bytes\":${r.output_bytes},\"target_code\":${r.target},\"changed_tensors\":${r.changed_tensors},\"preserved_tensors\":${r.preserved_tensors},\"global_file_type_removed\":true,\"metadata_lineage_added\":true,\"output_verified\":true,\"runtime_validated\":false,\"quality_validated\":false,\"durable\":${r.durable},\"temp_clean\":${r.temp_clean}}\n")?
+    0
+}

@@ -19,6 +19,7 @@ Usage:
   altra catalog-add-reference <dir> <alias> <absolute model> <expected SHA-256>
   altra catalog-list <dir>
   altra catalog-show <dir> <alias>
+  altra catalog-generate <dir> <alias> <generate options...> --ids <IDs...>
   altra model-info <model.gguf>
   altra inspect-gguf <model.gguf>
   altra quant-formats
@@ -27,12 +28,18 @@ Usage:
   altra quant-row <model.gguf> <tensor-name> <row-index>
   altra verify-model <local file> <trusted lowercase SHA-256>
   altra doctor [--json [--model <path>]]
+  altra host-memory-probe
   altra plan <model.gguf> <context>
   altra tokenize-model <model.gguf> <prompt>
   altra smol-tokenize <model.gguf> <model|bos|no-bos> <text>
   altra smol-token-count <model.gguf> <model|bos|no-bos> <text>
   altra smol-tokenize-batch <model.gguf> <model|bos|no-bos> <texts...>
   altra smol-detokenize <model.gguf> <skip|include> <IDs...>
+  altra smol-chat-help
+  altra smol-chat-render <model.gguf> <generate|complete> <role> <text>...
+  altra smol-chat-tokenize <model.gguf> <generate|complete> <role> <text>...
+  altra smol-chat <model.gguf> <context> <steps> <mode> <role> <text>...
+  altra smol-chat-ids <model.gguf> <context> <steps> <mode> <role> <text>...
   altra detokenize <model.gguf> <token IDs...>
   altra constrain-ids <tiny|lfm> <model> <JSON token alternatives> -- <prompt IDs...>
   altra constrain-json <TinyStories model> <boolean|string-enum JSON schema> -- <prompt IDs...>
@@ -43,7 +50,7 @@ Usage:
   altra config-save <exact|fast|quiet> <new .altra-profile>
   altra config-show <profile>
   altra config-clone <profile> <new .altra-profile>
-  altra generate [--config <profile>] --model <path> --max-tokens <n> [--context <n>] [--threads <n>] [--mode scalar|fast|fused|q8a|compat|q8zen4] --ids <IDs...>
+  altra generate [--config <profile>] --model <path> [--sha256 <expected>] --max-tokens <n> [--context <n>] [--threads <n>] [--mode scalar|fast|fused|q8a|compat|q8zen4] --ids <IDs...>
   altra profile
   altra telemetry
   altra storage-profile <path> <block-bytes> <repeats>
@@ -67,6 +74,7 @@ Usage:
   altra inspect-safetensors <model.safetensors>
   altra merge-gguf <any shard> <new output.gguf>
   altra split-gguf <input.gguf> <new private dir> <max-tensors>
+  altra requantize-gguf <absolute input> <new absolute output> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
   altra llama-help
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
@@ -596,7 +604,7 @@ priv fn select_vector(data: [u8], header: altra.gguf.ModelHeader, width: u64) ->
 }
 
 pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampling.SamplingError, std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError, altra.context.ContextError, altra.transfer.TransferError,altra.replay.ReplayError,altra.moe.MoeError,altra.moerun.RunError,altra.expert_runtime.RuntimeError,altra.forecast.ForecastError,altra.gpu.KernelError } {
-    provide { std.sys.Host, std.tasks.PoolTasks,std.Unsafe,altra.gpu.Loader,altra.gpu.CL } {
+    provide { std.sys.Host, std.tasks.PoolTasks,std.Unsafe,altra.gpu.Loader,altra.gpu.CL ,altra.host.MemoryIo} {
         let args = std.os.args()
         if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
             std.sys.Stdio.write_out(help_text())?
@@ -612,8 +620,17 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return 0
         }
         if (args[0]=="capabilities" || args[0]=="--capabilities") && args.len()==1 {std.sys.Stdio.write_out(altra.unified.capabilities())?;return 0}
+        if args[0]=="catalog-generate" && args.len()>=5{
+            let .Some(r)=altra.model_catalog.reference_for_admission(args[1],args[2]) else{return 2}
+            let flags=Vec.with_capacity<str>(args.len()+1)
+            flags.push("--model");flags.push(r.path.clone());flags.push("--sha256");flags.push(r.sha256.clone())
+            for a in args[3..args.len()]{flags.push(a.clone())}
+            let .Some(cfg)=altra.unified.parse(flags) else{return 2}
+            return altra.unified.generate(cfg)?
+        }
         if args[0]=="catalog-official"||args[0]=="catalog-init"||args[0]=="catalog-add-reference"||args[0]=="catalog-list"||args[0]=="catalog-show"{return altra.model_catalog.run(args[0],args[1..args.len()])?}
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
+        if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
         if args[0]=="doctor"&&args.len()==2&&args[1]=="--json"{return altra.doctor_json.run(.None)?}
         if args[0]=="doctor"&&args.len()==4&&args[1]=="--json"&&args[2]=="--model"{return altra.doctor_json.run(.Some(args[3].clone()))?}
         if args[0]=="doctor" && args.len()==1{std.sys.Stdio.write_out(altra.host.format_profile(altra.host.discover()))?;altra.gpu_probe.run_probe()?;return 0}
@@ -624,6 +641,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="quant-row" && args.len()==4{return altra.quant_cli.row_probe(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
         if args[0]=="model-info" && args.len()==2{return altra.unified.info(args[1])?}
         if args[0]=="plan" && args.len()==3{return altra.unified.plan(args[1],std.num.parse_u64(args[2])??0)?}
+        if args[0]=="smol-chat-help" && args.len()==1{std.sys.Stdio.write_out(altra.smolchat_cli.usage())?;return 0}
+        if (args[0]=="smol-chat-render" || args[0]=="smol-chat-tokenize") && args.len()>=5{return altra.smolchat_cli.format(args[1],args[2],args[3..args.len()],args[0]=="smol-chat-tokenize")?}
+        if (args[0]=="smol-chat" || args[0]=="smol-chat-ids") && args.len()>=7{return altra.smolchat_cli.generate(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],args[0]=="smol-chat-ids")?}
         if (args[0]=="smol-tokenize" || args[0]=="smol-token-count" || args[0]=="smol-tokenize-batch") && args.len()>=4 {return altra.smoltokenizer_cli.encode(args[1],args[2],args[3..args.len()],args[0]=="smol-token-count",args[0]=="smol-tokenize-batch")?}
         if args[0]=="smol-detokenize" && args.len()>=3{return altra.smoltokenizer_cli.decode(args[1],args[2],args[3..args.len()])?}
         if args[0]=="tokenize-model" && args.len()==3{return altra.unified.tokenize(args[1],args[2])?}
@@ -760,6 +780,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="inspect-moe" && args.len()==2 {return altra.moe_cli.inspect(args[1],0)?}
         if args[0]=="inspect-moe-header" && args.len()==3 {let n=std.num.parse_u64(args[2]) ?? 0; if n==0{return 2}; return altra.moe_cli.inspect(args[1],n)?}
         if args[0]=="inspect-split" && args.len()==2{return altra.split_inspect.run(args[1],false)?}
+        if args[0]=="requantize-gguf" && args.len()>=7{return altra.gguf_merge.run_requant(args[1..args.len()])?}
         if args[0]=="merge-gguf" && args.len()==3{return altra.gguf_merge.run(args[1],args[2])?}
         if args[0]=="split-gguf" && args.len()==4{return altra.gguf_merge.run_split(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}

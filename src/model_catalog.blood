@@ -184,6 +184,16 @@ priv fn valid_current(r:Receipt)->bool needs {std.sys.Fs}{
     if fp.bytes!=r.bytes||fp.sha256!=r.sha256{return false}
     (try std.sys.Fs.lstat(r.path))==.Ok(before)&&plain_ancestors(r.path)
 }
+// Return a canonical local reference for immediate retained-FD admission.
+// This is not "verified now": the consumer MUST compare its opened artifact
+// to this digest before any model execution.
+pub fn reference_for_admission(dir:str,alias:str)->Option<Receipt> needs {std.sys.Fs}{
+    let .Some(r)=read_reference(dir,alias) else{return .None}
+    if r.format!="gguf-single"||!plain_ancestors(r.path){return .None}
+    let .Ok(st)=try std.sys.Fs.lstat(r.path) else{return .None}
+    if st.kind!=.File||st.len!=r.bytes{return .None}
+    .Some(move r)
+}
 pub fn resolve(dir:str,alias:str)->Option<Receipt> needs {std.sys.Fs} {
     let .Some(r)=read_reference(dir,alias) else{return .None}
     if !valid_current(r){return .None}

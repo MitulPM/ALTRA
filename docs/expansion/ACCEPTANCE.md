@@ -17,21 +17,21 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C02-R5 | PARTIAL | Existing exact LFM tensor role checks and row codecs; no general mixed-model/GPU role matrix. |
 | C02-R6 | PARTIAL | Explicit q8a vs fp32, F32 KV default and experimental quant KV; broader compute/cache/backend types remain. |
 | C03-R1 | PARTIAL | Unified candidate registry and metadata-driven Llama dense graph, common generate/plan route and separate exact validators; broad architecture registry incomplete. |
-| C03-R2 | PARTIAL | TinyStories, dense LFM, experimental real SmolLM/GQA and explicit numerical modes; full MoE whole checkpoint and other families still open. |
+| C03-R2 | PARTIAL | TinyStories, dense LFM, real SmolLM/GQA and official full LFM2-MoE native execution; held-out MoE mismatch remains a failed quality gate, broader families open. |
 | C03-R3 | PARTIAL | Existing LFM MoE/shortconv/GQA and general dense Llama GQA/RoPE/SwiGLU; broader encoder, sparse/MLA/SSM family coverage incomplete. |
 | C03-R4 | PARTIAL | Exact selected dense/LFM roles plus native Llama tied/explicit output and GQA; broader numerical semantics incomplete. |
 | C03-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C03-R6 | PARTIAL | Official pinned actual SmolLM experimental intake with retained mismatch; generic source-linked family intake policy incomplete. |
 | C04-R1 | PARTIAL | Native catalog of four exact public artifact identities, local path/hash reference and model-info; no network acquisition or current availability claim. |
 | C04-R2 | PARTIAL | Native SHA verification and official manifest list; network download/resume/auth/disk reserve not implemented. |
-| C04-R3 | PARTIAL | Native reference-only private catalog add/list/show, exact hash revalidation, no-overwrite; copy/export/remove/refcounts and revision rollback incomplete. |
+| C04-R3 | PARTIAL | Native reference-only private catalog add/list/show and digest-bound alias generation; copy/export/remove/refcounts and revision rollback incomplete. |
 | C04-R4 | PARTIAL | inspect-safetensors metadata preflight only; no conversion/import/config index. |
 | C04-R5 | PARTIAL | No pickle or external model code in supported paths; optional adapters absent. |
 | C04-R6 | PARTIAL | Pinned separate local model artifact identity and official catalog; adapters/projectors/modality metadata incomplete. |
 | C05-R1 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C05-R2 | PARTIAL | quant_encode scalar row pack and overflow-safe quant-estimate; 9 supported codes, actual official golden byte parity; no whole-model recipes, K/IQ encoding, importance matrix or per-tensor override. |
+| C05-R2 | PARTIAL | 15 native scalar row encoders including six K types, 32 decoders; K official golden bytes and actual Q8→Q4_0 full selected-row re-quant; IQ encoders, importance recipes and broad model qualification remain. |
 | C05-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C05-R4 | PARTIAL | Native LE split/merge preserved actual TinyStories artifact byte-for-byte and external payload comparison; metadata edit, auxiliary conversions and broader formats remain. |
+| C05-R4 | PARTIAL | Actual TinyStories split/merge byte-identical and native lossy Q8→mixed Q4_0 43 tensors, 474624 blocks exact official oracle; other conversions/shards and quality gates remain. |
 | C05-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C05-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C06-R1 | PARTIAL | Native Tiny and two exact GPT2/BPE variants (LFM and SmolLM), real reference ID parity; general WordPiece/unigram and arbitrary variants absent. |
@@ -41,11 +41,11 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C06-R5 | PARTIAL | Unified tokenize-model/detokenize; Smol batch/count/explicit policy, LFM chat tokenize; SDK/general templates missing. |
 | C06-R6 | PARTIAL | unified.read_header + header-only tokenization; generic provenance/cache contract incomplete. |
 | C07-R1 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C07-R2 | PARTIAL | Existing LFM native plain system/user/assistant template; tools and broader roles absent. |
+| C07-R2 | PARTIAL | Native exact LFM and SmolLM plain system/user/assistant template contracts; tools and broader roles absent. |
 | C07-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C07-R4 | PARTIAL | Existing LFM chat tokenize and raw completion; truncation/override not universal. |
+| C07-R4 | PARTIAL | LFM and SmolLM chat render/tokenize and actual completion; truncation/override not universal. |
 | C07-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C07-R6 | PARTIAL | 127 official exact LFM cases; tool/agent and generic templates not verified. |
+| C07-R6 | PARTIAL | 127 exact LFM comparator cases plus 25 SmolLM rendered byte and token sequences; general Jinja, tool/agent templates not verified. |
 | C08-R1 | PARTIAL | sampling.blood seeded plus listed filters fixed order; adjustable order and cross-model acceptance incomplete. |
 | C08-R2 | PARTIAL | penalties, bias, ban, EOS, exact stop implemented; DRY/Mirostat/XTC/dynamic temp missing. |
 | C08-R3 | PARTIAL | sampling_cli JSONL, stop bytes, tokens, finish reason, deadline and top-logprobs; model-specific cap still narrow. |
@@ -62,8 +62,8 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C10-R2 | PARTIAL | Linux explicit generic CPU build tested on capable host and optimized default remains; older CPUs/ISA runtime dispatch ladder not fully validated. |
 | C10-R3 | PARTIAL | Linux ARM Features and existing procfs quota/memory observations; other platform values explicitly unavailable, NUMA/heterogeneous incomplete. |
 | C10-R4 | PARTIAL | explicit thread request/clamp; separate phases/priority/affinity options incomplete. |
-| C10-R5 | PARTIAL | Native retained-FD SHA and guarded OS-specific probes/loader code, actual Windows/macOS IR generation only; trustworthy non-Linux admission/platform API semantics missing. |
-| C10-R6 | PARTIAL | Actual Linux x64 and ARM64 native smoke, Windows/macOS IR only; ARM installed ABI/package candidate, older ISA and full platform matrix incomplete. |
+| C10-R5 | PARTIAL | Native retained-FD SHA and target-guarded Mac/Win host memory observer probe with exact ABI IR; actual foreign OS observations and production admission remain unqualified. |
+| C10-R6 | PARTIAL | Actual Linux x64 and ARM64 CPU reference generation, installed package and shared/static C ABI; Windows/macOS target IR only, older ISA and full matrix incomplete. |
 | C11-R1 | PARTIAL | OpenCL native source only, no physical device; all other backends unimplemented. |
 | C11-R2 | PARTIAL | existing topology/CPU refusal and probe; real heterogeneous qualification open. |
 | C11-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
@@ -132,7 +132,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C21-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C22-R1 | PARTIAL | existing pinned benchmark matrix and local internal ablations; full competitive hardware tests open. |
 | C22-R2 | PARTIAL | Native score teacher-forced rank/probability/PPL and Llama score IDs; full logit export and per-layer oracle broader comparisons incomplete. |
-| C22-R3 | PARTIAL | Native teacher-forced perplexity, bounded caller-aligned logit KL/MSE/cosine; real 512-token synthetic Smol workload only, task quality and broader contexts/model matrix incomplete. |
+| C22-R3 | PARTIAL | Native teacher-forced perplexity and aligned logit KL/MSE/cosine; actual SmolLM full 49152-logit q8zen4 witness max absolute 9e-7, KL 4.065e-14; broader contexts/model and task quality incomplete. |
 | C22-R4 | PARTIAL | Existing phase/telemetry/transfer and power unknown semantics; real hardware/concurrency not qualified. |
 | C22-R5 | PARTIAL | Frozen comparator manifest exact raw token IDs and reproducibility; representative dataset/version coverage incomplete. |
 | C22-R6 | PARTIAL | Existing CLI tracing/calibration plus score/model-info/quant-row; full redacted export missing. |

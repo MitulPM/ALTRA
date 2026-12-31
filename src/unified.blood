@@ -46,7 +46,7 @@ pub fn read_header(path:str)->Option<Header> needs {std.sys.Fs} {
 
 pub fn capabilities()->str {
     """
-{"schema":1,"engine":"ALTRA","registry":[{"family":"tinystories-llama-reference","operation":"cpu-raw","evidence":"real-source-reference","context_cap":128},{"family":"lfm2.5-dense-q8-reference","operation":"cpu-raw","evidence":"real-source-reference-comparator-gate-open","context_cap":8192},{"family":"lfm2-moe-pinned-q8","operation":"cpu-raw","evidence":"full-model-unqualified","context_cap":4096}],"formats":{"gguf":"v2-v3-little-endian-single-file-runtime; v3-big-endian-and-split-inspection-only","safetensors":"metadata-preflight-only"},"backends":{"cpu":"linux-x64-and-arm64-reference-witnesses","opencl":"hardware-unqualified","cuda":"unsupported","metal":"unsupported","vulkan":"unsupported","rocm":"unsupported"},"quant_reference_row_decode_codes":32,"quant_reference_row_encode_codes":9,"native_http":"fixed-tiny-loopback-raw","constraints":"finite-token-grammar; tiny-boolean-and-string-enum","catalog":"native-offline-reference-only","profile_persistence":"explicit-private-no-replace","generic_llama":"experimental-gqa-cpu-real-smollm-output-comparator-unqualified","gguf_write":"native-le-split-merge","openai_completion_wire_subset":"pinned TinyStories raw greedy nonstream and true SSE","openai_compatible":false,"anthropic_compatible":false,"universal_model_compatibility":false,"network_fallback":false}
+{"schema":1,"engine":"ALTRA","registry":[{"family":"tinystories-llama-reference","operation":"cpu-raw","evidence":"real-source-reference","context_cap":128},{"family":"lfm2.5-dense-q8-reference","operation":"cpu-raw","evidence":"real-source-reference-comparator-gate-open","context_cap":8192},{"family":"lfm2-moe-pinned-q8","operation":"cpu-raw","evidence":"full-model-unqualified","context_cap":4096}],"formats":{"gguf":"v2-v3-little-endian-single-file-runtime; v3-big-endian-and-split-inspection-only","safetensors":"metadata-preflight-only"},"backends":{"cpu":"linux-x64-and-arm64-reference-witnesses","opencl":"hardware-unqualified","cuda":"unsupported","metal":"unsupported","vulkan":"unsupported","rocm":"unsupported"},"quant_reference_row_decode_codes":32,"quant_reference_row_encode_codes":15,"native_http":"fixed-tiny-loopback-raw","constraints":"finite-token-grammar; tiny-boolean-and-string-enum","catalog":"native-offline-reference-only","profile_persistence":"explicit-private-no-replace","generic_llama":"experimental-gqa-cpu-real-smollm; explicit q8zen4 reference observation","smollm_chat":"pinned plain ChatML template","gguf_write":"native-le-split-merge; bounded-explicit-lossy-q8-requantize","openai_completion_wire_subset":"pinned TinyStories raw greedy nonstream and true SSE","openai_compatible":false,"anthropic_compatible":false,"universal_model_compatibility":false,"network_fallback":false}
 """
 }
 
@@ -62,6 +62,7 @@ pub fn info(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoErro
 pub enum Mode { Scalar, Fast, Fused, Q8Activation, Compat, Q8Zen4 }
 pub struct Config {
     pub model:str
+    pub expected_sha:Option<str>
     pub steps:u64
     pub context:u64
     pub workers:u64
@@ -71,6 +72,7 @@ pub struct Config {
 
 pub fn parse(raw:[str])->Option<Config> {
     let path:Option<str>=.None
+    let expected:Option<str>=.None
     let steps:Option<u64>=.None
     let context:Option<u64>=.None
     let workers:Option<u64>=.None
@@ -92,6 +94,7 @@ pub fn parse(raw:[str])->Option<Config> {
             let item=raw[i]
             i+=1
             if key=="--model" && path.is_none() && item.len()>0 {path=.Some(item.clone())}
+            else if key=="--sha256"&&expected.is_none(){if !altra.local_artifact.valid_sha(item){return .None};expected=.Some(item.clone())}
             else if key=="--max-tokens" && steps.is_none() {let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>8192{return .None};steps=.Some(n)}
             else if key=="--context" && context.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>8192{return .None};context=.Some(n)}
             else if key=="--threads" && workers.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>64{return .None};workers=.Some(n)}
@@ -104,7 +107,7 @@ pub fn parse(raw:[str])->Option<Config> {
     if ids.len()==0 || ids.len()+n>8192{return .None}
     let c=context ?? (ids.len()+n)
     if c<ids.len()+n{return .None}
-    .Some(Config{model:move model,steps:n,context:c,workers:workers??1,mode:mode??.Scalar,ids:move ids})
+    .Some(Config{model:move model,expected_sha:move expected,steps:n,context:c,workers:workers??1,mode:mode??.Scalar,ids:move ids})
 }
 
 pub fn effective_workers(request:u64,p:altra.host.HardwareProfile)->u64 {
@@ -202,7 +205,7 @@ pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock
         for id in config.ids{raw.push("${id}")}
         let mode=match config.mode {.Scalar=>"scalar",.Fast=>"fast",.Q8Activation=>"q8a",.Compat=>"q8compat",.Q8Zen4=>"q8zen4",.Fused=>return 2}
         std.sys.Stdio.eprintln("Experimental metadata-driven Llama CPU path; model quality qualification is separate.")
-        return altra.llama_dense_cli.run(config.model,config.context,config.steps,mode,raw,false)?
+        return altra.llama_dense_cli.run_verified(config.model,config.context,config.steps,mode,raw,false,config.expected_sha)?
     }
     let .Some(p)=fit(h.family,h.size,config.context) else{return 2}
     let profile=altra.host.discover()
@@ -213,6 +216,10 @@ pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock
         for id in config.ids{if id>=32000{return 2}}
         let map=altra.session.open(config.model,64*1024*1024,p.state_bytes+p.workspace_bytes)?
         defer{let _:Option<()>=try altra.session.close(move map)}
+        if config.expected_sha is .Some(sha){
+            let .Some(actual)=altra.session.digest(map) else{return 2}
+            if std.enc.hex_str(actual)!=sha{return 2}
+        }
         let data=altra.session.view_of(map)
         let .Ok(header)=altra.gguf.inspect(data) else{return 2}
         altra.reference.validate_model(data,header)?
@@ -233,7 +240,15 @@ pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock
     for id in config.ids{if id>=128000{return 2}}
     if config.mode==.Compat&&(config.workers!=1||config.context>128){return 2}
     let map=altra.session.open(config.model,3*1024*1024*1024,p.state_bytes+p.workspace_bytes)?
+    if config.expected_sha is .Some(sha){
+        let actual=altra.session.digest(map)
+        if actual.is_none()||std.enc.hex_str(actual??[0u8;32])!=sha{
+            let _:Option<()>=try altra.session.close(move map)
+            return 2
+        }
+    }
     let program=altra.lfm.program_compile(move map)?
+
     defer{let _:Option<()>=try altra.lfm.program_close(move program)}
     if config.mode==.Compat {
         // Keep alternate numerical state isolated, only CPU single worker.
@@ -273,6 +288,9 @@ test "unified parser rejects missing duplicate unsafe and unknown options before
     assert parse(["--model","x","--max-tokens","2","--gpu","1","--ids","1"]).is_none()
     assert parse(["--model","x","--max-tokens","2","--ids","1","262144"]).is_none()
     assert parse(["--model","x","--max-tokens","2","--threads","0","--ids","1"]).is_none()
+    assert parse(["--model","x","--sha256","bad","--max-tokens","2","--ids","1"]).is_none()
+    let .Some(c)=parse(["--model","x","--sha256","2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6","--max-tokens","2","--ids","1"]) else{assert false;return}
+    assert c.expected_sha.is_some()
 }
 test "fit estimates preserve context and reject unknown or excessive models" {
     assert fit(.Unknown,100,128).is_none()

@@ -40,3 +40,23 @@ The expansion should not mark C10-R1/R2/R3/R4/R5/R6 complete on IR evidence. Nat
 ## Integrated hosted Linux reference evidence
 
 GitHub [ARM64 CPU qualification](https://github.com/MitulPM/ALTRA/actions/runs/52912973878) passed 300 native tests and actual pinned model generation, loopback HTTP and cancellation using official 0.0.28 arm64 build #cfa97bf2. The corresponding [x64 qualification](https://github.com/MitulPM/ALTRA/actions/runs/52912973846) also passed. Neither run establishes GPU or macOS/Windows runtime support. Subsequent ARM package and native ABI verification is a separate candidate check.
+
+Fourth-sprint commit `9a541c189bf29433d14f49ab9a859240f1e4dcaf` passed
+[x86-64 CI](https://github.com/MitulPM/ALTRA/actions/runs/52914156938) and
+[ARM64 CI](https://github.com/MitulPM/ALTRA/actions/runs/52914156948), including
+actual fresh local-package extraction and pinned generation plus both shared
+and static native C ABI clients on each runner. This qualifies the specific
+Linux CPU reference packages/codec ABI; not all ARM instructions, platforms,
+full model architectures, hardware devices or runtime workloads.
+
+## Native host-memory observer probe (fifth sprint)
+
+New BLOOD system API adapter validates the exact native layouts for macOS
+`sysctlbyname` and Windows `GlobalMemoryStatusEx`. Nonmatching calls are
+target-guarded by compiler intrinsics; all three matching/nonmatching IR
+targets were emitted. Linux previously used procfs and is unchanged. The
+standalone `host-memory-probe` command on Linux returns an explicit
+unavailable result and exit 2; it never makes an unverified reservation
+or admits a model. Real Mac/Windows runtime behavior must be established
+before the ordinary model admission path consumes these observations.
+The new macOS ARM64 hosted probe is intentionally not a platform support gate.
