@@ -2,7 +2,7 @@ name: Experimental macOS ARM64 native CPU qualification
 on:
   push:
     branches: [develop]
-    paths: [.github/workflows/macos-memory-probe.yml]
+    paths: [.github/workflows/macos-memory-probe.yml, src/host_platform_cpu.blood, tests/verify_desktop_cpu_topology.py]
   workflow_dispatch:
 permissions:
   contents: read
@@ -60,6 +60,7 @@ jobs:
           echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | shasum -a 256 -c -
           "$bin" verify-model "$model" 2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6
           "$bin" doctor --json | tee "$RUNNER_TEMP/doctor.json" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["host"]["target_os"]=="macos" and d["host"]["available_ram_upper_bound_bytes"] is not None and d["opencl"]["execution_tested"] is False'
+          python3 tests/verify_desktop_cpu_topology.py --binary "$bin" --output "$RUNNER_TEMP/desktop-cpu-topology.json"
           "$bin" run-ids "$model" 8 1 9038 2501 > "$RUNNER_TEMP/tokens"
           printf '%s\n' 263 931 29892 727 471 263 2217 7826 > "$RUNNER_TEMP/expected"
           cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"

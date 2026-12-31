@@ -1,0 +1,144 @@
+namespace altra.mcp_diagnostics
+
+// MCP 2025-06-18 scoped stdio server. Owner supplies exact file+SHA+cap
+// and scope at launch. No sockets, command execution, model invocation,
+// arbitrary paths, writes, credentials, or client-initiated privilege changes.
+priv const PROTOCOL:str="2025-06-18"
+priv const MAX_FRAME:u64=65536
+priv const MAX_IDS:u64=256
+priv const MAX_FILE:u64=4*1024*1024*1024
+priv struct Session {stage:u64,ids:Map<str,bool>}
+priv struct Model {sha:str,bytes:u64,version:u64,tensors:u64,metadata:u64,alignment:u64,family:str}
+priv fn fields(n:std.json.DocNode, allowed:[str])->bool{
+    if !n.is_object(){return false}
+    let seen=Map.new<str,bool>();let it=n.fields()
+    while it.next(n) is .Some(f){let k=f.key_str();let match_key=false;for a in allowed{if a==k{match_key=true}};if !match_key||seen.contains(k){return false};seen.insert(k,true)}
+    true
+}
+priv fn string(n:std.json.DocNode,k:str)->Option<str>{
+    let .Some(v)=n.get(k) else{return .None};v.as_str()
+}
+priv fn id_value(v:std.json.DocNode)->Option<str>{
+    if v.as_str() is .Some(s){if s.len()==0||s.len()>128{return .None};return .Some(std.json.encode(s))}
+    if v.as_i64() is .Some(n){return .Some("$n")}
+    .None
+}
+priv fn empty_params(v:Option<std.json.DocNode>)->bool{
+    if v is .Some(n){return n.is_object()&&n.len()==0}
+    true
+}
+priv fn error(id:str,code:i64,msg:str)->str{
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(msg)}}}\n"
+}
+priv fn result(id:str,data:str)->str{
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$data}\n"
+}
+priv fn tool_result(id:str,data:str,failed:bool)->str{
+    result(id,"{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(data)}}],\"structuredContent\":$data,\"isError\":$failed}")
+}
+priv fn tool_desc(name:str,description:str)->str{
+    "{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}"
+}
+priv fn tools(scope:str)->str{
+    let model=tool_desc("altra_model_identity","Read the owner-scoped GGUF identity and structural header; no generation.")
+    let setup=tool_desc("altra_setup_check","Explain current owner-approved read-only setup scope and explicit unsupported actions.")
+    let runtime=if scope=="model-and-runtime"{",${tool_desc("altra_runtime_identity","Read exact ALTRA executable digest and CPU/OS target; no host identifiers.")}"}else{""}
+    "{\"tools\":[$model,$setup$runtime]}"
+}
+priv fn model_json(m:Model)->str{
+    "{\"schema\":1,\"kind\":\"verified-local-gguf-header\",\"sha256\":${std.json.encode(m.sha)},\"bytes\":${m.bytes},\"gguf_version\":${m.version},\"tensor_count\":${m.tensors},\"metadata_count\":${m.metadata},\"alignment\":${m.alignment},\"family_candidate\":${std.json.encode(m.family)},\"runtime_validated\":false,\"model_loaded\":false}"
+}
+priv fn runtime_json()->Option<str> needs {std.sys.Fs,std.sys.Process}{
+    let .Some(build)=altra.calibration_certificate.self_digest() else{return .None}
+    let os=match std.os.target(){.Linux=>"linux",.MacOs=>"macos",.Windows=>"windows",.Wasm=>"wasm"}
+    let arch=match std.os.host_cpu(){.X86_64=>"x86_64",.Aarch64=>"aarch64"}
+    .Some("{\"schema\":1,\"kind\":\"runtime-identity\",\"version\":${std.json.encode(altra.version_text())},\"binary_sha256\":${std.json.encode(build)},\"target_os\":${std.json.encode(os)},\"cpu_arch\":${std.json.encode(arch)},\"toolchain\":\"BLOOD-0.0.28\",\"inference_active\":false,\"accelerator_active\":false,\"paths_redacted\":true}")
+}
+priv fn setup_json(scope:str,cap:u64)->str{
+    "{\"schema\":1,\"kind\":\"owner-approved-setup-scope\",\"scope\":${std.json.encode(scope)},\"transport\":\"stdio\",\"model_byte_cap\":$cap,\"owner_approval\":\"explicit-launch-arguments\",\"network_access\":false,\"write_access\":false,\"arbitrary_code_execution\":false,\"dynamic_path_selection\":false,\"inference_allowed\":false,\"setup_mutation_allowed\":false,\"max_frame_bytes\":$MAX_FRAME,\"max_request_ids\":$MAX_IDS,\"concurrency\":1,\"async_cancellation\":false}"
+}
+
+priv fn unchanged(fd:std.os.Fd,path:str,st:std.sys.Stat)->bool needs {std.sys.Fs}{
+    (try std.sys.Fs.stat_fd(fd))==.Ok(st)&&(try std.sys.Fs.lstat(path))==.Ok(st)
+}
+
+priv fn process(raw:[u8],fd:std.os.Fd,path:str,st:std.sys.Stat,m:Model,scope:str,cap:u64,mut s:Session)->str needs {std.sys.Fs,std.sys.Process}{
+    if !std.bytes.is_valid_utf8_range(raw,0,raw.len()){return error("null",-32700,"Parse error")}
+    let .Ok(doc)=try std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions{max_depth:12,surrogates:.Reject}) else{return error("null",-32700,"Parse error")}
+    let n=doc.root()
+    if !fields(n,["jsonrpc","id","method","params"])||string(n,"jsonrpc")!=.Some("2.0"){return error("null",-32600,"Invalid request")}
+    let .Some(method)=string(n,"method") else{return error("null",-32600,"Invalid request")}
+    let params=n.get("params");let idnode=n.get("id")
+    if idnode.is_none(){
+        // Notifications never receive responses. No request is in flight while
+        // reading the next frame; late/unknown cancellation is ignored.
+        if method=="notifications/initialized"&&s.stage==1&&empty_params(params){s.stage=2}
+        return ""
+    }
+    let .Some(v)=idnode else{return ""}
+    let .Some(id)=id_value(v) else{return error("null",-32600,"Invalid id")}
+    if s.ids.len()>=MAX_IDS||s.ids.contains(id){return error(id,-32600,"Request id reused or session request limit reached")}
+    s.ids.insert(id.clone(),true)
+    if method=="ping"{if !empty_params(params){return error(id,-32602,"Invalid params")};return result(id,"{}")}
+    if method=="initialize"{
+        if s.stage!=0{return error(id,-32600,"Already initialized")}
+        let .Some(p)=params else{return error(id,-32602,"Invalid params")}
+        if !fields(p,["protocolVersion","capabilities","clientInfo","_meta"]){return error(id,-32602,"Invalid params")}
+        let .Some(version)=string(p,"protocolVersion") else{return error(id,-32602,"Invalid params")}
+        if version.len()==0||version.len()>32{return error(id,-32602,"Invalid params")}
+        let .Some(c)=p.get("capabilities") else{return error(id,-32602,"Invalid params")}
+        let .Some(i)=p.get("clientInfo") else{return error(id,-32602,"Invalid params")}
+        if !c.is_object()||!i.is_object()||string(i,"name").is_none()||string(i,"version").is_none(){return error(id,-32602,"Invalid params")}
+        s.stage=1
+        return result(id,"{\"protocolVersion\":\"$PROTOCOL\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"altra-local-diagnostics\",\"version\":${std.json.encode(altra.version_text())}},\"instructions\":\"Read-only exact owner launch scope. No file changes, arbitrary code, network or inference.\"}")
+    }
+    if s.stage!=2{return error(id,-32002,"Initialization required")}
+    if method=="tools/list"{
+        if !empty_params(params){return error(id,-32602,"Invalid params; no pagination")}
+        return result(id,tools(scope))
+    }
+    if method!="tools/call"{return error(id,-32601,"Method not found")}
+    let .Some(p)=params else{return error(id,-32602,"Invalid params")}
+    if !fields(p,["name","arguments","_meta"]){return error(id,-32602,"Invalid params")}
+    let .Some(name)=string(p,"name") else{return error(id,-32602,"Invalid params")}
+    if !empty_params(p.get("arguments")){return error(id,-32602,"Tool arguments must be empty")}
+    if name=="altra_setup_check"{return tool_result(id,setup_json(scope,cap),false)}
+    if name=="altra_model_identity"{
+        if !unchanged(fd,path,st){return tool_result(id,"{\"schema\":1,\"error\":\"owner-scoped-model-changed\"}",true)}
+        return tool_result(id,model_json(m),false)
+    }
+    if name=="altra_runtime_identity"&&scope=="model-and-runtime"{
+        let .Some(r)=runtime_json() else{return tool_result(id,"{\"schema\":1,\"error\":\"runtime-identity-unavailable\"}",true)}
+        return tool_result(id,r,false)
+    }
+    error(id,-32602,"Tool not in owner-approved scope")
+}
+
+pub fn run(path:str,sha:str,cap:u64,scope:str)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+    if !altra.local_artifact.valid_sha(sha)||cap==0||cap>MAX_FILE||(scope!="model"&&scope!="model-and-runtime"){return 2}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return 2}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return 2}
+    if st.kind!=.File||st.len==0||st.len>cap||!unchanged(fd,path,st){return 2}
+    let .Some(digest)=altra.local_artifact.digest_fd(fd,st) else{return 2}
+    if std.enc.hex_str(digest)!=sha||!unchanged(fd,path,st){return 2}
+    let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024)) else{return 2}
+    let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{return 2}
+    if !unchanged(fd,path,st){return 2}
+    let m=Model{sha:sha.clone(),bytes:st.len,version:h.version.to_u64(),tensors:h.tensor_count,metadata:h.metadata_count,alignment:h.alignment,family:altra.unified.family_name(altra.unified.classify(prefix,h))}
+    let s=Session{stage:0,ids:Map.new<str,bool>()};let line=Vec.new<u8>();let overflow=false
+    while true{
+        let chunk=std.bytes.Bytes.new();let count=std.sys.Stdio.read_in(mut chunk)?
+        if count==0{return if line.len()==0&&!overflow{0}else{2}}
+        for b in chunk.view_of(){
+            if b==10{
+                let reply=if overflow{error("null",-32700,"Frame exceeds byte cap")}else{process(line,fd,path,st,m,scope,cap,mut s)}
+                if reply!=""{std.sys.Stdio.write_out(reply)?}
+                line=Vec.new<u8>();overflow=false
+            }else if !overflow{
+                if line.len()>=MAX_FRAME{overflow=true;line=Vec.new<u8>()}else{line.push(b)}
+            }
+        }
+    }
+    0
+}

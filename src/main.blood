@@ -145,6 +145,7 @@ Usage:
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
   altra unigram-tokenize <tokenizer.json> <SHA> <plain|single> <text>
   altra serve-local-minilm <official-bundle-dir> <model-SHA> <port> <connections>
+  altra mcp-diagnostics <model.gguf> <SHA> <max-bytes> <model|model-and-runtime>
   altra minilm-rerank <official-bundle-dir> <model-SHA> <query> <candidate-text...>
   altra minilm-embed-batch <official-bundle-dir> <model-SHA> <mean|mean-l2|tokens|tokens-l2> <text...>
   altra minilm-embed <official-bundle-dir> <model-SHA> <mean|mean-l2> <text>
@@ -1061,6 +1062,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
         if args[0]=="unigram-tokenize"&&args.len()==5{return altra.unigram.run(args[1],args[2],args[3],args[4])?}
         if args[0]=="serve-local-minilm"&&args.len()==5{return altra.http_cli.run_minilm_http(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
+        if args[0]=="mcp-diagnostics"&&args.len()==5{let .Some(n):Option<u64>=try std.num.parse_u64(args[3]) else{return 2};return altra.mcp_diagnostics.run(args[1],args[2],n,args[4])?}
         if args[0]=="minilm-rerank"&&args.len()>=4{return altra.minilm_encoder.rerank(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="minilm-embed-batch"&&args.len()>=4{return altra.minilm_encoder.batch(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="minilm-embed"&&args.len()==5{return altra.minilm_encoder.run(args[1],args[2],args[3],args[4])?}

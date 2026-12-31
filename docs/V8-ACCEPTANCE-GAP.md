@@ -1,24 +1,24 @@
 # Frozen v8 independent acceptance gap audit
 
-Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. This is not a fresh target-laptop or all-criteria rerun.
+Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. S47-final independent matched-serial raw reference evidence advances S04-AC03 and S14-AC01 within the frozen selected CPU architecture scope; the distinct batch32 quality gate remains held. This is not a fresh target-laptop or all-criteria rerun.
 
 A = documentary evidence supports the criterion as written within the frozen selected-model scope; P = partial or missing complete proof; X = actual hardware/target witness required (may also involve unfinished source); Q = explicit failed/held quality gate. A is a provisional audit determination, not a rerun on this commit, target laptop certification, or addition to the separate 180 ledger.
 
 | Status | Count |
 |---|---:|
-| A: Documentary qualified scoped criterion | 51 |
+| A: Documentary qualified scoped criterion | 53 |
 | P: Partial / combined evidence missing | 26 |
 | X: External target-hardware qualification required | 30 |
-| Q: Numerical/quality gate held | 5 |
+| Q: Numerical/quality gate held | 3 |
 
-**51/112 documentary scoped criteria, 61 held; no claim that the v8 product is 100% accepted.**
+**53/112 documentary scoped criteria, 59 held; no claim that the v8 product is 100% accepted.**
 
 | Spec | A | P | X | Q |
 |---|---:|---:|---:|---:|
 | 01 | 5 | 0 | 1 | 0 |
 | 02 | 1 | 2 | 3 | 0 |
 | 03 | 5 | 1 | 0 | 0 |
-| 04 | 4 | 0 | 0 | 2 |
+| 04 | 5 | 0 | 0 | 1 |
 | 05 | 2 | 1 | 3 | 0 |
 | 06 | 4 | 1 | 0 | 1 |
 | 07 | 0 | 0 | 6 | 0 |
@@ -28,7 +28,7 @@ A = documentary evidence supports the criterion as written within the frozen sel
 | 11 | 2 | 3 | 1 | 0 |
 | 12 | 0 | 4 | 2 | 0 |
 | 13 | 4 | 1 | 1 | 0 |
-| 14 | 3 | 1 | 1 | 2 |
+| 14 | 4 | 1 | 1 | 1 |
 | 15 | 3 | 2 | 1 | 0 |
 | 16 | 3 | 2 | 2 | 0 |
 | 17 | 7 | 0 | 1 | 0 |
@@ -60,7 +60,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S03-AC06 | A | evidence/sprint-05.md; PORTABILITY; C01-R6 | Actual CPU parse/hash measurements and independent tensor identity qualified; no laptop claim. |
 | S04-AC01 | A | C03-R1/R6; MOE-RESIDENT-WITNESS; QWEN2-PINNED-WITNESS | Exact selected architecture roles and full pinned CPU runs; unknown architectures refused. |
 | S04-AC02 | A | evidence/sprint-05.md; SPECIAL-TOKEN-POLICY; sprint-36-special-tokens.json | 127 reference Unicode/template comparisons plus current pinned token policy witness. |
-| S04-AC03 | Q | DENSE-REFERENCE-DIAGNOSTIC; sprint-36-dense-reference.json; sprint-13-moe-five-pair.json | Full MoE exact frozen tokens and independent selected layer; dense fast LP/greedy divergence; whole-model intermediate/logit contract not universally proven. Actual S46 explicit attention scoring diagnostic passed all four frozen positions near-exact (512,000 aligned normalized LP; all greedy). Longer native generation and broader task quality remain held. |
+| S04-AC03 | A | evidence/sprint-48-matched-serial-s47-final.json; evidence/sprint-46-dense-attention-quality.json; sprint-13-moe-five-pair.json; tiny/operator oracles | Actual exact selected CPU numerical contract: independent serial llama.cpp raw F32 384,000/384,000 held-out values byte identical at 16/17/80 tokens, all6 greedy exact, prior four strict near-exact and actual 81,920 rotary/2,560 QK/probability/65,536 value components bit-exact; actual native Tiny/reference operators and selected MoE routing/experts retained. Original distinct batch32 gate 1/3 failed; raw serial comparison is matched execution scope. No universal model/default/task-quality or hardware claim. |
 | S04-AC04 | A | sprint-06-tiny-quality.json; sprint-13-moe-five-pair.json; QWEN2-PINNED-WITNESS | Actual full selected CPU generation with scoped explicit arithmetic and terminal limits; no speculation implied. |
 | S04-AC05 | A | CHECKPOINTS; CONTEXT-RANGE-CERTIFICATION; sprint-06-cancel.json | Actual CPU committed-state cancellation and mismatch/restart tests. |
 | S04-AC06 | Q | sprint-36-dense-reference.json; sprint-17-moe-simd-five-pair.json; QUALIFICATION-MATRIX | Explicit qualified modes pass narrow comparisons; default/fast dense divergent and held task-quality gate. S46 scoring-only explicit attention mode passed stringent frozen four, not default promotion or longer generation. |
@@ -116,7 +116,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S13-AC04 | A | CHECKPOINTS; CONTEXT-RANGE-CERTIFICATION; sprint-36-context-range.json | Actual prefix state and mismatch/restart exact native graph. |
 | S13-AC05 | P | sprint-06-cancel.json; CHECKPOINTS | CPU cancellation zero partial prompt output proven; real device failure case absent. |
 | S13-AC06 | X | QUALIFICATION-MATRIX; PREFILL-OPT-WITNESS | Cloud prefill data not laptop held-out paired crossover. |
-| S14-AC01 | Q | CONTEXT-RANGE-CERTIFICATION; sprint-36-dense-reference.json | Native exact state and copied prefix proof; broad actual reference logits/tolerance still held S04. S46 actual exact RoPE/QK/softmax/value arithmetic and frozen four scoring, longer actual positions and state/generation equivalence held. |
+| S14-AC01 | A | CONTEXT-RANGE-CERTIFICATION; evidence/sprint-48-matched-serial-s47-final.json; evidence/sprint-46-dense-attention-quality.json | Actual native exact state/copied-prefix, real RoPE/QK/softmax/V arithmetic, exact pinned explicit serial LFM raw full-vocabulary outputs and greedy continuation incl80-token actual prompt. Selected CPU architecture and native state scope; distinct batch32 divergence retained; quantized KV and longer-context performance/quality separately held. |
 | S14-AC02 | A | CHECKPOINTS; PRIVATE-CONVERSATION; CONTEXT-RANGE-CERTIFICATION | Actual revision/model/mode/token mismatch, private isolated session/restart. |
 | S14-AC03 | A | TYPED-PAGED-KV; CONTEXT-RANGE-CERTIFICATION; evidence/sprint-05.md | Actual page boundaries, recurrent restore and grouped rejected-tail parity. |
 | S14-AC04 | P | TYPED-PAGED-KV; CPU-RESOURCE-REFUSAL | CPU committed state and pressure; physical device fence generation unqualified. |

@@ -1,0 +1,153 @@
+namespace altra.host
+
+// Read-only desktop topology. These are OS-visible active cores, not
+// physical bare-metal identity, process CPU quota, affinity or scheduling
+// promises. No change of host settings. Native Windows x64/ARM64 only.
+priv struct DesktopTopology{
+    physical:u64
+    logical:u64
+    classes:Vec<u64>
+}
+priv fn bounded_cores(n:u64)->bool{n>0&&n<=4096}
+priv fn popcount(mask:u64)->u64{
+    let n:u64=0
+    for i in 0..64{if (mask>>i)&1!=0{n+=1}}
+    n
+}
+// SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX header is DWORD relationship/
+// DWORD size, and the 64-bit PROCESSOR_RELATIONSHIP core entry has one
+// GROUP_AFFINITY: 8-byte header + 24-byte fixed fields + 16-byte mask.
+// Do not assume this layout for packages, other relation types, or WOW64.
+priv fn windows_core_records(words:[u64],bytes:u64,logical:u64,groups:u64)->Option<DesktopTopology>{
+    if !bounded_cores(logical)||groups==0||groups>64||bytes==0||bytes>words.len()*8||bytes%48!=0{return .None}
+    let masks=Vec.filled<u64>(groups,0);let classes=Vec.filled<u64>(256,0)
+    let phys:u64=0;let n:u64=0
+    for at in 0..bytes/48{
+        let i=at*6
+        if words[i]&4294967295!=0||words[i]>>32!=48{return .None}
+        let flags=words[i+1]&255;let efficiency=(words[i+1]>>8)&255
+        let group_count=words[i+3]>>48
+        if flags>1||group_count!=1{return .None}
+        let mask=words[i+4];let group=words[i+5]&65535
+        if group>=groups||mask==0||(masks[group]&mask)!=0{return .None}
+        let count=popcount(mask)
+        if (flags==1)!=(count>1){return .None}
+        masks[group]|=mask;classes[efficiency]+=1;phys+=1;n+=count
+    }
+    if phys==0||n!=logical||phys>n{return .None}
+    .Some(DesktopTopology{physical:phys,logical:n,classes:move classes})
+}
+priv fn num(x:Option<u64>)->str{if x is .Some(n){"$n"}else{"null"}}
+priv fn win_pf(id:u32)->str needs {MemoryIo}{
+    if std.os.target() is .Windows {
+        // Microsoft documents zero for both absent feature and unavailable HAL
+        // detection. JSON field is explicitly "reported" not a physical fact.
+        if MemoryIo.win_feature(id)!=0{"true"}else{"false"}
+    }else{"null"}
+}
+priv fn win_features(arm:bool)->str needs {MemoryIo}{
+    if std.os.target() is .Windows {
+        if arm{return "{\"neon\":${win_pf(19)},\"armv8\":${win_pf(29)},\"crypto\":${win_pf(30)},\"crc32\":${win_pf(31)},\"lse\":${win_pf(34)},\"dotprod\":${win_pf(43)}}"}
+        "{\"sse2\":${win_pf(10)},\"sse3\":${win_pf(13)},\"cx16\":${win_pf(14)},\"xsave\":${win_pf(17)},\"ssse3\":${win_pf(36)},\"sse4_1\":${win_pf(37)},\"sse4_2\":${win_pf(38)},\"avx\":${win_pf(39)},\"avx2\":${win_pf(40)},\"avx512f\":${win_pf(41)}}"
+    }else{"null"}
+}
+priv fn win_classes(xs:[u64])->str{
+    let out="[";let added=false
+    for i in 0..xs.len(){
+        if xs[i]==0{continue}
+        if added{out.push(",")};added=true
+        out.push("{\"efficiency_class\":$i,\"physical_cores\":${xs[i]}}")
+    }
+    out.push("]");out
+}
+priv fn win_topology()->str needs {MemoryIo}{
+    if std.os.target() is .Windows {
+        let counts=MemoryIo.win_active(65535).to_u64();let groups=MemoryIo.win_group_count().to_u64()
+        let topology:Option<DesktopTopology>=.None
+        if bounded_cores(counts)&&groups>0&&groups<=64{
+            // Bounded aligned buffer (~32 KiB, max 682 exact core records).
+            // A TOO_SMALL or other OS failure is unknown, never a partial count.
+            let words=Vec.filled<u64>(4096,0);let size:u32=32768
+            let rc=MemoryIo.win_core_topology(0,mut words,mut size)
+            if rc!=0&&MemoryIo.win_active(65535).to_u64()==counts&&MemoryIo.win_group_count().to_u64()==groups{
+                topology=windows_core_records(words,size.to_u64(),counts,groups)
+            }
+        }
+        let physical:Option<u64>=if topology is .Some(t){.Some(t.physical)}else{.None}
+        let active:Option<u64>=if bounded_cores(counts){.Some(counts)}else{.None}
+        let class_json=if topology is .Some(t){win_classes(t.classes)}else{"null"}
+        let highest:u32=0
+        let numa:Option<u64>=if MemoryIo.win_numa_highest(mut highest)!=0{.Some(highest.to_u64())}else{.None}
+        "{\"schema\":1,\"scope\":\"windows-os-reported-active-system-topology\",\"available\":${topology.is_some()},\"logical_cpus\":${num(active)},\"physical_cores\":${num(physical)},\"processor_groups\":${num(if groups>0&&groups<=64{.Some(groups)}else{.None})},\"efficiency_classes\":$class_json,\"numa_highest_node_id\":${num(numa)},\"numa_node_count\":null,\"reported_features\":${win_features(std.os.host_cpu()==.Aarch64)},\"feature_observation\":\"IsProcessorFeaturePresent; false may mean HAL detection unavailable\",\"allowed_process_cpu_count\":null,\"quota\":null,\"energy_uj\":null,\"compiled_profile\":null,\"isa_execution_qualified\":false,\"gpu_execution_qualified\":false}"
+    }else{"null"}
+}
+priv fn mac_feature(name:std.ffi.CStr)->str needs {MemoryIo}{
+    let .Some(n)=mac_value(name,4) else{return "null"}
+    if n==0{"false"}else if n==1{"true"}else{"null"}
+}
+priv fn mac_features(arm:bool)->str needs {MemoryIo}{
+    if std.os.target() is .MacOs {
+        if arm{
+            return "{\"arm64\":${mac_feature(c"hw.optional.arm64")},\"neon\":${mac_feature(c"hw.optional.neon")},\"dotprod\":${mac_feature(c"hw.optional.arm.FEAT_DotProd")},\"lse\":${mac_feature(c"hw.optional.arm.FEAT_LSE")}}"
+        }
+        "{\"sse2\":${mac_feature(c"hw.optional.sse2")},\"sse4_2\":${mac_feature(c"hw.optional.sse4_2")},\"avx\":${mac_feature(c"hw.optional.avx1_0")},\"avx2\":${mac_feature(c"hw.optional.avx2_0")},\"avx512f\":${mac_feature(c"hw.optional.avx512f")}}"
+    }else{"null"}
+}
+priv fn mac_level(index:u64,logical:bool)->Option<u64> needs {MemoryIo}{
+    if std.os.target() is .MacOs {
+        let key=if logical{
+            match index{0=>c"hw.perflevel0.logicalcpu",1=>c"hw.perflevel1.logicalcpu",2=>c"hw.perflevel2.logicalcpu",3=>c"hw.perflevel3.logicalcpu",_=>c""}
+        }else{
+            match index{0=>c"hw.perflevel0.physicalcpu",1=>c"hw.perflevel1.physicalcpu",2=>c"hw.perflevel2.physicalcpu",3=>c"hw.perflevel3.physicalcpu",_=>c""}
+        }
+        if index>=4{return .None}
+        mac_value(key,4)
+    }else{.None}
+}
+priv fn consistent(logical:u64,physical:u64)->bool{bounded_cores(logical)&&bounded_cores(physical)&&physical<=logical}
+priv fn mac_levels(count:u64,logical:u64,physical:u64)->str needs {MemoryIo}{
+    if count==0||count>4{return "null"}
+    let ls:u64=0;let ps:u64=0;let out="["
+    for i in 0..count{
+        let .Some(l)=mac_level(i,true) else{return "null"}
+        let .Some(p)=mac_level(i,false) else{return "null"}
+        // Zero members in a level are possible if cores are disabled.
+        if l>4096||p>l{return "null"}
+        ls+=l;ps+=p
+        if i>0{out.push(",")}
+        out.push("{\"index\":$i,\"logical_cpus\":$l,\"physical_cores\":$p}")
+    }
+    if ls!=logical||ps!=physical{return "null"}
+    out.push("]");out
+}
+priv fn mac_topology()->str needs {MemoryIo}{
+    if std.os.target() is .MacOs {
+        let lc=mac_value(c"hw.logicalcpu",4);let pc=mac_value(c"hw.physicalcpu",4);let n=mac_value(c"hw.nperflevels",4)
+        let good=consistent(lc??0,pc??0)
+        let levels=if good{mac_levels(n??0,lc??0,pc??0)}else{"null"}
+        // Samples are not a reservation; reject a changed aggregate snapshot.
+        let stable=good&&mac_value(c"hw.logicalcpu",4)==lc&&mac_value(c"hw.physicalcpu",4)==pc
+        "{\"schema\":1,\"scope\":\"macos-os-reported-active-system-topology\",\"available\":$stable,\"logical_cpus\":${num(if stable{lc}else{.None})},\"physical_cores\":${num(if stable{pc}else{.None})},\"performance_levels\":${if stable{levels}else{"null"}},\"reported_features\":${mac_features(std.os.host_cpu()==.Aarch64)},\"feature_observation\":\"sysctlbyname; unavailable keys are null\",\"process_translated\":${mac_feature(c"sysctl.proc_translated")},\"numa_node_count\":null,\"allowed_process_cpu_count\":null,\"quota\":null,\"energy_uj\":null,\"compiled_profile\":null,\"isa_execution_qualified\":false,\"gpu_execution_qualified\":false}"
+    }else{"null"}
+}
+pub fn desktop_cpu_observation()->str needs {MemoryIo}{
+    if std.os.windows(){return win_topology()}
+    if std.os.macos(){return mac_topology()}
+    "null"
+}
+test "Windows 64-bit core topology records enforce exact bounds masks flags and efficiency class counts"{
+    // Different classes, one SMT core and one single-thread core.
+    let words:[u64;12]=[48u64<<32,1+(7u64<<8),0,1u64<<48,3,0,48u64<<32,2u64<<8,0,1u64<<48,4,0]
+    let .Some(t)=windows_core_records(words,96,3,1) else{assert false;return}
+    assert t.physical==2&&t.logical==3&&t.classes[7]==1&&t.classes[2]==1
+    assert windows_core_records(words,95,3,1).is_none()
+    assert windows_core_records(words,96,4,1).is_none()
+    let bad=words
+    bad[10]=2;assert windows_core_records(bad,96,3,1).is_none()
+    bad[10]=4;bad[11]=1;assert windows_core_records(bad,96,3,1).is_none()
+    bad[11]=0;bad[9]=2u64<<48;assert windows_core_records(bad,96,3,1).is_none()
+}
+test "desktop CPU counts do not infer missing or contradictory topology"{
+    assert consistent(8,4)
+    assert !consistent(0,4)&&!consistent(4,8)&&!consistent(4097,4)
+}
