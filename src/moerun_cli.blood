@@ -82,6 +82,53 @@ pub fn run_text(path:str,steps:u64,prompt:str) -> u8
     0
 }
 
+// An explicit CPU-only expert cache control surface. Legacy modes retain
+// historical defaults; flags cannot silently enable hybrid/GPU execution.
+priv struct CpuControls {cache:u64,prefetch:bool,ram:u64,refuse:bool,start:u64}
+priv fn parse_cpu_controls(mode:str,args:[str])->Option<CpuControls>{
+    let cache:u64=32*1024*1024
+    let prefetch=true
+    let ram:u64=0
+    let refuse=false
+    let at:u64=0
+    if args.len()==0{return .None}
+    if !args[0].starts_with("--"){return .Some(CpuControls{cache,prefetch,ram,refuse,start:0})}
+    if mode!="cache"{return .None}
+    let seen=Vec.new<str>()
+    while at<args.len() && args[at]!="--ids" {
+        if at+1>=args.len(){return .None}
+        let k=args[at]
+        let v=args[at+1]
+        if seen.contains(k){return .None}
+        seen.push(k.clone())
+        match k {
+            "--expert-cache"=>{cache=std.num.parse_u64(v)??std.u64.MAX;if cache>256*1024*1024 || (cache!=0 && cache<4*1024*1024){return .None}},
+            "--expert-cpu-share"=>{if v!="100"{return .None}},
+            "--prefetch"=>{if v!="0"&&v!="1"{return .None};prefetch=v=="1"},
+            "--ram-limit"=>{ram=std.num.parse_u64(v)??0;if ram==0{return .None}},
+            "--vram-limit"=>{if v!="0"{return .None}},
+            "--fit"=>{if v!="true"{return .None}},
+            "--load-mode"=>{if v!="read"{return .None}},
+            "--placement"=>{if v!="fixed"{return .None}},
+            "--overlap"=>{if v!="false"{return .None}},
+            "--fallback"=>{if v!="refuse"&&v!="cpu"{return .None};refuse=v=="refuse"},
+            _=>{return .None}
+        }
+        at+=2
+    }
+    if at+1>=args.len() || args[at]!="--ids" || (cache==0 && prefetch){return .None}
+    .Some(CpuControls{cache,prefetch,ram,refuse,start:at+1})
+}
+test "MoE CPU controls explicitly reject incompatible and duplicate flags" {
+    assert parse_cpu_controls("cache",["1"]).is_some()
+    assert parse_cpu_controls("cache",["--expert-cache","0","--prefetch","0","--ids","1"]).is_some()
+    assert parse_cpu_controls("cache",["--expert-cache","0","--ids","1"]).is_none()
+    assert parse_cpu_controls("cache",["--expert-cache","1","--ids","1"]).is_none()
+    assert parse_cpu_controls("cache",["--expert-cpu-share","99","--ids","1"]).is_none()
+    assert parse_cpu_controls("cache",["--prefetch","1","--prefetch","0","--ids","1"]).is_none()
+    assert parse_cpu_controls("hybrid",["--prefetch","0","--ids","1"]).is_none()
+}
+
 // Explicit modes. grouped = layer-major 4-token CPU prefill. cache = measured
 // CPU placement/prefetch only; hybrid = exact independent expert projection
 // pair with GPU attempt and explicit CPU fallback; hybrid-strict refuses if
@@ -92,15 +139,19 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
            altra.expert_runtime.RuntimeError,altra.transfer.TransferError,altra.policy.AdmissionError,
            altra.forecast.ForecastError,altra.gpu.KernelError} {
     if mode!="grouped" && mode!="grouped-auto" && mode!="cache" && mode!="hybrid" && mode!="hybrid-strict" && mode!="hybrid-auto" {return 2}
-    if steps==0 || steps>4096 || ids.len()==0 || ids.len()>4096 || ids.len()+steps>4096 {return 2}
-    let prompt=Vec.with_capacity<u64>(ids.len())
-    for id in ids {
+    let .Some(control)=parse_cpu_controls(mode,ids) else {return 2}
+    let raw=ids[control.start..ids.len()]
+    if steps==0 || steps>4096 || raw.len()==0 || raw.len()>4096 || raw.len()+steps>4096 {return 2}
+    let prompt=Vec.with_capacity<u64>(raw.len())
+    for id in raw {
         let n=std.num.parse_u64(id) ?? std.u64.MAX
         if n>=65536 {return 2}
         prompt.push(n)
     }
-    let available=altra.host.discover().available_ram_upper_bound_bytes ?? 0
-    if available<512*1024*1024 {return 2}
+    let observed=altra.host.discover().available_ram_upper_bound_bytes ?? 0
+    let available=if control.ram==0{observed}else{std.num.min(observed,control.ram)}
+    if available<512*1024*1024 || (control.start!=0 && available<512*1024*1024+control.cache) {return 2}
+    if control.start!=0 {std.sys.Stdio.eprintln("ALTRA expert-controls requested_cache_bytes=${control.cache}; effective_cache_limit_bytes=${control.cache}; prefetch=${control.prefetch}; cpu_share_percent=100; observed_ram_upper_bound_bytes=${observed}; effective_ram_limit_bytes=${available}; vram_bytes=0; load_mode=read; placement=fixed; overlap=false; requested_fallback=${if control.refuse{"refuse"}else{"cpu"}}")}
     std.sys.Stdio.eprintln("Verifying complete pinned official model artifact; no full mmap.")
     let p=altra.moerun.open_verified(path,16*1024*1024)?
     defer {altra.moerun.close(move p)}
@@ -119,7 +170,7 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     std.sys.Stdio.eprintln("Preparing trusted expert range SHA manifest from verified immutable artifact (second bounded read pass).")
     let source=altra.moerun.open_runtime_source(p,path)?
     defer {altra.transfer.close_source(move source)}
-    let rt=altra.moerun.runtime_new(p,source,32*1024*1024,available,true)?
+    let rt=altra.moerun.runtime_new(p,source,control.cache,available,control.prefetch)?
     let auto=mode=="hybrid-auto"
     let qualified=false
     if auto && (altra.gpu.probe().state is .Available) {
@@ -138,7 +189,7 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     let placement_mode:altra.moe_placement.Mode=if auto {.Adaptive} else if hybrid {.FixedHybrid}else{.Cpu}
     let placement=altra.moe_placement.new(placement_mode,qualified,48)
     if auto {std.sys.Stdio.eprintln("Adaptive expert placement; actual local GPU fixture qualified=${qualified}; CPU until measured exact pair advantage.")}
-    let fallback:altra.gpu.GraphFallback=if mode=="hybrid-strict" {.Refuse} else {.ExplicitCpu}
+    let fallback:altra.gpu.GraphFallback=if mode=="hybrid-strict" || control.refuse {.Refuse} else {.ExplicitCpu}
     let gpu=altra.gpu.new_q8_graph_runtime(altra.gpu.Q8GraphConfig{
        model_id:altra.moerun.runtime_scope(),generation:1,mode:graph_mode,fallback:fallback,
        resident_tensor_a:.None,resident_tensor_b:.None,resident_budget_bytes:if auto&&qualified{16*1024*1024}else{0},
@@ -147,13 +198,18 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
         if cleanup.is_err(){std.sys.Stdio.eprintln("Warning: GPU cleanup failure.")}
     }
     let r=altra.moerun.generate_runtime_planned(p,prompt,steps,16*1024*1024,2*1024*1024*1024,0,
-       128*1024*1024,source,mut rt,mut gpu,mut placement,true)?
+       128*1024*1024,source,mut rt,mut gpu,mut placement,control.prefetch)?
     let ps=altra.moe_placement.stats(placement)
     if auto {
        std.sys.Stdio.eprintln("Adaptive receipts: trials=${ps.trials}; physical trials=${ps.physical_trials}; rejected=${ps.rejected}; GPU commits=${ps.gpu_commits}; CPU commits=${ps.cpu_commits}; explicit fallback commits=${ps.fallback_commits}")
     }
     let c=altra.expert_runtime.counters(rt)
     let f=altra.expert_runtime.forecast_outcome(rt)
+    if control.start!=0 {
+        let resident=altra.expert_runtime.cache_bytes(rt)?
+        if resident>control.cache || (!control.prefetch && (r.prefetch_bytes!=0 || c.prefetch_queued!=0)) || r.gpu_pairs!=0 || r.gpu_fallbacks!=0 || !altra.moerun.program_unchanged(p,path){return 2}
+        std.sys.Stdio.eprintln("ALTRA expert-observed resident_cache_bytes=${resident}; cache_limit_bytes=${control.cache}; direct_reads=${c.direct_reads}; cache_reads=${c.cache_reads}; prefetch_queued=${c.prefetch_queued}; prefetch_bytes=${r.prefetch_bytes}; gpu_pairs=${r.gpu_pairs}; cpu_share_percent=100")
+    }
     std.sys.Stdio.eprintln("Mode=${mode}; committed=${r.committed}; actual bytes=${r.actual_bytes}; logical bytes=${r.logical_bytes}; prefetched bytes=${r.prefetch_bytes}; GPU pairs=${r.gpu_pairs}; fallback pairs=${r.gpu_fallbacks}; cache hits=${c.cache_reads}; predictions queued=${c.prefetch_queued}; matched parts=${f.matched_parts}; wrong loaded bytes=${f.loaded_not_needed_bytes}")
     for id in r.emitted {std.sys.Stdio.write_out("${id}\n")?}
     0

@@ -50,6 +50,7 @@ priv fn units(c:Control)->str{
     if member(["--ids","--ban-token","--bias"],f){return "token-ids"}
     if member(["--top-k","--top-logprobs"],f){return "candidate-count"}
     if member(["--top-p","--min-p","--typical-p","--xtc-probability","--xtc-threshold","top_p"],f){return "probability"}
+    if f=="--expert-cpu-share"{return "percent"}
     if f=="--draft-confidence-bp"{return "basis-points"}
     if f=="--thermal-limit"{return "millidegrees-Celsius"}
     if f=="--mirostat-tau"{return "bits"}
@@ -238,6 +239,19 @@ priv fn experiments()->Vec<Control>{
     let u="experimental-source-or-narrow-native; no physical GPU qualification"
     let e="experimental-scoped-real-CPU"
     r.push(experiment("moe-run-mode","mode","grouped|grouped-auto|cache|hybrid|hybrid-strict|hybrid-auto","exact official MoE; steps and IDs total <=4096","expert scheduling and cache, explicit fallback by selected mode",u,"stderr mode, actual GPU/CPU/fallback pairs, cache and forecasts"))
+    let report="stderr ALTRA expert-controls requested/effective; ALTRA expert-observed actual cache/read/prefetch and CPU counters"
+    for (flag,values,effect) in [
+        ("--expert-cache","0|4194304..268435456","bounded resident cache; zero requires disabled prefetch"),
+        ("--expert-cpu-share","100","CPU-only, other shares refused"),
+        ("--prefetch","0|1","disable or enable measured speculative queue; never guarantees a positive admission"),
+        ("--ram-limit","positive bytes","min explicit cap and observed availability; required headroom before model verification"),
+        ("--vram-limit","0","no GPU allocation"),
+        ("--fit","true","mandatory conservative preflight"),
+        ("--load-mode","read","verified bounded positional reads, not mmap or O_DIRECT"),
+        ("--placement","fixed","fixed CPU"),
+        ("--overlap","false","synchronous CPU queue only"),
+        ("--fallback","cpu|refuse","explicit fallback policy; no GPU attempted")
+    ]{r.push(experiment("moe-run-mode",flag,values,"cache mode with --ids; exact official model; no physical GPU qualification",effect,e,report))}
     r.push(experiment("lfm-speculate","mode","off|fixed|adaptive","exact dense context; greedy only","lookup speculation and exact verification",e,"stderr mode/grouped/replay/commit; actual selected depth may vary"))
     r.push(experiment("lfm-speculate","depth","0..8","bound by remaining tokens and available proposals","proposal depth ceiling",e,"stderr grouped/replay/commit; per-step depth not presently structured"))
     r.push(experiment("lfm-batched","chunk","0..128","0 measured auto; actual prompt bounded","prefill batch chunk",e,"stderr calibrated/effective selected chunk"))

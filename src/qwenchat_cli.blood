@@ -1,7 +1,7 @@
 namespace altra.qwenchat_cli
 
 pub fn usage()->str{
-    "qwen-chat-render <model.gguf> <generate|complete> <role> <message>...\nqwen-chat-tokenize <model.gguf> <generate|complete> <role> <message>...\nqwen-chat <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu|q8zen4-measure|q8zen4-prefill> <role> <message>...\nqwen-chat-ids <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu|q8zen4-measure|q8zen4-prefill> <role> <message>..."
+    "qwen-chat-render <model.gguf> <generate|complete> <role> <message>...\nqwen-chat-tokenize <model.gguf> <generate|complete> <role> <message>...\nqwen-chat <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu|q8zen4-measure|q8zen4-prefill|q8compat-measure|q8compat-prefill> <role> <message>...\nqwen-chat-ids <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu|q8zen4-measure|q8zen4-prefill|q8compat-measure|q8compat-prefill> <role> <message>..."
 }
 priv fn messages(raw:[str])->Option<Vec<altra.lfmtokenizer.ChatMessage>>{
     if raw.len()==0 || raw.len()%2!=0 || raw.len()>512{return .None}
@@ -56,10 +56,11 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
     if capacity==0 || capacity>altra.kv.MAX_CONTEXT || steps==0 || steps>=capacity{return 2}
     let .Some(msgs)=messages(raw) else{return 2}
     let serial=rawmode=="q8serial-swiglu"
-    let prefill_only=rawmode=="q8zen4-prefill"
-    let measured=prefill_only||rawmode=="q8zen4-measure"
+    let prefill_only=rawmode=="q8zen4-prefill"||rawmode=="q8compat-prefill"
+    let measured=prefill_only||rawmode=="q8zen4-measure"||rawmode=="q8compat-measure"
+    let compat_measured=rawmode=="q8compat-prefill"||rawmode=="q8compat-measure"
     if (serial||measured)&&capacity>384{return 2}
-    let .Some(m)=execution_mode(if serial||measured{"q8zen4"}else{rawmode}) else{return 2}
+    let .Some(m)=execution_mode(if compat_measured{"q8compat"}else if serial||measured{"q8zen4"}else{rawmode}) else{return 2}
     let .Some(prepared)=altra.prompt_inspect.chat(path,msgs,true,.Qwen2Experimental) else{
         std.sys.Stdio.eprintln("Chat prompt pre-admission refused: model/template/role/control literal. No weights mapped.")
         return 2

@@ -25,3 +25,15 @@ It requires byte-identical complete first-logit and KV digest, every
 emitted output token and final position/finish condition before
 reporting paired timing. Actual speed claims are limited to this
 host/run, not laptop/GPU or comparator throughput.
+
+Separate explicit q8compat-measure and q8compat-prefill modes apply the
+same output-projection optimization without switching the numerical
+policy. The prior q8compat plain-chat path is unchanged. Qualify using
+the independent witness with --arithmetic q8compat; the native baseline
+and candidate must have identical complete first-logit/KV digests,
+every output ID and finish condition. In addition, the arithmetic and
+292-token retrieval tasks must match the exact frozen independent b13368
+reference IDs and correct answers from the earlier S54 q8compat witness.
+This is not a fresh independent comparator execution, nor a broad
+quality certificate. Historical q8zen4 wrong retrieval and other
+task/log-probability failures remain visible.

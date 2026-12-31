@@ -986,7 +986,7 @@ pub fn runtime_new(program:Program,source:altra.transfer.Source,cache_bytes:u64,
     if !program.verified || !altra.transfer.source_matches_snapshot(source,program.observed) {
         fail RunError.UnverifiedModel
     }
-    if cache_bytes<4*1024*1024 || cache_bytes>256*1024*1024 {fail RunError.BudgetRefused}
+    if (cache_bytes!=0 && cache_bytes<4*1024*1024) || cache_bytes>256*1024*1024 || (cache_bytes==0 && predict) {fail RunError.BudgetRefused}
     let config=altra.forecast.Config{layers:24,experts:32,route_width:4,min_observations:2,
         recency_window:32,decay_interval:1024,max_predictions:1,metadata_limit_bytes:4*1024*1024}
     let limit:u64=4*1024*1024

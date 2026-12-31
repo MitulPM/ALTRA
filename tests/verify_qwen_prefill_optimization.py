@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Actual paired ordinary typed chat prefill; exact state and first-logit parity."""
 import argparse,hashlib,json,pathlib,re,statistics,subprocess,time
-from verify_qwen_task_quality import TASKS,SHA
+from verify_qwen_task_quality import TASKS,SHA,grade
 def sha(p):
     with open(p,"rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 p=argparse.ArgumentParser()
 for k in ("binary","model","output"):p.add_argument("--"+k,type=pathlib.Path,required=True)
-p.add_argument("--binary-sha",required=True);p.add_argument("--task-id",choices=["arithmetic","retrieval"])
+p.add_argument("--binary-sha",required=True);p.add_argument("--task-id",choices=["arithmetic","retrieval"]);p.add_argument("--arithmetic",choices=["q8zen4","q8compat"],default="q8zen4")
 a=p.parse_args();assert not a.output.exists() and sha(a.model)==SHA and sha(a.binary)==a.binary_sha
-M=["q8zen4-measure","q8zen4-prefill"]
-report={"binary_sha256":a.binary_sha,"model_sha256":SHA,"protocol_sha256":sha(__file__),"task_protocol_sha256":sha(pathlib.Path(__file__).with_name("verify_qwen_task_quality.py")),"context":384,
+M=[a.arithmetic+"-measure",a.arithmetic+"-prefill"]
+# Exact independent reference outputs from predeclared S54 q8compat quality witness.
+# This is the previously measured b13368 witness identity, not a fresh comparator run.
+FROZEN_COMPAT={"arithmetic":[19,17,151645],"retrieval":[22,17,21,151645]}
+report={"binary_sha256":a.binary_sha,"model_sha256":SHA,"protocol_sha256":sha(__file__),"task_protocol_sha256":sha(pathlib.Path(__file__).with_name("verify_qwen_task_quality.py")),"context":384,"arithmetic":a.arithmetic,
 "scope":"Two matched same-binary fresh-process samples per mode/task, alternating order; internal prompt prefill only excludes model admission, digest export and decoding; wall reported descriptively, OS cache uncontrolled. Same numeric policy and exact state/token proof, not broader model quality or competitor speed.", "tasks":[]}
 def persist():a.output.write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n")
 for tid in ("arithmetic","retrieval"):
@@ -35,6 +38,14 @@ for tid in ("arithmetic","retrieval"):
     key=lambda x:(x["first_logits_sha256"],x["kv_raw_sha256"],x["ids"],x["finish"],x["position"])
     row["exact_state_logits_and_output"]=all(key(x)==key(runs[0]) for x in runs)
     assert row["exact_state_logits_and_output"],row
+    if a.arithmetic=="q8compat":
+        frozen=FROZEN_COMPAT[tid]
+        decoded=subprocess.check_output([a.binary,"qwen-detokenize",a.model,"skip",*map(str,runs[0]["ids"])],timeout=120).decode("utf8")
+        row["frozen_reference_ids"]=frozen
+        row["decoded_answer"]=decoded
+        row["exact_frozen_reference_complete_answer"]=runs[0]["ids"]==frozen and runs[0]["finish"]=="eos" and grade(decoded,task[4])
+        assert row["exact_frozen_reference_complete_answer"],row
+
     row["median_prefill_ns"]={mode:statistics.median(x["prefill_ns"] for x in runs if x["mode"]==mode) for mode in M}
     row["paired_median_speed_ratio"]=row["median_prefill_ns"][M[0]]/row["median_prefill_ns"][M[1]]
     persist()

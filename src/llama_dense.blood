@@ -826,14 +826,14 @@ pub fn step(mut r:Runtime,token:u64)->Vec<f32>
 // prefill policy; no sampling/score path may use this for final logits.
 pub fn step_qwen_prefill(mut r:Runtime,token:u64)
     needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
-    if !qwen_program_unchanged(r.program)||r.state.mode!=.Q8Zen4||r.state.comparator_swiglu{fail Error.StaleModel}
+    if !qwen_program_unchanged(r.program)||(r.state.mode!=.Q8Zen4&&r.state.mode!=.Q8Compat)||r.state.comparator_swiglu{fail Error.StaleModel}
     let empty=Vec.new<f64>()
     let skipped=graph_step_impl(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,token,mut empty,false)?
     assert skipped.len()==0
     if !altra.session.unchanged(r.program.model){r.state.valid=false;fail Error.StaleModel}
 }
 pub fn qwen_prefill_state_digest(r:Runtime)->Option<str> needs {std.sys.Fs}{
-    if !qwen_program_unchanged(r.program)||r.state.capacity>384||r.state.comparator_swiglu{return .None}
+    if !qwen_program_unchanged(r.program)||r.state.capacity>384||(r.state.mode!=.Q8Zen4&&r.state.mode!=.Q8Compat)||r.state.comparator_swiglu{return .None}
     .Some(altra.kv.raw_payload_digest(r.state.kv))
 }
 // Metadata-only preflight uses the authoritative ordinary single-file parser.
