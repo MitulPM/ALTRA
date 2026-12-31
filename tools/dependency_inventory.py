@@ -42,6 +42,13 @@ def inventory(root):
         raise ValueError("Review new SDK runtime dependency")
     if sdk["build-system"]["requires"] != ["setuptools>=77","wheel"]:
         raise ValueError("Review changed SDK build dependencies")
+    expected_build_pins = [
+        {"requirement":"setuptools==80.9.0","sha256":"062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922","license":"MIT"},
+        {"requirement":"wheel==0.45.1","sha256":"708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248","license":"MIT"},
+    ]
+    pins = [line.strip() for line in (root/"sdk/python/build-requirements.lock").read_text().splitlines() if line.strip() and not line.startswith("#")]
+    if pins != [f"{p['requirement']} --hash=sha256:{p['sha256']}" for p in expected_build_pins]:
+        raise ValueError("Review changed SDK build-only wheel pins")
     licenses = {p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in LICENSES}
     actions, artifacts = {}, {}
     for path in sorted((root/".github/workflows").glob("*.y*ml")):
@@ -62,7 +69,7 @@ def inventory(root):
             "runtime":{"engine":"BLOOD 0.0.28","native_external_packages":[],
                        "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
-            "build":{"sdk_build_only":[{"requirement":"setuptools>=77","license":"MIT"},{"requirement":"wheel","license":"MIT"}],
+            "build":{"sdk_build_only":expected_build_pins,
                      "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},
             "licenses":licenses,
             "actions":[{"pin":a,"license":ACTIONS[a],"workflows":sorted(set(w))} for a,w in sorted(actions.items())],

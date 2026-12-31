@@ -1,0 +1,143 @@
+namespace altra.cli_help
+
+priv fn name_ok(s:str)->bool{
+    if s.len()==0{return false}
+    for b in std.bytes.of_str(s){
+        if !(b>=97&&b<=122||b>=48&&b<=57||b==45){return false}
+    }
+    true
+}
+pub fn verbs(help:str)->Vec<str>{
+    let out=Vec.new<str>()
+    for line in help.split("\n"){
+        let s=line.trim()
+        if !s.starts_with("altra "){continue}
+        let raw=s[6..s.len()].clone()
+        let fields=raw.split(" ")
+        if fields.len()>0&&name_ok(fields[0])&&!out.contains(fields[0]){out.push(fields[0].clone())}
+    }
+    out
+}
+pub fn command_help(help:str,verb:str)->Option<str>{
+    if !name_ok(verb){return .None}
+    let out=""
+    for line in help.split("\n"){
+        let s=line.trim()
+        if !s.starts_with("altra "){continue}
+        let raw=s[6..s.len()].clone()
+        let fields=raw.split(" ")
+        if fields.len()>0&&fields[0]==verb{out.push("${s}\n")}
+    }
+    if out.len()==0{return .None}
+    out.push("\n")
+    if verb=="generate"||verb=="catalog-generate"||verb=="profiles-effective"{
+        out.push("Defaults: scalar CPU, one thread, context=prompt IDs+max-tokens. Explicit flags override profile fields, then ordinary defaults apply. --model and --ids are required (catalog supplies verified model identity); --max-tokens required unless profile supplies it. --ids must be last; all IDs are decimal. Context 1..8192, threads 1..64, output 1..8192; exact model may impose narrower limits. Use support-matrix and plan before generation. Expected SHA optional for ordinary models but required by pinned admission policy where applicable.\n")
+    }else if verb=="serve-local"||verb=="serve-local-q8a"||verb=="serve-local-qwen"||verb=="serve-local-moe-compat"{
+        out.push("No implicit listener, model or connection budget. Use port 0 for an ephemeral loopback port; connections must be 1..1024. ALTRA_HTTP_TOKEN must be an explicit random 64-character lowercase hex secret. Check model digest and support matrix. No cloud fallback.\n")
+    }else if verb=="doctor"{out.push("Default output is readable host diagnostics; use --json and optional --model for redacted machine-readable report. Hardware observation is not acceleration qualification.\n")}
+    else if verb=="completion"{out.push("Explicit shell required: bash or zsh. Prints shell code; never modifies startup files or executes it.\n")}
+    else if verb=="sample-ids"||verb=="sample-ids-help"{out.push(altra.sampling_cli.usage());out.push("\n")}
+    else{out.push("Use the positional values shown; required fields have no implicit default. Support for each exact model/backend is listed by altra support-matrix.\n")}
+    .Some(out)
+}
+
+// Public syntax is positional except generate/doctor. Dash-leading prompts
+// remain opaque data, not options; paths can be written as ./file or absolute.
+pub fn positional_ok(args:[str])->bool{
+    if args.len()==0{return true}
+    let k=args[0]
+    if k=="doctor"{
+        return args.len()==1||(args.len()==2&&args[1]=="--json")||
+            (args.len()==4&&args[1]=="--json"&&args[2]=="--model"&&args[3].len()>0&&!args[3].starts_with("-"))
+    }
+    // inspect-gguf has an explicit optional full-artifact hash operation.
+    if k=="inspect-gguf"&&args.len()==3&&args[2]=="--hash"{
+        return args[1].len()>0&&!args[1].starts_with("-")
+    }
+    let positional=k=="model-info"||k=="inspect-gguf"||k=="verify-model"||k=="plan"||k=="tokenizer-info"||
+        k=="tokenize-model"||k=="token-count-model"||k=="detokenize"||k=="detokenize-stream"||k=="serve-local"
+    if !positional{return true}
+    for i in 1..args.len(){
+        if i==2&&(k=="tokenize-model"||k=="token-count-model"){continue}
+        if args[i].starts_with("-"){return false}
+    }
+    true
+}
+pub fn server_values_ok(args:[str])->bool{
+    if args.len()==0{return true}
+    let k=args[0]
+    if k!="serve-local"&&k!="serve-local-q8a"&&k!="serve-local-qwen"&&k!="serve-local-moe-compat"{return true}
+    if args.len()!=4{return false}
+    let .Some(port):Option<u64>=try std.num.parse_u64(args[2]) else{return false}
+    let .Some(cap):Option<u64>=try std.num.parse_u64(args[3]) else{return false}
+    port<=65535&&cap>=1&&cap<=1024
+}
+// Validate lexical structure before any profile read or model I/O. The actual
+// typed parser separately validates values and effective merged parameters.
+pub fn generate_shape(args:[str])->bool{
+    let i:u64=0
+    if args.len()>0&&args[0]=="--config"{
+        if args.len()<2||args[1].len()==0||args[1].starts_with("-"){return false}
+        i=2
+    }else if args.len()>0&&args[0]=="--named-profile"{
+        if args.len()<4||args[1].len()==0||args[1].starts_with("-")||args[2].len()==0||!altra.local_artifact.valid_sha(args[3]){return false}
+        i=4
+    }
+    let seen=Vec.new<str>()
+    while i<args.len(){
+        let k=args[i]
+        if k=="--ids"{
+            if i+1>=args.len(){return false}
+            for v in args[i+1..args.len()]{
+                let .Some(id):Option<u64>=try std.num.parse_u64(v) else{return false}
+                if id>=262144{return false}
+            }
+            return true
+        }
+        if k!="--model"&&k!="--sha256"&&k!="--max-tokens"&&k!="--threads"&&k!="--context"&&k!="--mode"{return false}
+        if seen.contains(k)||i+1>=args.len()||args[i+1].starts_with("-")||args[i+1].len()==0{return false}
+        seen.push(k.clone());i+=2
+    }
+    false
+}
+
+pub fn catalog_shape(args:[str])->bool{
+    if !generate_shape(args){return false}
+    let i:u64=0
+    while i<args.len(){
+        let k=args[i]
+        if k=="--ids"{return true}
+        if k=="--model"||k=="--sha256"||k=="--config"||k=="--named-profile"{return false}
+        i+=2
+    }
+    false
+}
+
+// Generated shell code interpolates only validated command labels from help.
+// No executable user values, model paths, credentials or environment strings.
+pub fn completion(help:str,shell:str)->Option<str>{
+    let names=""
+    for k in verbs(help){if names.len()>0{names.push(" ")};names.push(k)}
+    names.push(" --help -h --version -V --capabilities --completion")
+    let d="$"
+    let opts="--model --sha256 --max-tokens --context --threads --mode --ids --config --named-profile --help"
+    if shell=="bash"{
+        return .Some("_altra_complete() {\n  local cur prev cmd\n  cur=\"${d}{COMP_WORDS[COMP_CWORD]}\"\n  prev=\"${d}{COMP_WORDS[COMP_CWORD-1]}\"\n  cmd=\"${d}{COMP_WORDS[1]}\"\n  COMPREPLY=()\n  if (( COMP_CWORD == 1 )) || [[ \"${d}cmd\" == help || \"${d}cmd\" == --help || \"${d}cmd\" == -h ]]; then\n    COMPREPLY=( ${d}(compgen -W '${names}' -- \"${d}cur\") )\n    return\n  fi\n  case \"${d}cmd\" in\n    completion|--completion) COMPREPLY=( ${d}(compgen -W 'bash zsh' -- \"${d}cur\") ) ;;\n    generate)\n      case \"${d}prev\" in\n        --mode) COMPREPLY=( ${d}(compgen -W 'scalar fast fused q8a compat q8zen4' -- \"${d}cur\") ) ;;\n        --model|--config|--named-profile) COMPREPLY=(); return ;;\n        *) if [[ \"${d}cur\" == -* || -z \"${d}cur\" ]]; then COMPREPLY=( ${d}(compgen -W '${opts}' -- \"${d}cur\") ); fi ;;\n      esac ;;\n    doctor) COMPREPLY=( ${d}(compgen -W '--json --model --help' -- \"${d}cur\") ) ;;\n    *) if [[ \"${d}cur\" == -* ]]; then COMPREPLY=( ${d}(compgen -W '--help' -- \"${d}cur\") ); fi ;;\n  esac\n}\ncomplete -o default -F _altra_complete altra\n")
+    }
+    if shell=="zsh"{
+        return .Some("#compdef altra\n_altra_complete() {\n  if (( CURRENT == 2 )) || [[ \"${d}words[2]\" == help || \"${d}words[2]\" == --help || \"${d}words[2]\" == -h ]]; then\n    compadd -- ${names}\n    return\n  fi\n  case \"${d}words[2]\" in\n    completion|--completion) compadd -- bash zsh ;;\n    generate)\n      case \"${d}words[CURRENT-1]\" in\n        --mode) compadd -- scalar fast fused q8a compat q8zen4 ;;\n        --model|--config|--named-profile) _files ;;\n        *) compadd -- ${opts}; _files ;;\n      esac ;;\n    doctor) compadd -- --json --model --help; _files ;;\n    *) compadd -- --help; _files ;;\n  esac\n}\ncompdef _altra_complete altra\n")
+    }
+    .None
+}
+test "CLI generate lexical preflight blocks unknown duplicate malformed profile and misplaced flags"{
+    assert generate_shape(["--model","x","--max-tokens","1","--ids","2"])
+    assert generate_shape(["--config","file","--model","x","--ids","2"])
+    assert !generate_shape(["--model","x","--bad","y","--ids","2"])
+    assert !generate_shape(["--model","--bad","--ids","2"])
+    assert !generate_shape(["--model","x","--model","y","--ids","2"])
+    assert !generate_shape(["--config","file","--bad","y","--ids","2"])
+    assert !generate_shape(["--model","x","--ids","2","--threads","1"])
+    assert positional_ok(["tokenize-model","x","--literal"])
+    assert !positional_ok(["verify-model","--bad","hash"])
+    assert !server_values_ok(["serve-local","x","65536","1"])
+}

@@ -1,0 +1,115 @@
+namespace altra.approved_preset
+
+// An explicit operator-approved snapshot of a current NAMED profile, not a
+// quality/performance certificate. No local profile name, raw host identity,
+// file path, token IDs, credentials or prompt leaves this snapshot.
+priv struct Preset {
+    revision:str
+    model:str
+    binary:str
+    hardware:str
+    context:u64
+    workers:u64
+    steps:u64
+    mode:str
+}
+priv fn known_mode(s:str)->bool{
+    s=="scalar"||s=="fast"||s=="fused"||s=="q8a"||s=="compat"||s=="q8zen4"
+}
+priv fn valid(p:Preset)->bool{
+    altra.local_artifact.valid_sha(p.revision)&&altra.local_artifact.valid_sha(p.model)&&altra.local_artifact.valid_sha(p.binary)&&altra.local_artifact.valid_sha(p.hardware)&&
+    p.context>0&&p.context<=8192&&p.workers>0&&p.workers<=64&&p.steps>0&&p.steps<p.context&&known_mode(p.mode)
+}
+priv fn render(p:Preset)->str{
+    "{\"schema\":1,\"kind\":\"altra-approved-named-cpu-preset\",\"toolchain\":\"BLOOD-0.0.28\",\"profile_revision_sha256\":${std.json.encode(p.revision)},\"model_sha256\":${std.json.encode(p.model)},\"binary_sha256\":${std.json.encode(p.binary)},\"observed_hardware_sha256\":${std.json.encode(p.hardware)},\"backend\":\"cpu\",\"context\":${p.context},\"workers_requested\":${p.workers},\"max_tokens\":${p.steps},\"mode\":${std.json.encode(p.mode)},\"auto_apply\":false,\"quality_certified\":false}\n"
+}
+priv fn parse(raw:str)->Option<Preset>{
+    if raw.len()==0||raw.len()>4096{return .None}
+    let d=std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Ok(a_field)=try d.field("profile_revision_sha256") else{return .None}
+    let .Ok(a)=try a_field.as_str() else{return .None}
+    let .Ok(b_field)=try d.field("model_sha256") else{return .None}
+    let .Ok(b)=try b_field.as_str() else{return .None}
+    let .Ok(c_field)=try d.field("binary_sha256") else{return .None}
+    let .Ok(c)=try c_field.as_str() else{return .None}
+    let .Ok(e_field)=try d.field("observed_hardware_sha256") else{return .None}
+    let .Ok(e)=try e_field.as_str() else{return .None}
+    let .Ok(n_field)=try d.field("context") else{return .None}
+    let .Ok(n)=try n_field.as_u64() else{return .None}
+    let .Ok(w_field)=try d.field("workers_requested") else{return .None}
+    let .Ok(w)=try w_field.as_u64() else{return .None}
+    let .Ok(t_field)=try d.field("max_tokens") else{return .None}
+    let .Ok(t)=try t_field.as_u64() else{return .None}
+    let .Ok(m_field)=try d.field("mode") else{return .None}
+    let .Ok(m)=try m_field.as_str() else{return .None}
+    let p=Preset{revision:move a,model:move b,binary:move c,hardware:move e,context:n,workers:w,steps:t,mode:move m}
+    if !valid(p)||render(p)!=raw{return .None}
+    .Some(move p)
+}
+pub fn approve(dir:str,name:str,revision:str,model:str,expected:str)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError}{
+    let .Some(p)=altra.profile_registry.resolve(dir,name,revision) else{return 2}
+    let .Some(n)=p.context else{return 2}
+    let .Some(w)=p.threads else{return 2}
+    let .Some(t)=p.steps else{return 2}
+    let .Some(m)=p.mode else{return 2}
+    if !altra.local_artifact.valid_sha(expected){return 2}
+    let approved=false
+    for entry in altra.model_catalog.official(){if entry.sha256==expected{approved=true;break}}
+    if !approved{return 2}
+    let .Some(h)=altra.calibration_certificate.current_identity() else{return 2}
+    let .Some(b)=altra.calibration_certificate.self_digest() else{return 2}
+    let .Some(f)=altra.local_artifact.fingerprint(model) else{return 2}
+    if f.sha256!=expected||altra.calibration_certificate.current_identity()!=.Some(h.clone()){return 2}
+    // Re-resolve current revision after the potentially long digest read.
+    if altra.profile_registry.resolve(dir,name,revision).is_none(){return 2}
+    let out=Preset{revision:revision.clone(),model:expected.clone(),binary:b,hardware:h,context:n,workers:w,steps:t,mode:m}
+    if !valid(out){return 2}
+    std.sys.Stdio.write_out(render(out))?
+    0
+}
+priv fn load(path:str,expected:str)->Option<Preset> needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(expected){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>4096{return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=expected{return .None}
+    let .Ok(s)=try std.bytes.to_str(raw) else{return .None}
+    parse(s)
+}
+priv fn checked(path:str,sha:str,model:str)->Option<Preset>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo}{
+    let .Some(p)=load(path,sha) else{return .None}
+    if altra.calibration_certificate.current_identity()!=.Some(p.hardware.clone())||altra.calibration_certificate.self_digest()!=.Some(p.binary.clone()){return .None}
+    let .Some(f)=altra.local_artifact.fingerprint(model) else{return .None}
+    if f.sha256!=p.model||altra.calibration_certificate.current_identity()!=.Some(p.hardware.clone()){return .None}
+    .Some(move p)
+}
+pub fn check(path:str,sha:str,model:str)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError}{
+    let .Some(p)=checked(path,sha,model) else{return 2}
+    std.sys.Stdio.write_out(render(p))?
+    0
+}
+pub fn config(path:str,sha:str,model:str,ids:[str])->Option<altra.unified.Config>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo}{
+    let .Some(p)=checked(path,sha,model) else{return .None}
+    let args:Vec<str>=["--model",model.clone(),"--sha256",p.model.clone(),"--context","${p.context}","--threads","${p.workers}","--max-tokens","${p.steps}","--mode",p.mode.clone(),"--ids"]
+    for id in ids{args.push(id.clone())}
+    altra.unified.parse(args)
+}
+test "approved preset canonical and redacted, rejects altered policy and settings"{
+    let h="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let p=Preset{revision:h.clone(),model:h.clone(),binary:h.clone(),hardware:h.clone(),context:128,workers:1,steps:3,mode:"scalar"}
+    let s=render(p)
+    assert parse(s).is_some()
+    assert parse(s.replace("\"auto_apply\":false","\"auto_apply\":true")).is_none()
+    assert parse(s.replace("\"max_tokens\":3","\"max_tokens\":128")).is_none()
+    assert parse(s.replace("\"mode\":\"scalar\"","\"mode\":\"shell\"")).is_none()
+    assert parse(s.replace("\"backend\":\"cpu\"","\"backend\":\"gpu\"")).is_none()
+}

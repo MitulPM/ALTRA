@@ -1,0 +1,18 @@
+namespace altra_extension
+
+// Synthetic signed-offset byte decoder, NOT any GGUF quantization encoding.
+// Replace with an exact pinned block layout and independent numerical oracle.
+pub fn decode_row(packed:Vec<u8>, elements:u64)->Option<Vec<i64>> {
+    if elements==0 || elements>32 || packed.len()!=elements{return .None}
+    let out:Vec<i64>=[]
+    for byte in packed{out.push(byte.to_i64()-128)}
+    .Some(out)
+}
+pub fn main()->u8 { let .Some(row)=decode_row([0u8,128,255],3) else{return 1};if row==[-128i64,0,127] && decode_row([0u8],2).is_none(){0}else{1} }
+test "codec oracle and malformed size refusal" {
+    let .Some(row)=decode_row([0u8,128,255],3) else{assert false;return}
+    assert row==[-128i64,0,127]
+    assert decode_row([0u8],2).is_none()
+    assert decode_row([],0).is_none()
+    assert decode_row([0u8],33).is_none()
+}

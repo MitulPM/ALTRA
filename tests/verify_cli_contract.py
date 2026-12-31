@@ -21,7 +21,9 @@ def run(*args, code=0):
 
 help_bytes=run("--help")
 assert help_bytes==run("help")==run()
-assert run("--version")==run("version")
+assert run("--version")==run("version")==run("-V")
+assert run("-h")==help_bytes
+assert run("completion","bash")==run("--completion","bash")
 assert run("--capabilities")==run("capabilities")
 doc=json.loads(run("cli-contract"))
 assert doc["schema"]==1 and doc["cli_contract"]=="1.0"
@@ -47,7 +49,7 @@ aliases={alias for item in records.values() for alias in item["aliases"]}
 assert dispatch==set(records)|aliases,(dispatch-set(records)-aliases,set(records)-dispatch)
 assert records["lfm-graph"]["stability"]=="developer-experimental"
 stable={k for k,v in records.items() if v["stability"]=="stable-v1"}
-expected={"help","version","status","cli-contract","capabilities","support-matrix",
+expected={"help","version","status","completion","cli-contract","capabilities","support-matrix",
           "catalog-official","model-info","inspect-gguf","verify-model","plan",
           "tokenizer-info","token-count-model","tokenize-model","detokenize",
           "detokenize-stream","generate","serve-local","doctor"}

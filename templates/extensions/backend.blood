@@ -1,0 +1,19 @@
+namespace altra_extension
+
+// Synthetic reservation/transaction seam. No hardware probe or accelerator
+// execution; never advertise a backend from this fixture.
+pub fn admit(available:u64,bytes:u64,hardware_verified:bool)->bool {
+    hardware_verified && bytes>0 && bytes<=available
+}
+pub fn commit(previous:u64, proposed:u64, result_verified:bool)->u64 {
+    if result_verified {proposed}else{previous}
+}
+pub fn main()->u8 { if admit(16,8,true) && !admit(16,8,false) && commit(4,9,false)==4{0}else{1} }
+test "backend reference admission and transaction rollback" {
+    assert admit(16,8,true)
+    assert !admit(16,8,false)
+    assert !admit(16,17,true)
+    assert !admit(16,0,true)
+    assert commit(4,9,true)==9
+    assert commit(4,9,false)==4
+}

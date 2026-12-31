@@ -9,9 +9,10 @@ pub fn help_text() -> str {
 ALTRA — native local inference research
 
 Usage:
-  altra help
+  altra help [command]  # also -h, --help, or COMMAND --help
+  altra completion <bash|zsh>  # also --completion; output shell code only
   altra cli-contract  # versioned public CLI inventory
-  altra version
+  altra version  # also -V, --version
   altra status
   altra serve-local <TinyStories model> <port; 0=ephemeral> <max-connections 1..1024>
   altra serve-local-q8a <TinyStories model> <port> <max-connections> (explicit raw comparator arithmetic)
@@ -27,7 +28,7 @@ Usage:
   altra catalog-show <dir> <alias>
   altra catalog-generate <dir> <alias> <generate options...> --ids <IDs...>
   altra model-info <model.gguf>
-  altra inspect-gguf <model.gguf>
+  altra inspect-gguf <model.gguf> [--hash]
   altra quant-formats
   altra quant-estimate <type-code> <rows> <columns>
   altra quantize-row <type-code> <values...>
@@ -79,6 +80,9 @@ Usage:
   altra profiles-backup <dir> <new private dir>
   altra profiles-restore <backup-dir> <new private dir>
   altra profiles-effective <dir> <name> <current-revision-sha> <generate options...>
+  altra profile-preset-approve <dir> <name> <current-revision-sha> <model> <model-sha>
+  altra profile-preset-check <preset-json> <preset-sha> <model>
+  altra profile-preset-run <preset-json> <preset-sha> <model> <IDs...>
   altra generate --named-profile <dir> <name> <current-revision-sha> <generate options...>
   altra config-example <exact|fast|quiet>
   altra config-save <exact|fast|quiet> <new .altra-profile>
@@ -164,6 +168,8 @@ Usage:
 
 Narrow CPU references: TinyStories Q8_0 and LFM2.5-2.6B Q8_0 raw tokens, full Unicode tokenizer and pinned plain multi-turn chat branch.
 No general model compatibility, generic chat-template interpreter or GPU qualification.
+Generate defaults: scalar, one thread, context=prompt IDs+max-tokens. Model, max-tokens and IDs are required unless a supported profile supplies max-tokens; explicit CLI flags override profile defaults. --ids must be last. See altra generate --help.
+Serve-local requires a model, explicit port (0=ephemeral), connection cap 1..1024, and ALTRA_HTTP_TOKEN (64 lowercase hex characters). No default listener or cloud fallback.
 """
 }
 
@@ -644,13 +650,36 @@ priv fn select_vector(data: [u8], header: altra.gguf.ModelHeader, width: u64) ->
 pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampling.SamplingError, std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError, altra.context.ContextError, altra.transfer.TransferError,altra.replay.ReplayError,altra.moe.MoeError,altra.moerun.RunError,altra.expert_runtime.RuntimeError,altra.forecast.ForecastError,altra.gpu.KernelError } {
     provide { std.sys.Host, std.tasks.PoolTasks,std.Unsafe,altra.gpu.Loader,altra.gpu.CL ,altra.host.MemoryIo} {
         let args = std.os.args()
-        if args.len() == 0 || ((args[0] == "help" || args[0] == "--help") && args.len()==1) {
-            std.sys.Stdio.write_out(help_text())?
-            return 0
+        if args.len()==0 {std.sys.Stdio.write_out(help_text())?;return 0}
+        if args[0]=="help"||args[0]=="--help"||args[0]=="-h" {
+            if args.len()==1 {std.sys.Stdio.write_out(help_text())?;return 0}
+            if args.len()==2 {
+                let topic=if args[1]=="--help"||args[1]=="-h"{"help"}else{args[1]}
+                if altra.cli_help.command_help(help_text(),topic) is .Some(h){std.sys.Stdio.write_out(h)?;return 0}
+            }
+            std.sys.Stdio.eprintln("Unknown help topic or extra arguments. Run altra --help for valid commands.");return 2
         }
-        if (args[0] == "version" || args[0] == "--version") && args.len()==1 {
-            std.sys.Stdio.write_out("${version_text()}\n")?
-            return 0
+        if args.len()==2 && (args[1]=="--help"||args[1]=="-h") {
+            if altra.cli_help.command_help(help_text(),args[0]) is .Some(h){std.sys.Stdio.write_out(h)?;return 0}
+            std.sys.Stdio.eprintln("Unknown command. Run altra --help for valid commands.");return 2
+        }
+        if (args[0]=="version"||args[0]=="--version"||args[0]=="-V")&&args.len()==1{
+            std.sys.Stdio.write_out("${version_text()}\n")?;return 0
+        }
+        if args[0]=="completion"||args[0]=="--completion"{
+            if args.len()==2{
+                if altra.cli_help.completion(help_text(),args[1]) is .Some(c){std.sys.Stdio.write_out(c)?;return 0}
+            }
+            std.sys.Stdio.eprintln("Select a supported shell: altra completion bash|zsh. Loading a script is opt-in.");return 2
+        }
+        // Stable positional workflows accept no option tokens except the
+        // explicitly typed flags of doctor/generate. Literal text remains
+        // opaque in its documented position, including dash-leading prompts.
+        if !altra.cli_help.positional_ok(args){
+            std.sys.Stdio.eprintln("Unexpected option or invalid positional value. Run altra COMMAND --help; use an absolute path for dash-leading filenames.");return 2
+        }
+        if !altra.cli_help.server_values_ok(args){
+            std.sys.Stdio.eprintln("Invalid service arguments: use port 0..65535 and connection cap 1..1024. See altra COMMAND --help.");return 2
         }
         if args[0]=="cli-contract" && args.len()==1 {std.sys.Stdio.write_out(altra.cli_contract.json(help_text()))?;return 0}
         if args[0]=="serve-local" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
@@ -665,6 +694,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if (args[0]=="capabilities" || args[0]=="--capabilities") && args.len()==1 {std.sys.Stdio.write_out(altra.unified.capabilities())?;return 0}
         if args[0]=="format-policy" && args.len()==1 {std.sys.Stdio.write_out(altra.format_policy.json())?;return 0}
         if args[0]=="catalog-generate" && args.len()>=5{
+            if !altra.cli_help.catalog_shape(args[3..args.len()]){std.sys.Stdio.eprintln("Invalid catalog generation options. Use altra catalog-generate --help; catalog supplies model and SHA.") ;return 2}
             let .Some(r)=altra.model_catalog.reference_for_admission(args[1],args[2]) else{return 2}
             let flags=Vec.with_capacity<str>(args.len()+1)
             flags.push("--model");flags.push(r.path.clone());flags.push("--sha256");flags.push(r.sha256.clone())
@@ -683,7 +713,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="doctor"&&args.len()==2&&args[1]=="--json"{return altra.doctor_json.run(.None)?}
         if args[0]=="doctor"&&args.len()==4&&args[1]=="--json"&&args[2]=="--model"{return altra.doctor_json.run(.Some(args[3].clone()))?}
         if args[0]=="doctor" && args.len()==1{std.sys.Stdio.write_out(altra.host.format_profile(altra.host.discover()))?;altra.gpu_probe.run_probe()?;return 0}
-        if args[0]=="inspect-gguf" && args.len()==2{return altra.gguf_portable.run(args[1])?}
+        if args[0]=="inspect-gguf" && (args.len()==2||(args.len()==3&&args[2]=="--hash")){return altra.gguf_portable.run(args[1],args.len()==3)?}
         if args[0]=="quant-estimate" && args.len()==4{return altra.quant_encode.estimate_cli(args[1],args[2],args[3])?}
         if args[0]=="quantize-row" && args.len()>=3{return altra.quant_encode.encode_cli(args[1],args[2..args.len()])?}
         if args[0]=="quant-formats" && args.len()==1{std.sys.Stdio.write_out(altra.quant_cli.formats())?;return 0}
@@ -710,15 +740,24 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="constrain-json" && args.len()>=5{return altra.constraint_cli.json(args[1],args[2],args[3..args.len()])?}
         if args[0]=="logit-compare" && args.len()==4{return altra.logit_eval.run(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="score" && args.len()>=4{return altra.scoring.run(args[1],args[2..args.len()])?}
+        if args[0]=="profile-preset-approve"&&args.len()==6{return altra.approved_preset.approve(args[1],args[2],args[3],args[4],args[5])?}
+        if args[0]=="profile-preset-check"&&args.len()==4{return altra.approved_preset.check(args[1],args[2],args[3])?}
+        if args[0]=="profile-preset-run"&&args.len()>=5{
+            let .Some(cfg)=altra.approved_preset.config(args[1],args[2],args[3],args[4..args.len()]) else{return 2}
+            return altra.unified.generate(cfg)?
+        }
         if args[0].starts_with("profiles-"){return altra.profile_registry.run(args[0],args[1..args.len()])?}
         if args[0]=="config-save" && args.len()==3{return altra.profile_store.save_preset(args[1],args[2])?}
         if args[0]=="config-show" && args.len()==2{return altra.profile_store.show(args[1])?}
         if args[0]=="config-clone" && args.len()==3{return altra.profile_store.clone_profile(args[1],args[2])?}
         if args[0]=="config-example" && args.len()==2{let .Some(p)=altra.config_file.preset(args[1]) else{return 2}; std.sys.Stdio.write_out(p)?;return 0}
         if args[0]=="generate" {
-            let .Some(expanded)=altra.profile_registry.expand(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid or unreadable ALTRA profile.");return 2}
-            let .Some(cfg)=altra.unified.parse(expanded) else{std.sys.Stdio.eprintln("Invalid generate arguments; see help. Only explicit CPU modes are accepted.");return 2}
-            return altra.unified.generate(cfg)?
+            if !altra.cli_help.generate_shape(args[1..args.len()]){std.sys.Stdio.eprintln("Invalid generate option, missing value, duplicate, or profile position. See altra generate --help; --ids must be last.");return 2}
+            let .Some(expanded)=altra.profile_registry.expand(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid or unreadable ALTRA profile. Check its path, revision and format; see altra generate --help.");return 2}
+            let .Some(cfg)=altra.unified.parse(expanded) else{std.sys.Stdio.eprintln("Invalid generate arguments. See altra generate --help for required model, max-tokens, token IDs and limits. Only explicit CPU modes are accepted.");return 2}
+            let status=altra.unified.generate(cfg)?
+            if status!=0{std.sys.Stdio.eprintln("Generation refused. Check exact model SHA, tokenizer IDs, context, memory via altra plan and supported mode via altra support-matrix.")}
+            return status
         }
         if args[0]=="telemetry" && args.len()==1 {
             std.sys.Stdio.write_out(altra.telemetry.format_inventory(altra.telemetry.inventory()))?
@@ -886,7 +925,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0] == "lfm-trace" && args.len() >= 4 {return lfm_trace(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])?}
         if args[0]=="lfm-checkpoint-save" || args[0]=="lfm-checkpoint-resume" || args[0]=="lfm-checkpoint-resume-batched" {return altra.context_cli.run(args[0],args[1..args.len()])?}
         if args[0] == "lfm-context" && args.len() >= 4 { return lfm_context(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])? }
-        std.sys.Stdio.eprintln("Unknown or incomplete command. See altra help.")
+        if altra.cli_help.command_help(help_text(),args[0]).is_some(){std.sys.Stdio.eprintln("Invalid arguments. Run altra COMMAND --help for usage and defaults.")}
+        else{std.sys.Stdio.eprintln("Unknown command. Run altra --help for valid commands.")}
         2
     }
 }

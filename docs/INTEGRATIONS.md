@@ -17,7 +17,7 @@ is explicitly separate.
 
 From the repository, set absolute paths for a native binary and verified
 model obtained separately. Build the SDK and install into an isolated
-environment (the wheel build prerequisites must already be available to
+environment (the checksum-pinned build prerequisites in `sdk/python/build-requirements.lock` must already be available to
 the build process):
 
 ```sh

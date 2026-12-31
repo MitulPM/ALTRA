@@ -52,3 +52,61 @@ Run `python3 tests/verify_cli_contract.py /absolute/altra /exact/stories15M-q8_0
 and the installed wheel test in [Integrations](INTEGRATIONS.md) to verify
 all stable-v1 verbs, native inventory/help/dispatch consistency, output
 formats, aliases and failures. No terminal UI is required or claimed.
+
+## Help, defaults and shell completion
+
+```sh
+altra -h
+altra -V
+altra help generate
+altra generate --help
+altra --help generate
+altra completion bash
+altra completion zsh
+```
+
+The three command-help spellings use the same native help forms; all
+documented verbs can be inspected without loading model weights.
+The completion command writes a script to stdout, never modifies shell
+startup configuration, and accepts only `bash` or `zsh`. After reviewing
+the generated script, load it for the current shell:
+
+```bash
+source <(altra completion bash)
+```
+
+```zsh
+autoload -Uz compinit && compinit
+source <(altra completion zsh)
+```
+
+Completion uses the native command inventory, common generate/doctor
+flags, arithmetic modes and explicit supported shell names. It does
+not read models, credentials or user configuration. Bash and Zsh have
+native shell tests; other shells are not advertised.
+
+The ordinary `generate` defaults are scalar CPU, one thread and context
+equal to the prompt ID count plus the maximum generated token count.
+A supported config or named profile can supply defaults; explicit flags
+win. Use decimal IDs, place `--ids` last, and check the actual model's
+potentially lower context/mode limits in `support-matrix`. Model path,
+maximum token count (or profile default) and prompt IDs must be supplied.
+`serve-local` requires explicit port and connection budget; port zero
+means the OS chooses an ephemeral loopback port. The exact secret is never
+printed; paths beginning with a dash should use an absolute or `./` path.
+Positional text arguments can themselves begin with dashes.
+
+Unknown commands and malformed ordinary arguments fail with nonzero
+status and help remedies. The generate lexical preflight rejects unknown
+option names, duplicates, missing values, invalid/profile positions and
+flags after IDs before profile or model reads; the typed parser checks
+ranges/effective options before loading. Native status 2 is argument
+refusal; other execution errors can be nonzero. Tests deliberately use a
+nonexistent profile with an unknown option and verify parser rejection,
+not a file error. Neither argument refusal nor incomplete output is a
+successful request.
+
+Run `python3 tests/verify_cli_help.py /absolute/altra /exact/stories15M-q8_0.gguf`
+to verify native command help, alias parity, actual default generation,
+negative cases and generated shell scripts. The shell syntax and installed
+completion callback are tested; no interactive GUI or terminal emulator is needed.

@@ -9,7 +9,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C01-R3 | PARTIAL | gguf.blood, unified.blood: retained metadata and family candidate checks; not generic runtime. |
 | C01-R4 | PARTIAL | Actual four-shard inspect plus native LE split/merge roundtrip identical TinyStories file; split inference/automatic recovery and >4GiB actual witness remain open. |
 | C01-R5 | PARTIAL | gguf.blood, gguf_tests.blood, split_inspect_tests.blood: defensive structure, spans and snapshot; BE and unknown format cells remain. |
-| C01-R6 | PARTIAL | inspect-gguf detailed JSON metadata/tensors/histogram; inspect-split/verify-split, model-info, quant-formats; unified runtime availability and warnings incomplete. |
+| C01-R6 | ACCEPTED | One native inspect-gguf [--hash] for single and conventional split set, typed JSON errors/range availability/family candidate, per-tensor dtype/offset/size/codec and histogram warnings; actual official Tiny 57 tensors, 4 real split members and 5 exact full payload hashes; synthetic BE inspection-only, missing/truncation/bad-magic refused. No runtime admission inferred. |
 | C02-R1 | PARTIAL | quant_formats.blood row oracle: F32/F16/BF16; integer/F64 execution remains refused. |
 | C02-R2 | PARTIAL | 32 pinned scalar storage codes, golden row/matvec tests; whole-model selected mixed encodings not qualified. |
 | C02-R3 | PARTIAL | IQ1/2/3/4 row oracle; actual importance recipes/mixed model and GPU remain. |
@@ -21,7 +21,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C03-R3 | PARTIAL | Existing LFM MoE/shortconv/GQA and general dense Llama GQA/RoPE/SwiGLU; broader encoder, sparse/MLA/SSM family coverage incomplete. |
 | C03-R4 | PARTIAL | Exact selected dense/LFM roles plus native Llama tied/explicit output and GQA; Qwen2 split-half rotary and Q/K/V bias, Qwen3 separate Q width and per-head Q/K RMSNorm pinned graphs now real raw generation; broader numerical semantics incomplete. |
 | C03-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C03-R6 | PARTIAL | Official pinned actual SmolLM 135M intake with exact narrow q8zen4 comparator and actual official full MoE execution; broad family qualification policy incomplete. |
+| C03-R6 | ACCEPTED | Versioned exact intake records for Qwen2/3 and LFM2 dense/MoE; actual four pinned upstream source blobs verified (Git object hash) and 32 historical exact measured pairs checked. Current 5/5 real raw replay on official Qwen2/LFM2 dense, 4 artifact unknown-architecture/changed-weight refusals, 7 tampered manifest cases. Broader families remain C03-R2. |
 | C04-R1 | PARTIAL | Native catalog of four exact public artifact identities, local path/hash reference and model-info; no network acquisition or current availability claim. |
 | C04-R2 | PARTIAL | Native SHA verification and official manifest list; network download/resume/auth/disk reserve not implemented. |
 | C04-R3 | PARTIAL | Native reference-only private catalog add/list/show and digest-bound alias generation; copy/export/remove/refcounts and revision rollback incomplete. |
@@ -84,16 +84,16 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C13-R6 | PARTIAL | existing phase/thermal/power commands; real laptop energy and policies not qualified. |
 | C14-R1 | PARTIAL | unified generate, model-info, tokenize-model, detokenize, doctor, score, plan, quant commands; many user verbs remain. |
 | C14-R2 | PARTIAL | argv/raw IDs and JSONL scores/samples/plan; interactive/stdin/file input not complete. |
-| C14-R3 | PARTIAL | strict CLI parser/help, config examples; completion and all alias/error contracts open. |
+| C14-R3 | ACCEPTED | Native help, -h/-V/--completion aliases, 155 commands with equivalent per-command help forms; explicit defaults/typed errors/early lexical rejection, 16 negative cases, actual default/explicit exact token parity; Bash generated real completion, Zsh registration and callback validated (UI compadd observed via stub). Stable public contract; developer probes retain experimental status. |
 | C14-R4 | PARTIAL | actual sampled token output, explicit deadline; native interactive terminal UX not complete. |
-| C14-R5 | ACCEPTED | Native CLI contract v1.0 with 151 unique native verbs, 152 syntax forms, 19 stable workflows; exact help/alias/dispatch parity, 18 direct stable commands and real serve-local via installed SDK; 6 malformed refusals. TUI optional and absent; no runtime UI dependency. |
+| C14-R5 | ACCEPTED | Native CLI contract v1.0 with 155 unique native verbs, 156 syntax forms, 20 stable workflows; exact help/alias/dispatch parity, 19 direct stable commands and real serve-local via installed SDK; 6 malformed refusals. TUI optional and absent; no runtime UI dependency. |
 | C14-R6 | PARTIAL | model-info, plan, verify-model and doctor; full exact backend resource checks open. |
 | C15-R1 | PARTIAL | Authenticated native raw health/models/capabilities and fixed exact Tiny /v1/models; no dynamic model selection or full readiness contract. |
 | C15-R2 | PARTIAL | Actual raw-token OpenAI completion wire subset with genuine incremental SSE, disconnect cancellation and valid finish semantics for pinned Tiny only. Chat, general text and broad API/SDK support absent. |
 | C15-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C15-R4 | PARTIAL | Native bounded auth/header/body/inference deadline, true incremental SSE peer disconnect and model-mutation error; full hard cancellation/concurrency/protocol scope incomplete. |
 | C15-R5 | PARTIAL | Actual Tiny streamed completion and finite constrained JSON/raw grammar CLI; service schema-constrained streaming/tools/reasoning absent. |
-| C15-R6 | PARTIAL | Versioned OpenAPI 3.1 exact native six method/path contract with offline docs; actual 32 combined Tiny/Qwen requests and Tiny SSE; MoE hosted verification pending; optional NDJSON/Ollama/Kobold not claimed. |
+| C15-R6 | ACCEPTED | Versioned OpenAPI 3.1 exact native six method/path contract with offline docs; actual 32 Tiny/Qwen and 16 full MoE request checks, Tiny SSE and explicit unsupported optional NDJSON/Ollama/Kobold. Hosted MoE 52934669409 and Qwen 52934669485 passed. |
 | C16-R1 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C16-R2 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C16-R3 | PARTIAL | Local authenticated exact model/raw completion endpoint; no actual coding agent integration or context requirements qualification. |
@@ -156,7 +156,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C25-R6 | ACCEPTED | Native CPU archives separate from weights and optional SDK; actual fresh installed exact generation on Linux x64/ARM64, macOS ARM64 and Windows x64, 1.34–1.54 MB desktop portable ZIPs, no Python/Node/GPU SDK runtime. Broader platform/accelerator packs and signed release tracked C25-R1/R3/R5. |
 | C26-R1 | PARTIAL | Native versioned support-matrix binds exact model/target/mode/operation and evidence; full operator/device/architecture matrix and automatic expansion not yet complete. |
 | C26-R2 | ACCEPTED | Native versioned support-matrix emits all seven explicit status tiers (installed, source/build, synthetic, compile-only, experimental/partial, unsupported, hardware-blocked), evidence and negative limits per record, unknown combinations unqualified; no current availability inference. Wider registry coverage in C26-R1. |
-| C26-R3 | PARTIAL | Generated support docs, searchable JSON and --capabilities; actual Tiny scalar, q8a and Qwen active service matches, no stale or unauthorized data. Full MoE active descriptor hosted verification pending. |
+| C26-R3 | ACCEPTED | Generated support docs, searchable JSON and --capabilities; actual Tiny scalar, Q8A, Qwen and full official MoE active descriptor matches exact model digest, backend, arithmetic and limits. Authenticated capabilities, /models and health agree; hosted MoE 52934669409 and Qwen 52934669485 passed. |
 | C26-R4 | PARTIAL | Actual Linux x64 and ARM64 GitHub Actions run green with 300 native tests and real CPU model/reference operations; physical GPU, Mac/Win install and broader model/agent qualification missing. |
 | C26-R5 | PARTIAL | existing pinned manifests and SHA; candidate release promotion/certification missing. |
 | C26-R6 | ACCEPTED | Explicit metadata-only upstream review tool, official GitHub exact revisions/tree inventory, actual 129 llama.cpp changes and OpenCL/Vulkan header baselines, classified review-only candidates; no source/weight downloads or auto-upgrades. |
@@ -177,10 +177,10 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C29-R3 | PARTIAL | Existing bounded calibration choices; no full persistent tune/apply rollback. |
 | C29-R4 | PARTIAL | Named immutable hash-chained history, exact rollback as new revision, sealed backup/restore, actual stale/corrupt refusal and override precedence; incompatible profile requires explicit defaults, no automatic fallback. Cross-platform ACL remains open. |
 | C29-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C29-R6 | PARTIAL | Redacted doctor, canonical profile and native shareable model/binary/observed-hardware digests + measured CPU calibration certificate; no paths/prompts/secrets/device IDs. Binding named approved presets to model/hardware identity remains open. |
+| C29-R6 | ACCEPTED | Native named-profile explicit approval + digest-bound share/check/run against exact model, binary, observed CPU class and explicit settings; no alias, paths, raw host identifiers or prompts. Actual Tiny copied snapshot exact output and seven refusals including stale revision, distinct same-count CPU, model/binary mismatch and overrides. Integrity, not signature or live revocation; Linux CPU scoped. |
 | C30-R1 | PARTIAL | Versioned narrow C ABI plus capability/format/model catalogs; complete model/backend/operator ABI contract absent. |
 | C30-R2 | PARTIAL | existing graph/scheduler/ownership modules; generalized cross-platform plugin architecture incomplete. |
-| C30-R3 | PARTIAL | existing pinned toolchain and tests; compatibility policy/contract incomplete. |
+| C30-R3 | ACCEPTED | Four deterministic extension templates (family, codec, backend, client) with generated manifests, reference fixtures and explicit acceptance contract, standalone native BLOOD check/test/build/execute for three, actual independent Python client unit, validators reject tampering/symlinks/forged support. Synthetic scaffolds not architecture/GPU qualification. |
 | C30-R4 | PARTIAL | source/license and frozen spec provenance; release/backward compatibility not complete. |
 | C30-R5 | ACCEPTED | Automated deterministic dependency/notice checksum lock, rejects unknown action/artifact/runtime pins, immutable BLOOD compiler/direct CI artifact digests, optional SDK build-only packages, no mandatory accelerator runtime; actual lock/mutation tests and offline CI check. OS-transitive SBOM separately unqualified. |
 | C30-R6 | ACCEPTED | Public compatibility issue template gives exact unsupported-combination vocabulary, evidence tier, commit/model/target/flags and redacted disposable reproduction; development/security guidance and closed-contribution policy retained. |

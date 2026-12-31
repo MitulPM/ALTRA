@@ -1,0 +1,20 @@
+"""Independent external consumer template, not a new native ALTRA SDK."""
+import json
+import unittest
+from pathlib import Path
+
+def negotiate(payload):
+    if (not isinstance(payload,dict) or type(payload.get("schema")) is not int
+        or payload["schema"]!=1 or payload.get("protocol")!="altra-native-http-v1"
+        or payload.get("loopback_only") is not True or payload.get("network_fallback") is not False):
+        raise ValueError("unsupported native contract")
+    return payload
+
+class TestClient(unittest.TestCase):
+    def test_reference_and_negatives(self):
+        fixture=json.loads((Path(__file__).parent/"reference.json").read_text())
+        self.assertEqual(negotiate(fixture["accepted"]),fixture["accepted"])
+        for payload in fixture["refused"]:
+            with self.assertRaises(ValueError): negotiate(payload)
+
+if __name__=="__main__": unittest.main()

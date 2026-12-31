@@ -231,7 +231,7 @@ priv fn error_name(e:SplitError)->str {
 
 // JSON strings are encoded by std.json, not manually interpolated.
 pub fn format_report(r:SplitReport)->str {
-    let out="{\"schema\":1,\"status\":\"structurally-verified\",\"generation_supported\":false,\"trusted_provenance\":false,\"hashed\":${r.hashed},\"architecture\":${std.json.encode(r.architecture)},\"total_tensors\":${r.total_tensors},\"total_bytes\":${r.total_bytes},\"shards\":["
+    let out="{\"schema\":1,\"status\":\"structurally-verified\",\"format\":\"gguf\",\"container\":\"split-set\",\"generation_admitted\":false,\"actual_availability\":{\"complete_declared_ranges\":true,\"all_payload_bytes_read\":${r.hashed},\"family_candidate\":\"inspection-only-split\",\"runtime_verified\":false},\"generation_supported\":false,\"trusted_provenance\":false,\"hashed\":${r.hashed},\"architecture\":${std.json.encode(r.architecture)},\"total_tensors\":${r.total_tensors},\"total_bytes\":${r.total_bytes},\"shards\":["
     let histogram=std.BTreeMap.new<u32,u64>()
     for i in 0..r.shards.len() {
         let shard=r.shards[i]
@@ -244,7 +244,7 @@ pub fn format_report(r:SplitReport)->str {
             if j!=0 {out.push(",")}
             let count=histogram.get_cloned(t.type_code) ?? 0
             histogram.insert(t.type_code,count+1)
-            out.push("{\"name\":${std.json.encode(t.name)},\"type\":${t.type_code},\"bytes\":${t.byte_len},\"offset\":${t.offset},\"dims\":[")
+            out.push("{\"name\":${std.json.encode(t.name)},\"type\":${t.type_code},\"bytes\":${t.byte_len},\"offset\":${t.offset},\"available_range\":true,\"little_endian_scalar_row_codec\":${!shard.header.big_endian&&altra.quant_formats.layout(t.type_code).is_some()},\"dims\":[")
             for k in 0..t.dims.len() {if k!=0 {out.push(",")};out.push("${t.dims[k]}")}
             out.push("]}")
         }

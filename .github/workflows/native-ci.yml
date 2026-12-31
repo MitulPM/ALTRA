@@ -57,6 +57,7 @@ jobs:
           "$RUNNER_TEMP/altra" capabilities | python3 -m json.tool
           "$RUNNER_TEMP/altra" quant-formats | python3 -m json.tool
           python3 -m unittest discover -s tests -p 'test_*.py' -q
+          bash tests/verify_extension_scaffolds.sh
       - name: Exact public CPU fixture and installed behavior
         shell: bash
         run: |
@@ -69,12 +70,19 @@ jobs:
           "$bin" verify-model "$model" 2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6
           "$bin" inspect-gguf "$model" | python3 -m json.tool >/dev/null
           python3 tests/verify_token_api.py --binary "$bin" --tiny "$model"
+          python3 tests/verify_gguf_inspector.py --altra "$bin" --tiny "$model"
+          python3 tests/verify_approved_preset.py "$bin" "$model"
+          python3 tests/verify_architecture_intake.py --altra "$bin"
           python3 tests/verify_format_policy.py --binary "$bin" --tiny "$model"
           python3 tests/verify_redacted_developer.py --binary "$bin" --tiny "$model"
           python3 tests/verify_cli_contract.py "$bin" "$model"
+          python3 tests/verify_cli_help.py "$bin" "$model"
           python3 tests/verify_capabilities.py --altra "$bin" --model "$model"
           python3 tests/verify_openapi_contract.py --altra "$bin" --tiny "$model"
-          bash tests/verify_sdk_compatibility.sh sdk-compat-baseline "$bin" "$model"
+          # Host setuptools may predate PEP 639. Explicit checksum-pinned build-only tools.
+          python3 -m venv "$RUNNER_TEMP/sdk-build"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r sdk/python/build-requirements.lock
+          PATH="$RUNNER_TEMP/sdk-build/bin:$PATH" bash tests/verify_sdk_compatibility.sh sdk-compat-baseline "$bin" "$model"
           "$bin" run-ids-q8a "$model" 8 1 306 1724 > "$RUNNER_TEMP/tokens"
           printf '%s\n' 471 14610 3026 13 3421 5637 471 11223 > "$RUNNER_TEMP/expected"
           cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"
