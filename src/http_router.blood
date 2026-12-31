@@ -186,20 +186,22 @@ priv fn routed_output(p:Pinned,ids:[u64],eos:bool)->altra.local_http.Reply{
     out.push("],\"finish_reason\":\"${if eos{"eos"}else{"length"}}\"}")
     altra.local_http.Reply{status:200,json:out}
 }
-priv fn routed_generate(r:Resident,p:Pinned,req:RouteRequest)->altra.local_http.Reply
- needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+priv fn routed_generate(fd:std.os.Fd,r:Resident,p:Pinned,req:RouteRequest)->altra.local_http.Reply
+ needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo,std.sys.Poll,std.sys.Stdio}{
     if req.alias!=p.alias||req.sha!=p.sha||!valid_resident(r,p){return altra.local_http.error(503)}
     match r{
         .Tiny{model,header}=>{
             for id in req.ids{if id>=32000{return altra.local_http.error(400)}}
-            match move generate(model,header,req.ids,req.steps,.F32Scalar,false){
+            match move generate(fd,model,header,req.ids,req.steps,.F32Scalar,false){
                 .Ok(g)=>if current(p){routed_output(p,g.ids,g.eos)}else{altra.local_http.error(503)},
                 .Err(status)=>altra.local_http.error(status)
             }
         },
         .Qwen{program}=>{
             if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(program).workspace_bytes{return altra.local_http.error(503)}
-            let .Some(ids):Option<Vec<u64>>=try altra.llama_dense.qwen_generate(program,req.ids,req.steps,std.perf.now_ns()+INFER_NS) else{return altra.local_http.error(500)}
+            let generated=qwen_generate_peer(fd,program,req.ids,req.steps)
+            if generated is .Err(status){return altra.local_http.error(status)}
+            let .Ok(ids)=generated else{return altra.local_http.error(500)}
             if !valid_resident(r,p){return altra.local_http.error(503)}
             routed_output(p,ids,ids.len()>0&&altra.llama_dense.qwen_end(ids[ids.len()-1]))
         }
@@ -207,7 +209,7 @@ priv fn routed_generate(r:Resident,p:Pinned,req:RouteRequest)->altra.local_http.
 }
 priv struct RouterCycle{count:u64,dispatches:u64,next:Option<u64>,reason:str,stop:bool}
 priv fn router_loaded(listener:std.os.Fd,port:u64,auth:RouterAuth,mut budget:RouterBudget,models:[Pinned],selected:u64,r:Resident,s:RouterState,ttl:u64,start:u64,maximum:u64)->RouterCycle
- needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,altra.host.MemoryIo}{
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,altra.host.MemoryIo,std.sys.Stdio}{
     let p=models[selected]
     let count=start
     let dispatches=s.dispatches
@@ -254,7 +256,7 @@ priv fn router_loaded(listener:std.os.Fd,port:u64,auth:RouterAuth,mut budget:Rou
                         else if !router_ids_ok(v,p){altra.local_http.error(400)}
                         else{
                             dispatches+=1
-                            let result=routed_generate(r,p,v)
+                            let result=routed_generate(client,r,p,v)
                             if result.status==200{last=std.perf.now_ns()}
                             result
                         }

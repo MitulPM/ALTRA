@@ -201,3 +201,21 @@ pub fn dry_run(c:altra.unified.Config)->u8
     std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"native-cpu-dry-run\",\"status\":${std.json.encode(status)},\"backend\":\"cpu\",\"driver\":\"none-cpu-only\",\"gpu_execution_qualified\":false,\"model_sha256\":${std.json.encode(sha)},\"input_ids_validated\":true,\"input_count\":${c.ids.len()},\"vocabulary\":$vocab,\"graph_validation_passed\":$roles,\"inference_run\":false,\"network_requests\":false,\"resource_suggestion\":${std.json.encode(advice)},\"plan_receipt\":$plan}\n")?
     if enough&&roles{0}else{2}
 }
+
+
+// Conservative one-shot auto selection over the exact existing CPU receipt.
+// No measured acceleration or automatic launch; no alternative provider.
+pub fn auto_explain(model:str,sha:str,max_context:u64,max_workers:u64,steps:u64,prompt:u64)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if max_context==0||max_context>8192||max_workers==0||max_workers>64||steps==0||steps>8192||prompt==0||prompt>8192||steps+prompt>max_context{return 2}
+    let mode=if sha==altra.openai_subset.official_sha(){"scalar"}else if sha==altra.llama_dense.qwen_official_sha(){"q8zen4"}else{return 2}
+    let selected_context=steps+prompt
+    let r=Request{context:selected_context,workers:1,mode:mode.clone(),steps:steps,prompt:prompt}
+    let .Some(p)=inspect(model,sha,r) else{return 2}
+    if p.effective_workers!=1{return 2}
+    let receipt=render(core(p),p.fit.total_bytes,p.available).trim()
+    let fit=(p.available??0)>=p.fit.total_bytes
+    let reasons="[\"Exact pinned CPU graph; no qualified accelerator selected\",\"Choose the validated model-specific numerical mode, not an unmeasured speed claim\",\"One worker because the qualified raw graph is serial\",\"Reserve only prompt plus requested output context, within the supplied upper bound\",\"Memory headroom and observed availability are included; admission remains live\"]"
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"altra-auto-cpu-plan-explanation\",\"read_only\":true,\"requested_max_context\":$max_context,\"requested_max_workers\":$max_workers,\"selected_context\":$selected_context,\"selected_workers\":1,\"selected_mode\":${std.json.encode(mode)},\"backend\":\"cpu\",\"hardware_acceleration_measured\":false,\"estimated_fit\":$fit,\"gpu_driver\":null,\"gpu_available_bytes\":null,\"reasons\":$reasons,\"receipt\":$receipt,\"configuration_mutated\":false,\"inference_started\":false}\n")?
+    if fit{0}else{2}
+}

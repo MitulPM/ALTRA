@@ -2,12 +2,12 @@ namespace altra.model_fetch
 
 // Native state, locking, disk allocation, checksum, publication and progress;
 // explicitly selected external, system-maintained curl transport. The pinned
-// BLOOD TLS package is documented as unaudited. No credentials, arbitrary
-// external URLs, implicit acquisition or hidden network transport fallback.
+// BLOOD TLS package is documented as unaudited. Public downloads have no credential.
+// Gated authority is separate, explicit and environment-only; never arbitrary URLs.
 priv const CHUNK:u64=4*1024*1024
 priv const MARGIN:u64=64*1024*1024
 priv const MAX_SIZE:u64=16*1024*1024*1024
-priv struct Input {source:str,sha:str,size:u64,loopback:bool}
+priv struct Input {source:str,sha:str,size:u64,loopback:bool,gated:bool,redirect_origin:str}
 priv fn offline()->bool needs {std.sys.Env}{
     if std.sys.Env.var("ALTRA_OFFLINE") is .Some(v){if v!=""&&v!="0"{return true}}
     // The compiler uses this environment to disable package downloads;
@@ -19,13 +19,17 @@ priv fn revision(s:str)->bool {
     for b in std.bytes.of_str(s){if !((b>=48&&b<=57)||(b>=97&&b<=102)){return false}}
     true
 }
-priv fn marker(x:Input,committed:u64)->str{"ALTRA_DOWNLOAD_V1\nsource=${x.source}\nsha256=${x.sha}\nbytes=${x.size}\ncommitted=$committed\n"}
+priv fn marker(x:Input,committed:u64)->str{
+    if x.gated{"ALTRA_GATED_DOWNLOAD_V1\nsource=${x.source}\nsha256=${x.sha}\nbytes=${x.size}\nallowed_test_origin=${x.redirect_origin}\ncommitted=$committed\n"}
+    else{"ALTRA_DOWNLOAD_V1\nsource=${x.source}\nsha256=${x.sha}\nbytes=${x.size}\ncommitted=$committed\n"}
+}
 priv fn read_progress(path:str,x:Input)->Option<u64> needs {std.sys.Fs}{
     let .Some(raw)=altra.model_catalog.read_private_file(path,4096) else{return .None}
     let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
     let lines=text.lines()
-    if lines.len()!=5||!lines[4].starts_with("committed="){return .None}
-    let .Some(pos):Option<u64>=try std.num.parse_u64(lines[4][10..lines[4].len()]) else{return .None}
+    let last:u64=if x.gated{5}else{4}
+    if lines.len()!=last+1||!lines[last].starts_with("committed="){return .None}
+    let .Some(pos):Option<u64>=try std.num.parse_u64(lines[last][10..lines[last].len()]) else{return .None}
     if pos>x.size||(pos!=x.size&&pos%CHUNK!=0)||marker(x,pos)!=text{return .None}
     .Some(pos)
 }
@@ -65,6 +69,7 @@ priv fn curl_env()->Vec<str> needs {std.sys.Env}{
 // response headers/logs/signed CDN redirects ever enter user diagnostics.
 priv fn fetch_chunk(x:Input,pos:u64,count:u64)->Option<Vec<u8>>
     needs {std.sys.Process,std.sys.Env}{
+    if x.gated{return gated_chunk(x,pos,count)}
     let cmd=std.sys.command("/usr/bin/curl")
     cmd.env=.Some(curl_env())
     for a in ["--disable","--silent","--fail","--globoff","--connect-timeout","10","--max-time","30","--max-filesize","$count","--range","$pos-${pos+count-1}","--header","Accept-Encoding: identity","--write-out","%{http_code}\n%header{content-range}\n"]{
@@ -85,6 +90,120 @@ priv fn fetch_chunk(x:Input,pos:u64,count:u64)->Option<Vec<u8>>
     if trailer!=exact&&!(pos==0&&count==x.size&&trailer=="200\n\n"){return .None}
     .Some(o.stdout.slice(0,count))
 }
+// The gated credential is never an argument, inherited child environment,
+// filesystem config, progress record or emitted diagnostic. curl gets one
+// bounded stdin config over anonymous pipe. Each redirect is a NEW request
+// without the bearer; no automatic follow, no proxy/CA/config overrides.
+priv fn bearer()->Option<str> needs {std.sys.Env}{
+    let .Some(v)=std.sys.Env.var("ALTRA_HF_TOKEN") else{return .None}
+    if !token_ok(v){return .None}
+    .Some(move v)
+}
+priv fn token_ok(v:str)->bool{
+    if v.len()<24||v.len()>256||!v.starts_with("hf_"){return false}
+    for i in 3..v.len(){let b=v.byte(i);if !((b>=48&&b<=57)||(b>=65&&b<=90)||(b>=97&&b<=122)){return false}}
+    true
+}
+priv fn segment(s:str)->bool{
+    if s.len()==0||s.len()>128||s=="."||s==".."||s.starts_with(".")||s.ends_with(".")||s.contains(".."){return false}
+    for b in std.bytes.of_str(s){if !((b>=48&&b<=57)||(b>=65&&b<=90)||(b>=97&&b<=122)||b==45||b==95||b==46){return false}}
+    true
+}
+priv fn repo_ok(s:str)->bool{
+    let parts=s.split("/")
+    parts.len()==2&&segment(parts[0])&&segment(parts[1])
+}
+priv fn file_ok(s:str)->bool{
+    if s.len()==0||s.len()>512||!s.ends_with(".gguf"){return false}
+    for p in s.split("/"){if !segment(p){return false}}
+    true
+}
+priv fn config_url_ok(s:str)->bool{
+    if s.len()==0||s.len()>8192{return false}
+    for b in std.bytes.of_str(s){if b<=32||b>=127||b==34||b==92||b==35{return false}}
+    true
+}
+priv fn redirect_ok(x:Input,url:str)->bool{
+    if !config_url_ok(url){return false}
+    if x.loopback{return x.redirect_origin!=""&&url.starts_with("${x.redirect_origin}/")}
+    // Exact provider CDN hosts, no arbitrary host, suffix match, explicit
+    // port, userinfo, downgrade, or redirect back to authenticated Hub.
+    if !url.starts_with("https://"){return false}
+    let slash:u64=0
+    for i in 8..url.len(){if url.byte(i)==47{slash=i;break}}
+    if slash<=8{return false}
+    let host=url[8..slash]
+    host=="us.aws.cdn.hf.co"||host=="us.gcp.cdn.hf.co"||host=="cdn-lfs-us-1.hf.co"||host=="cdn-lfs-eu-1.hf.co"||host=="cas-bridge.xethub.hf.co"||host=="cdn-lfs.huggingface.co"||host=="cdn-lfs-us-1.huggingface.co"
+}
+priv const TRAILER:str="\nALTRA_GATE_V1\n"
+priv fn gated_request(x:Input,url:str,token:str,pos:u64,count:u64)->Option<Vec<u8>> needs {std.sys.Process}{
+    if !config_url_ok(url)||(!token.is_empty()&&!token_ok(token)){return .None}
+    // Secret and any signed object URL are stdin-only; argv and child env
+    // contain no URL or credential. Disable curlrc and all proxies, stderr
+    // discarded, bounded transfer with no implicit redirect.
+    let cmd=std.sys.command("/usr/bin/curl")
+    cmd.env=.Some(["LC_ALL=C","PATH=/usr/bin:/bin"])
+    for a in ["--disable","--silent","--fail","--globoff","--connect-timeout","10","--max-time","30","--max-filesize","$count","--range","$pos-${pos+count-1}","--header","Accept-Encoding: identity","--noproxy","*","--write-out","\nALTRA_GATE_V1\n%{http_code}\n%header{content-range}\n%{redirect_url}\n","--config","-"]{std.sys.arg(mut cmd,a)}
+    if x.loopback{for a in ["--proto","=http"]{std.sys.arg(mut cmd,a)}}
+    else{for a in ["--proto","=https","--tlsv1.2"]{std.sys.arg(mut cmd,a)}}
+    std.sys.timeout(mut cmd,35*1000000000)
+    let opts=std.sys.SpawnOptions{stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let .Ok(child)=try std.sys.spawn_io(cmd,opts) else{return .None}
+    let secret=std.bytes.Bytes.new()
+    secret.push_str("url = \"$url\"\n")
+    if !token.is_empty(){secret.push_str("header = \"Authorization: Bearer $token\"\n")}
+    let sent=try std.sys.IoChild.write_all(mut child,std.bytes.Bytes.view_of(secret))
+    std.bytes.Bytes.zeroize(mut secret)
+    if sent.is_err(){std.sys.IoChild.abort(move child);return .None}
+    std.sys.IoChild.close_stdin(mut child)
+    let out=std.bytes.Bytes.with_capacity(count+16384)
+    while true{
+        let .Ok(n)=try std.sys.IoChild.read_stdout_within(mut child,mut out,35*1000000000) else{std.sys.IoChild.abort(move child);return .None}
+        if out.len()>count+16384{std.sys.IoChild.abort(move child);return .None}
+        if n==0{break}
+    }
+    let .Ok(status)=try std.sys.IoChild.close_exit(move child) else{return .None}
+    if !ok_exit(status){return .None}
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+priv fn gated_chunk(x:Input,pos:u64,count:u64)->Option<Vec<u8>> needs {std.sys.Process,std.sys.Env}{
+    let .Some(token)=bearer() else{return .None}
+    let url=x.source.clone()
+    for hop in 0..5{
+        let auth=if hop==0{token.clone()}else{""}
+        let .Some(raw)=gated_request(x,url,auth,pos,count) else{return .None}
+        let sep=std.bytes.of_str(TRAILER)
+        if raw.len()<sep.len()+5{return .None}
+        let found:Option<u64>=.None
+        // Search only bounded suffix. End of transfer is independently
+        // identified by the exact trailer and byte-range shape below.
+        let i=raw.len()-sep.len()
+        let floor=if raw.len()>16384{raw.len()-16384}else{0}
+        while i>=floor{
+            if raw[i..i+sep.len()]==sep{found=.Some(i);break}
+            if i==floor{break}
+            i-=1
+        }
+        let .Some(at)=found else{return .None}
+        let .Ok(t)=try std.bytes.to_str(raw[at+sep.len()..raw.len()]) else{return .None}
+        let lines=t.lines()
+        // Final newline is required; lines() omits the trailing empty line.
+        if lines.len()!=3||!t.ends_with("\n"){return .None}
+        let code=lines[0]
+        if code=="206"{
+            if at!=count||lines[1]!="bytes $pos-${pos+count-1}/${x.size}"||lines[2]!=""{return .None}
+            return .Some(raw.slice(0,count))
+        }
+        if code=="200"{
+            if at!=count||pos!=0||count!=x.size||lines[1]!=""||lines[2]!=""{return .None}
+            return .Some(raw.slice(0,count))
+        }
+        if code!="301"&&code!="302"&&code!="303"&&code!="307"&&code!="308"{return .None}
+        if hop==4||lines[1]!=""||!redirect_ok(x,lines[2])||lines[2].contains(token){return .None}
+        url=lines[2].clone()
+    }
+    .None
+}
 priv fn normal_output(path:str)->bool needs {std.sys.Fs}{
     if !path.ends_with(".gguf")||!altra.model_catalog.plain_ancestors(path){return false}
     let .Some(parent)=std.path.parent_view(path) else{return false}
@@ -99,6 +218,7 @@ priv fn run(x:Input,out:str)->u8
     needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.os.Libc}
     fails {std.sys.IoError}{
     if !std.os.linux()||offline()||!normal_output(out)||!altra.local_artifact.valid_sha(x.sha)||x.size==0||x.size>MAX_SIZE{return 2}
+    if x.gated&&bearer().is_none(){std.sys.Stdio.eprintln("Gated acquisition refused: explicit valid token environment required.");return 2}
     let .Some(parent)=std.path.parent_view(out) else{return 2}
     let stage="$out.altra-download"
     let created=false
@@ -107,6 +227,9 @@ priv fn run(x:Input,out:str)->u8
         .Ok(_)=>{}
     }
     let .Some(anchor)=altra.model_catalog.private_dir(stage) else{return 2}
+    // Never create a lock in unrelated or malformed pre-existing directory.
+    // Recheck the same progress marker after acquiring the exclusive lock.
+    if !created&&read_progress(std.path.join(stage,"PROGRESS"),x).is_none(){return 2}
     let lock_path=std.path.join(stage,"LOCK")
     let .Ok(lock)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path),.ReadWriteCreateNoFollow,384) else{return 2}
     defer{std.sys.Fs.close_quiet(move lock)}
@@ -181,7 +304,7 @@ priv fn run(x:Input,out:str)->u8
     // Only our known payload link is removed. Progress and lock remain.
     if (try std.sys.Fs.remove(part)).is_err(){return 2}
     if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage))).is_err(){return 2}
-    std.sys.Stdio.write_out("{\"schema\":1,\"published\":true,\"sha256\":${std.json.encode(x.sha)},\"bytes\":${x.size},\"resumed_from_bytes\":$start,\"transport\":\"explicit-system-curl\",\"gated_credentials_supported\":false,\"runtime_validated\":false}\n")?
+    std.sys.Stdio.write_out("{\"schema\":1,\"published\":true,\"sha256\":${std.json.encode(x.sha)},\"bytes\":${x.size},\"resumed_from_bytes\":$start,\"transport\":\"explicit-system-curl\",\"gated_credentials_supported\":${x.gated},\"credential_transport\":${if x.gated{"\"stdin-config\""}else{"null"}},\"provider_qualification\":${if x.gated&&x.loopback{"\"synthetic-loopback-only\""}else if x.gated{"\"exact-artifact-hash-verified\""}else{"null"}},\"runtime_validated\":false}\n")?
     0
 }
 pub fn official(id:str,path:str,authority:str)->u8
@@ -190,7 +313,7 @@ pub fn official(id:str,path:str,authority:str)->u8
     if authority!="allow-network"{return 2}
     for m in altra.model_catalog.official(){
         if m.id==id&&revision(m.revision){
-            return run(Input{source:"https://huggingface.co/${m.repo}/resolve/${m.revision}/${m.file}",sha:m.sha256.clone(),size:m.bytes,loopback:false},path)?
+            return run(Input{source:"https://huggingface.co/${m.repo}/resolve/${m.revision}/${m.file}",sha:m.sha256.clone(),size:m.bytes,loopback:false,gated:false,redirect_origin:""},path)?
         }
     }
     2
@@ -202,10 +325,38 @@ pub fn loopback(port:str,size:str,sha:str,path:str,authority:str)->u8
     let .Some(p):Option<u64>=try std.num.parse_u64(port) else{return 2}
     let .Some(n):Option<u64>=try std.num.parse_u64(size) else{return 2}
     if p==0||p>65535||n==0||n>64*1024*1024{return 2}
-    run(Input{source:"http://127.0.0.1:$p/fixture",sha:sha.clone(),size:n,loopback:true},path)?
+    run(Input{source:"http://127.0.0.1:$p/fixture",sha:sha.clone(),size:n,loopback:true,gated:false,redirect_origin:""},path)?
+}
+pub fn gated(repo:str,rev:str,file:str,raw_size:str,sha:str,path:str,authority:str)->u8
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.os.Libc} fails {std.sys.IoError}{
+    if authority!="allow-gated-network"||!repo_ok(repo)||!revision(rev)||!file_ok(file)||!altra.local_artifact.valid_sha(sha)||bearer().is_none(){return 2}
+    let .Some(n):Option<u64>=try std.num.parse_u64(raw_size) else{return 2}
+    run(Input{source:"https://huggingface.co/$repo/resolve/$rev/$file",sha:sha.clone(),size:n,loopback:false,gated:true,redirect_origin:""},path)?
+}
+pub fn gated_loopback(port:str,redirect_port:str,size:str,sha:str,path:str,authority:str)->u8
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.os.Libc} fails {std.sys.IoError}{
+    if authority!="allow-loopback-auth-test"||bearer().is_none(){return 2}
+    let .Some(p):Option<u64>=try std.num.parse_u64(port) else{return 2}
+    let .Some(r):Option<u64>=try std.num.parse_u64(redirect_port) else{return 2}
+    let .Some(n):Option<u64>=try std.num.parse_u64(size) else{return 2}
+    if p==0||p>65535||r==0||r>65535||r==p||n==0||n>64*1024*1024{return 2}
+    run(Input{source:"http://127.0.0.1:$p/fixture",sha:sha.clone(),size:n,loopback:true,gated:true,redirect_origin:"http://127.0.0.1:$r"},path)?
+}
+test "gated input and exact CDN redirect authority refuse injection and nonapproved hosts"{
+    assert repo_ok("official-owner/model")&&!repo_ok("https://huggingface.co/model")&&!repo_ok("org/../x")&&!repo_ok("org/a%2f")
+    assert file_ok("quant/model-Q8_0.gguf")&&!file_ok("model.pkl")&&!file_ok("a/../b.gguf")&&!file_ok("a.gguf?x")
+    assert token_ok("hf_abcdefghijklmnopqrstuv123456")&&!token_ok("hf_abcdefghijklmnopqrstuv123456\nheader=x")
+    let x=Input{source:"https://huggingface.co/a/b/resolve/a/model.gguf",sha:"x",size:1,loopback:false,gated:true,redirect_origin:""}
+    assert redirect_ok(x,"https://cdn-lfs-us-1.hf.co/object?signature=abc")
+    assert !redirect_ok(x,"https://cdn-lfs-us-1.hf.co.evil.invalid/object")
+    assert !redirect_ok(x,"https://cdn-lfs-us-1.hf.co@evil.invalid/object")
+    assert !redirect_ok(x,"https://cdn-lfs-us-1.hf.co:443/object")
+    assert !redirect_ok(x,"http://cdn-lfs-us-1.hf.co/object")
+    assert !redirect_ok(x,"https://huggingface.co/another-repo")
+    assert !redirect_ok(x,"https://cdn-lfs-us-1.hf.co/object\nheader=x")
 }
 test "download immutable progress markers bind exact source size hash and range"{
-    let x=Input{source:"http://127.0.0.1:1234/fixture",sha:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",size:CHUNK+1,loopback:true}
+    let x=Input{source:"http://127.0.0.1:1234/fixture",sha:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",size:CHUNK+1,loopback:true,gated:false,redirect_origin:""}
     assert marker(x,0)!=marker(x,CHUNK)
     assert revision("99dd1a73db5a37100bd4ae633f4cfce6560e1567")&&!revision("main")
 }

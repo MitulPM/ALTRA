@@ -405,3 +405,36 @@ python3 tests/verify_qwen_wire_api.py --altra /local/altra \
 ```
 
 Live stream witness: `python3 tests/verify_qwen_wire_sse.py --altra /local/altra --qwen /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf` (uses sequential disposable model copies for real stale-file failure tests).
+
+## Transport bounds and cancellation qualification
+
+All fixed local profiles use an absolute 5-second request read deadline: a
+trickled body cannot renew it. Header/body maxima are each 8 KiB; the
+aggregate request is bounded to 16 KiB. Oversized, invalid JSON, duplicate
+fields, extra bytes, wrong model selectors and prompt/context overflows
+are refused without fallback or truncation. Error envelopes match the
+selected native/OpenAI/Anthropic route; HTTP 404 text does not claim an
+endpoint from another profile. Ordinary JSON writes are nonblocking and
+use the same absolute 5-second transport budget.
+
+Real synchronous Tiny and Qwen fixed generation, including plain
+Chat/Responses/Messages, and resident Tiny/Qwen raw catalog/router dispatch
+check peer readability/hangup at native token boundaries. If the complete
+request's socket is closed or receives forbidden pipelined data, the
+request is cancelled, tentative outputs are discarded, and no successful
+JSON result is published. Inference still has a 30-second absolute
+boundary deadline; a native graph step already executing may finish
+before the next check. SSE does not compute the next token until the
+current text event has been written. No hard mid-kernel interruption,
+external cancel API for fixed single-request connections, or fallback is
+claimed. Source-only MoE qualification is independent.
+
+`altra transport-backpressure-probe` is a separate synthetic diagnostic,
+not an inference benchmark: it sends a bounded 16 MiB generated local
+payload through the exact production `stream_write` on a nonblocking
+loopback TCP socket with an intentionally unread receiver, requiring a
+partial send and refusal by the 200ms absolute deadline. No model output
+is fabricated or used. `tests/verify_http_transport.py` independently
+exercises actual admitted Tiny and Qwen HTTP malformed request, body
+and context refusal, trickle read timeout, synchronous disconnect and
+next-request recovery.

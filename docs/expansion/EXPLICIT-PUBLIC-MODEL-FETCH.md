@@ -12,8 +12,9 @@ This command is experimental. It refuses an unknown catalog ID, mutable
 revision, missing consent token, existing destination, unsafe/symlink
 destination ancestors, non-Linux OS, or ALTRA_OFFLINE=1. Output filename
 must end .gguf. Gated/authenticated models and credentials are **not**
-supported; no environment model tokens, arbitrary external URLs, remote
-code or implicit download are accepted. Official host source coordinates,
+supported by this public command; no environment model tokens, arbitrary external URLs, remote
+code or implicit download are accepted. The separate owner-authorized gated
+workflow is documented in [GATED-ACQUISITION.md](GATED-ACQUISITION.md). Official host source coordinates,
 expected content SHA-256 and exact bytes come from the pinned catalog.
 
 The native BLOOD engine orchestrates state, validation, progress, locking,
@@ -67,3 +68,5 @@ compatibility, and neither establishes gated-model access.
 The frozen bundle remains **PARTIAL** until actual authorized gated model
 access, broader platform support, and external transport/security
 qualification are established.
+
+The separate gated command retains this public workflow without forwarding credentials. Its synthetic authenticated transport qualification is documented separately; actual authorized gated-provider acceptance remains a distinct verification requirement.

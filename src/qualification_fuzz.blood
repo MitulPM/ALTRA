@@ -1,0 +1,29 @@
+namespace altra.qualification_fuzz
+
+// Deterministic Park-Miller corpus (fixed nonzero seeds, no host randomness).
+// Small fixed budgets make these mutation tests appropriate on every PR;
+// this is not an exhaustive proof or a substitute for coverage-guided fuzzing.
+pub fn next(mut state:u64)->u64{
+    state=(state*48271)%2147483647
+    state
+}
+pub fn seeds()->Vec<u64>{[1,17,65537,20261231]}
+pub fn mutate(base:[u8],mut state:u64,kind:u64)->Vec<u8>{
+    let out=base.to_vec()
+    if kind==0{
+        let at=next(mut state)%out.len()
+        out[at]^=(1u64<<(next(mut state)%8).to_u32()).to_u8()
+    }else if kind==1{
+        let n=next(mut state)%out.len()
+        return out[0..n].to_vec()
+    }else if kind==2{
+        let at=next(mut state)%out.len()
+        out[at]=(next(mut state)%256).to_u8()
+        let j=next(mut state)%out.len()
+        out[j]=(next(mut state)%256).to_u8()
+    }else{
+        let n=1+next(mut state)%128
+        for _ in 0..n{out.push((next(mut state)%256).to_u8())}
+    }
+    out
+}

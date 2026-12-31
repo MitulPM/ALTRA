@@ -1,0 +1,46 @@
+namespace altra.gguf
+
+// Retained fixtures also have direct exact successful and negative checks in
+// gguf_tests and gguf_endian_tests. Every mutated *accepted* result must
+// independently satisfy the externally visible extent and range contract.
+priv fn validate_fuzz_ranges(h:ModelHeader,bytes:[u8]){
+    assert h.version==2||h.version==3
+    assert h.tensor_count==h.tensors.len()&&h.metadata_count==h.metadata.len()
+    assert h.alignment>0&&h.data_offset%h.alignment==0
+    assert h.data_offset<=bytes.len()
+    for i in 0..h.metadata.len(){
+        let m=h.metadata[i]
+        assert m.key.len()>0&&m.value_offset<=h.data_offset&&m.value_len<=h.data_offset-m.value_offset
+        for j in 0..i{assert m.key!=h.metadata[j].key}
+    }
+    for i in 0..h.tensors.len(){
+        let a=h.tensors[i]
+        assert a.name.len()>0&&a.dims.len()>0&&a.dims.len()<=4
+        assert a.offset>=h.data_offset&&a.offset%h.alignment==0&&a.offset<=bytes.len()&&a.byte_len<=bytes.len()-a.offset
+        for d in a.dims{assert d>0}
+        for j in 0..i{let b=h.tensors[j];assert a.name!=b.name;assert a.offset+a.byte_len<=b.offset||b.offset+b.byte_len<=a.offset}
+    }
+}
+test "qualification fuzz GGUF seeded mutation and accepted range oracle"{
+    let valid:u64=0;let rejected:u64=0
+    for fixture in [mixed_fixture(),be_fixture(3)]{
+        let .Ok(h)=inspect_portable_header(fixture,fixture.len()) else{assert false;return}
+        validate_fuzz_ranges(h,fixture)
+        for seed in altra.qualification_fuzz.seeds(){
+            let rng=seed
+            for n in 0..64{
+                let data=altra.qualification_fuzz.mutate(fixture,mut rng,n%4)
+                let first=inspect_portable_header(data,data.len());let second=inspect_portable_header(data,data.len())
+                if data.len()>=4{if data[0..4]!=[71u8,71,85,70]{assert first is .Err(.BadMagic)}}
+                if first is .Ok(m){
+                    valid+=1;validate_fuzz_ranges(m,data)
+                    let .Ok(k)=second else{assert false;return}
+                    assert m.version==k.version&&m.tensor_count==k.tensor_count&&m.metadata_count==k.metadata_count&&m.data_offset==k.data_offset
+                }else{rejected+=1;let .Err(e)=first else{assert false;return};let .Err(f)=second else{assert false;return};assert e==f}
+                // Magic corruption is unambiguously malformed, independent of
+                // any incidental acceptance of the randomized mutations.
+            }
+        }
+    }
+    assert valid>0&&rejected>0&&valid+rejected==512
+}

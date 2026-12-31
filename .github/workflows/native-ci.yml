@@ -52,7 +52,9 @@ jobs:
           set -euo pipefail
           blood check
           blood test --engine native
+          blood test --engine native --guard=underflow -k "qualification fuzz" --timeout 60
           blood build -o "$RUNNER_TEMP/altra"
+          python3 tests/verify_fuzz_corpus.py "$RUNNER_TEMP/altra"
           "$RUNNER_TEMP/altra" version
           "$RUNNER_TEMP/altra" capabilities | python3 -m json.tool
           "$RUNNER_TEMP/altra" quant-formats | python3 -m json.tool
@@ -77,6 +79,8 @@ jobs:
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_indexed_template_conversion.py --altra "$bin" --tiny "$model"
           python3 tests/verify_cpu_presets.py --altra "$bin" --tiny "$model"
           python3 tests/verify_cpu_topology.py --binary "$bin" --tiny "$model"
+          python3 tests/verify_feature_schema.py --binary "$bin" --tiny "$model"
+          python3 tests/verify_gated_fetch.py "$bin"
           python3 tests/verify_resource_estimate.py --binary "$bin" --tiny "$model"
           python3 tests/verify_debug_snapshot.py "$bin" "$model"
           python3 tests/verify_decision_score.py "$bin" "$model"

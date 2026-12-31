@@ -21,8 +21,93 @@ pub fn number_allowed(key:str,n:u64)->bool{
     n>0&&match key {"--context"=>n<=CONTEXT_MAX,"--max-tokens"=>n<=STEPS_MAX,"--threads"=>n<=THREAD_MAX,_=>false}
 }
 priv struct Control {command:str,flag:str,values:str,default_value:str,constraints:str,effect:str,tier:str,active_report:str}
+// Type and dimensional units are separate from human-readable constraints.
+@derive(Copy,Eq)
+priv enum ValueKind {Integer,Decimal,Boolean,EnumValue,Path,Digest,Text,IdList,Structured,RouteSpecific}
+priv fn kind_name(k:ValueKind)->str{
+    match k{.Integer=>"integer",.Decimal=>"number",.Boolean=>"boolean",.EnumValue=>"enum",.Path=>"path",.Digest=>"sha256",.Text=>"string",.IdList=>"token-id-list",.Structured=>"structured",.RouteSpecific=>"route-specific"}
+}
+priv fn member(xs:[str],f:str)->bool{for x in xs{if x==f{return true}};false}
+priv fn kind(c:Control)->ValueKind{
+    let f=c.flag
+    if member(["--max-tokens","--context","--threads","--seed","--top-k","--repeat-last-n","--top-logprobs","--deadline-ms","--dry-allowed-length","--dry-last-n","prefill-threads","context","prompt-count","max-output","steps","port","max-connections","idle-ttl-ms","queue-capacity","queue-wait-ms","rate-window-ms","admin-limit","inference-limit","target-type","max_tokens","max_output_tokens","n"],f){return .Integer}
+    if member(["--temperature","--top-p","--min-p","--typical-p","--top-n-sigma","--repeat-penalty","--presence-penalty","--frequency-penalty","--dry-multiplier","--dry-base","--dynatemp-range","--dynatemp-exponent","--xtc-probability","--xtc-threshold","--mirostat-tau","--mirostat-eta","temperature","top_p","presence_penalty","frequency_penalty"],f){return .Decimal}
+    if member(["--no-logprobs","--stdin","--ids-stdin","--interactive","--ignore-eos","--fast","--preflight","stream","echo","store","background"],f){return .Boolean}
+    if member(["--mode","--output","mode","rope","numa","priority","backend","device","k-precision","v-precision","preset","fallback","load-policy","route","lossy-opt-in"],f){return .EnumValue}
+    if member(["--model","--prompt-file","--ids-file","--config","input","output","model","registry"],f){return .Path}
+    if member(["--sha256","expected-sha","revision-sha"],f){return .Digest}
+    if f=="--ids"{return .IdList}
+    if member(["--prompt","affinity-list","usage","alias","--stop-hex"],f){return .Text}
+    if member(["--sampler-order","--bias","--ban-token","--log","--named-profile","tensor-selection","mixed-rules","stream_options"],f){return .Structured}
+    .RouteSpecific
+}
+priv fn units(c:Control)->str{
+    let f=c.flag
+    if member(["--deadline-ms","idle-ttl-ms","queue-wait-ms","rate-window-ms"],f){return "milliseconds"}
+    if member(["--context","--max-tokens","--repeat-last-n","--dry-allowed-length","--dry-last-n","context","prompt-count","max-output","steps","max_tokens","max_output_tokens"],f){return "tokens"}
+    if member(["--threads","prefill-threads","workers","worker-cap"],f){return "workers"}
+    if member(["--ids","--ban-token","--bias"],f){return "token-ids"}
+    if member(["--top-k","--top-logprobs"],f){return "candidate-count"}
+    if member(["--top-p","--min-p","--typical-p","--xtc-probability","--xtc-threshold","top_p"],f){return "probability"}
+    if f=="--mirostat-tau"{return "bits"}
+    if f=="--stop-hex"{return "bytes-as-hex"}
+    if member(["--temperature","--repeat-penalty","--presence-penalty","--frequency-penalty","--dry-multiplier","--dry-base","--dynatemp-range","--dynatemp-exponent","--mirostat-eta","--top-n-sigma","temperature","presence_penalty","frequency_penalty"],f){return "dimensionless"}
+    if member(["max-connections","queue-capacity","admin-limit","inference-limit"],f){return "count"}
+    if f=="port"{return "TCP-port"}
+    if f.contains("MiB"){return "MiB"}
+    if f.contains("percent"){return "percent"}
+    if f=="target-type"{return "GGUF-storage-type-code"}
+    "not-applicable"
+}
+priv fn ordinary(c:Control)->bool{
+    c.command.starts_with("http:")||c.command=="generate"||c.command=="sample-ids"||c.command=="context-budget"||c.command=="cpu-policy-run"||c.command.starts_with("profiles-")||c.command=="serve"||c.command=="serve-local-queue"||c.command=="serve-local-router"||c.command=="serve-local-router-scoped"||c.command.starts_with("quantize")||c.command=="llama-kv-run-ids"||c.command=="llama-kv-compare"
+}
+priv fn typed_default(c:Control)->str{
+    let d=c.default_value
+    if c.flag=="--output"{return "null"}
+    if d=="none"||d=="required"||d.starts_with("none;")||d.starts_with("required ")||d.starts_with("not active"){return "null"}
+    match kind(c){
+        .Boolean=>{if d=="true"||d=="false"{d.clone()}else{"null"}}
+        .Integer=>{let n:Option<u64>=try std.num.parse_u64(d);if n.is_some(){d.clone()}else{"null"}}
+        .Decimal=>{let n:Option<f64>=try std.num.parse_f64(d);if n.is_some(){d.clone()}else{"null"}}
+        .EnumValue=>std.json.encode(d),
+        _=>"null"
+    }
+}
+priv fn enum_values(c:Control)->str{
+    if c.flag=="target-type"{
+        let out="["
+        let first=true
+        for code in 0..256{
+            if altra.gguf_merge.requant_target(code.to_u32())&&altra.quant_encode.can_encode(code.to_u32()){
+                if !first{out.push(",")};first=false;out.push("$code")
+            }
+        }
+        out.push("]");return out
+    }
+    let values:Vec<str>=match c.flag{
+        "--mode"=>modes(),
+        "--output"=>["ids","text","json","jsonl"],
+        "mode"=>{if c.command=="context-budget"{["scalar","fast","fused","q8a","compat","q8zen4","moe-compat"]}else{[]}},
+        "rope"=>["none","original"],
+        "numa"=>["inherit"],"priority"=>["inherit"],
+        "backend"=>["cpu"],"device"=>["cpu"],
+        "k-precision"=>["f32","f16","bf16"],"v-precision"=>["f32","f16","bf16"],
+        "preset"=>["balanced","max-performance","quiet","battery","exact","low-memory","manual","fast"],
+        "fallback"=>{if c.command=="profiles-run"{["refuse","defaults"]}else{[]}},
+        "load-policy"=>["lazy","startup"],
+        "route"=>["tiny","qwen","qwen-chat","qwen-api","moe-compat","tokenizer","catalog"],
+        "lossy-opt-in"=>["allow-lossy"],
+        _=>[]
+    }
+    if values.len()==0{return "null"}
+    let s="["
+    for i in 0..values.len(){if i>0{s.push(",")};s.push(std.json.encode(values[i]))}
+    s.push("]");s
+}
 priv fn row(c:Control)->str{
-    "{\"command\":${std.json.encode(c.command)},\"flag\":${std.json.encode(c.flag)},\"available_values\":${std.json.encode(c.values)},\"default\":${std.json.encode(c.default_value)},\"constraints\":${std.json.encode(c.constraints)},\"effect\":${std.json.encode(c.effect)},\"evidence_tier\":${std.json.encode(c.tier)},\"active_report\":${std.json.encode(c.active_report)},\"active\":null}"
+    let scope=if ordinary(c){"ordinary-or-explicit-scoped-route"}else{"legacy-specialized-diagnostic"}
+    "{\"command\":${std.json.encode(c.command)},\"flag\":${std.json.encode(c.flag)},\"value_type\":${std.json.encode(kind_name(kind(c)))},\"units\":${std.json.encode(units(c))},\"scope\":${std.json.encode(scope)},\"available_values\":${std.json.encode(c.values)},\"default\":${std.json.encode(c.default_value)},\"typed_default\":${typed_default(c)},\"enum_values\":${enum_values(c)},\"constraints\":${std.json.encode(c.constraints)},\"effect\":${std.json.encode(c.effect)},\"evidence_tier\":${std.json.encode(c.tier)},\"active_report\":${std.json.encode(c.active_report)},\"requested\":null,\"effective\":null,\"active\":null,\"state\":\"inventory-only; no runtime invocation observed\"}"
 }
 priv fn generate_controls()->Vec<Control>{
     let r="stderr ALTRA feature-state JSON on successful unified generation"
@@ -125,10 +210,79 @@ priv fn experiments()->Vec<Control>{
     }
     r
 }
+priv fn route(command:str,flag:str,values:str,default_value:str,constraints:str,effect:str,tier:str,report:str)->Control{
+    Control{command:command.clone(),flag:flag.clone(),values:values.clone(),default_value:default_value.clone(),constraints:constraints.clone(),effect:effect.clone(),tier:tier.clone(),active_report:report.clone()}
+}
+priv fn ordinary_routes()->Vec<Control>{
+    let rows=Vec.new<Control>()
+    let native="scoped-real-native"
+    let receipt="context-budget JSON estimate; inference_run false"
+    rows.push(route("context-budget","mode","model-family admitted mode, including explicit MoE compat","required","exact pinned graph and mode","bound context by selected arithmetic",native,receipt))
+    for key in ["context","prompt-count","max-output"]{
+        rows.push(route("context-budget",key,"1..1048576 lexical; lower family/memory cap applies","required","prompt+output <= context; exact pinned artifact","fit estimate; no inference",native,receipt))
+    }
+    rows.push(route("context-budget","rope","none|original","required","model scaling type none and factor 1","original-unscaled only",native,receipt))
+    let cpu="CPU policy stderr validation + ordinary generation feature-state; inherited OS policy, no tuning"
+    rows.push(route("cpu-policy-run","affinity-list","inherit|exact process allowed CPU list","required","Linux inherited actual mask equality","validate existing mask, never set affinity",native,cpu))
+    rows.push(route("cpu-policy-run","prefill-threads","1..64; equal to generate --threads","required","fit allowed mask and known quota; independent counts refused","shared worker cap",native,cpu))
+    for key in ["numa","priority"]{rows.push(route("cpu-policy-run",key,"inherit","required","all other values refused","preserve existing OS policy",native,cpu))}
+    for key in ["backend","device"]{rows.push(route("cpu-policy-run",key,"cpu","required","all other values refused","CPU-only admitted generation",native,cpu))}
+    let prof="profiles-effective requested sources; feature-state on completed generate"
+    rows.push(route("profiles-create","preset","balanced|max-performance|quiet|battery|exact|low-memory|manual|fast","required","strict V1 defaults; not hardware certification","saved defaults only",native,prof))
+    rows.push(route("profiles-run","fallback","refuse|defaults","required","identity/usage matching; explicit default permission","explicit fallback to ordinary defaults or refuse",native,prof))
+    rows.push(route("profiles-run","usage","local named usage","required","hardware/model/profile binding checked","choose compatible saved profile",native,prof))
+    rows.push(route("serve","route","tiny|qwen|qwen-chat|qwen-api|moe-compat|tokenizer|catalog","required","route-specific model/request and identity limits","explicit bounded local service",native,"server startup/readiness/route receipts; no runtime state in schema"))
+    let serve="actual loopback bind/readiness and scoped service receipts; no runtime state in schema"
+    for cmd in ["serve","serve-local-queue","serve-local-router","serve-local-router-scoped"]{
+        rows.push(route(cmd,"port","0..65535","required","0 ephemeral; loopback only","bind local port",native,serve))
+        rows.push(route(cmd,"max-connections","1..1024","required","bounded accepted connections, not batch size","connection lifetime cap",native,serve))
+    }
+    for cmd in ["serve","serve-local-router","serve-local-router-scoped"]{rows.push(route(cmd,"idle-ttl-ms","100..600000","required","catalog/router lifecycle only","idle model unload",native,serve))}
+    rows.push(route("serve","load-policy","lazy|startup","required","catalog route only","explicit model-load timing",native,serve))
+    rows.push(route("serve-local-queue","queue-capacity","1..8","required","bounded admitted local jobs","queue capacity",native,serve))
+    rows.push(route("serve-local-queue","queue-wait-ms","100..30000","required","bounded queue deadline","queue wait",native,serve))
+    rows.push(route("serve-local-router-scoped","rate-window-ms","1000..60000","required","scope-specific limits","rate window",native,serve))
+    for key in ["admin-limit","inference-limit"]{rows.push(route("serve-local-router-scoped",key,"1..1024","required","per-window scope limit","request cap",native,serve))}
+    // Actual wire request controls are not aliases for sampler CLI flags.
+    // Nondefault stochastic values are rejected by these bounded routes.
+    let http="authenticated response/configuration capability receipt; no runtime invocation in schema"
+    for cmd in ["http:tiny/completions","http:qwen/chat/completions","http:qwen/responses","http:qwen/messages"]{
+        let field=if cmd=="http:qwen/responses"{"max_output_tokens"}else{"max_tokens"}
+        let d=if cmd=="http:qwen/messages"{"required"}else{"${altra.local_http.GENERATION_LIMIT}"}
+        rows.push(route(cmd,field,"1..${altra.local_http.GENERATION_LIMIT}",d,"admitted prompt/output bounds","maximum generated tokens",native,http))
+        rows.push(route(cmd,"temperature","0","0","nonzero refused","greedy only",native,http))
+        rows.push(route(cmd,"top_p","1","1","nondefault refused","no nucleus sampling",native,http))
+        rows.push(route(cmd,"stream","true|false","false","bounded streaming route","select actual SSE versus sync",native,http))
+    }
+    for cmd in ["http:tiny/completions","http:qwen/chat/completions"]{
+        for key in ["presence_penalty","frequency_penalty"]{rows.push(route(cmd,key,"0","0","nonzero refused","penalty inactive",native,http))}
+        rows.push(route(cmd,"n","1","1","multiple choices refused","single output",native,http))
+    }
+    rows.push(route("http:tiny/completions","echo","false","false","true refused","no input echo",native,http))
+    rows.push(route("http:qwen/chat/completions","stream_options","include_usage boolean","none","only when stream=true","optional usage SSE",native,http))
+    for key in ["store","background"]{rows.push(route("http:qwen/responses",key,"false","false","true refused","no persistence or background task",native,http))}
+    let kv="stdout requested K/V dtype, allocated and reference bytes, actual tokens or teacher-forced comparison"
+    for cmd in ["llama-kv-run-ids","llama-kv-compare"]{
+        for key in ["k-precision","v-precision"]{rows.push(route(cmd,key,"f32|f16|bf16","required","exact pinned Tiny/Qwen; explicit path, ordinary F32 unchanged","separate K/V persistent storage precision","experimental-scoped-real-native",kv))}
+        rows.push(route(cmd,"context","1..128","required","exact pinned graph and memory admission","bounded KV reservation","experimental-scoped-real-native",kv))
+        rows.push(route(cmd,"steps","1..16","required","prompt and steps fit context","bounded raw generation/comparison","experimental-scoped-real-native",kv))
+    }
+    let qr="quantization plan/commit JSON; planned vs actual selected storage code and bytes"
+    for cmd in ["quantize","quantize-plan","quantize-mixed","quantize-mixed-plan"]{
+        rows.push(route(cmd,"lossy-opt-in","allow-lossy","required","explicit acknowledgement; no implicit conversion","allow scoped loss of precision",native,qr))
+        if cmd.starts_with("quantize-mixed"){
+            rows.push(route(cmd,"mixed-rules","code:anchored-regex|keep:anchored-regex","required","native supported encoder and nonoverlap/shape checks","per-tensor quantization selection",native,qr))
+        }else{
+            rows.push(route(cmd,"target-type","supported native target storage code","required","compatible source/tensor shape and encoder","selected tensor storage type",native,qr))
+            rows.push(route(cmd,"tensor-selection","all-linear|exact tensor names","required","protected metadata/tensor roles remain validated","selected tensor set",native,qr))
+        }
+    }
+    rows
+}
 pub fn json()->str{
-    let out="{\"schema\":1,\"feature_flags_version\":\"1.0\",\"inventory\":\"public inference and documented optimization controls\",\"experimental_default\":false,\"runtime_active\":null,\"legacy_developer_receipts_complete\":false,\"flags\":["
+    let out="{\"schema\":1,\"feature_flags_version\":\"1.0\",\"inventory\":\"public inference and documented optimization controls\",\"typed_inventory_revision\":2,\"experimental_default\":false,\"runtime_active\":null,\"legacy_developer_receipts_complete\":false,\"flags\":["
     let n:u64=0
-    for group in [generate_controls(),sample_controls(),experiments()]{
+    for group in [generate_controls(),sample_controls(),ordinary_routes(),experiments()]{
         for c in group{if n>0{out.push(",")};out.push(row(c));n+=1}
     }
     out.push("]}\n");out
@@ -138,7 +292,7 @@ pub fn mode_name(m:altra.unified.Mode)->str{
     match m{.Scalar=>"scalar",.Fast=>"fast",.Fused=>"fused",.Q8Activation=>"q8a",.Compat=>"compat",.Q8Zen4=>"q8zen4"}
 }
 pub fn state(c:altra.unified.Config,f:altra.unified.Family,worker_cap:u64,context_capacity:u64,arithmetic:str)->str{
-    "{\"schema\":1,\"feature_flags_version\":\"1.0\",\"status\":\"completed-native-generation\",\"family\":${std.json.encode(altra.unified.family_name(f))},\"requested\":{\"mode\":${std.json.encode(mode_name(c.mode))},\"threads\":${c.workers},\"context\":${c.context},\"max_tokens\":${c.steps},\"prompt_count\":${c.ids.len()},\"explicit_digest\":${c.expected_sha.is_some()}},\"active\":{\"backend\":\"cpu\",\"arithmetic\":${std.json.encode(arithmetic)},\"worker_cap\":${worker_cap},\"context_capacity\":${context_capacity},\"generation_limit\":${c.steps},\"speculative\":false,\"network_fallback\":false,\"gpu_fallback\":false},\"worker_cap_is_not_measured_concurrency\":true,\"evidence_tier\":\"observed-runtime-selection\"}"
+    "{\"schema\":1,\"feature_flags_version\":\"1.0\",\"status\":\"completed-native-generation\",\"family\":${std.json.encode(altra.unified.family_name(f))},\"requested\":{\"mode\":${std.json.encode(mode_name(c.mode))},\"threads\":${c.workers},\"context\":${c.context},\"max_tokens\":${c.steps},\"prompt_count\":${c.ids.len()},\"explicit_digest\":${c.expected_sha.is_some()}},\"active\":{\"backend\":\"cpu\",\"arithmetic\":${std.json.encode(arithmetic)},\"worker_cap\":${worker_cap},\"context_capacity\":${context_capacity},\"generation_limit\":${c.steps},\"speculative\":false,\"kv_key_precision\":\"f32\",\"kv_value_precision\":\"f32\",\"network_fallback\":false,\"gpu_fallback\":false},\"worker_cap_is_not_measured_concurrency\":true,\"evidence_tier\":\"observed-runtime-selection\"}"
 }
 test "native feature flag registry has explicit nondefault controls and shared bounds" {
     assert modes().len()==6 && valid_mode(DEFAULT_MODE) && !valid_mode("gpu")
@@ -148,4 +302,33 @@ test "native feature flag registry has explicit nondefault controls and shared b
     assert j.contains("\"experimental_default\":false")
     assert j.contains("\"legacy_developer_receipts_complete\":false")
     assert j.contains("lfm-speculate") && j.contains("sample-ids")
+}
+
+test "ordinary feature schema typed entries have unique keys and match native parsers"{
+    let seen=Set.new<str>()
+    let n:u64=0
+    for group in [generate_controls(),sample_controls(),ordinary_routes(),experiments()]{
+        for c in group{
+            assert seen.insert("${c.command}:${c.flag}")
+            if ordinary(c){
+                assert kind(c)!=.RouteSpecific
+                assert c.values.len()>0&&c.constraints.len()>0&&c.effect.len()>0&&c.tier.len()>0
+                if c.command=="sample-ids"{assert altra.sampling_cli.usage().contains(c.flag)}
+                n+=1
+            }
+        }
+    }
+    assert n>=80
+    let .Some(cfg)=altra.unified.parse(["--model","m","--max-tokens","2","--context","16","--threads","1","--mode","q8zen4","--ids","1"]) else{assert false;return}
+    assert cfg.context==16&&cfg.mode==.Q8Zen4&&cfg.workers==1
+    for flag in ["--gpu-layers","--kv-type-k","--backend","--numa","--threads-batch"]{
+        assert altra.unified.parse(["--model","m","--max-tokens","2",flag.clone(),"1","--ids","1"]).is_none()
+    }
+    assert altra.cli_help.server_values_ok(["serve-local-queue","dir","a","0000000000000000000000000000000000000000000000000000000000000000","0","4","8","30000"])
+    assert !altra.cli_help.server_values_ok(["serve-local-queue","dir","a","0000000000000000000000000000000000000000000000000000000000000000","0","4","9","30000"])
+    assert altra.kv.precision("f16").is_some()&&altra.kv.precision("q8").is_none()
+    let info=json()
+    assert info.contains("\"typed_inventory_revision\":2")&&info.contains("\"units\":\"milliseconds\"")
+    let runtime=state(cfg,.Qwen2Experimental,1,16,"q8zen4")
+    assert runtime.contains("\"worker_cap\":1")&&runtime.contains("\"kv_key_precision\":\"f32\"")
 }

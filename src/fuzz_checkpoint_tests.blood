@@ -1,0 +1,25 @@
+namespace altra.context
+
+// A real encoded empty checkpoint uses the ordinary serialization parser.
+// Mutation is limited to the fixed header, body spot and checksum; every
+// modified record must be rejected, even if sizes happen to remain valid.
+test "qualification fuzz checkpoint wire checksum and bounded allocation refusal"{
+    let s=Session{digest:[2;32],fast:true,revision:7,state:altra.lfm.state_new(1)?,tokens:Vec.new<u64>(),logits:Vec.new<f32>()}
+    let cap:u64=4*1024*1024
+    let bytes=encode_checkpoint(s,cap)?
+    let h=read_wire_header(bytes,cap)?
+    assert h.capacity==1&&h.revision==7&&h.position==0
+    let good=decode_verified(bytes,h)?;assert revision(good)==7&&position(good)==0
+    for seed in altra.qualification_fuzz.seeds(){
+        let rng=seed
+        for n in 0..16{
+            let at=if n%3==0{altra.qualification_fuzz.next(mut rng)%CHECKPOINT_HEADER}else if n%3==1{CHECKPOINT_HEADER+altra.qualification_fuzz.next(mut rng)%(bytes.len()-CHECKPOINT_HEADER-CHECKPOINT_TRAILER)}else{bytes.len()-CHECKPOINT_TRAILER+altra.qualification_fuzz.next(mut rng)%CHECKPOINT_TRAILER}
+            let modified=bytes.clone();modified[at]^=1
+            let result:Option<WireHeader>=try read_wire_header(modified,cap)
+            assert result.is_none()
+            let truncated:Option<WireHeader>=try read_wire_header(bytes[0..altra.qualification_fuzz.next(mut rng)%bytes.len()],cap)
+            assert truncated.is_none()
+        }
+    }
+    let budget_refused:Option<WireHeader>=try read_wire_header(bytes,bytes.len());assert budget_refused.is_none()
+}

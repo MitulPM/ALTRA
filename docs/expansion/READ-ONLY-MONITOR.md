@@ -1,0 +1,13 @@
+# Read-only native monitoring and CPU auto-choice explanation
+
+`altra monitor <catalog|queue> <port> <expected-alias> <expected-sha> <owner|admin|owner-a|owner-b>`
+
+A one-shot native authenticated loopback GET to the catalog lifecycle or queue status endpoint. It does not load a model, launch inference, change lifecycle settings, renew an idle TTL, poll automatically or modify credentials. Like any status request, it consumes one connection and the queue's applicable request budget. Only the exact pinned Tiny/Qwen aliases and expected SHA-256 match are supported; the client refuses an unknown service shape, duplicate/extra fields, wrong identity, disallowed role, invalid environment key or malformed/framing response. It reconstructs a typed redacted summary rather than echoing arbitrary server JSON. Credentials are never passed as command arguments: catalog uses `ALTRA_HTTP_TOKEN` (role `owner`); queue uses existing `ALTRA_QUEUE_ADMIN_TOKEN` or `ALTRA_QUEUE_USER_A_TOKEN` / `ALTRA_QUEUE_USER_B_TOKEN` via respective role. Queue request metrics retain their existing owner-only or admin-aggregate scope.
+
+The result includes actual observed ready/fault/lifecycle state, mapping and reservation bytes, observed queue slots and aggregate runtime measurements where available. A successfully observed faulted status is not healthy readiness; inspect state/ready and HTTP status. Unsupported sensor/OS memory observations remain null. No hardware acceleration claim is made. No persistent monitoring background process exists.
+
+`altra auto-plan <model> <trusted-sha> <max-context> <max-workers> <max-tokens> <prompt-tokens>`
+
+Read-only bounded CPU choice for the exact pinned Tiny (scalar) or Qwen2.5 (q8zen4 native numerical profile). It chooses one worker because the qualified graph is serial and the smallest sufficient context (prompt + requested output) within supplied upper bounds. This is an explicit conservative selection, not an auto-tuning benchmark or inferred GPU acceleration. A plan that does not fit its observed memory bound is reported as such; it never silently decreases requested output or launches inference. The response includes reasons for the selected mode/workers/context, exact ordinary immutable plan receipt and its digest, estimated fit and explicit unknown GPU driver/VRAM observations. No configuration mutation or provider/driver fallback occurs.
+
+The two commands are JSON headless read-only tools, not a GUI or remote dashboard. Existing catalog/queue HTTP APIs remain unchanged. Actual disposable service status/role checks, malformed loopback responses and independent plan receipt SHA verification qualify this narrow monitoring path; no remote TLS, physical device qualification, or general automatic optimizer claim.

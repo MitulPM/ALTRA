@@ -1,0 +1,266 @@
+namespace altra.lfmtokenizer
+
+// Scoped actual Qwen XML tool call selection. Finite canonical schemas use
+// exact native BPE token sequences, not post-generation JSON repair. No tool
+// executor; client returns an explicit bound result in a separate invocation.
+priv const FINITE_LIMIT:u64=180000000000
+priv const FINITE_OPEN:u64=151657
+priv const FINITE_CLOSE:u64=151658
+priv const FINITE_END:u64=151645
+// Reserve BOS as the trie's non-content terminal sentinel. Every alternative
+// ends in the real EOS token explicitly; none is a prefix of another.
+priv const FINITE_SENTINEL:u64=151643
+priv struct FiniteTool{name:str,description:str,schema_text:str,arguments:Vec<str>}
+priv struct FiniteRequest{tools:Vec<FiniteTool>,messages:Vec<ChatMessage>,choice:str,request_sha:str}
+priv struct FiniteGrammar{g:altra.constraint.Grammar,alternatives:Vec<Vec<u64>>,bodies:Vec<str>}
+priv struct FiniteCall{request_sha:str,model_sha:str,nonce:str,call_id:str,body_sha:str,body:str,name:str,mode:str,context:u64,ids:Vec<u64>}
+priv fn finite_sha(raw:[u8])->str{std.enc.hex_str(std.crypto.sha256(raw))}
+priv fn finite_file(path:str,limit:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(path){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>limit{return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(raw)
+}
+priv fn finite_function(c:std.json.Cursor)->Option<FiniteTool>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Object){return .None}
+    let doc=c;let name:Option<str>=.None;let description:Option<str>=.None;let schema:Option<str>=.None;let args:Option<Vec<str>>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None};let .Some(f)=n else{break}
+        let .Ok(k)=try std.json.Field.key_str(f) else{return .None}
+        if k=="name"&&name.is_none(){let .Ok(v)=try std.json.Cursor.as_str(f.value) else{return .None};if !identifier(v){return .None};name=.Some(v)}
+        else if k=="description"&&description.is_none(){let .Ok(v)=try std.json.Cursor.as_str(f.value) else{return .None};if v.len()>256||v.contains("\0"){return .None};description=.Some(v)}
+        else if k=="parameters"&&schema.is_none(){
+            let .Ok(typ)=try f.value.field("type") else{return .None};if (try typ.as_str())!=.Ok("object"){return .None}
+            let .Ok(raw)=try std.json.Cursor.raw(f.value) else{return .None}
+            let .Some(values)=altra.structured_grammar.compile_json(raw) else{return .None}
+            let .Ok(s)=try std.text.from_utf8_slice(raw) else{return .None}
+            schema=.Some(s.clone());args=.Some(values)
+        }else{return .None}
+    }
+    let .Some(n)=name else{return .None};let .Some(d)=description else{return .None};let .Some(s)=schema else{return .None};let .Some(a)=args else{return .None}
+    .Some(FiniteTool{name:n,description:d,schema_text:s,arguments:a})
+}
+priv fn finite_tools(c:std.json.Cursor)->Option<Vec<FiniteTool>>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let arr=c;let out=Vec.new<FiniteTool>();let names=Vec.new<str>()
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_elem(mut arr) else{return .None};let .Some(item)=n else{break}
+        if (try std.json.Cursor.kind(item))!=.Ok(.Object){return .None}
+        let obj=item;let kind=false;let t:Option<FiniteTool>=.None
+        while true{
+            let .Ok(n)=try std.json.Cursor.next_field(mut obj) else{return .None};let .Some(f)=n else{break}
+            let .Ok(k)=try std.json.Field.key_str(f) else{return .None}
+            if k=="type"&&!kind&&(try std.json.Cursor.as_str(f.value))==.Ok("function"){kind=true}
+            else if k=="function"&&t.is_none(){t=finite_function(f.value);if t.is_none(){return .None}}
+            else{return .None}
+        }
+        let .Some(tool)=t else{return .None}
+        if !kind||out.len()>=4||names.contains(tool.name){return .None}
+        names.push(tool.name.clone());out.push(tool)
+    }
+    if out.len()==0{return .None};.Some(out)
+}
+priv fn finite_request(raw:[u8])->Option<FiniteRequest>{
+    if raw.len()==0||raw.len()>8192{return .None}
+    let stream=std.json.Cursor.new(raw);let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .None}
+    let ts:Option<Vec<FiniteTool>>=.None;let ms:Option<Vec<ChatMessage>>=.None;let choice:Option<str>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None};let .Some(f)=n else{break};let .Ok(k)=try std.json.Field.key_str(f) else{return .None}
+        if k=="tools"&&ts.is_none(){ts=finite_tools(f.value);if ts.is_none(){return .None}}
+        else if k=="messages"&&ms.is_none(){ms=altra.http_tokens.parse_messages(f.value);if ms.is_none(){return .None}}
+        else if k=="tool_choice"&&choice.is_none(){choice=if (try std.json.Cursor.as_str(f.value))==.Ok("required"){.Some("required")}else{named_choice(f.value)};if choice.is_none(){return .None}}
+        else{return .None}
+    }
+    let .Some(t)=ts else{return .None};let .Some(m)=ms else{return .None};let .Some(c)=choice else{return .None}
+    if c!="required"&&!c.starts_with("named:"){return .None}
+    let total:u64=0;let found=false
+    for tool in t{if c=="required"||c=="named:${tool.name}"{found=true;total+=tool.arguments.len()}}
+    if !found||total==0||total>altra.structured_grammar.MAX_ALTERNATIVES{return .None}
+    .Some(FiniteRequest{tools:t,messages:m,choice:c,request_sha:finite_sha(raw)})
+}
+priv fn finite_safe(t:QwenChat,s:str)->bool{
+    if (try reject_special_literal(t.tokenizer.inner,s)).is_err(){return false}
+    !s.contains("<tools>")&&!s.contains("</tools>")&&!s.contains("<tool_response>")&&!s.contains("</tool_response>")&&!s.contains("<tool_call>")&&!s.contains("</tool_call>")
+}
+priv fn finite_prompt(t:QwenChat,r:FiniteRequest)->Option<str>{
+    if (try validate_qwen_chat(t,r.messages,true)).is_err(){return .None}
+    let out="<|im_start|>system\n"
+    let first:u64=if r.messages[0].role==.System{1}else{0}
+    if first==1{out.push(r.messages[0].content)}else{out.push(QWEN_DEFAULT_SYSTEM)}
+    out.push(TOOL_PREAMBLE)
+    for tool in r.tools{
+        if !finite_safe(t,tool.description)||!finite_safe(t,tool.schema_text){return .None}
+        // Check decoded enum/property text as well as raw JSON escapes.
+        for a in tool.arguments{if !finite_safe(t,a){return .None}}
+        if r.choice=="required"||r.choice=="named:${tool.name}"{
+            out.push("\n{\"type\": \"function\", \"function\": {\"name\": ${std.json.encode(tool.name)}, \"description\": ${std.json.encode(tool.description)}, \"parameters\": ${tool.schema_text}}}")
+        }
+    }
+    out.push(TOOL_SUFFIX);out.push("<|im_end|>\n")
+    for i in first..r.messages.len(){let m=r.messages[i];out.push("<|im_start|>");out.push(role_name(m.role));out.push("\n");out.push(m.content);out.push("<|im_end|>\n")}
+    out.push("<|im_start|>assistant\n")
+    if out.len()>8192{return .None};.Some(out)
+}
+priv fn finite_grammar(t:QwenChat,r:FiniteRequest)->Option<FiniteGrammar>{
+    if t.tokenizer.inner.tokens[FINITE_OPEN]!="<tool_call>"||t.tokenizer.inner.tokens[FINITE_CLOSE]!="</tool_call>"||t.tokenizer.inner.eos_id!=FINITE_END||t.tokenizer.inner.bos_id!=FINITE_SENTINEL{return .None}
+    let alternatives=Vec.new<Vec<u64>>();let bodies=Vec.new<str>()
+    for tool in r.tools{
+        if r.choice!="required"&&r.choice!="named:${tool.name}"{continue}
+        for a in tool.arguments{
+            let content="{\"name\":${std.json.encode(tool.name)},\"arguments\":$a}"
+            if !finite_safe(t,content){return .None}
+            let framed="\n${content}\n"
+            let .Ok(ids)=qwen_chat_plain_encode(t,framed,.Omit) else{return .None}
+            let .Ok(decoded)=qwen_chat_plain_decode(t,ids,false) else{return .None}
+            if decoded!=std.bytes.of_str(framed)||ids.len()==0{return .None}
+            let seq:Vec<u64>=[FINITE_OPEN]
+            for id in ids{if id==FINITE_END||!qwen_chat_output_allowed(t,id){return .None};seq.push(id)}
+            seq.push(FINITE_CLOSE);seq.push(FINITE_END)
+            if seq.len()>altra.structured_grammar.MAX_BYTES{return .None}
+            alternatives.push(seq);bodies.push(content)
+        }
+    }
+    let .Ok(g)=try altra.constraint.compile_structured(alternatives,t.tokenizer.inner.tokens.len(),FINITE_SENTINEL) else{return .None}
+    .Some(FiniteGrammar{g:g,alternatives:alternatives,bodies:bodies})
+}
+priv fn finite_mode(s:str)->Option<altra.llama_dense.Mode>{match s{"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"q8a"=>.Some(.Q8Activation),"q8zen4"=>.Some(.Q8Zen4),_=>.None}}
+priv fn finite_ids(ids:[u64])->str{let s="[";for i in 0..ids.len(){if i>0{s.push(",")};s.push("${ids[i]}")};s.push("]");s}
+priv fn finite_call_id(request:str,model:str,body:str,nonce:str)->str{"call_${finite_sha(std.bytes.of_str("ALTRA-QWEN-CALL-V1:$request:$model:$body:$nonce"))}"}
+priv fn finite_name(body:str)->Option<str>{let doc=std.json.Cursor.new(std.bytes.of_str(body));let .Ok(f)=try doc.field("name") else{return .None};let .Ok(n)=try f.as_str() else{return .None};.Some(n)}
+priv fn finite_render_call(c:FiniteCall)->str{
+    "{\"type\":\"tool_call_complete\",\"schema\":1,\"call_id\":${std.json.encode(c.call_id)},\"nonce\":${std.json.encode(c.nonce)},\"request_sha256\":${std.json.encode(c.request_sha)},\"model_sha256\":${std.json.encode(c.model_sha)},\"body_sha256\":${std.json.encode(c.body_sha)},\"tool_name\":${std.json.encode(c.name)},\"raw_call_json\":${std.json.encode(c.body)},\"mode\":${std.json.encode(c.mode)},\"context\":${c.context},\"token_ids\":${finite_ids(c.ids)},\"constrained_native_model_output\":true,\"tool_execution_supported\":false,\"client_execution_only\":true,\"parallel_calls\":false}\n"
+}
+priv fn finite_match(t:QwenChat,r:FiniteGrammar,ids:[u64])->Option<str>{
+    if !altra.constraint.validates(r.g,ids)||ids.len()<4||ids[0]!=FINITE_OPEN||ids[ids.len()-2]!=FINITE_CLOSE||ids[ids.len()-1]!=FINITE_END{return .None}
+    let .Ok(raw)=qwen_chat_plain_decode(t,ids[1..ids.len()-2],false) else{return .None}
+    for i in 0..r.alternatives.len(){
+        if r.alternatives[i]==ids{
+            if raw!=std.bytes.of_str("\n${r.bodies[i]}\n"){return .None};return .Some(r.bodies[i].clone())
+        }
+    }
+    .None
+}
+priv fn finite_event(t:QwenChat,choices:[u64],logits:[f32],id:u64,index:u64)->Option<str>{
+    let raw=if id==FINITE_OPEN{std.bytes.of_str("<tool_call>")}else if id==FINITE_CLOSE{std.bytes.of_str("</tool_call>")}else if id==FINITE_END{std.bytes.of_str("<|im_end|>")}else{let .Ok(b)=qwen_chat_plain_decode(t,[id],false) else{return .None};b}
+    let out="{\"type\":\"tool_token\",\"index\":$index,\"id\":$id,\"visible_hex\":\"${std.enc.hex_str(raw)}\",\"legal_logits\":["
+    for i in 0..choices.len(){if i>0{out.push(",")};let id=choices[i];out.push("{\"id\":$id,\"logit\":${logits[id]}}")};out.push("]}\n");.Some(out)
+}
+pub fn qwen_tool_constrained(path:str,sha:str,request:str,context:u64,mode:str)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.sys.Random,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if sha!=altra.llama_dense.qwen_official_sha()||context==0||context>1024{return 2}
+    let .Some(m)=finite_mode(mode) else{return 2}
+    let .Some(raw)=finite_file(request,8192) else{return 2}
+    let .Some(req)=finite_request(raw) else{std.sys.Stdio.eprintln("Finite tool request refused: explicit required/named choice and bounded closed schema mandatory; no model mapped.");return 2}
+    let .Some(header)=altra.unified.read_header(path) else{return 2};if header.family!=.Qwen2Experimental{return 2}
+    let .Ok(t)=load_qwen_chat(header.bytes,header.model) else{return 2}
+    let .Some(render)=finite_prompt(t,req) else{return 2};let .Ok(prompt)=try tool_tokens(t,render) else{return 2}
+    let .Some(grammar)=finite_grammar(t,req) else{return 2}
+    if prompt.len()==0||prompt.len()+altra.constraint.max_depth(grammar.g)>context{std.sys.Stdio.eprintln("Tool prompt+grammar exceeds context; no model mapped.");return 2}
+    let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)};let start=std.sys.Clock.now()
+    let f=altra.llama_dense.preflight(path,context)?;let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes)?
+    let p=altra.llama_dense.compile(move map,context)?
+    let loaded=load_qwen_chat(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p))
+    let .Ok(t2)=loaded else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let .Some(render2)=finite_prompt(t2,req) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let .Ok(prompt2)=try tool_tokens(t2,render2) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let .Some(g2)=finite_grammar(t2,req) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha||prompt2!=prompt||g2.alternatives!=grammar.alternatives||g2.bodies!=grammar.bodies{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let runtime=altra.llama_dense.start(move p,m)?;defer{let _:Option<()>=try altra.llama_dense.runtime_close(move runtime)}
+    std.sys.Stdio.write_out("{\"type\":\"tool_config\",\"schema\":1,\"request_sha256\":\"${req.request_sha}\",\"model_sha256\":\"$sha\",\"template_sha256\":\"$TOOL_QWEN_SHA\",\"prompt_tokens\":${prompt.len()},\"prompt_ids_sha256\":\"${finite_sha(std.bytes.of_str(finite_ids(prompt)))}\",\"alternatives\":${grammar.alternatives.len()},\"max_tokens\":${altra.constraint.max_depth(grammar.g)},\"selection\":\"masked-native-logit-argmax\"}\n")?
+    let logits=Vec.new<f32>()
+    for id in prompt{if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-prefill",0)};logits=altra.llama_dense.step(mut runtime,id)?}
+    let c=altra.constraint.start();let ids=Vec.new<u64>()
+    while !altra.constraint.complete(grammar.g,c){
+        if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-decode",ids.len())}
+        let .Ok(id)=try altra.constraint.choose(grammar.g,c,logits) else{return 2};if id==FINITE_SENTINEL{return 2}
+        let .Some(event)=finite_event(t2,altra.constraint.legal_ids(grammar.g,c),logits,id,ids.len()) else{return 2}
+        if (try altra.constraint.advance(grammar.g,mut c,id)).is_err(){return 2}
+        logits=altra.llama_dense.step(mut runtime,id)?;ids.push(id);std.sys.Stdio.write_out(event)?
+    }
+    if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-decode",ids.len())}
+    let .Some(body)=finite_match(t2,grammar,ids) else{return 2};let .Some(name)=finite_name(body) else{return 2}
+    let .Ok(n)=try std.sys.Random.bytes(16) else{return 2};let nonce=std.enc.hex_str(n);let body_sha=finite_sha(std.bytes.of_str(body))
+    let receipt=FiniteCall{request_sha:req.request_sha.clone(),model_sha:sha.clone(),nonce:nonce.clone(),call_id:finite_call_id(req.request_sha,sha,body_sha,nonce),body_sha:body_sha,body:body,name:name,mode:mode.clone(),context:context,ids:ids}
+    std.sys.Stdio.write_out(finite_render_call(receipt))?;0
+}
+priv fn finite_text(c:std.json.Cursor,k:str)->Option<str>{let .Ok(f)=try c.field(k) else{return .None};let .Ok(x)=try f.as_str() else{return .None};.Some(x)}
+priv fn finite_read_call(raw:[u8])->Option<FiniteCall>{
+    let c=std.json.Cursor.new(raw)
+    let .Some(req)=finite_text(c,"request_sha256") else{return .None};let .Some(model)=finite_text(c,"model_sha256") else{return .None};let .Some(nonce)=finite_text(c,"nonce") else{return .None};let .Some(id)=finite_text(c,"call_id") else{return .None}
+    let .Some(body_sha)=finite_text(c,"body_sha256") else{return .None};let .Some(body)=finite_text(c,"raw_call_json") else{return .None};let .Some(name)=finite_text(c,"tool_name") else{return .None};let .Some(mode)=finite_text(c,"mode") else{return .None}
+    let .Ok(cf)=try c.field("context") else{return .None};let .Ok(context)=try cf.as_u64() else{return .None};let .Ok(arr)=try c.field("token_ids") else{return .None}
+    if (try std.json.Cursor.kind(arr))!=.Ok(.Array)||nonce.len()!=32||!altra.local_artifact.valid_sha("${nonce}${nonce}")||!altra.local_artifact.valid_sha(req)||model!=altra.llama_dense.qwen_official_sha()||body_sha!=finite_sha(std.bytes.of_str(body))||id!=finite_call_id(req,model,body_sha,nonce)||finite_name(body)!=.Some(name.clone())||!identifier(name)||finite_mode(mode).is_none()||context==0||context>1024{return .None}
+    let ids=Vec.new<u64>();while true{let .Ok(v)=try std.json.Cursor.next_elem(mut arr) else{return .None};let .Some(x)=v else{break};let .Ok(n)=try x.as_u64() else{return .None};if ids.len()>=96{return .None};ids.push(n)}
+    let call=FiniteCall{request_sha:req,model_sha:model,nonce:nonce,call_id:id,body_sha:body_sha,body:body,name:name,mode:mode,context:context,ids:ids}
+    if raw!=std.bytes.of_str(finite_render_call(call)){return .None};.Some(call)
+}
+priv fn finite_result_context(t:QwenChat,req:FiniteRequest,call:FiniteCall,result:str)->Option<Vec<u64>>{
+    if call.request_sha!=req.request_sha||!finite_safe(t,result){return .None}
+    let .Some(grammar)=finite_grammar(t,req) else{return .None}
+    if finite_match(t,grammar,call.ids)!=.Some(call.body.clone()){return .None}
+    let .Some(prompt)=finite_prompt(t,req) else{return .None};let .Ok(ids)=try tool_tokens(t,prompt) else{return .None}
+    for token in call.ids{ids.push(token)}
+    // Exact pinned template's single tool-result role boundary. Tool content
+    // is supplied by the client and never evaluated as an executable command.
+    let suffix="\n<|im_start|>user\n<tool_response>\n${result}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+    let .Ok(extra)=try tool_tokens(t,suffix) else{return .None};for token in extra{ids.push(token)}
+    .Some(ids)
+}
+pub fn qwen_tool_result(path:str,sha:str,request:str,receipt:str,receipt_sha:str,result_path:str,context:u64,mode:str,steps:u64)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if sha!=altra.llama_dense.qwen_official_sha()||!altra.local_artifact.valid_sha(receipt_sha)||context==0||context>1024||steps==0||steps>8{return 2}
+    let .Some(m)=finite_mode(mode) else{return 2};let .Some(raw)=finite_file(request,8192) else{return 2};let .Some(req)=finite_request(raw) else{return 2}
+    let .Some(craw)=finite_file(receipt,8192) else{return 2};if finite_sha(craw)!=receipt_sha{return 2};let .Some(call)=finite_read_call(craw) else{return 2}
+    if call.request_sha!=req.request_sha||call.model_sha!=sha{return 2}
+    let .Some(res)=finite_file(result_path,4096) else{return 2};let json=std.json.Cursor.new(res)
+    if !((try std.json.Cursor.next_doc(mut json)) is .Ok(.Some(_)))||!((try std.json.Cursor.next_doc(mut json)) is .Ok(.None)){return 2}
+    let .Ok(result)=try std.text.from_utf8_slice(res) else{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2};if h.family!=.Qwen2Experimental{return 2}
+    let .Ok(t)=load_qwen_chat(h.bytes,h.model) else{return 2}
+    let .Some(ids)=finite_result_context(t,req,call,result) else{std.sys.Stdio.eprintln("Tool result refused: call/request mismatch or unsupported delimiter; no model mapped.");return 2}
+    if ids.len()+steps>context{return 2}
+    let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)};let start=std.sys.Clock.now()
+    let fit=altra.llama_dense.preflight(path,context)?;let map=altra.session.open(path,3*1024*1024*1024,fit.workspace_bytes)?;let p=altra.llama_dense.compile(move map,context)?
+    let .Ok(t2)=load_qwen_chat(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p)) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let .Some(ids2)=finite_result_context(t2,req,call,result) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    if ids2!=ids||std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let runtime=altra.llama_dense.start(move p,m)?;defer{let _:Option<()>=try altra.llama_dense.runtime_close(move runtime)}
+    let logits=Vec.new<f32>()
+    for id in ids{if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-result-prefill",0)};logits=altra.llama_dense.step(mut runtime,id)?}
+    let out=Vec.new<u64>()
+    for i in 0..steps{
+        if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-result-decode",out.len())}
+        let .Ok(id)=altra.model.greedy_argmax(logits) else{return 2}
+        if !qwen_chat_output_allowed(t2,id){std.sys.Stdio.eprintln("Ordinary result continuation refused unsupported generated control token; no repair or tool execution.");return 2}
+        logits=altra.llama_dense.step(mut runtime,id)?;out.push(id);if id==FINITE_END{break}
+    }
+    let .Ok(decoded)=qwen_chat_plain_decode(t2,out,false) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"type\":\"tool_result_continuation\",\"call_id\":${std.json.encode(call.call_id)},\"request_sha256\":${std.json.encode(req.request_sha)},\"call_body_sha256\":${std.json.encode(call.body_sha)},\"result_sha256\":\"${finite_sha(res)}\",\"model_sha256\":\"$sha\",\"prompt_tokens\":${ids.len()},\"prompt_ids_sha256\":\"${finite_sha(std.bytes.of_str(finite_ids(ids)))}\",\"continuation_token_ids\":${finite_ids(out)},\"continuation_hex\":\"${std.enc.hex_str(decoded)}\",\"finish_reason\":\"${if out[out.len()-1]==FINITE_END{"eos"}else{"length"}}\",\"tool_execution_supported\":false,\"client_supplied_result\":true,\"receipt_authenticity_claimed\":false}\n")?
+    0
+}
+
+test "finite Qwen tool request admits only explicit required or exact named closed schemas"{
+    let raw="{\"messages\":[{\"role\":\"user\",\"content\":\"Choose\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"status\",\"description\":\"check\",\"parameters\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}],\"tool_choice\":\"required\"}"
+    let .Some(r)=finite_request(std.bytes.of_str(raw)) else{assert false;return}
+    assert r.choice=="required"&&r.tools.len()==1&&r.tools[0].arguments.len()==2
+    assert finite_request(std.bytes.of_str(raw.replace("\"required\"}","\"auto\"}"))).is_none()
+    assert finite_request(std.bytes.of_str(raw.replace("\"required\"}","{\"type\":\"function\",\"function\":{\"name\":\"status\"}}}"))).is_some()
+    assert finite_request(std.bytes.of_str(raw.replace("additionalProperties\":false","additionalProperties\":true"))).is_none()
+    assert finite_request(std.bytes.of_str(raw.replace("\"type\":\"boolean\"","\"type\":\"integer\""))).is_none()
+}
+test "finite tool receipt binds exact body request nonce and canonical wire"{
+    // Pure identity fixture only; actual generation is tested with pinned model.
+    let req="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";let model=altra.llama_dense.qwen_official_sha()
+    let n="0123456789abcdef0123456789abcdef";let body="{\"name\":\"status\",\"arguments\":{\"ok\":true}}";let h=finite_sha(std.bytes.of_str(body));let id=finite_call_id(req,model,h,n)
+    let c=FiniteCall{request_sha:req.clone(),model_sha:model,nonce:n,call_id:id,body_sha:h,body:body,name:"status",mode:"q8a",context:512,ids:[FINITE_OPEN,13,FINITE_CLOSE,FINITE_END]}
+    let raw=finite_render_call(c);assert finite_read_call(std.bytes.of_str(raw)).is_some()
+    assert finite_read_call(std.bytes.of_str(raw.replace("\"status\"","\"different\""))).is_none()
+    assert finite_call_id(req,c.model_sha,c.body_sha,"11111111111111111111111111111111")!=c.call_id
+}

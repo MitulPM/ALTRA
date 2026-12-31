@@ -47,6 +47,7 @@ Usage:
   altra serve-local-q8a <TinyStories model> <port> <max-connections> (explicit raw comparator arithmetic)
   altra serve-local-qwen <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra serve-local-qwen-chat <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain chat sync/SSE)
+  altra transport-backpressure-probe  # synthetic loopback diagnostic, no model
   altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain Chat, Responses and Messages sync/SSE subsets)
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
   altra serve-local-prefix <catalog-dir> <alias> <tiny-sha> <port> <max-connections>
@@ -65,6 +66,8 @@ Usage:
   altra catalog-official-fit <context>
   altra catalog-discover <absolute model-or-folder> <context> [expected SHA-256 for file]
   altra catalog-cache <absolute HF hub cache> <repo> <revision> <file.gguf> <sha256> <context>
+  altra catalog-fetch-gated <owner/repo> <40-hex revision> <GGUF filename> <bytes> <SHA256> <new absolute output.gguf> allow-gated-network
+  altra catalog-fetch-gated-loopback-test <port> <redirect-port> <bytes> <SHA256> <new absolute output.gguf> allow-loopback-auth-test
   altra catalog-fetch <official-id> <new absolute output.gguf> allow-network
   altra catalog-fetch-loopback-test <port> <bytes> <sha256> <new absolute output.gguf> allow-loopback-test
   altra catalog-init <new absolute private dir>
@@ -105,6 +108,8 @@ Usage:
   altra context-budget <model> <trusted SHA> <mode> <context> <prompt-count> <max-output> <none|original>
   altra resource-estimate <model.gguf> <context> <storage-dir> <auto|hypothetical-device-MiB>
   altra dry-run --model <path> --sha256 <trusted SHA> --max-tokens <n> [--context <n>] [--threads <n>] [--mode <CPU mode>] --ids <IDs...>
+  altra monitor <catalog|queue> <port> <expected-alias> <expected-sha> <owner|admin|owner-a|owner-b>
+  altra auto-plan <model> <trusted-sha> <max-context> <max-workers> <max-tokens> <prompt-tokens>
   altra plan-receipt <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-check <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
@@ -130,6 +135,8 @@ Usage:
   altra tool-capabilities <model.gguf>  # metadata-only, never executes tools
   altra qwen-tool-prepare <model.gguf> <typed-request.json>  # nonexecuting template/ID preparation
   altra qwen-tool-validate <model.gguf> <typed-request.json> <IDs...>  # nonexecuting strict single-call check
+  altra qwen-tool-constrained <model.gguf> <sha256> <finite-request.json> <context> <scalar|fast|q8a|q8zen4>
+  altra qwen-tool-result <model.gguf> <sha256> <finite-request.json> <call-receipt.json> <receipt-sha256> <client-result.json> <context> <scalar|fast|q8a|q8zen4> <steps>
   altra smol-chat-tokenize <model.gguf> <generate|complete> <role> <text>...
   altra qwen-chat-tokenize <model.gguf> <generate|complete> <role> <text>...
   altra smol-chat <model.gguf> <context> <steps> <mode> <role> <text>...
@@ -843,6 +850,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local-catalog"&&(args.len()==7||args.len()==8){return altra.http_cli.run_catalog_lifecycle(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,args[6],if args.len()==8{.Some(args[7].clone())}else{.None})?}
         if args[0]=="serve-local-qwen" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-qwen-chat" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_profile(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true)?}}
+        if args[0]=="transport-backpressure-probe"&&args.len()==1{return provide {std.os.Libc}{altra.http_cli.transport_probe()?}}
         if args[0]=="serve-local-qwen-api" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_wire(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true,true)?}}
         if args[0]=="serve-local-moe-compat" && args.len()==4{return altra.http_cli.run_moe_compat(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
         if args[0] == "status" && args.len()==1 {
@@ -867,6 +875,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="candidate-init"||args[0]=="candidate-stage"||args[0]=="candidate-promote"||args[0]=="candidate-rollback"||args[0]=="candidate-status"{return altra.candidate_store.run(args[0],args[1..args.len()])?}
         if args[0]=="catalog-managed-init"||args[0]=="catalog-import"||args[0]=="catalog-copy"||args[0]=="catalog-export"||args[0]=="catalog-remove"||args[0]=="catalog-release-history"||args[0]=="catalog-reclaim"||args[0]=="catalog-history"||args[0]=="catalog-rollback"{return altra.managed_catalog.run(args[0],args[1..args.len()])?}
         if (args[0]=="catalog-list"||args[0]=="catalog-show")&&args.len()>=2&&altra.managed_catalog.selected(args[1]){return altra.managed_catalog.run(args[0],args[1..args.len()])?}
+        if args[0]=="catalog-fetch-gated"&&args.len()==8{return provide {std.os.Libc}{altra.model_fetch.gated(args[1],args[2],args[3],args[4],args[5],args[6],args[7])?}}
+        if args[0]=="catalog-fetch-gated-loopback-test"&&args.len()==7{return provide {std.os.Libc}{altra.model_fetch.gated_loopback(args[1],args[2],args[3],args[4],args[5],args[6])?}}
         if args[0]=="catalog-fetch"&&args.len()==4{return provide {std.os.Libc}{altra.model_fetch.official(args[1],args[2],args[3])?}}
         if args[0]=="catalog-fetch-loopback-test"&&args.len()==6{return provide {std.os.Libc}{altra.model_fetch.loopback(args[1],args[2],args[3],args[4],args[5])?}}
         if args[0]=="catalog-official-fit"&&args.len()==2{return altra.catalog_discovery.official_report(args[1])?}
@@ -901,6 +911,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="context-budget"&&args.len()==8{return altra.context_budget.run(args[1],args[2],args[3],args[4],args[5],args[6],args[7])?}
         if args[0]=="resource-estimate"&&args.len()==5{return altra.resource_estimate.run(args[1],std.num.parse_u64(args[2])??0,args[3],args[4])?}
+        if args[0]=="monitor"&&args.len()==6{return altra.http_cli.monitor_client(args[1],args[2],args[3],args[4],args[5])?}
+        if args[0]=="auto-plan"&&args.len()==7{return altra.plan_receipt.auto_explain(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0)?}
         if args[0]=="plan-receipt"&&args.len()==8{return altra.plan_receipt.create(args[1],args[2],args[3..8])?}
         if args[0]=="plan-check"&&args.len()==10{return altra.plan_receipt.check(args[1],args[2],args[3],args[4],args[5..10])?}
         if args[0]=="plan-run"&&args.len()>=11{
@@ -912,6 +924,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if (args[0]=="smol-chat-render" || args[0]=="smol-chat-tokenize") && args.len()>=5{return altra.smolchat_cli.format(args[1],args[2],args[3..args.len()],args[0]=="smol-chat-tokenize")?}
         if args[0]=="tool-capabilities"&&args.len()==2{return altra.lfmtokenizer.tool_capabilities(args[1])?}
         if args[0]=="qwen-tool-prepare"&&args.len()==3{return altra.lfmtokenizer.tool_prepare(args[1],args[2])?}
+        if args[0]=="qwen-tool-constrained"&&args.len()==6{return altra.lfmtokenizer.qwen_tool_constrained(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5])?}
+        if args[0]=="qwen-tool-result"&&args.len()==10{return altra.lfmtokenizer.qwen_tool_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],std.num.parse_u64(args[9])??0)?}
         if args[0]=="qwen-tool-validate"&&args.len()>=4{return altra.lfmtokenizer.tool_validate(args[1],args[2],args[3..args.len()])?}
         if (args[0]=="qwen-chat-render" || args[0]=="qwen-chat-tokenize") && args.len()>=5{return altra.qwenchat_cli.format(args[1],args[2],args[3..args.len()],args[0]=="qwen-chat-tokenize")?}
         if (args[0]=="smol-chat" || args[0]=="smol-chat-ids") && args.len()>=7{return altra.smolchat_cli.generate(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],args[0]=="smol-chat-ids")?}

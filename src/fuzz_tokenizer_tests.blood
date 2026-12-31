@@ -1,0 +1,30 @@
+namespace altra.lfmtokenizer
+
+// A complete byte alphabet plus explicitly reserved control IDs; independent
+// expected IDs are computed from UTF-8 bytes, with no merges to obscure oracle.
+test "qualification fuzz native tokenizer UTF8 byte roundtrip and invalid IDs"{
+    let tokens=byte_chars()?
+    tokens.push("<|bos|>");tokens.push("<|eos|>")
+    let types=Vec.filled<i32>(258,1);types[256]=3;types[257]=3
+    let merges:Vec<str>=[]
+    let tok=build(move tokens,merges,move types,256,257,.None,false)?
+    for seed in altra.qualification_fuzz.seeds(){
+        let rng=seed
+        for _ in 0..32{
+            let text=""
+            for _ in 0..(1+altra.qualification_fuzz.next(mut rng)%16){
+                let item=altra.qualification_fuzz.next(mut rng)%8
+                text.push(["a"," ","é","世界","𠀀","\t","🙂","\n"][item])
+            }
+            let .Ok(ids)=encode_unicode(tok,text,false) else{assert false;return}
+            let bytes=std.bytes.of_str(text)
+            assert ids.len()==bytes.len()
+            for i in 0..ids.len(){assert ids[i]==bytes.view_of()[i].to_u64()}
+            let .Ok(decoded)=decode_bytes(tok,ids,false) else{assert false;return}
+            assert decoded==bytes.view_of()
+            let invalid=ids.clone();invalid.push(258+altra.qualification_fuzz.next(mut rng)%65536)
+            assert decode_bytes(tok,invalid,false) is .Err(.InvalidToken)
+        }
+    }
+    assert encode_unicode(tok,"<|bos|>",false) is .Err(.UnsupportedSpecialText)
+}

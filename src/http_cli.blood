@@ -61,6 +61,7 @@ priv fn receive_wire(fd:std.os.Fd,port:u64,token:str,qwen_chat:bool,extended:boo
 priv fn respond(fd:std.os.Fd,reply:altra.local_http.Reply)->bool
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
     let body=altra.local_http.wire(reply)
+    std.sys.Net.set_nonblocking(fd,true)?
     let poll=std.sys.Poll.open()?
     defer {let _=try std.sys.Poll.close(mut poll)}
     std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Writable))?
@@ -68,7 +69,7 @@ priv fn respond(fd:std.os.Fd,reply:altra.local_http.Reply)->bool
     let deadline=std.perf.now_ns()+WRITE_NS
     while at<body.len(){
         if !until(mut poll,deadline,true)?{return false}
-        let n=std.sys.Net.send_from(fd,body,at)?
+        let .Ok(n)=try std.sys.Net.send_from(fd,body,at) else{return false}
         if n==0{return false}
         at+=n
     }
@@ -85,14 +86,18 @@ priv fn result_json(ids:[u64],sha:str,finished:bool)->str{
     body
 }
 priv struct Generated{ids:Vec<u64>,eos:bool}
-priv fn generate(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,prompt:[u64],steps:u64,arithmetic:altra.reference.Arithmetic,admitted_prefill:bool)->Result<Generated,u64>
-    needs {std.sys.Fs,std.sys.Clock}{
+priv fn generate(fd:std.os.Fd,model:altra.session.MappedModel,header:altra.gguf.ModelHeader,prompt:[u64],steps:u64,arithmetic:altra.reference.Arithmetic,admitted_prefill:bool)->Result<Generated,u64>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Poll,std.sys.Stdio}{
     if !altra.session.unchanged(model){return .Err(503)}
     let deadline=std.perf.now_ns()+INFER_NS
+    let .Ok(poll)=try std.sys.Poll.open() else{return .Err(500)}
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))).is_err(){return .Err(500)}
     let bytes=altra.session.view_of(model)
     let s=altra.reference.state_new()
     let logits=Vec.new<f32>()
     for i in 0..prompt.len(){
+        if sync_cancelled(mut poll,"tiny","prefill",i,prompt.len()){return .Err(400)}
         if std.perf.now_ns()>=deadline{return .Err(504)}
         if admitted_prefill && i+1<prompt.len(){
             let prepared:Option<()>=try altra.reference.step_prefill_q8(bytes,header,mut s,prompt[i])
@@ -105,6 +110,7 @@ priv fn generate(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,p
     let out=Vec.with_capacity<u64>(steps)
     let eos=false
     for i in 0..steps{
+        if sync_cancelled(mut poll,"tiny","decode",i,steps){return .Err(400)}
         if std.perf.now_ns()>=deadline{return .Err(504)}
         let .Ok(id)=try altra.reference.greedy(logits) else{return .Err(500)}
         out.push(id)
@@ -114,6 +120,7 @@ priv fn generate(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,p
             logits=move next
         }
     }
+    if sync_cancelled(mut poll,"tiny","publication",out.len(),steps){return .Err(400)}
     // No partial success or cross-request state; refuse changed model before
     // publication. Actual synchronous model call has boundary deadline only.
     if std.perf.now_ns()>=deadline{return .Err(504)}
@@ -124,9 +131,9 @@ priv fn wall_seconds()->u64 needs {std.sys.Clock} {
     let ns=std.sys.Clock.wall().ns
     if ns<0 {0}else{ns.to_u64()/1000000000}
 }
-priv fn dispatch(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,sha:str,
+priv fn dispatch(fd:std.os.Fd,model:altra.session.MappedModel,header:altra.gguf.ModelHeader,sha:str,
     vocabulary:Option<altra.tokenizer.Vocabulary>,registered:u64,r:Received,arithmetic:altra.reference.Arithmetic,diagnostics:str)->altra.local_http.Reply
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Random}{
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Poll,std.sys.Stdio}{
     let openai=r.head.route==.OpenAIModels||r.head.route==.OpenAICompletions
     if !altra.session.unchanged(model){return if openai{altra.openai_subset.http_error(503)}else{altra.local_http.error(503)}}
     match r.head.route{
@@ -135,7 +142,7 @@ priv fn dispatch(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,s
         .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"input\":\"raw-token-ids\",\"max_prompt_tokens\":64,\"max_new_tokens\":16,\"streaming\":false,\"openai_compatible\":false,\"openai_models_subset\":true,\"openai_completions_subset\":${vocabulary.is_some()},\"openai_completions_streaming_subset\":${vocabulary.is_some()},\"openai_prompt\":\"single-token-id-array-or-text\",\"openai_default_temperature\":0,\"openai_default_max_tokens\":16,\"openai_chat_responses_supported\":false,\"anthropic_compatible\":false,\"concurrent_inference\":1,\"network_fallback\":false,\"tool_execution\":false,\"loopback_only\":true,\"active_configuration\":${altra.support_contract.active("tinystories-llama-reference",sha,if arithmetic==.X86Q8Activation{"cpu-q8-activation"}else{"cpu-scalar"},if arithmetic==.X86Q8Activation{"q8-activation"}else{"f32-scalar"},128,32000,vocabulary.is_some(),arithmetic==.X86Q8Activation&&sha==altra.openai_subset.official_sha())},\"tokenizer_routes\":${vocabulary.is_some()},\"apply_template\":false,\"tokenizer_special_decode\":false,\"diagnostics\":${diagnostics}}"},
         .Generate=>{
             let .Some(request)=altra.local_http.parse_generation(r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len]) else{return altra.local_http.error(400)}
-            match move generate(model,header,request.prompt,request.steps,arithmetic,
+            match move generate(fd,model,header,request.prompt,request.steps,arithmetic,
                 arithmetic==.X86Q8Activation&&sha==altra.openai_subset.official_sha()){
                 .Ok(g)=>altra.local_http.Reply{status:200,json:result_json(g.ids,sha,g.eos)}
                 .Err(status)=>altra.local_http.error(status)
@@ -154,10 +161,10 @@ priv fn dispatch(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,s
 
     }
 }
-priv fn nonstream_completion(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,
+priv fn nonstream_completion(fd:std.os.Fd,model:altra.session.MappedModel,header:altra.gguf.ModelHeader,
     vocab:altra.tokenizer.Vocabulary,request:altra.openai_subset.CompletionRequest)->altra.local_http.Reply
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Random}{
-    let generated=generate(model,header,request.prompt,request.steps,.F32Scalar,false)
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Poll,std.sys.Stdio}{
+    let generated=generate(fd,model,header,request.prompt,request.steps,.F32Scalar,false)
     match move generated {
         .Err(status)=>altra.openai_subset.http_error(status)
         .Ok(g)=>{
@@ -178,6 +185,11 @@ priv fn peer_ok(mut poll:std.sys.Poller)->bool needs {std.sys.Poll}{
     let events=Vec.new<std.sys.PollEvent>()
     let .Ok(_n)=try std.sys.Poll.wait(mut poll,mut events,.Some(0)) else{return false}
     for ev in events{if ev.hangup||ev.error||ev.readable{return false}}
+    true
+}
+priv fn sync_cancelled(mut poll:std.sys.Poller,family:str,phase:str,completed:u64,requested:u64)->bool needs {std.sys.Poll,std.sys.Stdio}{
+    if peer_ok(mut poll){return false}
+    std.sys.Stdio.eprintln("ALTRA sync cancelled family=$family phase=$phase completed=$completed requested=$requested")
     true
 }
 priv fn stream_write(fd:std.os.Fd,mut poll:std.sys.Poller,text:str,absolute:u64)->bool
@@ -308,7 +320,7 @@ priv fn handle_completion(fd:std.os.Fd,model:altra.session.MappedModel,header:al
     if request.stream {
         return stream_completion(fd,model,header,vocab,request)?
     }
-    respond(fd,nonstream_completion(model,header,vocab,request))?
+    respond(fd,nonstream_completion(fd,model,header,vocab,request))?
 }
 priv fn serve_one(fd:std.os.Fd,port:u64,secret:str,model:altra.session.MappedModel,
     header:altra.gguf.ModelHeader,sha:str,vocabulary:Option<altra.tokenizer.Vocabulary>,registered:u64,arithmetic:altra.reference.Arithmetic,diagnostics:str)->bool
@@ -317,7 +329,7 @@ priv fn serve_one(fd:std.os.Fd,port:u64,secret:str,model:altra.session.MappedMod
     match req{
         .Closed=>false,
         .Reject{status,openai,anthropic:_}=>respond(fd,if openai{altra.openai_subset.http_error(status)}else{altra.local_http.error(status)})?,
-        .Request{value}=>if value.head.route==.OpenAICompletions{handle_completion(fd,model,header,vocabulary,value)?}else{respond(fd,dispatch(model,header,sha,vocabulary,registered,value,arithmetic,diagnostics))?}
+        .Request{value}=>if value.head.route==.OpenAICompletions{handle_completion(fd,model,header,vocabulary,value)?}else{respond(fd,dispatch(fd,model,header,sha,vocabulary,registered,value,arithmetic,diagnostics))?}
     }
 }
 

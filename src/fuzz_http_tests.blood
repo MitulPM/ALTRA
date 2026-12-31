@@ -1,0 +1,36 @@
+namespace altra.local_http
+
+priv fn ready_range(p:Parse,input:[u8]){
+    if p is .Ready{head}{assert head.body_at<=input.len()&&head.body_len<=input.len()-head.body_at&&head.body_at+head.body_len==input.len()}
+}
+test "qualification fuzz authenticated HTTP request and bounded JSON oracle"{
+    let secret="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let base=std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost:8080\r\nAuthorization: Bearer ${secret}\r\n\r\n").view_of().to_vec()
+    let body=std.bytes.of_str("{\"input_ids\":[1,9038],\"max_tokens\":4}").view_of().to_vec()
+    assert parse_head(base,8080,secret) is .Ready
+    for seed in altra.qualification_fuzz.seeds(){
+        let rng=seed
+        for n in 0..64{
+            let mutated=altra.qualification_fuzz.mutate(base,mut rng,n%4)
+            let parsed=parse_head(mutated,8080,secret)
+            ready_range(parsed,mutated)
+            // Every request with the wrong configured secret must remain
+            // unauthorized, including framing and method mutations.
+            assert !(parse_head(mutated,8080,"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff") is .Ready)
+            let random_body=altra.qualification_fuzz.mutate(body,mut rng,n%4)
+            if parse_generation(random_body) is .Some(v){
+                assert v.prompt.len()>0&&v.prompt.len()<=64&&v.steps>0&&v.steps<=16
+                for id in v.prompt{assert id<32000}
+            }
+            // Exact generated valid and invalid numerical boundaries; do not
+            // confuse a merely non-crashing parser with correct admission.
+            let id=altra.qualification_fuzz.next(mut rng)%32000
+            let steps=1+altra.qualification_fuzz.next(mut rng)%16
+            let good=std.bytes.of_str("{\"input_ids\":[$id],\"max_tokens\":$steps}")
+            let .Some(g)=parse_generation(good.view_of()) else{assert false;return}
+            assert g.prompt==[id]&&g.steps==steps
+            let bad=std.bytes.of_str("{\"input_ids\":[${32000+id}],\"max_tokens\":$steps}")
+            assert parse_generation(bad.view_of()).is_none()
+        }
+    }
+}

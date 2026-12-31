@@ -1,0 +1,187 @@
+namespace altra.http_cli
+
+// Strict one-shot read-only status client. Never echoes a server's raw JSON,
+// credentials, arbitrary owner IDs, injected fields, or claimed accelerators.
+priv fn mon_contains(a:[str],x:str)->bool{for v in a{if v==x{return true}};false}
+priv fn monitor_keys(n:std.json.DocNode,allowed:[str])->bool{
+    if !n.is_object()||n.len()!=allowed.len(){return false}
+    let seen=Vec.new<str>();let it=n.fields()
+    while it.next(n) is .Some(f){
+        let key=f.key_str()
+        if seen.contains(key)||!mon_contains(allowed,key){return false}
+        seen.push(key)
+    }
+    seen.len()==allowed.len()
+}
+priv fn mn(n:std.json.DocNode,k:str)->Option<u64>{let .Some(v)=n.get(k) else{return .None};v.as_u64()}
+priv fn ms(n:std.json.DocNode,k:str)->Option<str>{let .Some(v)=n.get(k) else{return .None};v.as_str()}
+priv fn mb(n:std.json.DocNode,k:str)->Option<bool>{let .Some(v)=n.get(k) else{return .None};v.as_bool()}
+priv fn mnull(n:std.json.DocNode,k:str)->bool{let .Some(v)=n.get(k) else{return false};v.is_null()}
+priv fn mnullable(n:std.json.DocNode,k:str)->bool{let .Some(v)=n.get(k) else{return false};v.is_null()||v.as_u64().is_some()}
+priv fn mj(n:std.json.DocNode,k:str)->str{if mn(n,k) is .Some(x){"$x"}else{"null"}}
+priv fn monitor_bytes(sha:str)->Option<u64>{
+    if sha==altra.openai_subset.official_sha(){return .Some(26671328)}
+    if sha==altra.llama_dense.qwen_official_sha(){return .Some(675710816)}
+    .None
+}
+priv fn monitor_catalog(n:std.json.DocNode,alias:str,sha:str,code:u64)->Option<str>{
+    if !monitor_keys(n,["schema","status","ready","catalog_alias","expected_model_sha256","mapped_model_bytes","workspace_reserved_bytes","load_count","release_count","last_released_mapping_bytes","last_released_workspace_reservation_bytes","last_transition","idle_ttl_ms","actual_os_rss_reclaimed_bytes","network_fallback","models","raw_tokens_only","concurrent_inference","persistent_kv","generation_dispatches","admission_open","request_limits","drain_latched","stop_requires_drain"]){return .None}
+    if mn(n,"schema")!=.Some(1)||ms(n,"catalog_alias")!=.Some(alias.clone())||ms(n,"expected_model_sha256")!=.Some(sha.clone())||
+       mb(n,"network_fallback")!=.Some(false)||mb(n,"raw_tokens_only")!=.Some(true)||mb(n,"persistent_kv")!=.Some(false)||mn(n,"concurrent_inference")!=.Some(1)||
+       mb(n,"stop_requires_drain")!=.Some(true)||!mnull(n,"actual_os_rss_reclaimed_bytes"){return .None}
+    let .Some(state)=ms(n,"status") else{return .None}
+    if !mon_contains(["ready","unloaded","loading","unloading","faulted","draining","drained","stopping","paused","paused-unloaded"],state){return .None}
+    if code==503&&state!="unloading"{return .None}
+    let ready=state=="ready"
+    let resident=ready||state=="paused"
+    let transition=state=="loading"||state=="unloading"||state=="draining"
+    if mb(n,"ready")!=.Some(ready)||mb(n,"admission_open")!=.Some(ready)||mb(n,"drain_latched")!=.Some(state=="draining"||state=="drained"||state=="stopping"){return .None}
+    let .Some(bytes)=monitor_bytes(sha) else{return .None}
+    if resident{
+        if mn(n,"mapped_model_bytes")!=.Some(bytes)||(mn(n,"workspace_reserved_bytes")??0)==0{return .None}
+    }else if transition{
+        if !mnull(n,"mapped_model_bytes")||!mnull(n,"workspace_reserved_bytes"){return .None}
+    }else if mn(n,"mapped_model_bytes")!=.Some(0)||mn(n,"workspace_reserved_bytes")!=.Some(0){return .None}
+    let .Some(loads)=mn(n,"load_count") else{return .None}
+    let .Some(releases)=mn(n,"release_count") else{return .None}
+    let .Some(dispatches)=mn(n,"generation_dispatches") else{return .None}
+    let .Some(last)=mn(n,"last_released_mapping_bytes") else{return .None}
+    if releases>loads||loads-releases>1||(last!=0&&last!=26671328&&last!=675710816)||mn(n,"last_released_workspace_reservation_bytes").is_none(){return .None}
+    let .Some(reason)=ms(n,"last_transition") else{return .None}
+    if !mon_contains(["startup","load-complete","idle-ttl","explicit-unload","stale-source","listener-fault","connection-cap","load-refused","owner-drain","owner-drain-during-load","owner-drain-load-refused","owner-pause","owner-resume","paused-idle-ttl","paused-explicit-unload","paused-stale-source","paused-listener-fault"],reason){return .None}
+    let .Some(ttl)=mn(n,"idle_ttl_ms") else{return .None}
+    if ttl<100||ttl>600000{return .None}
+    let .Some(models)=n.get("models") else{return .None}
+    if !models.is_array()||models.len()!=if ready{1u64}else{0u64}{return .None}
+    if ready{
+        let .Some(row)=models.at(0) else{return .None}
+        if !monitor_keys(row,["id","sha256","context","backend"])||ms(row,"id")!=.Some(alias.clone())||ms(row,"sha256")!=.Some(sha.clone())||ms(row,"backend")!=.Some("cpu")||mn(row,"context")!=.Some(128){return .None}
+    }
+    let .Some(limits)=n.get("request_limits") else{return .None}
+    if !monitor_keys(limits,["max_prompt_tokens","max_output_tokens","context","inference_boundary_deadline_ms"])||mn(limits,"max_prompt_tokens")!=.Some(64)||mn(limits,"max_output_tokens")!=.Some(16)||mn(limits,"context")!=.Some(128)||mn(limits,"inference_boundary_deadline_ms")!=.Some(30000){return .None}
+    .Some("{\"schema\":1,\"profile\":\"catalog-resident\",\"read_only\":true,\"http_status\":$code,\"alias\":${std.json.encode(alias)},\"model_sha256\":${std.json.encode(sha)},\"state\":${std.json.encode(state)},\"ready\":$ready,\"admission_open\":$ready,\"mapped_model_bytes\":${mj(n,"mapped_model_bytes")},\"workspace_reserved_bytes\":${mj(n,"workspace_reserved_bytes")},\"loads\":$loads,\"releases\":$releases,\"generation_dispatches\":$dispatches,\"last_transition\":${std.json.encode(reason)},\"idle_ttl_ms\":$ttl,\"active_slots\":null,\"queued\":null,\"backend\":\"cpu\",\"hardware_acceleration_measured\":false,\"gpu_bytes\":null,\"resident_rss_bytes\":null,\"working_set_bytes\":null,\"memory_pressure\":null,\"battery_percent\":null,\"temperature_celsius\":null,\"network_fallback\":false}")
+}
+priv fn monitor_queue(n:std.json.DocNode,alias:str,sha:str,role:str,code:u64)->Option<str>{
+    if !monitor_keys(n,["schema","alias","sha256","queued","active","queue_capacity","queue_wait_ms","dispatches","accepted","backpressure_refusals","expired","cancelled","resident_models","concurrent_inference","continuous_batching","serial_fallback","record_limit","per_key_requests_per_second","service","metrics"]){return .None}
+    if mn(n,"schema")!=.Some(1)||ms(n,"alias")!=.Some(alias.clone())||ms(n,"sha256")!=.Some(sha.clone())||
+       mn(n,"resident_models")!=.Some(1)||mn(n,"concurrent_inference")!=.Some(1)||mb(n,"continuous_batching")!=.Some(false)||mb(n,"serial_fallback")!=.Some(true)||mn(n,"record_limit")!=.Some(64)||mn(n,"per_key_requests_per_second")!=.Some(64){return .None}
+    let .Some(cap)=mn(n,"queue_capacity") else{return .None}
+    let .Some(queued)=mn(n,"queued") else{return .None}
+    let .Some(wait)=mn(n,"queue_wait_ms") else{return .None}
+    let .Some(active)=mb(n,"active") else{return .None}
+    let .Some(accepted)=mn(n,"accepted") else{return .None}
+    let .Some(dispatches)=mn(n,"dispatches") else{return .None}
+    let .Some(refused)=mn(n,"backpressure_refusals") else{return .None}
+    let .Some(expired)=mn(n,"expired") else{return .None}
+    let .Some(cancelled)=mn(n,"cancelled") else{return .None}
+    if cap==0||cap>8||queued>cap||wait<100||wait>30000||accepted>64||dispatches>accepted||expired>accepted||cancelled>accepted{return .None}
+    let .Some(s)=n.get("service") else{return .None}
+    if !monitor_keys(s,["health","started_at_ns","loaded_at_ns","listener_at_ns","uptime_ns","active_slots","available_slots","admission_open","mapped_model_bytes","workspace_reserved_bytes","resident_rss_bytes","working_set_bytes","gpu_transfer_bytes","host_storage_read_bytes","persistent_kv","cache_hits","cache_evictions","memory_pressure","battery_percent","temperature_celsius"]){return .None}
+    let .Some(health)=ms(s,"health") else{return .None}
+    if (code==200&&health!="ready")||(code==503&&health!="faulted"){return .None}
+    let .Some(mapped)=monitor_bytes(sha) else{return .None}
+    if mn(s,"mapped_model_bytes")!=.Some(mapped)||(mn(s,"workspace_reserved_bytes")??0)==0||mn(s,"started_at_ns")!=.Some(0)||mn(s,"gpu_transfer_bytes")!=.Some(0)||mb(s,"persistent_kv")!=.Some(false)||mb(s,"admission_open")!=.Some(health=="ready"){return .None}
+    for k in ["resident_rss_bytes","working_set_bytes","host_storage_read_bytes","cache_hits","cache_evictions","memory_pressure","battery_percent","temperature_celsius"]{if !mnull(s,k){return .None}}
+    let .Some(loaded)=mn(s,"loaded_at_ns") else{return .None}
+    let .Some(listen)=mn(s,"listener_at_ns") else{return .None}
+    let .Some(uptime)=mn(s,"uptime_ns") else{return .None}
+    let slots:u64=if active{1}else{0}
+    if loaded>listen||listen>uptime||mn(s,"active_slots")!=.Some(slots)||mn(s,"available_slots")!=.Some(if health=="ready"{1-slots}else{0}){return .None}
+    let .Some(m)=n.get("metrics") else{return .None}
+    if !monitor_keys(m,["scope","sampled_records","completed_jobs","terminal_jobs","queue_wait_samples","queue_wait_ns_sum","mean_queue_wait_ns","terminal_latency_ns_sum","mean_terminal_latency_ns","first_sample_count","time_to_first_sample_ns_sum","mean_time_to_first_sample_ns","compute_samples","compute_ns_sum","published_output_tokens","successful_compute_ns_sum","successful_output_millitokens_per_second","service_output_millitokens_per_second","active_requested_prompt_tokens","active_context_position"]){return .None}
+    let scope=if role=="admin"{"admin-aggregate"}else{"owner-only"}
+    if ms(m,"scope")!=.Some(scope.clone())||!mnull(m,"active_context_position"){return .None}
+    for k in ["sampled_records","completed_jobs","terminal_jobs","queue_wait_samples","queue_wait_ns_sum","terminal_latency_ns_sum","first_sample_count","time_to_first_sample_ns_sum","compute_samples","compute_ns_sum","published_output_tokens","successful_compute_ns_sum"]{if mn(m,k).is_none(){return .None}}
+    for k in ["mean_queue_wait_ns","mean_terminal_latency_ns","mean_time_to_first_sample_ns","successful_output_millitokens_per_second","service_output_millitokens_per_second","active_requested_prompt_tokens"]{if !mnullable(m,k){return .None}}
+    let .Some(rows)=mn(m,"sampled_records") else{return .None}
+    let .Some(completed)=mn(m,"completed_jobs") else{return .None}
+    let .Some(terminal)=mn(m,"terminal_jobs") else{return .None}
+    let .Some(tokens)=mn(m,"published_output_tokens") else{return .None}
+    if rows>accepted||completed>terminal||terminal>rows||tokens>completed*16||(mn(m,"compute_samples")??65)>rows{return .None}
+    if mn(m,"active_requested_prompt_tokens") is .Some(x){if x==0||x>64||!active{return .None}}
+    else if role=="admin"&&active{return .None}
+    for pair in [["mean_queue_wait_ns","queue_wait_ns_sum","queue_wait_samples"],["mean_terminal_latency_ns","terminal_latency_ns_sum","terminal_jobs"],["mean_time_to_first_sample_ns","time_to_first_sample_ns_sum","first_sample_count"]]{
+        let .Some(total)=mn(m,pair[1]) else{return .None}
+        let .Some(count)=mn(m,pair[2]) else{return .None}
+        if count>rows{return .None}
+        if count==0{if !mnull(m,pair[0])||total!=0{return .None}}
+        else if mn(m,pair[0])!=.Some(total/count){return .None}
+    }
+    let .Some(compute)=mn(m,"successful_compute_ns_sum") else{return .None}
+    if compute>(mn(m,"compute_ns_sum")??0){return .None}
+    if compute==0{if !mnull(m,"successful_output_millitokens_per_second"){return .None}}
+    else if mn(m,"successful_output_millitokens_per_second")!=.Some(tokens*1000000000000/compute){return .None}
+    if uptime==0{if !mnull(m,"service_output_millitokens_per_second"){return .None}}
+    else if mn(m,"service_output_millitokens_per_second")!=.Some(tokens*1000000000000/uptime){return .None}
+    .Some("{\"schema\":1,\"profile\":\"bounded-job-queue\",\"read_only\":true,\"http_status\":$code,\"alias\":${std.json.encode(alias)},\"model_sha256\":${std.json.encode(sha)},\"state\":${std.json.encode(health)},\"ready\":${health=="ready"},\"admission_open\":${health=="ready"},\"mapped_model_bytes\":$mapped,\"workspace_reserved_bytes\":${mj(s,"workspace_reserved_bytes")},\"queued\":$queued,\"queue_capacity\":$cap,\"active_slots\":$slots,\"generation_dispatches\":$dispatches,\"accepted\":$accepted,\"backpressure_refusals\":$refused,\"expired\":$expired,\"cancelled\":$cancelled,\"metrics_scope\":${std.json.encode(scope)},\"completed_jobs\":$completed,\"published_output_tokens\":$tokens,\"mean_queue_wait_ns\":${mj(m,"mean_queue_wait_ns")},\"mean_time_to_first_sample_ns\":${mj(m,"mean_time_to_first_sample_ns")},\"mean_terminal_latency_ns\":${mj(m,"mean_terminal_latency_ns")},\"successful_output_millitokens_per_second\":${mj(m,"successful_output_millitokens_per_second")},\"uptime_ns\":$uptime,\"backend\":\"cpu\",\"hardware_acceleration_measured\":false,\"gpu_bytes\":null,\"resident_rss_bytes\":null,\"working_set_bytes\":null,\"memory_pressure\":null,\"battery_percent\":null,\"temperature_celsius\":null,\"continuous_batching\":false,\"network_fallback\":false}")
+}
+priv fn monitor_response(raw:[u8],profile:str,alias:str,sha:str,role:str)->Option<str>{
+    if raw.len()<4||raw.len()>65536{return .None}
+    let sep:u64=0
+    for i in 0..raw.len()-3{if raw[i]==13&&raw[i+1]==10&&raw[i+2]==13&&raw[i+3]==10{sep=i;break}}
+    if sep==0||sep>8192{return .None}
+    let .Ok(head)=try std.bytes.to_str_ascii(raw[0..sep]) else{return .None}
+    let fields=head.split("\r\n")
+    if fields.len()==0||fields.len()>32{return .None}
+    let code:u64=if fields[0]=="HTTP/1.1 200 OK"{200}else if fields[0]=="HTTP/1.1 503 Service Unavailable"{503}else{return .None}
+    let seen=Vec.new<str>();let length:Option<u64>=.None
+    let media=false;let closed=false;let no_store=false
+    for h in fields[1..fields.len()]{
+        let .Ok(at)=try h.find(":") else{return .None}
+        let name=std.text.lower(h[0..at]);let value=h[at+1..h.len()].trim()
+        if seen.contains(name){return .None};seen.push(name.clone())
+        if name=="content-length"{
+            let .Some(n):Option<u64>=try std.num.parse_u64(value) else{return .None};length=.Some(n)
+        }else if name=="content-type"{if value!="application/json"{return .None};media=true}
+        else if name=="connection"{if value!="close"{return .None};closed=true}
+        else if name=="cache-control"{if value!="no-store"{return .None};no_store=true}
+        else if name=="x-content-type-options"{if value!="nosniff"{return .None}}
+        else{return .None}
+    }
+    let .Some(n)=length else{return .None}
+    if !media||!closed||!no_store||n==0||n!=raw.len()-sep-4{return .None}
+    let .Ok(doc)=try std.json.Doc.parse_bytes_with(raw[sep+4..raw.len()],std.json.ParseOptions{max_depth:8,surrogates:.Reject}) else{return .None}
+    if profile=="catalog"{monitor_catalog(doc.root(),alias,sha,code)}else{monitor_queue(doc.root(),alias,sha,role,code)}
+}
+pub fn monitor_client(profile:str,raw_port:str,alias:str,sha:str,role:str)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(port):Option<u64>=try std.num.parse_u64(raw_port) else{return 2}
+    if port==0||port>65535||!altra.model_catalog.valid_alias(alias)||monitor_bytes(sha).is_none(){return 2}
+    let env=if profile=="catalog"&&role=="owner"{"ALTRA_HTTP_TOKEN"}
+        else if profile=="queue"&&role=="admin"{"ALTRA_QUEUE_ADMIN_TOKEN"}
+        else if profile=="queue"&&role=="owner-a"{"ALTRA_QUEUE_USER_A_TOKEN"}
+        else if profile=="queue"&&role=="owner-b"{"ALTRA_QUEUE_USER_B_TOKEN"}
+        else{return 2}
+    let .Some(key)=std.sys.Env.var(env) else{return 2}
+    if !altra.local_http.valid_token(key){return 2}
+    let path=if profile=="catalog"{"/altra/v1/lifecycle/status"}else{"/altra/v1/queue/status"}
+    let tx=std.bytes.Bytes.new()
+    tx.push_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $key\r\nConnection: close\r\n\r\n")
+    std.sys.Process.ignore_sigpipe()
+    let .Ok(fd)=try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()),.Some(std.os.Timespec{sec:5,nsec:0})) else{return 2}
+    defer{std.sys.Net.close_quiet(move fd)}
+    std.sys.Net.set_nonblocking(fd,true)?
+    let wp=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut wp)}
+    std.sys.Poll.register_fd(mut wp,fd.borrow(),std.sys.Token{raw:11},std.sys.Interest.of(.Writable))?
+    let deadline=std.perf.now_ns()+5000000000
+    let at:u64=0
+    while at<tx.len(){
+        if !until(mut wp,deadline,true)?{return 2}
+        let n=std.sys.Net.send_from(fd,tx,at)?
+        if n==0{return 2};at+=n
+    }
+    let rp=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut rp)}
+    std.sys.Poll.register_fd(mut rp,fd.borrow(),std.sys.Token{raw:12},std.sys.Interest.of(.Readable))?
+    let rx=std.bytes.Bytes.new();let end=std.perf.now_ns()+5000000000
+    while rx.len()<65536{
+        if !until(mut rp,end,false)?{return 2}
+        let n=std.sys.Net.recv_upto(fd,mut rx,std.num.min(4096,65536-rx.len()))?
+        if n==0{
+            let .Some(summary)=monitor_response(rx.view_of(),profile,alias,sha,role) else{return 2}
+            std.sys.Stdio.write_out("$summary\n")?;return 0
+        }
+    }
+    2
+}

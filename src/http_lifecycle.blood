@@ -136,19 +136,21 @@ priv fn selected_request(p:Pinned,value:Received)->Result<altra.local_http.Gener
 priv fn wrong_alias(p:Pinned,value:Received)->bool{
     selected_request(p,value) is .Err(404)
 }
-priv fn raw_ids(r:Resident,p:Pinned,req:altra.local_http.Generation)->altra.local_http.Reply
-    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+priv fn raw_ids(fd:std.os.Fd,r:Resident,p:Pinned,req:altra.local_http.Generation)->altra.local_http.Reply
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo,std.sys.Poll,std.sys.Stdio}{
     if !valid_resident(r,p){return altra.local_http.error(503)}
     match r{
         .Tiny{model,header}=>{
-            match move generate(model,header,req.prompt,req.steps,.F32Scalar,false){
+            match move generate(fd,model,header,req.prompt,req.steps,.F32Scalar,false){
                 .Ok(g)=>if current(p){altra.local_http.Reply{status:200,json:result_json(g.ids,p.sha,g.eos)}}else{altra.local_http.error(503)},
                 .Err(status)=>altra.local_http.error(status)
             }
         },
         .Qwen{program}=>{
             if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(program).workspace_bytes{return altra.local_http.error(503)}
-            let .Some(ids):Option<Vec<u64>>=try altra.llama_dense.qwen_generate(program,req.prompt,req.steps,std.perf.now_ns()+INFER_NS) else{return altra.local_http.error(500)}
+            let generated=qwen_generate_peer(fd,program,req.prompt,req.steps)
+            if generated is .Err(status){return altra.local_http.error(status)}
+            let .Ok(ids)=generated else{return altra.local_http.error(500)}
             if !valid_resident(r,p){return altra.local_http.error(503)}
             qwen_reply(ids,req.steps)
         }
@@ -208,7 +210,7 @@ priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeSta
 }
 priv struct Cycle{completed:u64,dispatches:u64,reason:str}
 priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s:LifeState,ttl:u64,completed:u64,maximum:u64,registered:u64)->Cycle
-    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,altra.host.MemoryIo}{
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,altra.host.MemoryIo,std.sys.Stdio}{
     let count=completed
     let dispatches=s.dispatches
     let last=std.perf.now_ns()
@@ -267,7 +269,7 @@ priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s
                     else if paused{status(p,phase,latest_state,workspace(r),ttl,503)}
                     else if parsed is .Ok(req){
                         dispatches+=1
-                        let a=raw_ids(r,p,req)
+                        let a=raw_ids(client,r,p,req)
                         if a.status==200{last=std.perf.now_ns()}
                         a
                     }else{altra.local_http.error(400)}

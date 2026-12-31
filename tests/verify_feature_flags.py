@@ -16,8 +16,9 @@ assert doc["legacy_developer_receipts_complete"] is False
 keys={(r["command"],r["flag"]) for r in doc["flags"]}
 assert len(keys)==len(doc["flags"])
 for r in doc["flags"]:
-    assert set(r)=={"command","flag","available_values","default","constraints","effect","evidence_tier","active_report","active"}
-    assert r["active"] is None
+    assert set(r)=={"command","flag","available_values","default","constraints","effect","evidence_tier","active_report","active","value_type","units","scope","typed_default","enum_values","requested","effective","state"}
+    assert r["active"] is None and r["requested"] is None and r["effective"] is None
+    assert r["value_type"] and r["units"] and r["scope"] and r["state"]
     assert all(r[k] for k in ("available_values","default","constraints","effect","evidence_tier","active_report"))
 help_text=ok("generate","--help").stdout.decode()
 generate_flags={"--model","--sha256","--max-tokens","--context","--threads","--mode","--ids","--config","--named-profile","--prompt","--prompt-file","--stdin","--ids-file","--ids-stdin","--interactive","--output","--log"}
