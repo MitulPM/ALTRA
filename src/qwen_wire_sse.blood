@@ -1,0 +1,118 @@
+namespace altra.qwen_wire_sse
+
+// Vendor-specific event envelopes over one actual native Qwen token cursor.
+// A frame is built only from the token already emitted by that live cursor;
+// no replay of an already completed generation is involved.
+@derive(Copy,Eq)
+pub enum Kind{Chat,Responses,Messages}
+pub struct Events {
+    pub kind:Kind
+    pub id:str
+    pub item:str
+    pub created:u64
+    pub prompt:u64
+    pub limit:u64
+    pub include_usage:bool
+    pub instructions:Option<str>
+    pub sequence:u64
+    pub text:str
+}
+pub fn new(kind:Kind,id:str,item:str,created:u64,prompt:u64,limit:u64,include_usage:bool,instructions:Option<str>)->Events{
+    Events{kind:kind,id:id.clone(),item:item.clone(),created:created,prompt:prompt,limit:limit,
+        include_usage:include_usage,instructions:instructions.clone(),sequence:0,text:""}
+}
+priv fn part(text:str)->str{
+    "{\"type\":\"output_text\",\"text\":${std.json.encode(text)},\"annotations\":[]}"
+}
+priv fn item(e:Events,status:str,content:str)->str{
+    "{\"id\":${std.json.encode(e.item)},\"type\":\"message\",\"role\":\"assistant\",\"status\":${std.json.encode(status)},\"content\":$content}"
+}
+priv fn event(name:str,fields:str)->str{
+    "event: $name\ndata: {\"type\":${std.json.encode(name)}$fields}\n\n"
+}
+priv fn response_event(mut e:Events,name:str,fields:str)->str{
+    let number=e.sequence;e.sequence+=1
+    event(name,",\"sequence_number\":$number$fields")
+}
+priv fn initial_response(e:Events)->str{
+    let instruction=if e.instructions is .Some(s){std.json.encode(s)}else{"null"}
+    "{\"id\":${std.json.encode(e.id)},\"object\":\"response\",\"created_at\":${e.created},\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":${std.json.encode(altra.openai_qwen_chat.model_id())},\"output\":[],\"usage\":null,\"store\":false,\"background\":false,\"max_output_tokens\":${e.limit},\"temperature\":0,\"top_p\":1,\"tools\":[],\"tool_choice\":\"none\",\"parallel_tool_calls\":false,\"instructions\":$instruction,\"metadata\":{},\"previous_response_id\":null}"
+}
+priv fn indexes(e:Events)->str{
+    ",\"item_id\":${std.json.encode(e.item)},\"output_index\":0,\"content_index\":0"
+}
+pub fn start(mut e:Events)->str{
+    match e.kind{
+        .Chat=>altra.openai_qwen_chat.role_chunk(e.id,e.created,e.include_usage),
+        .Responses=>{
+            let begin=initial_response(e)
+            let added=item(e,"in_progress","[]")
+            let idx=indexes(e)
+            let out=response_event(mut e,"response.created",",\"response\":$begin")
+            out.push(response_event(mut e,"response.in_progress",",\"response\":$begin"))
+            out.push(response_event(mut e,"response.output_item.added",",\"output_index\":0,\"item\":$added"))
+            out.push(response_event(mut e,"response.content_part.added","$idx,\"part\":${part("")}"))
+            out
+        },
+        .Messages=>{
+            let message="{\"id\":${std.json.encode(e.id)},\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(altra.openai_qwen_chat.model_id())},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":${e.prompt},\"output_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}"
+            let out=event("message_start",",\"message\":$message")
+            out.push(event("content_block_start",",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}"));out
+        }
+    }
+}
+pub fn delta(mut e:Events,text:str)->str{
+    e.text.push(text)
+    match e.kind{
+        .Chat=>altra.openai_qwen_chat.text_chunk(e.id,e.created,text,e.include_usage),
+        .Responses=>{
+            let idx=indexes(e)
+            response_event(mut e,"response.output_text.delta","$idx,\"delta\":${std.json.encode(text)},\"logprobs\":[]")
+        },
+        .Messages=>event("content_block_delta",",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}")
+    }
+}
+pub fn finish(mut e:Events,output:u64,eos:bool)->str{
+    match e.kind{
+        .Chat=>{
+            let out=altra.openai_qwen_chat.finish_chunk(e.id,e.created,eos,e.include_usage)
+            if e.include_usage{out.push(altra.openai_qwen_chat.usage_chunk(e.id,e.created,e.prompt,output))}
+            out.push(altra.openai_sse.done());out
+        },
+        .Responses=>{
+            let idx=indexes(e)
+            let text=std.json.encode(e.text)
+            let p=part(e.text)
+            let status=if eos{"completed"}else{"incomplete"}
+            let completed=item(e,status,"[$p]")
+            let response=altra.qwen_wire.responses(e.id,e.item,e.created,e.text,e.prompt,output,eos,e.limit,e.instructions)
+            let out=response_event(mut e,"response.output_text.done","$idx,\"text\":$text,\"logprobs\":[]")
+            out.push(response_event(mut e,"response.content_part.done","$idx,\"part\":$p"))
+            out.push(response_event(mut e,"response.output_item.done",",\"output_index\":0,\"item\":$completed"))
+            out.push(response_event(mut e,if eos{"response.completed"}else{"response.incomplete"},",\"response\":${response.json}"))
+            out
+        },
+        .Messages=>{
+            let out=event("content_block_stop",",\"index\":0")
+            out.push(event("message_delta",",\"delta\":{\"stop_reason\":${std.json.encode(if eos{"end_turn"}else{"max_tokens"})},\"stop_sequence\":null},\"usage\":{\"input_tokens\":${e.prompt},\"output_tokens\":$output}"))
+            out.push(event("message_stop",""));out
+        }
+    }
+}
+pub fn failure(mut e:Events,reply:altra.local_http.Reply,reason:str)->str{
+    match e.kind{
+        .Chat=>altra.openai_sse.failure(reply),
+        .Responses=>response_event(mut e,"error",",\"code\":${std.json.encode(if reply.status==503{"model_unavailable"}else if reply.status==504{"inference_timeout"}else{"stream_failure"})},\"message\":${std.json.encode("Local stream terminated: $reason.")},\"param\":null"),
+        .Messages=>event("error",",\"error\":{\"type\":\"api_error\",\"message\":${std.json.encode("Local stream terminated: $reason.")}}")
+    }
+}
+test "Native wire stream sequence and terminal distinctions"{
+    let e=new(.Responses,"resp_a","msg_b",123,14,4,false,.None)
+    let first=start(mut e);assert first.contains("response.created")&&first.contains("response.content_part.added")&&e.sequence==4
+    let d=delta(mut e,"Hi");assert d.contains("\"sequence_number\":4")&&e.sequence==5
+    let f=finish(mut e,4,false);assert f.contains("response.incomplete")&&!f.contains("[DONE]")&&e.sequence==9
+    let a=new(.Messages,"msg_c","",123,14,4,false,.None)
+    assert start(mut a).contains("message_start")
+    assert delta(mut a,"Hi").contains("text_delta")
+    let end=finish(mut a,2,true);assert end.contains("message_stop")&&end.contains("end_turn")&&!end.contains("[DONE]")
+}

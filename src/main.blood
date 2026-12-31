@@ -39,12 +39,15 @@ Usage:
   altra restart-plan <loopback-port> <new-idle-ttl-ms>
   altra convert split <model.gguf> <new private dir> <max-tensors>
   altra convert merge <shard.gguf> <new output.gguf>
+  altra quantize-mixed-plan <input> <expected SHA> allow-lossy <code:anchored-regex|keep:anchored-regex...>
+  altra quantize-mixed <input> <new output> <expected SHA> allow-lossy <code:anchored-regex|keep:anchored-regex...>
+  altra quantize-plan <input> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
   altra quantize <input> <new output> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
   altra serve-local <TinyStories model> <port; 0=ephemeral> <max-connections 1..1024>
   altra serve-local-q8a <TinyStories model> <port> <max-connections> (explicit raw comparator arithmetic)
   altra serve-local-qwen <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra serve-local-qwen-chat <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain chat sync/SSE)
-  altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain chat sync/SSE, synchronous Responses and Messages subsets)
+  altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain Chat, Responses and Messages sync/SSE subsets)
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
   altra serve-local-prefix <catalog-dir> <alias> <tiny-sha> <port> <max-connections>
   altra serve-local-queue <catalog-dir> <alias> <sha> <port> <max-connections> <queue-capacity> <queue-wait-ms>
@@ -94,6 +97,8 @@ Usage:
   altra artifact-roles <absolute manifest.json>  # read-only separate artifact identity, no execution
   altra verify-model <local file> <trusted lowercase SHA-256>
   altra doctor [--json [--model <path>]]
+  altra cpu-topology
+  altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit> <backend:cpu> <device:cpu> <generate raw-ID options...>
   altra host-memory-probe
   altra host-session-proof
   altra plan <model.gguf> <context>
@@ -243,6 +248,9 @@ Usage:
   altra run-auto <TinyStories Q8_0.gguf> <steps> <prompt>
   altra lfm-run-ids <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
   altra lfm-stochastic-trial <model> <steps 1..8> <seed 1..2147483646> <target|lookup|point> <point-id (0 unless point)> <prompt IDs...>
+  altra llama-kv-run-ids <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
+  altra llama-kv-compare <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
+  altra kv-precision-codec <f16|bf16> <decimal FP32 bit words...>
   altra lfm-kv-trial <model> <4|8> <prompt IDs...>
   altra lfm-thermal-run <model> <steps> <worker-cap> <sensor|none> <hot-mC> <cool-mC> <IDs...>
   altra lfm-resident <model> <steps> <device-MiB> <host-stage-MiB> <IDs...>
@@ -867,6 +875,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="catalog-official"||args[0]=="catalog-init"||args[0]=="catalog-add-reference"||args[0]=="catalog-list"||args[0]=="catalog-show"{return altra.model_catalog.run(args[0],args[1..args.len()])?}
         if args[0]=="artifact-roles"&&args.len()==2{return altra.artifact_roles.run(args[1])?}
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
+        if args[0]=="cpu-topology"&&args.len()==1{return altra.cpu_topology.run_observe()?}
+        if args[0]=="cpu-policy-run"&&args.len()>=8{return altra.cpu_topology.run_policy(args[1..args.len()])?}
         if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
         if args[0]=="host-session-proof" && args.len()==1{
             let r:Option<u8>=try altra.session_proof.run()
@@ -1027,6 +1037,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="lfm-stochastic-trial" && args.len()>=7 {
             return altra.stochastic_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[4],std.num.parse_u64(args[5]) ?? std.u64.MAX,args[6..args.len()])?
         }
+        if (args[0]=="llama-kv-run-ids"||args[0]=="llama-kv-compare")&&args.len()>=8{return altra.kv_precision_cli.run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5],args[6],args[7..args.len()],args[0]=="llama-kv-compare")?}
+        if args[0]=="kv-precision-codec"&&args.len()>=3{return altra.kv_precision_cli.codec(args[1],args[2..args.len()])?}
         if args[0]=="lfm-kv-trial" && args.len()>=4 {
             return altra.kvtrial_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])?
         }
@@ -1123,6 +1135,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="inspect-moe" && args.len()==2 {return altra.moe_cli.inspect(args[1],0)?}
         if args[0]=="inspect-moe-header" && args.len()==3 {let n=std.num.parse_u64(args[2]) ?? 0; if n==0{return 2}; return altra.moe_cli.inspect(args[1],n)?}
         if args[0]=="inspect-split" && args.len()==2{return altra.split_inspect.run(args[1],false)?}
+        if args[0]=="quantize-mixed"{return altra.gguf_merge.run_mixed(args[1..args.len()])?}
+        if args[0]=="quantize-mixed-plan"{return altra.gguf_merge.mixed_plan(args[1..args.len()])?}
+        if args[0]=="quantize-plan"{return altra.gguf_merge.quantize_plan(args[1..args.len()])?}
         if args[0]=="requantize-gguf" && args.len()>=7{return altra.gguf_merge.run_requant(args[1..args.len()])?}
         if args[0]=="inspect-tensor-range"&&args.len()==5{return altra.gguf_byte_range.run(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX,std.num.parse_u64(args[4])??0)?}
         if args[0]=="split-identity"&&args.len()==2{return altra.split_generation.identify(args[1])?}

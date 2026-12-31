@@ -135,7 +135,7 @@ def verify(binary,model):
         assert cancelled["result"] in {"peer-unavailable","write-refused","finish-write-refused"},cancelled
     finally:
         if p.poll() is None:p.kill();p.wait()
-    # Other opt-in API retains genuine chat SSE; Responses/Messages remain sync.
+    # Other opt-in API retains genuine chat SSE; Responses/Messages streaming is independently tested.
     p,port=start(model,2,"serve-local-qwen-api")
     try:
         extended=normal(port,cases[0][0],4,expected[0]);assert health(port)
@@ -174,7 +174,7 @@ def verify(binary,model):
             "profile_routes":contract.audit(),"actual_streams":result,"extended_chat_stream":extended,
             "deliberate_disconnect":cancelled,"next_request_ready_after_disconnect":True,"stale_model_failure_no_done":True,
             "malformed_stream_options_refused":True,"actual_sync_and_cli_parity":True,"no_buffered_sse":True,
-            "responses_messages_streaming":False}
+            "responses_messages_streams_not_tested_here":True}
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("--altra",type=Path,required=True);parser.add_argument("--qwen",type=Path,required=True)
     args=parser.parse_args();print(json.dumps(verify(args.altra.resolve(),args.qwen.resolve()),sort_keys=True))

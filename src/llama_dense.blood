@@ -299,10 +299,13 @@ priv struct State {
     priv valid:bool
 }
 priv fn state_for(g:Graph,identity:[u8;32],capacity:u64,mode:Mode)->State fails {Error,altra.kv.Error} {
+    state_for_precision(g,identity,capacity,mode,.F32,.F32)?
+}
+priv fn state_for_precision(g:Graph,identity:[u8;32],capacity:u64,mode:Mode,kt:altra.kv.Precision,vt:altra.kv.Precision)->State fails {Error,altra.kv.Error} {
     let _=fit(g.dims,capacity)?
     if (mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4) && !g.q8_only{fail Error.UnsupportedEncoding}
     if mode==.Q8Zen4 && g.dims.head_dim!=64 && !g.qwen3{fail Error.UnsupportedMetadata}
-    let store=altra.kv.new(g.dims.layers,g.dims.kv_heads*g.dims.head_dim,capacity)?
+    let store=altra.kv.new_typed(g.dims.layers,g.dims.kv_heads*g.dims.head_dim,capacity,kt,vt)?
     State{identity:identity,mode:mode,kv:move store,position:0,capacity:capacity,valid:true}
 }
 priv fn position(s:State)->u64 {s.position}
@@ -400,15 +403,25 @@ priv fn attention(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions)->
         let k0=(h/group)*d.head_dim
         let logits=Vec.filled<f32>(pos+1,0.0)
         for at in 0..pos+1{
-            let key=altra.kv.key(store,layer,at)?
             let dot:f32=0.0
-            for j in 0..d.head_dim{dot+=q[q0+j]*key[k0+j]}
+            if altra.kv.key_precision(store)==.F32{
+                let key=altra.kv.key(store,layer,at)?
+                for j in 0..d.head_dim{dot+=q[q0+j]*key[k0+j]}
+            }else{
+                let key=altra.kv.key_part_decoded(store,layer,at,k0,d.head_dim)?
+                for j in 0..d.head_dim{dot+=q[q0+j]*key[j]}
+            }
             logits[at]=dot/scale
         }
         let .Ok(w)=altra.model.softmax(logits) else{fail Error.NonFinite}
         for at in 0..pos+1{
-            let val=altra.kv.value(store,layer,at)?
-            for j in 0..d.head_dim{out[q0+j]+=w[at]*val[k0+j]}
+            if altra.kv.value_precision(store)==.F32{
+                let val=altra.kv.value(store,layer,at)?
+                for j in 0..d.head_dim{out[q0+j]+=w[at]*val[k0+j]}
+            }else{
+                let val=altra.kv.value_part_decoded(store,layer,at,k0,d.head_dim)?
+                for j in 0..d.head_dim{out[q0+j]+=w[at]*val[j]}
+            }
         }
     }
     for x in out{if !std.f32.is_finite(x){fail Error.NonFinite}}
@@ -505,18 +518,31 @@ priv fn attention_zen4(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensio
         let k0=(h/group)*d.head_dim
         let logits=Vec.filled<f32>(pos+1,0.0)
         for at in 0..pos+1 {
-            let key=altra.kv.key(store,layer,at)?
-            if key.len()!=d.kv_heads*d.head_dim{fail Error.Shape}
-            logits[at]=dot_zen4(q[q0..q0+d.head_dim],key[k0..k0+d.head_dim])?*scale
+            if altra.kv.key_precision(store)==.F32{
+                let key=altra.kv.key(store,layer,at)?
+                if key.len()!=d.kv_heads*d.head_dim{fail Error.Shape}
+                logits[at]=dot_zen4(q[q0..q0+d.head_dim],key[k0..k0+d.head_dim])?*scale
+            }else{
+                let key=altra.kv.key_part_decoded(store,layer,at,k0,d.head_dim)?
+                logits[at]=dot_zen4(q[q0..q0+d.head_dim],key)?*scale
+            }
         }
         let w=softmax_zen4(logits)?
         let accum=Vec.filled<f32>(d.head_dim*64,0.0)
         for at in 0..pos+1{
-            let val=altra.kv.value(store,layer,at)?
-            if val.len()!=d.kv_heads*d.head_dim{fail Error.Shape}
-            for j in 0..d.head_dim{
-                let idx=j*64+at%64
-                accum[idx]=fma32(w[at],val[k0+j],accum[idx])
+            if altra.kv.value_precision(store)==.F32{
+                let val=altra.kv.value(store,layer,at)?
+                if val.len()!=d.kv_heads*d.head_dim{fail Error.Shape}
+                for j in 0..d.head_dim{
+                    let idx=j*64+at%64
+                    accum[idx]=fma32(w[at],val[k0+j],accum[idx])
+                }
+            }else{
+                let val=altra.kv.value_part_decoded(store,layer,at,k0,d.head_dim)?
+                for j in 0..d.head_dim{
+                    let idx=j*64+at%64
+                    accum[idx]=fma32(w[at],val[j],accum[idx])
+                }
             }
         }
         for j in 0..d.head_dim{out[q0+j]=reduce_tree(mut accum[j*64..j*64+64])}
@@ -744,4 +770,125 @@ pub fn qwen_stream_next(p:Program,mut c:QwenStream,deadline:u64)->u64
     c.ended=qwen_end(id)||c.generated==c.steps
     c.previous=.Some(id)
     id
+}
+
+// Explicit bounded precision paths; ordinary llama/Qwen inference retains F32.
+priv fn kv_precision_mode(p:Program)->Option<Mode>{
+    let sha=std.enc.hex_32(p.identity)
+    if sha==altra.openai_subset.official_sha()&&!p.graph.qwen2&&!p.graph.qwen3{return .Some(.Scalar)}
+    if sha==qwen_official_sha()&&p.graph.qwen2{return .Some(.Q8Zen4)}
+    .None
+}
+priv fn kv_argmax(logits:[f32])->u64 fails {Error}{
+    let .Ok(id)=altra.model.greedy_argmax(logits) else{fail .NonFinite}
+    id
+}
+priv fn kv_ids_json(ids:[u64])->str{
+    let text="["
+    for i in 0..ids.len(){if i!=0{text.push(",")};text.push("${ids[i]}")}
+    text.push("]");text
+}
+priv fn kv_pair_json(a:[f32],b:[f32],phase:str,pos:u64)->str fails {Error}{
+    if a.len()!=b.len()||a.len()==0{fail .Shape}
+    let x=kv_argmax(a)?
+    let y=kv_argmax(b)?
+    let max=0.0f64
+    for i in 0..a.len(){
+        if !std.f32.is_finite(a[i])||!std.f32.is_finite(b[i]){fail .NonFinite}
+        max=std.num.max(max,std.f64.abs(a[i].to_f64()-b[i].to_f64()))
+    }
+    "{\"phase\":${std.json.encode(phase)},\"position\":$pos,\"f32_argmax\":$x,\"typed_argmax\":$y,\"same_argmax\":${x==y},\"max_abs_logit_error\":$max}"
+}
+priv fn kv_run_valid(p:Program,prompt:[u64],steps:u64)->bool{
+    if p.capacity==0||p.capacity>128||prompt.len()==0||prompt.len()>p.capacity||steps==0||steps>16||steps-1>p.capacity-prompt.len(){return false}
+    for id in prompt{if id>=p.graph.dims.vocab{return false}}
+    true
+}
+priv fn kv_step_checked(p:Program,mut state:State,id:u64)->Vec<f32>
+ needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    if !altra.session.unchanged(p.model){state.valid=false;fail .StaleModel}
+    let out=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut state,id)?
+    if !altra.session.unchanged(p.model){state.valid=false;fail .StaleModel}
+    out
+}
+pub fn kv_precision_generate(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precision,prompt:[u64],steps:u64)->str
+ needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    let .Some(mode)=kv_precision_mode(p) else{fail .UnsupportedMetadata}
+    if !kv_run_valid(p,prompt,steps){fail .ContextFull}
+    let state=state_for_precision(p.graph,p.identity,p.capacity,mode,kt,vt)?
+    let logits=Vec.new<f32>()
+    for id in prompt{logits=kv_step_checked(p,mut state,id)?}
+    let output=Vec.new<u64>()
+    for i in 0..steps{
+        let n=kv_argmax(logits)?
+        output.push(n)
+        if n==p.graph.dims.eos||i+1==steps{break}
+        logits=kv_step_checked(p,mut state,n)?
+    }
+    if !altra.session.unchanged(p.model){fail .StaleModel}
+    let reserved=altra.kv.reserved_bytes(state.kv)
+    let allocated=altra.kv.allocated_payload_bytes(state.kv)
+    if allocated!=altra.kv.resident_bytes(state.kv){fail .StateIdentity}
+    "{\"schema\":1,\"model_sha256\":${std.json.encode(std.enc.hex_32(p.identity))},\"k_precision\":${std.json.encode(altra.kv.precision_name(kt))},\"v_precision\":${std.json.encode(altra.kv.precision_name(vt))},\"context\":${p.capacity},\"committed_positions\":${state.position},\"page_tokens\":${altra.kv.PAGE_TOKENS},\"pages\":${altra.kv.page_count(state.kv)},\"reserved_kv_payload_bytes\":$reserved,\"allocated_kv_payload_bytes\":$allocated,\"f32_reference_reserved_bytes\":${p.fit.state_bytes},\"workspace_reservation_is_conservative_f32\":true,\"token_ids\":${kv_ids_json(output)},\"raw_ids_only\":true,\"causal_attention\":true,\"recurrence_supported\":false,\"precision_experimental\":${kt!=.F32||vt!=.F32}}"
+}
+pub fn kv_precision_compare(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precision,prompt:[u64],steps:u64)->str
+ needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error,altra.policy.AdmissionError}{
+    let .Some(mode)=kv_precision_mode(p) else{fail .UnsupportedMetadata}
+    if !kv_run_valid(p,prompt,steps){fail .ContextFull}
+    // Two live states and a bounded prefix-copy witness are explicitly admitted.
+    let accounting=altra.session.accounting(p.model)?
+    if accounting.workspace_reserved<p.fit.workspace_bytes+2*p.fit.state_bytes{fail .Budget}
+    let baseline=state_for(p.graph,p.identity,p.capacity,mode)?
+    let typed=state_for_precision(p.graph,p.identity,p.capacity,mode,kt,vt)?
+    let a=Vec.new<f32>()
+    let b=Vec.new<f32>()
+    let trace="{\"schema\":1,\"model_sha256\":${std.json.encode(std.enc.hex_32(p.identity))},\"k_precision\":${std.json.encode(altra.kv.precision_name(kt))},\"v_precision\":${std.json.encode(altra.kv.precision_name(vt))},\"context\":${p.capacity},\"teacher_forced_decode\":true,\"per_token\":["
+    let match_all=true
+    let prefill_match=true
+    for i in 0..prompt.len(){
+        a=kv_step_checked(p,mut baseline,prompt[i])?
+        b=kv_step_checked(p,mut typed,prompt[i])?
+        if kv_argmax(a)?!=kv_argmax(b)?{prefill_match=false}
+        if i!=0{trace.push(",")}
+        trace.push(kv_pair_json(a,b,"prefill",i)?)
+    }
+    let first_rows=prompt.len()
+    let base_ids=Vec.new<u64>()
+    let typed_ids=Vec.new<u64>()
+    let cache_equal:Option<bool>=.None
+    let dtype_refused=false
+    let model_refused=false
+    // Check actual same-type prefix reuse and wrong-type refusal before a
+    // native continuation, rather than reporting a synthetic KV conversion.
+    let wrong=if kt==.F32{altra.kv.Precision.F16}else{altra.kv.Precision.F32}
+    dtype_refused=(try altra.kv.copy_prefix_as(typed.kv,typed.position,p.capacity,wrong,vt)).is_err()
+    for i in 0..steps{
+        let n=kv_argmax(a)?
+        let m=kv_argmax(b)?
+        base_ids.push(n);typed_ids.push(m)
+        if n!=m{match_all=false}
+        if first_rows+i>0{trace.push(",")}
+        trace.push(kv_pair_json(a,b,"decode",typed.position-1)?)
+        if n==p.graph.dims.eos||i+1==steps{break}
+        if i==0{
+            let copy=altra.kv.copy_prefix_as(typed.kv,typed.position,p.capacity,kt,vt)?
+            let cached=State{identity:typed.identity,mode:typed.mode,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
+            let bad=typed.identity
+            bad[0]=bad[0]^1
+            let denied:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,bad,mut cached,n)
+            model_refused=denied.is_none()&&cached.position==typed.position
+            let cached_out=kv_step_checked(p,mut cached,n)?
+            b=kv_step_checked(p,mut typed,n)?
+            let equal=cached_out.len()==b.len()
+            if equal{for j in 0..b.len(){if std.f32.to_bits(cached_out[j])!=std.f32.to_bits(b[j]){equal=false;break}}}
+            cache_equal=.Some(equal&&altra.kv.allocated_payload_bytes(cached.kv)==altra.kv.allocated_payload_bytes(typed.kv))
+        }else{b=kv_step_checked(p,mut typed,n)?}
+        a=kv_step_checked(p,mut baseline,n)?
+    }
+    if !altra.session.unchanged(p.model){fail .StaleModel}
+    let allocated=altra.kv.allocated_payload_bytes(typed.kv)
+    if allocated!=altra.kv.resident_bytes(typed.kv){fail .StateIdentity}
+    let parity=if cache_equal is .Some(x){if x{"true"}else{"false"}}else{"null"}
+    trace.push("],\"baseline_decode_ids\":${kv_ids_json(base_ids)},\"typed_teacher_forced_argmax_ids\":${kv_ids_json(typed_ids)},\"prefill_argmax_gate_passed\":$prefill_match,\"decode_argmax_gate_passed\":$match_all,\"all_argmax_gate_passed\":${prefill_match&&match_all},\"cached_continuation_exact_logits\":$parity,\"changed_dtype_refused\":$dtype_refused,\"changed_model_identity_refused\":$model_refused,\"committed_positions\":${typed.position},\"page_tokens\":${altra.kv.PAGE_TOKENS},\"pages\":${altra.kv.page_count(typed.kv)},\"reserved_kv_payload_bytes\":${altra.kv.reserved_bytes(typed.kv)},\"allocated_kv_payload_bytes\":$allocated,\"f32_reference_reserved_bytes\":${p.fit.state_bytes},\"f32_reference_allocated_bytes\":${altra.kv.allocated_payload_bytes(baseline.kv)},\"comparison_workspace_reserved_bytes\":${accounting.workspace_reserved},\"causal_attention\":true,\"recurrence_supported\":false,\"quality_scope\":\"bounded exact prefill and decode argmax on identical teacher-forced inputs; no broad qualification\"}")
+    trace
 }

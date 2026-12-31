@@ -1,0 +1,7 @@
+# Linux CPU topology and explicit inherited execution policy
+
+`cpu-topology` emits kernel-visible process-allowed CPU IDs/logical count, online CPU count, SMT sibling-derived physical core count (only if complete), root cgroup v2 cpuset and quota, NUMA node memberships restricted to allowed CPUs, raw kernel core-type and CPU capacity values. Missing filesystem/sysfs entries are null; no inferred VM identity, P/E classification or energy measurement. Nested/nonstandard cgroup mount mapping remains unsupported. Linux x86/ARM use the same kernel interfaces; actual ARM hosted evidence separate.
+
+`cpu-policy-run AFFINITY_OR_INHERIT PREFILL_THREADS inherit inherit cpu cpu <generate raw-ID options>` validates already-inherited process affinity against an explicit exact CPU list or inherit. Requested primary workers must fit process allowed CPUs and known quota; prefill threads must equal requested ordinary workers. Separate phase scheduling, priority changes, NUMA allocation, GPU device and BLAS controls are explicitly unsupported. No affinity mutation, OS tweaks or silent fallback. Use operator-chosen taskset externally to constrain affinity. Ordinary generation follows existing model validation, thread clamping and exact digest policy. Unknown cgroup quota remains visibly unknown and kernel enforcement still applies.
+
+The new wrapper does not claim physical GPU/ARM/Windows/macOS or full C12-R2 switch coverage.

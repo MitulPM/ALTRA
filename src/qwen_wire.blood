@@ -5,7 +5,7 @@ namespace altra.qwen_wire
 pub enum Protocol {Responses,Messages,Count}
 @derive(Copy)
 pub enum Error {Malformed,Unsupported,Duplicate,ModelRequired,ModelNotFound,Messages,Limit,Stream,Greedy,State}
-pub struct Request{pub messages:Vec<altra.lfmtokenizer.ChatMessage>,pub steps:u64,pub instructions:Option<str>}
+pub struct Request{pub messages:Vec<altra.lfmtokenizer.ChatMessage>,pub steps:u64,pub instructions:Option<str>,pub stream:bool}
 priv fn valid(s:str)->bool{s.len()<=1024&&!s.contains("\0")}
 priv fn empty_array(c:std.json.Cursor)->bool{
     if (try std.json.Cursor.kind(c))!=.Ok(.Array){return false}
@@ -107,7 +107,7 @@ pub fn parse(bytes:[u8],p:Protocol)->Request fails {Error}{
     let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{fail .Malformed}
     if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){fail .Malformed}
     let seen=Vec.new<str>();let model=false;let input:Option<Vec<altra.lfmtokenizer.ChatMessage>>=.None
-    let system:Option<str>=.None;let steps:Option<u64>=.None
+    let system:Option<str>=.None;let steps:Option<u64>=.None;let stream=false
     while true{
         let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{fail .Malformed}
         let .Some(f)=n else{break}
@@ -130,7 +130,7 @@ pub fn parse(bytes:[u8],p:Protocol)->Request fails {Error}{
             if s==0||s>altra.local_http.GENERATION_LIMIT{fail .Limit}
             steps=.Some(s)
         }else if p!=.Count&&k=="stream"{
-            if (try std.json.Cursor.as_bool(f.value))!=.Ok(false){fail .Stream}
+            let .Ok(b)=try std.json.Cursor.as_bool(f.value) else{fail .Stream};stream=b
         }else if p!=.Count&&k=="temperature"{
             if (try std.json.Cursor.as_f64(f.value))!=.Ok(0.0){fail .Greedy}
         }else if p!=.Count&&k=="top_p"{
@@ -150,12 +150,12 @@ pub fn parse(bytes:[u8],p:Protocol)->Request fails {Error}{
         out.push(altra.lfmtokenizer.ChatMessage{role:.System,content:move s})
     }
     for e in m{out.push(altra.lfmtokenizer.ChatMessage{role:e.role,content:e.content.clone()})}
-    Request{messages:move out,steps:if p==.Count{0}else{steps??altra.local_http.GENERATION_LIMIT},instructions:move applied}
+    Request{messages:move out,steps:if p==.Count{0}else{steps??altra.local_http.GENERATION_LIMIT},instructions:move applied,stream:stream}
 }
 pub fn error(p:Protocol,e:Error)->altra.local_http.Reply{
     let status:u64=if e is .ModelNotFound{404}else{400}
     let code=match e{.Malformed=>"invalid_request",.Unsupported=>"unsupported_parameter",.Duplicate=>"duplicate_parameter",
-        .ModelRequired=>"model_required",.ModelNotFound=>"model_not_found",.Messages=>"invalid_messages",.Limit=>"max_tokens_out_of_range",.Stream=>"stream_unsupported",.Greedy=>"greedy_only",.State=>"state_unsupported"}
+        .ModelRequired=>"model_required",.ModelNotFound=>"model_not_found",.Messages=>"invalid_messages",.Limit=>"max_tokens_out_of_range",.Stream=>"invalid_stream_parameter",.Greedy=>"greedy_only",.State=>"state_unsupported"}
     if p==.Responses{return altra.openai_subset.error(status,code,"Unsupported or invalid local plain-message request: ${code}.",.None)}
     anthropic_error(status,"Unsupported or invalid local plain-message request: ${code}.")
 }
@@ -178,12 +178,13 @@ pub fn message(id:str,text:str,input:u64,output:u64,stop:bool)->altra.local_http
 pub fn count(input:u64)->altra.local_http.Reply{
     altra.local_http.Reply{status:200,json:"{\"input_tokens\":$input}"}
 }
-test "Plain wire request strict unsupported state and streaming"{
+test "Plain wire request strict state and typed streaming"{
     let req=parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Hello\"}]}],\"store\":false}"),.Responses)?
     assert req.messages.len()==1&&req.messages[0].content=="Hello"
     let a=parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"system\":[{\"type\":\"text\",\"text\":\"strict\"}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"),.Count)?
     assert a.messages.len()==2&&a.steps==0
     assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"input\":\"Hi\",\"previous_response_id\":\"x\"}"),.Responses)) is .Err(.State)
-    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"input\":\"Hi\",\"stream\":true}"),.Responses)) is .Err(.Stream)
+    assert parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"input\":\"Hi\",\"stream\":true}"),.Responses)?.stream
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"input\":\"Hi\",\"stream\":1}"),.Responses)) is .Err(.Stream)
     assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"),.Messages)) is .Err(.Limit)
 }

@@ -225,7 +225,7 @@ mandatory local bearer, role/content/finish and opt-in usage. `serve-local-qwen-
 `serve qwen` remains native raw generation and tokenizer/template only.
 
 `serve qwen-api <exact Qwen2.5 GGUF> <port> <connections>` or
-`serve-local-qwen-api` enables plain sync/live-SSE chat, plus synchronous Responses, Messages
-and Count Tokens subsets. State, Responses/Messages SSE, tools,
+`serve-local-qwen-api` enables plain sync/live-SSE Chat, Responses and Messages,
+plus synchronous Count Tokens. State, tools,
 media and vendor fallback are not implemented. Other serve profiles
 retain their prior exact route inventory.

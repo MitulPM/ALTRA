@@ -320,12 +320,12 @@ OpenAI/Anthropic features, model behavior, or a vendor-hosted product.
 The exact admitted resident Qwen2.5 model is still `qwen25-pinned-q8`;
 no alternate model or backend can be selected. No downloads, remote
 requests, model fallback, stored conversation, tool execution, media,
-reasoning, or implicit background work. Responses and Messages themselves
-remain synchronous: unsupported fields and duplicate parameters are
-rejected, including `previous_response_id`, `conversation`, `thread`,
-`tools`, and `stream:true` on those protocols. Their distinct event
-sequencing remains unimplemented. Chat SSE inherits the verified
-separate chat path; no buffered tokens are called streaming.
+reasoning, or implicit background work. Responses and Messages both support synchronous JSON (default) and
+native live SSE with typed `stream:true`. Unsupported fields and duplicate
+parameters are rejected, including `previous_response_id`, `conversation`,
+`thread`, and `tools`. Count Tokens does not accept streaming or generation
+options. The three SSE profiles share one actual resident graph cursor and
+UTF-8 boundary handling; no buffered tokens are called streaming.
 
 Responses accepts a single input string or typed message items with
 plain string or text content blocks (`input_text`, and `output_text`
@@ -340,7 +340,7 @@ token, or `status:incomplete` with `incomplete_details.reason:
 max_output_tokens` on length. Usage counts actual rendered prompt and
 generated token IDs including the admitted end token. Cache/reasoning
 counts are 0 because no such execution exists. `store:false`,
-`background:false`, `stream:false`, greedy temperature 0/top_p 1
+`background:false`, optional Boolean `stream` (default false), greedy temperature 0/top_p 1
 only; max_output_tokens default 16, range 1..16.
 
 Messages accepts alternating user/assistant plain text messages with
@@ -356,6 +356,31 @@ message, and at most 64 rendered input IDs; no truncation. Actual
 generated text may be inaccurate as a model behavior, even when
 byte/token protocol parity is exact.
 
+### Live Responses and Messages event contracts
+
+- Responses SSE sends `response.created` and `response.in_progress` with
+  the same local response ID, empty output and unavailable usage; then
+  `response.output_item.added` and `response.content_part.added` for the
+  assistant text item. Real UTF-8 text deltas use `response.output_text.delta`
+  with matching item ID, indices and monotonically increasing sequence
+  numbers. On success it sends `response.output_text.done`,
+  `response.content_part.done`, `response.output_item.done`, then
+  `response.completed` (EOS) or `response.incomplete` (max tokens).
+  Final response, item and text agree with the ordinary nonstream result,
+  including actual token usage; no logprobs are invented.
+- Messages SSE sends `message_start` with exact input usage and zero
+  generated tokens, `content_block_start`, real
+  `content_block_delta` text events, `content_block_stop`,
+  `message_delta` with exact final cumulative usage and stop reason,
+  then `message_stop`. All text blocks use index 0.
+- Both protocols send named SSE events with JSON data. No Chat-style
+  `[DONE]` is emitted for Responses or Messages. If execution fails after
+  headers, an appropriate protocol-specific `error` event is sent when
+  still writable; the stream closes without any terminal success event.
+  On disconnect, the shared cursor checks peer status at graph token
+  boundaries and stops additional generation; one in-flight step can finish.
+  No server-side state, resumable streams or implicit retry is provided.
+
 Authentication and refusal: all routes require the same random local
 64-hex secret. On Messages/Count only, `x-api-key` may replace bearer;
 both together are refused. Optional `anthropic-version` must be
@@ -369,6 +394,8 @@ Protocol shape sources (research only, no external API requests by ALTRA):
 [OpenAI generated Response type](https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response.py),
 [output message](https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response_output_message.py),
 [token usage](https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response_usage.py),
+[OpenAI Responses streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events),
+[Anthropic streaming messages](https://platform.claude.com/docs/en/build-with-claude/streaming),
 [Anthropic Create Message](https://platform.claude.com/docs/en/api/messages/create)
 and [Count Tokens](https://platform.claude.com/docs/en/api/messages/count_tokens).
 
@@ -376,3 +403,5 @@ and [Count Tokens](https://platform.claude.com/docs/en/api/messages/count_tokens
 python3 tests/verify_qwen_wire_api.py --altra /local/altra \
   --qwen /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf
 ```
+
+Live stream witness: `python3 tests/verify_qwen_wire_sse.py --altra /local/altra --qwen /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf` (uses sequential disposable model copies for real stale-file failure tests).

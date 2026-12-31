@@ -27,10 +27,11 @@ def audit():
     assert expected=={("POST","/v1/responses"),("POST","/v1/messages"),("POST","/v1/messages/count_tokens")}
     actual={(m.upper(),p) for p,item in SPEC["paths"].items() for m in resolve(item)}
     assert actual==base|expected and len(actual)==13
-    assert SPEC["x-altra-streaming"]=={"chat":True,"responses":False,"messages":False} and SPEC["x-altra-stateful"] is False
+    assert SPEC["x-altra-streaming"]=={"chat":True,"responses":True,"messages":True} and SPEC["x-altra-stateful"] is False
     req=SPEC["components"]["schemas"]
     assert conforms({"model":MODEL,"input":"Hi","store":False},req["ResponsesRequest"])
-    assert not conforms({"model":MODEL,"input":"Hi","stream":True},req["ResponsesRequest"])
+    assert conforms({"model":MODEL,"input":"Hi","stream":True},req["ResponsesRequest"])
+    assert not conforms({"model":MODEL,"input":"Hi","stream":1},req["ResponsesRequest"])
     assert not conforms({"model":MODEL,"input":"Hi","previous_response_id":"resp_x"},req["ResponsesRequest"])
     assert conforms({"model":MODEL,"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"max_tokens":4},req["MessagesRequest"])
     assert not conforms({"model":MODEL,"messages":[{"role":"user","content":"Hi"}]},req["MessagesRequest"])
@@ -86,7 +87,7 @@ def verify(binary,model):
         assert req("/v1/models")["data"][0]["id"]==MODEL
         caps=req("/altra/v1/capabilities")
         assert caps["openai_responses_subset"] and caps["anthropic_messages_subset"] and caps["anthropic_count_tokens_subset"]
-        assert not caps["responses_streaming"] and not caps["messages_streaming"] and not caps["previous_response_id"] and not caps["tools_supported"]
+        assert caps["responses_streaming"] and caps["messages_streaming"] and not caps["previous_response_id"] and not caps["tools_supported"]
         proof=[];ids_seen=set();responses=[]
         for number,((messages,n),(prompt,ids,text,_)) in enumerate(zip(cases,expected)):
             system=messages[0]["content"];user=messages[1]["content"]
@@ -122,7 +123,7 @@ def verify(binary,model):
         assert shared["choices"][0]["message"]["content"]==prior[2] and shared["usage"]["prompt_tokens"]==len(prior[0])
         bad={"model":MODEL,"input":"Hi"}
         for extra,code in [
-            ({"stream":True},"stream_unsupported"),({"store":True},"state_unsupported"),({"background":True},"state_unsupported"),
+            ({"stream":1},"invalid_stream_parameter"),({"store":True},"state_unsupported"),({"background":True},"state_unsupported"),
             ({"previous_response_id":responses[0]["id"]},"state_unsupported"),({"conversation":"x"},"state_unsupported"),
             ({"tools":[{"type":"function"}]},"unsupported_parameter"),({"temperature":.9},"greedy_only"),({"max_output_tokens":17},"max_tokens_out_of_range")]:
             assert req("/v1/responses",dict(bad,**extra),400)["error"]["code"]==code
@@ -131,7 +132,7 @@ def verify(binary,model):
         assert req("/v1/responses",dict(bad,input=[{"type":"function_call_output","call_id":"x","output":"y"}]),400)["error"]["code"]=="invalid_messages"
         assert req("/v1/responses",dict(bad,input=[{"role":"user","content":[{"type":"input_image","image_url":"https://invalid.example"}]}]),400)["error"]["code"]=="invalid_messages"
         a={"model":MODEL,"messages":[{"role":"user","content":"Hi"}],"max_tokens":2}
-        for extra in [{"stream":True},{"tools":[]},{"thinking":{"type":"enabled"}},{"temperature":.2},{"max_tokens":17},{"messages":[{"role":"user","content":[{"type":"image","source":{}}]}]}]:
+        for extra in [{"stream":1},{"tools":[]},{"thinking":{"type":"enabled"}},{"temperature":.2},{"max_tokens":17},{"messages":[{"role":"user","content":[{"type":"image","source":{}}]}]}]:
             assert req("/v1/messages",dict(a,**extra),400)["error"]["type"]=="invalid_request_error"
         assert req("/v1/messages",a,401,auth="none")["error"]["type"]=="authentication_error"
         assert req("/v1/messages",a,401,auth="none",headers={"x-api-key":"0"*64})["error"]["type"]=="authentication_error"
@@ -148,7 +149,7 @@ def verify(binary,model):
                 "source_exact_routes":audit(),"actual_schema_validated_responses":count,"actual_cli_parity":proof,
                 "stateless_item_replay":{"input_tokens":len(prompt),"actual_native_ids":ids,"actual_text":text},
                 "plain_multiple_blocks_concatenate_exactly":True,"anthropic_count_matches_native_template_and_usage":True,"unique_ids":True,"strict_bearer_and_x_api_key":True,
-                "state_tools_media_streaming_refused":True,"no_server_side_response_retrieval":True,"shared_chat_regression":True,"no_hidden_model_fallback":True}
+                "state_tools_media_malformed_stream_refused":True,"no_server_side_response_retrieval":True,"shared_chat_regression":True,"no_hidden_model_fallback":True}
     finally:
         if process.poll() is None:process.kill();process.wait()
 if __name__=="__main__":

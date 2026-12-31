@@ -1,0 +1,77 @@
+namespace altra.tensor_regex
+
+// Bounded, anchored ASCII regular subset for tensor names (no backtracking or
+// capture state). Full match only, literals, escaped punctuation, '.', positive
+// classes/ranges and ?/*/+. Deliberately refuses groups, alternation, counted
+// repeats, lookaround/backreferences, non-ASCII and malformed expressions.
+pub struct Atom {pub accepted:Vec<u8>,pub repeat:u8}
+pub fn compile(p:str)->Option<Vec<Atom>>{
+    if p.len()<3||p.len()>256||p.byte(0)!=94||p.byte(p.len()-1)!=36{return .None}
+    let atoms=Vec.new<Atom>()
+    let i:u64=1
+    let end=p.len()-1
+    while i<end{
+        let flags=Vec.filled<u8>(128,0)
+        let c=p.byte(i);i+=1
+        if c==46{for b in 32..127{flags[b]=1}}
+        else if c==91{
+            if i>=end||p.byte(i)==93||p.byte(i)==94{return .None}
+            while i<end&&p.byte(i)!=93{
+                let a=p.byte(i);i+=1
+                if a<32||a>=127||a==91||a==92||a==45{return .None}
+                let b=a
+                if i+1<end&&p.byte(i)==45&&p.byte(i+1)!=93{
+                    b=p.byte(i+1);i+=2
+                    if b<a||b>=127||b==92{return .None}
+                }
+                for n in a.to_u64()..b.to_u64()+1{flags[n]=1}
+            }
+            if i>=end||p.byte(i)!=93{return .None}
+            i+=1
+        }else{
+            let t=c
+            if c==92{
+                if i>=end{return .None}
+                t=p.byte(i);i+=1
+                if !(t==46||t==92||t==91||t==93||t==42||t==43||t==63||t==94||t==36||t==40||t==41||t==124||t==123||t==125||t==45){return .None}
+            }else if c==42||c==43||c==63||c==94||c==36||c==40||c==41||c==124||c==123||c==125||c==93{return .None}
+            if t<32||t>=127{return .None}
+            flags[t.to_u64()]=1
+        }
+        let repeat:u8=0
+        if i<end{let q=p.byte(i);if q==63{repeat=1;i+=1}else if q==42{repeat=2;i+=1}else if q==43{repeat=3;i+=1}}
+        atoms.push(Atom{accepted:move flags,repeat:repeat})
+    }
+    if atoms.len()==0{.None}else{.Some(move atoms)}
+}
+pub fn matches(atoms:[Atom],name:str)->bool{
+    if name.len()==0||name.len()>512{return false}
+    for b in std.bytes.of_str(name){if b<32||b>=127{return false}}
+    let prev=Vec.filled<u8>(name.len()+1,0);prev[0]=1
+    let next=Vec.filled<u8>(name.len()+1,0)
+    for a in atoms{
+        next[0]=if a.repeat==1||a.repeat==2{prev[0]}else{0}
+        for j in 1..name.len()+1{
+            let yes=a.accepted[name.byte(j-1).to_u64()]==1
+            let matched=if a.repeat==0{yes&&prev[j-1]==1}
+                else if a.repeat==1{prev[j]==1||(yes&&prev[j-1]==1)}
+                else if a.repeat==2{prev[j]==1||(yes&&next[j-1]==1)}
+                else{yes&&(prev[j-1]==1||next[j-1]==1)}
+            next[j]=if matched{1}else{0}
+        }
+        for j in 0..name.len()+1{prev[j]=next[j]}
+    }
+    prev[name.len()]==1
+}
+test "tensor regex bounded full matches and deterministic rejection of unsupported syntax"{
+    let .Some(a)=compile("^blk\\.[0-9]+\\.ffn_down\\.weight$") else{assert false;return}
+    assert matches(a,"blk.0.ffn_down.weight")
+    assert matches(a,"blk.123.ffn_down.weight")
+    assert !matches(a,"xblk.1.ffn_down.weight")
+    assert !matches(a,"blk..ffn_down.weight")
+    let .Some(b)=compile("^foo.*bar[ab]?z+$") else{assert false;return}
+    assert matches(b,"foobarazzz")
+    assert matches(b,"fooXbarz")
+    assert !matches(b,"fooXbar")
+    for p in ["(abc)","^foo|bar$","^a{2}$","^a**$","^[]$","^a\\1$","^[z-a]$"]{assert compile(p).is_none()}
+}

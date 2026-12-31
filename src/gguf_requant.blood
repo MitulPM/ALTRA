@@ -1,11 +1,12 @@
 namespace altra.gguf_merge
 
-// Explicit, bounded Q8_0 -> smaller native GGML weight rows. Preserves
+// Explicit, bounded FP32/F16/BF16/Q8_0 -> smaller native GGML weight rows. Preserves
 // unselected tensor bytes and metadata except the stale global file-type
 // hint; adds source digest/target manifest. No quality or universal-runtime
 // claim. Source remains read-only, destination kernel no-replace publication.
 priv const REQUANT_CAP:u64=512*1024*1024
 priv const REQUANT_COLS:u64=32768
+priv const MIXED:u32=4294967295
 
 @derive(Copy,Eq)
 pub enum RequantError {
@@ -27,6 +28,8 @@ pub struct RequantResult {
     pub changed_tensors:u64
     pub preserved_tensors:u64
     pub target:u32
+    pub requantized_tensors:u64
+    pub recipe_sha256:str
     pub durable:bool
     pub temp_clean:bool
 }
@@ -42,22 +45,25 @@ priv struct RequantPlan {
     payload:u64
     changed:u64
     metadata_count:u64
+    requantized:u64
+    recipe_sha256:str
 }
 pub fn requant_target(code:u32)->bool {
-    code==2||code==3||code==6||code==7||code==10||code==11||code==12||code==13||code==14
+    code==2||code==3||code==6||code==7||code==8||code==10||code==11||code==12||code==13||code==14
 }
+priv fn source_type(code:u32)->bool{code==0||code==1||code==30||code==8}
 priv fn eligible(t:altra.gguf.TensorDesc,target:u32)->bool{
     // Preserve token embeddings, normalization, biases, non-weight tensors
-    // and all non-Q8 rows. Explicit selectors cannot override this policy.
-    if t.type_code!=8||t.dims.len()!=2||t.dims[0]>REQUANT_COLS||
+    // and unsupported source types. Explicit selectors cannot override this policy.
+    if !source_type(t.type_code)||t.dims.len()!=2||t.dims[0]>REQUANT_COLS||
        !t.name.ends_with(".weight")||t.name.contains("norm")||t.name.contains("embd")||
        t.name.contains("embed")||t.name.contains("bias"){return false}
     let .Some(dst)=altra.quant_formats.row_bytes(target,t.dims[0]) else{return false}
-    let .Some(src)=altra.quant_formats.row_bytes(8,t.dims[0]) else{return false}
+    let .Some(src)=altra.quant_formats.row_bytes(t.type_code,t.dims[0]) else{return false}
     dst<src
 }
 priv fn raw_candidate(t:altra.gguf.TensorDesc)->bool{
-    t.type_code==8&&t.dims.len()==2&&t.name.ends_with(".weight")&&
+    source_type(t.type_code)&&t.dims.len()==2&&t.name.ends_with(".weight")&&
       !t.name.contains("norm")&&!t.name.contains("embd")&&!t.name.contains("embed")&&!t.name.contains("bias")
 }
 // Similar to the catalog contract: the operator controls trusted ancestors;
@@ -82,12 +88,36 @@ priv fn digest_fd(fd:std.os.Fd,n:u64)->str needs {std.sys.Fs} fails {std.sys.IoE
     }
     std.enc.hex_str(sha.finish())
 }
+priv struct Recipe {code:u32,matcher:Vec<altra.tensor_regex.Atom>}
+priv fn recipes(selectors:[str])->Vec<Recipe> fails {RequantError}{
+    if selectors.len()==0||selectors.len()>32{fail RequantError.Selection}
+    let result=Vec.new<Recipe>()
+    for spec in selectors{
+        if spec.len()>270{fail RequantError.Selection}
+        let colon:u64=0
+        for i in 0..spec.len(){if spec.byte(i)==58{colon=i;break}}
+        if colon==0||colon+1>=spec.len(){fail RequantError.Selection}
+        let role=spec[0..colon]
+        let code=MIXED
+        if role!="keep"{
+            let .Some(n):Option<u64>=try std.num.parse_u64(role) else{fail RequantError.Selection}
+            if n>std.u32.MAX.to_u64()||!requant_target(n.to_u32()){fail RequantError.UnsupportedTarget}
+            code=n.to_u32()
+        }
+        let .Some(a)=altra.tensor_regex.compile(spec[colon+1..spec.len()]) else{fail RequantError.Selection}
+        result.push(Recipe{code:code,matcher:move a})
+    }
+    result
+}
 priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str])->RequantPlan
     fails {RequantError,MergeError}{
-    if !requant_target(target)||!altra.quant_encode.can_encode(target){fail RequantError.UnsupportedTarget}
+    if target!=MIXED&&(!requant_target(target)||!altra.quant_encode.can_encode(target)){fail RequantError.UnsupportedTarget}
     if selectors.len()==0||selectors.len()>262144{fail RequantError.Selection}
-    let all=selectors.len()==1&&selectors[0]=="all-linear"
-    if !all{
+    let mixed=target==MIXED
+    let rules=if mixed{recipes(selectors)?}else{Vec.new<Recipe>()}
+    let hits=Vec.filled<u64>(rules.len(),0)
+    let all=!mixed&&selectors.len()==1&&selectors[0]=="all-linear"
+    if !all&&!mixed{
         let names=Vec.with_capacity<str>(selectors.len())
         for n in selectors{if n.len()==0{fail RequantError.Selection};names.push(n.clone())}
         names.sort()
@@ -95,31 +125,62 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
     }
     let h=source.h
     if h.big_endian{fail MergeError.BigEndian}
+    if mixed{
+        if h.tensors.len()>4096{fail RequantError.SourceLimit}
+        let work:u64=0
+        for t in h.tensors{
+            if t.name.len()>512{fail RequantError.Selection}
+            for r in rules{work+=r.matcher.len()*(t.name.len()+1);if work>64000000{fail RequantError.SourceLimit}}
+        }
+    }
     let changed:u64=0
+    let requantized:u64=0
     let relative:u64=0
     let plans=Vec.with_capacity<RequantTensor>(h.tensors.len())
     for t in h.tensors{
         let wanted=if all{raw_candidate(t)}else{false}
-        if !all{for key in selectors{if key==t.name{wanted=true}}}
-        if wanted&&!eligible(t,target){fail RequantError.Selection}
-        let code=if wanted{target}else{t.type_code}
+        let selected_code=target
+        if mixed{
+            let keep=false
+            let found:u64=0
+            for i in 0..rules.len(){
+                let r=rules[i]
+                if altra.tensor_regex.matches(r.matcher,t.name){
+                    hits[i]+=1
+                    if r.code==MIXED{keep=true}
+                    else{found+=1;selected_code=r.code}
+                }
+            }
+            if found>1{fail RequantError.Selection}
+            wanted=found==1&&!keep
+        }else if !all{for key in selectors{if key==t.name{wanted=true}}}
+        if wanted&&!eligible(t,selected_code){fail RequantError.Selection}
+        let code=if wanted{selected_code}else{t.type_code}
         let size=t.byte_len
         if wanted{
-            let .Some(stride)=altra.quant_formats.row_bytes(target,t.dims[0]) else{fail RequantError.Selection}
+            let .Some(stride)=altra.quant_formats.row_bytes(selected_code,t.dims[0]) else{fail RequantError.Selection}
             if t.dims[1]>std.sys.MAX_FILE_LEN/stride{fail MergeError.Overflow}
             size=stride*t.dims[1]
             changed+=1
+            if t.type_code==8{requantized+=1}
         }
         relative=align_up(relative,h.alignment)?
         plans.push(RequantTensor{selected:wanted,code:code,relative:relative,bytes:size})
         relative=checked_add(relative,size)?
     }
-    if changed==0||(!all&&changed!=selectors.len()){fail RequantError.Selection}
+    if changed==0||(!mixed&&!all&&changed!=selectors.len()){fail RequantError.Selection}
+    for n in hits{if n==0{fail RequantError.Selection}}
+    let recipe=""
+    if mixed{
+        let text="ALTRA-QUANT-RECIPE-v1\n"
+        for i in 0..h.tensors.len(){let t=h.tensors[i];let p=plans[i];text.push("${std.json.encode(t.name)}:${t.type_code}:${p.code}:${p.bytes}\n")}
+        recipe=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+    }
     let payload=align_up(relative,h.alignment)?
     let qversion_missing=altra.gguf.metadata_index(h,"general.quantization_version").is_none()
     if !qversion_missing&&altra.gguf.metadata_uint(source.prefix,h,"general.quantization_version")!=.Ok(2){fail RequantError.PriorQuantization}
     let count:u64=2+if qversion_missing{1}else{0}
-    let header_bytes:u64=24+12+"altra.requant.source_sha256".len()+8+expected.len()+12+"altra.requant.target_type".len()+4
+    let header_bytes:u64=24+12+"altra.requant.source_sha256".len()+8+expected.len()+if mixed{12+"altra.requant.recipe_sha256".len()+8+recipe.len()}else{12+"altra.requant.target_type".len()+4}
     if qversion_missing{header_bytes=checked_add(header_bytes,12+"general.quantization_version".len()+4)?}
     for m in h.metadata{
         if m.key.starts_with("altra.requant."){fail RequantError.PriorQuantization}
@@ -140,7 +201,7 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
     }
     if qversion_missing{write_string(mut b,"general.quantization_version");b.push_u32_le(4);b.push_u32_le(2)}
     write_string(mut b,"altra.requant.source_sha256");b.push_u32_le(8);write_string(mut b,expected)
-    write_string(mut b,"altra.requant.target_type");b.push_u32_le(4);b.push_u32_le(target)
+    if mixed{write_string(mut b,"altra.requant.recipe_sha256");b.push_u32_le(8);write_string(mut b,recipe)}else{write_string(mut b,"altra.requant.target_type");b.push_u32_le(4);b.push_u32_le(target)}
     for i in 0..h.tensors.len(){
         let t=h.tensors[i];let p=plans[i]
         write_string(mut b,t.name);b.push_u32_le(t.dims.len().to_u32())
@@ -149,13 +210,15 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
     }
     while b.len()%h.alignment!=0{b.push_byte(0)}
     if b.len()!=header_bytes{fail RequantError.VerifyFailed}
-    RequantPlan{header:std.bytes.Bytes.into_vec(move b),tensors:move plans,payload:payload,changed:changed,metadata_count:count}
+    RequantPlan{header:std.bytes.Bytes.into_vec(move b),tensors:move plans,payload:payload,changed:changed,metadata_count:count,requantized:requantized,recipe_sha256:move recipe}
 }
 // Shared deterministic encoder; independent post-write pass recomputes each
 // selected source row, compares encoded bytes, and dequantizes every block.
-priv fn encode_q8_row(src:[u8],target:u32,mut row:[f32],mut packed:[u8])
+priv fn encode_source_row(src:[u8],source:u32,target:u32,mut row:[f32],mut packed:[u8])
     fails {altra.cpu.CpuError}{
-    altra.cpu.decode_q8_0_row(src,mut row)?
+    let .Some(layout)=altra.quant_formats.layout(source) else{fail altra.cpu.CpuError.UnsupportedFormat}
+    if row.len()%layout.elements!=0||src.len()!=row.len()/layout.elements*layout.bytes{fail altra.cpu.CpuError.Shape}
+    for i in 0..row.len()/layout.elements{altra.quant_formats.decode_block(source,src[i*layout.bytes..(i+1)*layout.bytes],mut row[i*layout.elements..(i+1)*layout.elements])?}
     altra.quant_encode.encode_row(target,row,mut packed)?
 }
 priv fn stream_payload(source_fd:std.os.Fd,out_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPlan,mut sha:std.crypto.Sha256)
@@ -166,14 +229,14 @@ priv fn stream_payload(source_fd:std.os.Fd,out_fd:std.os.Fd,h:altra.gguf.ModelHe
         pad(out_fd,mut sha,dst.relative-pos)?
         pos=dst.relative
         if dst.selected{
-            let .Some(src_stride)=altra.quant_formats.row_bytes(8,t.dims[0]) else{fail RequantError.Selection}
+            let .Some(src_stride)=altra.quant_formats.row_bytes(t.type_code,t.dims[0]) else{fail RequantError.Selection}
             let .Some(dst_stride)=altra.quant_formats.row_bytes(dst.code,t.dims[0]) else{fail RequantError.Selection}
             let row=Vec.filled<f32>(t.dims[0],0.0)
             let packed=Vec.filled<u8>(dst_stride,0)
             for r in 0..t.dims[1]{
                 if std.tasks.scope_cancelled(){fail RequantError.Cancelled}
                 let raw=std.sys.Fs.read_exact_at(source_fd,t.offset+r*src_stride,src_stride)?
-                encode_q8_row(raw,dst.code,mut row,mut packed)?
+                encode_source_row(raw,t.type_code,dst.code,mut row,mut packed)?
                 write_digest(out_fd,mut sha,packed)?
             }
         }else{
@@ -205,7 +268,7 @@ priv fn verify_requant(source_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPla
         if written.name!=t.name||written.dims!=t.dims||written.type_code!=planned.code||
            written.byte_len!=planned.bytes||written.relative_offset!=planned.relative{fail RequantError.VerifyFailed}
         if planned.selected{
-            let .Some(src_stride)=altra.quant_formats.row_bytes(8,t.dims[0]) else{fail RequantError.VerifyFailed}
+            let .Some(src_stride)=altra.quant_formats.row_bytes(t.type_code,t.dims[0]) else{fail RequantError.VerifyFailed}
             let .Some(dst_stride)=altra.quant_formats.row_bytes(planned.code,t.dims[0]) else{fail RequantError.VerifyFailed}
             let .Some(layout)=altra.quant_formats.layout(planned.code) else{fail RequantError.VerifyFailed}
             let row=Vec.filled<f32>(t.dims[0],0.0)
@@ -215,7 +278,7 @@ priv fn verify_requant(source_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPla
                 if std.tasks.scope_cancelled(){fail RequantError.Cancelled}
                 let raw=std.sys.Fs.read_exact_at(source_fd,t.offset+r*src_stride,src_stride)?
                 let generated=std.sys.Fs.read_exact_at(fd,written.offset+r*dst_stride,dst_stride)?
-                encode_q8_row(raw,planned.code,mut row,mut packed)?
+                encode_source_row(raw,t.type_code,planned.code,mut row,mut packed)?
                 if generated!=packed{fail RequantError.VerifyFailed}
                 for block in 0..t.dims[0]/layout.elements{
                     altra.quant_formats.decode_block(planned.code,generated[block*layout.bytes..(block+1)*layout.bytes],mut decoded)?
@@ -274,18 +337,60 @@ pub fn requantize(input:str,output:str,expected:str,target:u32,selectors:[str])-
     let synced:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
     RequantResult{path:output.clone(),input_sha256:input_hash,sha256:hash,input_bytes:st.len,
       output_bytes:p.header.len()+p.payload,changed_tensors:p.changed,preserved_tensors:source.h.tensor_count-p.changed,
-      target:target,durable:synced.is_some(),temp_clean:cleaned.is_some()}
+      target:target,requantized_tensors:p.requantized,recipe_sha256:p.recipe_sha256.clone(),durable:synced.is_some(),temp_clean:cleaned.is_some()}
 }
 pub fn run_requant(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     // <absolute-input> <absolute-new-output> <expected-source-sha>
     // <target-type> allow-lossy <all-linear | exact tensor names...>
     if args.len()<6||args[4]!="allow-lossy"{return 2}
     let target=std.num.parse_u64(args[3])??std.u64.MAX
-    if target>std.u32.MAX.to_u64(){return 2}
-    let result:Option<RequantResult>=try requantize(args[0],args[1],args[2],target.to_u32(),args[5..args.len()])
+    if target>=MIXED.to_u64(){return 2}
+    run_quantize(args[0],args[1],args[2],target.to_u32(),args[5..args.len()])?
+}
+pub fn run_mixed(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()<5||args[3]!="allow-lossy"{return 2}
+    run_quantize(args[0],args[1],args[2],MIXED,args[4..args.len()])?
+}
+priv fn run_quantize(input:str,output:str,sha:str,target:u32,selectors:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let result:Option<RequantResult>=try requantize(input,output,sha,target,selectors)
     let .Some(r)=result else{
         std.sys.Stdio.eprintln("Requantization refused; check source digest, supported target, compatible exact tensor selection, path or existing output.");return 2
     }
-    std.sys.Stdio.write_out("{\"schema\":1,\"lossy_requantization\":true,\"input_sha256\":${std.json.encode(r.input_sha256)},\"output_sha256\":${std.json.encode(r.sha256)},\"input_bytes\":${r.input_bytes},\"output_bytes\":${r.output_bytes},\"target_code\":${r.target},\"changed_tensors\":${r.changed_tensors},\"preserved_tensors\":${r.preserved_tensors},\"global_file_type_removed\":true,\"metadata_lineage_added\":true,\"output_verified\":true,\"runtime_validated\":false,\"quality_validated\":false,\"durable\":${r.durable},\"temp_clean\":${r.temp_clean}}\n")?
+    std.sys.Stdio.write_out("{\"schema\":1,\"lossy_requantization\":${r.requantized_tensors>0},\"requantized_tensors\":${r.requantized_tensors},\"high_precision_tensors_quantized\":${r.changed_tensors-r.requantized_tensors},\"input_sha256\":${std.json.encode(r.input_sha256)},\"output_sha256\":${std.json.encode(r.sha256)},\"input_bytes\":${r.input_bytes},\"output_bytes\":${r.output_bytes},\"target_code\":${if r.target==MIXED{"null"}else{"${r.target}"}},\"recipe_sha256\":${if r.recipe_sha256==""{"null"}else{std.json.encode(r.recipe_sha256)}},\"changed_tensors\":${r.changed_tensors},\"preserved_tensors\":${r.preserved_tensors},\"global_file_type_removed\":true,\"metadata_lineage_added\":true,\"output_verified\":true,\"runtime_validated\":false,\"quality_validated\":false,\"durable\":${r.durable},\"temp_clean\":${r.temp_clean}}\n")?
+    0
+}
+
+priv fn plan_file(input:str,sha:str,target:u32,selectors:[str])->str needs {std.sys.Fs} fails {std.sys.IoError,RequantError,MergeError}{
+    if !altra.local_artifact.valid_sha(sha)||!requant_plain_ancestors(input){fail RequantError.Selection}
+    let fd=std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.len==0||st.len>REQUANT_CAP{fail RequantError.SourceLimit}
+    ensure_same(input,fd,st)?
+    let source=read_source(fd,st.len)?
+    let p=requant_plan(source,target,sha,selectors)?
+    if digest_fd(fd,st.len)?!=sha{fail RequantError.SourceHash}
+    ensure_same(input,fd,st)?
+    let out="{\"schema\":1,\"input_sha256\":\"$sha\",\"input_bytes\":${st.len},\"estimated_output_bytes\":${p.header.len()+p.payload},\"changed_tensors\":${p.changed},\"requantized_tensors\":${p.requantized},\"target_code\":${if target==MIXED{"null"}else{"$target"}},\"recipe_sha256\":${if p.recipe_sha256==""{"null"}else{std.json.encode(p.recipe_sha256)}},\"dry_run\":true,\"payload_written\":false,\"tensor_plan\":["
+    for i in 0..p.tensors.len(){
+        let x=p.tensors[i];let original=source.h.tensors[i]
+        if i>0{out.push(",")}
+        out.push("{\"name\":${std.json.encode(original.name)},\"source_code\":${original.type_code},\"target_code\":${x.code},\"source_bytes\":${original.byte_len},\"output_bytes\":${x.bytes},\"selected\":${x.selected}}")
+    }
+    out.push("]}\n");out
+}
+pub fn quantize_plan(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()<5||args[3]!="allow-lossy"{return 2}
+    let .Some(target):Option<u64>=try std.num.parse_u64(args[2]) else{return 2}
+    if target>=MIXED.to_u64(){return 2}
+    let .Some(out):Option<str>=try plan_file(args[0],args[1],target.to_u32(),args[4..args.len()]) else{std.sys.Stdio.eprintln("Quantization plan refused: source identity, incompatible selection or unsupported type.");return 2}
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+pub fn mixed_plan(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()<4||args[2]!="allow-lossy"{return 2}
+    let .Some(out):Option<str>=try plan_file(args[0],args[1],MIXED,args[3..args.len()]) else{std.sys.Stdio.eprintln("Mixed quantization plan refused: invalid, overlapping, unmatched or ineligible recipe.");return 2}
+    std.sys.Stdio.write_out(out)?
     0
 }

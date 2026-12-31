@@ -1,0 +1,164 @@
+namespace altra.cpu_topology
+
+// Read-only Linux observations. No guessed physical count or P/E class,
+// no writes to affinity, priority, NUMA, power or kernel settings.
+priv fn read(path:str)->Option<str> needs {std.sys.Fs}{
+    let r:Option<str>=try std.sys.Fs.read_text(path)
+    let .Some(raw)=r else{return .None}
+    if raw.len()>65536{return .None}
+    .Some(raw.trim())
+}
+pub fn cpu_ids(raw:str)->Option<Vec<u64>>{
+    if raw.len()==0||raw.len()>4096{return .None}
+    let out=Vec.new<u64>()
+    for item in raw.split(","){
+        let p=item.split("-")
+        if p.len()==0||p.len()>2{return .None}
+        let .Some(lo):Option<u64>=try std.num.parse_u64(p[0]) else{return .None}
+        let hi=lo
+        if p.len()==2{
+            let .Some(n):Option<u64>=try std.num.parse_u64(p[1]) else{return .None}
+            hi=n
+        }
+        if lo>hi||hi>=4096||hi-lo+1>4096-out.len(){return .None}
+        if out.len()>0&&lo<=out[out.len()-1]{return .None}
+        for n in lo..hi+1{out.push(n)}
+    }
+    if out.len()==0{return .None}
+    .Some(out)
+}
+priv fn allowed()->Option<Vec<u64>> needs {std.sys.Fs}{
+    let .Some(raw)=read("/proc/self/status") else{return .None}
+    for line in raw.lines(){
+        if line.starts_with("Cpus_allowed_list:"){return cpu_ids(line["Cpus_allowed_list:".len()..line.len()].trim())}
+    }
+    .None
+}
+priv fn list_json(ids:Option<Vec<u64>>)->str{
+    let .Some(xs)=ids else{return "null"}
+    let out="["
+    for i in 0..xs.len(){if i>0{out.push(",")};out.push("${xs[i]}")}
+    out.push("]")
+    out
+}
+priv fn number(path:str)->Option<u64> needs {std.sys.Fs}{
+    let .Some(raw)=read(path) else{return .None}
+    try std.num.parse_u64(raw)
+}
+priv fn num(n:Option<u64>)->str{if n is .Some(x){"$x"}else{"null"}}
+priv fn physical(ids:[u64])->Option<u64> needs {std.sys.Fs}{
+    let seen=Vec.new<str>()
+    for id in ids{
+        let base="/sys/devices/system/cpu/cpu${id}/topology"
+        let .Some(raw)=read("$base/thread_siblings_list") else{return .None}
+        let .Some(siblings)=cpu_ids(raw) else{return .None}
+        if !siblings.contains(id){return .None}
+        // Kernel identifies SMT siblings sharing a physical core. Use
+        // canonical expanded list, not package/core-ID assumptions.
+        let key=list_json(.Some(move siblings))
+        if !seen.contains(key){seen.push(key)}
+    }
+    .Some(seen.len())
+}
+priv fn hetero(ids:[u64])->str needs {std.sys.Fs}{
+    let out="["
+    for i in 0..ids.len(){
+        let id=ids[i]
+        if i>0{out.push(",")}
+        let base="/sys/devices/system/cpu/cpu${id}"
+        out.push("{\"cpu\":$id,\"kernel_core_type\":${num(number("$base/topology/core_type"))},\"kernel_capacity\":${num(number("$base/cpu_capacity"))}}")
+    }
+    out.push("]");out
+}
+priv fn numa(ids:[u64])->str needs {std.sys.Fs}{
+    let .Some(raw)=read("/sys/devices/system/node/online") else{return "null"}
+    let .Some(nodes)=cpu_ids(raw) else{return "null"}
+    let out="["
+    for i in 0..nodes.len(){
+        let id=nodes[i]
+        let .Some(raw_cpus)=read("/sys/devices/system/node/node${id}/cpulist") else{return "null"}
+        let .Some(cpus)=cpu_ids(raw_cpus) else{return "null"}
+        let matches=Vec.new<u64>()
+        for n in ids{if cpus.contains(n){matches.push(n)}}
+        if i>0{out.push(",")}
+        out.push("{\"node\":$id,\"allowed_cpus\":${list_json(.Some(move matches))}}")
+    }
+    out.push("]");out
+}
+priv struct Cgroup{cpuset:Option<Vec<u64>>,budget:altra.host.CpuBudget,known:bool}
+priv fn cg()->Cgroup needs {std.sys.Fs}{
+    let unknown=Cgroup{cpuset:.None,budget:altra.host.parse_cpu_budget(""),known:false}
+    // Only root cgroup v2 location established; nested or nonstandard
+    // mount mapping remains unknown rather than guessed from host paths.
+    if read("/proc/self/cgroup")!=.Some("0::/"){return unknown}
+    let cpuset:Option<Vec<u64>>=if read("/sys/fs/cgroup/cpuset.cpus.effective") is .Some(s){cpu_ids(s)}else{.None}
+    let budget=altra.host.parse_cpu_budget(read("/sys/fs/cgroup/cpu.max")??"")
+    Cgroup{cpuset:move cpuset,budget:budget,known:budget.period_us.is_some()}
+}
+pub fn observe()->str needs {std.sys.Fs}{
+    if !std.os.linux(){return "{\"schema\":1,\"platform_supported\":false,\"allowed_cpus\":null,\"allowed_logical_cores\":null,\"online_logical_cores\":null,\"allowed_physical_cores\":null,\"cgroup_cpuset\":null,\"quota_us\":null,\"period_us\":null,\"quota_unlimited\":null,\"numa_nodes\":null,\"heterogeneous_kernel_values\":null,\"energy_uj\":null}\n"}
+    let a=allowed()
+    let online:Option<Vec<u64>>=if read("/sys/devices/system/cpu/online") is .Some(s){cpu_ids(s)}else{.None}
+    let c=cg()
+    let logical:Option<u64>=if a is .Some(xs){.Some(xs.len())}else{.None}
+    let on:Option<u64>=if online is .Some(xs){.Some(xs.len())}else{.None}
+    let phys:Option<u64>=if a is .Some(xs){physical(xs)}else{.None}
+    let nodes=if a is .Some(xs){numa(xs)}else{"null"}
+    let het=if a is .Some(xs){hetero(xs)}else{"null"}
+    let unlimited=if c.budget.unlimited is .Some(v){"$v"}else{"null"}
+    "{\"schema\":1,\"platform_supported\":true,\"allowed_cpus\":${list_json(a)},\"allowed_logical_cores\":${num(logical)},\"online_logical_cores\":${num(on)},\"allowed_physical_cores\":${num(phys)},\"cgroup_cpuset\":${list_json(c.cpuset)},\"quota_us\":${num(c.budget.quota_us)},\"period_us\":${num(c.budget.period_us)},\"quota_unlimited\":$unlimited,\"numa_nodes\":$nodes,\"heterogeneous_kernel_values\":$het,\"energy_uj\":null,\"scope\":\"linux-kernel-visible; no physical hardware or VM identity inference\"}\n"
+}
+pub fn run_observe()->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    std.sys.Stdio.write_out(observe())?;0
+}
+pub fn validate_policy(affinity:str,batch:u64,numa_mode:str,priority:str,backend:str,device:str,workers:u64)->bool needs {std.sys.Fs}{
+    if !std.os.linux()||backend!="cpu"||device!="cpu"||numa_mode!="inherit"||priority!="inherit"||batch!=workers||workers==0{return false}
+    let .Some(a)=allowed() else{return false}
+    if affinity!="inherit" {
+        let .Some(request)=cpu_ids(affinity) else{return false}
+        if request!=a{return false}
+    }
+    if workers>a.len(){return false}
+    let c=cg()
+    if c.cpuset is .Some(xs){for n in a{if !xs.contains(n){return false}}}
+    if c.budget.quota_us is .Some(q){
+        let .Some(period)=c.budget.period_us else{return false}
+        if workers>std.num.max(1,q/period){return false}
+    }
+    true
+}
+pub fn run_policy(args:[str])->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if args.len()<7{return 2}
+    let .Some(batch):Option<u64>=try std.num.parse_u64(args[1]) else{return 2}
+    let .Some(c)=altra.unified.parse(args[6..args.len()]) else{return 2}
+    if !validate_policy(args[0],batch,args[2],args[3],args[4],args[5],c.workers){
+        std.sys.Stdio.eprintln("Explicit CPU policy refused: inherited affinity/budget mismatch or unsupported independent phase workers, NUMA, priority, backend/device.");return 2
+    }
+    std.sys.Stdio.eprintln("ALTRA CPU policy validated inherited affinity and thread ceiling; no OS tuning performed.")
+    altra.unified.generate(c)?
+}
+test "bounded CPU IDs reject duplicate ranges overflow and reversed lists"{
+    assert cpu_ids("0-2,5")==.Some([0u64,1,2,5])
+    assert cpu_ids("0-2,2").is_none()
+    assert cpu_ids("4096").is_none()
+    assert cpu_ids("4-1").is_none()
+    assert cpu_ids("1,,3").is_none()
+}
+test "real inherited CPU affinity and fail-closed policy use kernel observations"{
+    provide {std.sys.Host}{
+        if std.os.linux(){
+            let .Some(a)=allowed() else{assert false;return}
+            let doc=std.json.Cursor.new(std.bytes.of_str(observe()))
+            assert doc.field("allowed_logical_cores")?.as_u64()?==a.len()
+            assert validate_policy("inherit",1,"inherit","inherit","cpu","cpu",1)
+            assert !validate_policy("inherit",2,"inherit","inherit","cpu","cpu",1)
+            assert !validate_policy("inherit",1,"spread","inherit","cpu","cpu",1)
+            assert !validate_policy("inherit",1,"inherit","high","cpu","cpu",1)
+            assert !validate_policy("inherit",1,"inherit","inherit","gpu","cpu",1)
+            assert !validate_policy("4095",1,"inherit","inherit","cpu","cpu",1)
+            if a.len()==1{assert !validate_policy("inherit",2,"inherit","inherit","cpu","cpu",2)}
+        }
+    }
+}
