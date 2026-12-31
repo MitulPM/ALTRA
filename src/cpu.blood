@@ -147,17 +147,20 @@ priv fn packed_row_bytes(cols: u64, block_elements: u64, block_bytes: u64) -> u6
     count * block_bytes
 }
 
+// Shared scalar Q8 block arithmetic. AoS and explicit SoA use exactly the
+// same signed payload and F32 accumulation order; no requantization.
+priv fn q8_block_dot(weights:[u8],off:u64,input:[f32],start:u64)->f32{
+    let local:f32=0.0
+    for i in 0..32{local+=signed_byte(weights[off+i]).to_f32()*input[start+i]}
+    local
+}
 // Q8_0: 32 values per block, 2 little-endian binary16 scale bytes + 32 signed payload bytes.
 priv fn row_q8_0(weights: [u8], input: [f32]) -> f32 fails { CpuError } {
     let sum: f32 = 0.0
     for block in 0..(input.len() / 32) {
         let off = block * 34
         let scale = decode_f16(read_u16_le(weights, off))?
-        let local: f32 = 0.0
-        for i in 0..32 {
-            local += signed_byte(weights[off + 2 + i]).to_f32() * input[block * 32 + i]
-        }
-        sum += scale * local
+        sum += scale * q8_block_dot(weights,off+2,input,block*32)
     }
     sum
 }
@@ -174,6 +177,57 @@ pub fn matvec_q8_0(weights: [u8], input: [f32], mut output: [f32]) fails { CpuEr
         }
         output[r] = v
     }
+}
+
+// Actual Q8_0 SoA cache layout v1: all binary16 scale bytes first (one
+// little-endian pair for each row-major block), then all signed payload
+// bytes (32 per block). Raw size is identical to AoS, no weight expansion.
+pub fn repack_q8_0_soa(weights:[u8],cols:u64,rows:u64)->Vec<u8> fails {CpuError}{
+    let rb=packed_row_bytes(cols,32,34)?
+    check_matrix(weights.len(),rb,rows)?
+    let blocks=weights.len()/34
+    let out=Vec.filled<u8>(weights.len(),0)
+    for b in 0..blocks{
+        let _=decode_f16(read_u16_le(weights,b*34))?
+        out[b*2]=weights[b*34];out[b*2+1]=weights[b*34+1]
+        for j in 0..32{out[blocks*2+b*32+j]=weights[b*34+2+j]}
+    }
+    out
+}
+pub fn q8_0_soa_matches(weights:[u8],soa:[u8],cols:u64,rows:u64)->bool{
+    let .Ok(rb)=try packed_row_bytes(cols,32,34) else{return false}
+    if (try check_matrix(weights.len(),rb,rows)).is_err()||soa.len()!=weights.len(){return false}
+    let blocks=weights.len()/34
+    for b in 0..blocks{
+        if soa[b*2]!=weights[b*34]||soa[b*2+1]!=weights[b*34+1]||soa[blocks*2+b*32..blocks*2+(b+1)*32]!=weights[b*34+2..b*34+34]{return false}
+    }
+    true
+}
+pub fn matvec_q8_0_soa(soa:[u8],input:[f32],mut output:[f32]) fails {CpuError}{
+    let rb=packed_row_bytes(input.len(),32,34)?
+    check_matrix(soa.len(),rb,output.len())?;check_input(input)?
+    let row_blocks=input.len()/32;let total_blocks=soa.len()/34
+    for r in 0..output.len(){
+        let sum:f32=0.0
+        for b in 0..row_blocks{
+            let at=r*row_blocks+b
+            let scale=decode_f16(read_u16_le(soa,at*2))?
+            sum+=scale*q8_block_dot(soa,total_blocks*2+at*32,input,b*32)
+        }
+        if !std.f32.is_finite(sum){fail .NonFiniteInput}
+        output[r]=sum
+    }
+}
+test "lossless Q8 SoA repack matvec is bit exact and rejects corrupt geometry" {
+    let w=Vec.filled<u8>(136,0)
+    for b in 0..4{w[b*34+1]=60;for j in 0..32{w[b*34+2+j]=((b*17+j*13)%256).to_u8()}}
+    let x=Vec.filled<f32>(64,0.0);for i in 0..64{x[i]=((i%17).to_f32()-8.0)/8.0}
+    let p=repack_q8_0_soa(w,64,2)?;assert q8_0_soa_matches(w,p,64,2)
+    let a=[0.0f32,0.0f32];let b=[0.0f32,0.0f32]
+    matvec_q8_0(w,x,mut a)?;matvec_q8_0_soa(p,x,mut b)?
+    for i in 0..2{assert std.f32.to_bits(a[i])==std.f32.to_bits(b[i])}
+    p[8]=p[8]^1;assert !q8_0_soa_matches(w,p,64,2)
+    assert (try matvec_q8_0_soa(p[0..135],x,mut b)).is_err()
 }
 
 priv fn q4_k_scale(scales: [u8], group: u64) -> u32 requires group < 8 requires scales.len() == 12 {

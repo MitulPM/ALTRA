@@ -1,0 +1,195 @@
+namespace altra.q8_repack_cache
+
+// Explicit, owner-private, read-verified native runtime row cache. Scope is
+// exact Tiny CPU scalar Q8_0, never a default graph route or GPU cache.
+priv const MODEL:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+priv const MODEL_BYTES:u64=26671328
+priv const MARKER:str="ALTRA-Q8-SOA-CACHE-1\n"
+priv const MAGIC:str="ALTRA-Q8-SOA-1\n"
+priv const LIMIT:u64=1024*1024
+priv const MAX_ENTRIES:u64=16
+priv struct Source {key:str,raw:Vec<u8>,cols:u64,rows:u64,model:str,host:str,isa_sha:str,binary:str}
+priv fn sha(raw:[u8])->str{std.enc.hex_str(std.crypto.sha256(raw))}
+priv fn key_sha(key:str)->str{sha(std.bytes.of_str(key))}
+priv fn path(dir:str,key:str)->str{std.path.join(dir,"$key.q8soa")}
+priv fn identity(dir:str)->Option<std.sys.Stat> needs {std.sys.Fs}{
+    let .Some(before)=altra.model_catalog.private_dir(dir) else{return .None}
+    let .Some(raw)=altra.model_catalog.read_private_file(std.path.join(dir,"ALTRA-Q8-CACHE"),64) else{return .None}
+    let .Some(after)=altra.model_catalog.private_dir(dir) else{return .None}
+    if altra.model_catalog.private_dir(std.path.join(dir,"mutation")).is_none(){return .None}
+    if raw!=std.bytes.of_str(MARKER)||!altra.model_catalog.same_dir(before,after){return .None}
+    .Some(after)
+}
+priv fn entries(dir:str)->Option<u64> needs {std.sys.Fs}{
+    let .Ok(list)=try std.sys.Fs.list(dir) else{return .None}
+    if list.len()>MAX_ENTRIES+2{return .None}
+    let count:u64=0
+    for e in list{
+        if e.name=="ALTRA-Q8-CACHE"||e.name=="mutation"{continue}
+        if e.name.len()!=70||!e.name.ends_with(".q8soa")||!altra.local_artifact.valid_sha(e.name[0..64]){return .None}
+        let .Ok(st)=try std.sys.Fs.lstat(std.path.join(dir,e.name)) else{return .None}
+        if st.kind!=.File||st.len==0||st.len>LIMIT||(st.mode&63)!=0||st.nlink!=1{return .None}
+        count+=1
+    }
+    .Some(count)
+}
+priv fn binary_sha()->Option<str> needs {std.sys.Fs}{
+    if !std.os.linux(){return .None}
+    let .Ok(fd)=try std.sys.Fs.open("/proc/self/exe",.ReadNonBlock) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>128*1024*1024{return .None}
+    let .Some(d)=altra.local_artifact.digest_fd(fd,st) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st){return .None}
+    .Some(std.enc.hex_str(d))
+}
+priv fn source(model:str,expected:str,tensor:str,first:u64,rows:u64)->Option<Source> needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    if !std.os.linux()||expected!=MODEL||!altra.model_catalog.plain_ancestors(model)||rows==0||rows>512||tensor.len()==0||tensor.len()>128{return .None}
+    let .Some(host)=altra.calibration_certificate.current_identity() else{return .None}
+    let .Some(binary)=binary_sha() else{return .None}
+    let p=altra.host.discover();let .Some(isa)=p.cpu_flags_first_processor else{return .None}
+    if isa.len()==0||isa.len()>4096{return .None}
+    let isa_sha=sha(std.bytes.of_str(isa));let arch=match std.os.host_cpu(){.X86_64=>"x86_64",.Aarch64=>"aarch64"}
+    let .Ok(fd)=try std.sys.Fs.open(model,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len!=MODEL_BYTES||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+    let .Some(d)=altra.local_artifact.digest_fd(fd,st) else{return .None}
+    if std.enc.hex_str(d)!=MODEL{return .None}
+    let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,727136) else{return .None}
+    let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{return .None}
+    if h.big_endian||h.data_offset!=727136||(try altra.reference.validate_model(prefix,h)).is_err(){return .None}
+    for t in h.tensors{
+        if t.name!=tensor{continue}
+        if t.type_code!=8||t.dims.len()!=2||t.dims[0]==0||t.dims[0]>768||t.dims[0]%32!=0||first>=t.dims[1]||rows>t.dims[1]-first{return .None}
+        let cols=t.dims[0];let stride=cols/32*34
+        if stride*t.dims[1]!=t.byte_len||first*stride>t.byte_len||rows*stride>t.byte_len-first*stride{return .None}
+        let off=t.offset+first*stride;let count=rows*stride
+        if off>st.len||count>st.len-off||count>LIMIT-8192{return .None}
+        let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,off,count) else{return .None}
+        let .Some(last)=altra.local_artifact.digest_fd(fd,st) else{return .None}
+        if std.enc.hex_str(last)!=MODEL||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+        let key="{\"schema\":1,\"layout\":\"q8-scale-plane-i8-plane-v1\",\"model_sha256\":\"$MODEL\",\"tensor\":${std.json.encode(tensor)},\"tensor_offset\":${t.offset},\"tensor_bytes\":${t.byte_len},\"tensor_rows\":${t.dims[1]},\"columns\":$cols,\"first_row\":$first,\"rows\":$rows,\"type_code\":8,\"source_rows_sha256\":\"${sha(raw)}\",\"backend\":\"cpu\",\"arithmetic\":\"f32-scalar-q8-block-order\",\"arch\":\"$arch\",\"observed_isa_sha256\":\"$isa_sha\",\"hardware_sha256\":\"$host\",\"toolchain\":\"BLOOD-0.0.28\",\"binary_sha256\":\"$binary\"}"
+        return .Some(Source{key:key,raw:move raw,cols:cols,rows:rows,model:model.clone(),host:host,isa_sha:isa_sha,binary:binary})
+    }
+    .None
+}
+priv fn unchanged(s:Source)->bool needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    let .Some(f)=altra.local_artifact.fingerprint(s.model) else{return false}
+    if f.sha256!=MODEL||binary_sha()!=.Some(s.binary.clone())||altra.calibration_certificate.current_identity()!=.Some(s.host.clone()){return false}
+    let h=altra.host.discover();let .Some(isa)=h.cpu_flags_first_processor else{return false}
+    sha(std.bytes.of_str(isa))==s.isa_sha
+}
+priv fn wire(s:Source,payload:[u8])->Vec<u8>{
+    let prefix="$MAGIC${s.key}\n${sha(payload)}\n"
+    let raw=Vec.with_capacity<u8>(prefix.len()+payload.len())
+    for x in std.bytes.of_str(prefix){raw.push(x)}
+    for x in payload{raw.push(x)}
+    raw
+}
+priv fn validated_payload(s:Source,raw:[u8])->Option<Vec<u8>>{
+    let h="$MAGIC${s.key}\n";let n=h.len()
+    if raw.len()!=n+65+s.raw.len()||raw[0..n]!=std.bytes.of_str(h)||raw[n+64]!=10{return .None}
+    let .Ok(d)=try std.bytes.to_str(raw[n..n+64]) else{return .None}
+    if !altra.local_artifact.valid_sha(d){return .None}
+    let p=raw[n+65..raw.len()]
+    if sha(p)!=d||!altra.cpu.q8_0_soa_matches(s.raw,p,s.cols,s.rows){return .None}
+    .Some(p.to_vec())
+}
+priv fn publish(dir:str,before:std.sys.Stat,dst:str,raw:[u8])->bool needs {std.sys.Fs}{
+    if raw.len()==0||raw.len()>LIMIT{return false}
+    match (try std.sys.Fs.lstat(dst)){.Ok(_)=>return false,.Err(e)=>{if e.kind!=.NotFound{return false}}}
+    let .Ok(tmp)=try std.sys.AtomicFile.create(dst,384) else{return false}
+    let (name,fd)=std.sys.AtomicFile.into_parts(move tmp)
+    defer{std.sys.Fs.close_quiet(move fd)}
+    defer{let _:Option<()>=try std.sys.Fs.remove_os(name)}
+    if (try std.sys.Fs.write_all(fd,raw)).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return false}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return false}
+    if st.kind!=.File||st.len!=raw.len()||(st.mode&63)!=0||st.nlink!=1||(try std.sys.Fs.stat_os(name))!=.Ok(st){return false}
+    let .Ok(reader)=try std.sys.Fs.open_os(name,.ReadNonBlockNoFollow) else{return false}
+    defer{std.sys.Fs.close_quiet(move reader)}
+    if (try std.sys.Fs.stat_fd(reader))!=.Ok(st)||(try std.sys.Fs.read_exact_at(reader,0,raw.len()))!=.Ok(raw.to_vec()){return false}
+    let .Some(after)=identity(dir) else{return false}
+    if !altra.model_catalog.same_dir(before,after)||(try std.sys.Fs.link_os(name,std.path.OsPath.from_str(dst))).is_err(){return false}
+    if (try std.sys.Fs.remove_os(name)).is_err()||(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_err(){return false}
+    let .Some(check)=altra.model_catalog.read_private_file(dst,LIMIT) else{return false}
+    check==raw
+}
+pub fn init(dir:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !std.os.linux()||!altra.model_catalog.plain_ancestors(dir){return 2}
+    let .Some(parent)=std.path.parent_view(dir) else{return 2}
+    let .Some(p)=altra.model_catalog.private_dir(parent) else{return 2}
+    match (try std.sys.Fs.lstat(dir)){.Ok(_)=>return 2,.Err(e)=>{if e.kind!=.NotFound{return 2}}}
+    if (try std.sys.Fs.create_dir_mode(dir,448)).is_err(){return 2}
+    let .Some(created)=altra.model_catalog.private_dir(dir) else{return 2}
+    if (try std.sys.Fs.create_dir_mode(std.path.join(dir,"mutation"),448)).is_err(){return 2}
+    let .Some(after)=altra.model_catalog.private_dir(parent) else{return 2}
+    if !altra.model_catalog.same_dir(p,after){return 2}
+    let .Ok(fd)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(dir,"ALTRA-Q8-CACHE")),.CreateNew,384) else{return 2}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(MARKER))).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err()||(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_err()||(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))).is_err(){return 2}
+    let .Some(end)=identity(dir) else{return 2}
+    if !altra.model_catalog.same_dir(created,end){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"created_private_cache\":true,\"max_entries\":$MAX_ENTRIES,\"max_entry_bytes\":$LIMIT}\n")?;0
+}
+priv fn read_input(path:str,expected:str,cols:u64)->Option<Vec<f32>> needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(expected)||!altra.model_catalog.plain_ancestors(path){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None};defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len!=cols*4||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if sha(raw)!=expected||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let x=Vec.filled<f32>(cols,0.0);if (try altra.cpu.decode_f32_row(raw,mut x)).is_err(){return .None}
+    .Some(move x)
+}
+pub fn run(command:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if (command=="q8-repack-create"&&args.len()!=6)||(command=="q8-repack-run"&&args.len()!=8){return 2}
+    let dir=args[0];let .Some(before)=identity(dir) else{return 2}
+    let .Ok(attempt)=try std.sys.Fs.try_lock_path(std.path.join(dir,"mutation/lock")) else{return 2}
+    let .Some(lock)=attempt else{return 2};defer{std.sys.Fs.Lock.release(move lock)}
+    let .Some(locked)=identity(dir) else{return 2};if !altra.model_catalog.same_dir(before,locked){return 2}
+    let .Some(count)=entries(dir) else{return 2}
+    let first=std.num.parse_u64(args[4])??std.u64.MAX;let rows=std.num.parse_u64(args[5])??0
+    let .Some(s)=source(args[1],args[2],args[3],first,rows) else{return 2}
+    let key=key_sha(s.key);let dst=path(dir,key)
+    if command=="q8-repack-create"{
+        if count>=MAX_ENTRIES{return 2}
+        let .Ok(p)=try altra.cpu.repack_q8_0_soa(s.raw,s.cols,s.rows) else{return 2}
+        if !altra.cpu.q8_0_soa_matches(s.raw,p,s.cols,s.rows){return 2}
+        let raw=wire(s,p)
+        if validated_payload(s,raw).is_none()||!unchanged(s)||!publish(dir,before,dst,raw){return 2}
+        std.sys.Stdio.write_out("{\"schema\":1,\"created\":true,\"key_sha256\":\"$key\",\"key\":${s.key},\"payload_sha256\":\"${sha(p)}\",\"cache_file_sha256\":\"${sha(raw)}\",\"payload_bytes\":${p.len()},\"scale_bytes\":${p.len()/34*2},\"q_bytes\":${p.len()/34*32},\"atomic_no_replace\":true,\"whole_model_qualified\":false}\n")?;return 0
+    }
+    if command!="q8-repack-run"{return 2}
+    let .Ok(file_before)=try std.sys.Fs.lstat(dst) else{return 2}
+    if file_before.nlink!=1{return 2}
+    let .Some(raw)=altra.model_catalog.read_private_file(dst,LIMIT) else{return 2}
+    let .Some(p)=validated_payload(s,raw) else{return 2}
+    let .Some(x)=read_input(args[6],args[7],s.cols) else{return 2}
+    let out=Vec.filled<f32>(s.rows,0.0);let ordinary=Vec.filled<f32>(s.rows,0.0)
+    if (try altra.cpu.matvec_q8_0_soa(p,x,mut out)).is_err()||(try altra.cpu.matvec_q8_0(s.raw,x,mut ordinary)).is_err(){return 2}
+    let bits=std.bytes.Bytes.with_capacity(s.rows*4);let values="[";let bjson="["
+    for i in 0..out.len(){
+        let b=std.f32.to_bits(out[i]);if b!=std.f32.to_bits(ordinary[i]){return 2};bits.push_u32_le(b)
+        if i>0{values.push(",");bjson.push(",")};values.push("${out[i]}");bjson.push("$b")
+    };values.push("]");bjson.push("]")
+    let .Some(after)=identity(dir) else{return 2}
+    if !altra.model_catalog.same_dir(before,after)||!unchanged(s)||(try std.sys.Fs.lstat(dst))!=.Ok(file_before){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"cache_hit\":true,\"key_sha256\":\"$key\",\"key\":${s.key},\"payload_sha256\":\"${sha(p)}\",\"cache_file_sha256\":\"${sha(raw)}\",\"activation_sha256\":${std.json.encode(args[7])},\"actual_cached_matvec\":true,\"ordinary_matvec_bit_exact\":true,\"source_packed_bytes_verified\":true,\"output_bits_sha256\":\"${sha(bits.view_of())}\",\"values\":$values,\"output_bits\":$bjson,\"fallback\":false,\"whole_model_qualified\":false,\"performance_claimed\":false}\n")?;0
+}
+pub fn evict(dir:str,key:str,expected:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !altra.local_artifact.valid_sha(key)||!altra.local_artifact.valid_sha(expected){return 2}
+    let .Some(before)=identity(dir) else{return 2}
+    let .Ok(attempt)=try std.sys.Fs.try_lock_path(std.path.join(dir,"mutation/lock")) else{return 2}
+    let .Some(lock)=attempt else{return 2};defer{std.sys.Fs.Lock.release(move lock)}
+    let .Some(locked)=identity(dir) else{return 2};if !altra.model_catalog.same_dir(before,locked){return 2}
+    let dst=path(dir,key)
+    let .Ok(st)=try std.sys.Fs.lstat(dst) else{return 2}
+    if st.kind!=.File||st.nlink!=1{return 2}
+    let .Some(raw)=altra.model_catalog.read_private_file(dst,LIMIT) else{return 2}
+    if sha(raw)!=expected{return 2}
+    let .Some(after)=identity(dir) else{return 2}
+    if !altra.model_catalog.same_dir(before,after)||(try std.sys.Fs.lstat(dst))!=.Ok(st){return 2}
+    if (try std.sys.Fs.remove_os(std.path.OsPath.from_str(dst))).is_err()||(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_err(){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"evicted_exact_entry\":true,\"key_sha256\":\"$key\",\"cache_file_sha256\":\"$expected\",\"logical_unlink\":true,\"other_files_removed\":false}\n")?;0
+}

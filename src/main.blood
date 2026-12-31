@@ -127,6 +127,10 @@ Usage:
   altra aux-row <model.gguf> <tensor-name> <row-index>  # integer/F64 inspection only
   altra quant-tensor-proof <absolute model.gguf> <trusted SHA> <exact tensor names...>
   altra quant-row <model.gguf> <tensor-name> <row-index>
+  altra q8-repack-init <new-private-dir>
+  altra q8-repack-create <cache-dir> <Tiny.gguf> <model-SHA> <tensor> <first-row> <rows>
+  altra q8-repack-run <cache-dir> <Tiny.gguf> <model-SHA> <tensor> <first-row> <rows> <activation.f32> <input-SHA>
+  altra q8-repack-evict <cache-dir> <key-SHA> <exact-cache-file-SHA>
   altra artifact-roles <absolute manifest.json>  # read-only separate artifact identity, no execution
   altra verify-model <local file> <trusted lowercase SHA-256>
   altra doctor [--json [--model <path>]]
@@ -1017,6 +1021,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="aux-row" && args.len()==4{return altra.aux_row.run(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
         if args[0]=="quant-tensor-proof"&&args.len()>=4{return altra.quant_cli.tensor_proof(args[1],args[2],args[3..args.len()])?}
         if args[0]=="quant-row" && args.len()==4{return altra.quant_cli.row_probe(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
+        if args[0]=="q8-repack-init"&&args.len()==2{return altra.q8_repack_cache.init(args[1])?}
+        if args[0]=="q8-repack-create"||args[0]=="q8-repack-run"{return altra.q8_repack_cache.run(args[0],args[1..args.len()])?}
+        if args[0]=="q8-repack-evict"&&args.len()==4{return altra.q8_repack_cache.evict(args[1],args[2],args[3])?}
         if args[0]=="model-info" && args.len()==2{return altra.unified.info(args[1])?}
         if args[0]=="dry-run"{
             if !altra.cli_help.generate_shape(args[1..args.len()]){std.sys.Stdio.eprintln("Invalid dry-run options. Use explicit CPU raw-token options; GPU qualification is separate.");return 2}
