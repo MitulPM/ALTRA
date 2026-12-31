@@ -6,8 +6,8 @@ namespace altra.local_http
 pub const HEAD_LIMIT:u64=8192
 pub const BODY_LIMIT:u64=8192
 pub const REQUEST_LIMIT:u64=16384
-pub const PROMPT_LIMIT:u64=64
-pub const GENERATION_LIMIT:u64=16
+pub const PROMPT_LIMIT:u64=altra.generation_config.HTTP_PROMPT_MAX
+pub const GENERATION_LIMIT:u64=altra.generation_config.HTTP_OUTPUT_MAX
 
 @derive(Copy,Eq)
 pub enum Route { Health, Models, Capabilities, Generate, Tokenize, TokenCount, Detokenize, ApplyTemplate, OpenAIModels, OpenAICompletions, OpenAIChatCompletions, OpenAIResponses, AnthropicMessages, AnthropicCount }
@@ -220,7 +220,7 @@ priv fn parse_generation_policy(bytes:[u8],vocabulary:u64,alias:Option<str>)->Re
             prompt=.Some(move ids)
         }else if key==.Ok("max_tokens") && steps.is_none(){
             let .Ok(n)=try std.json.Cursor.as_u64(field.value) else{return .Err(400)}
-            if n==0 || n>GENERATION_LIMIT{return .Err(400)}
+            if !altra.generation_config.http_output(n){return .Err(400)}
             steps=.Some(n)
         }else if key==.Ok("model")&&alias.is_some()&&selected.is_none(){
             let .Ok(name)=try std.json.Cursor.as_str(field.value) else{return .Err(400)}
@@ -229,6 +229,7 @@ priv fn parse_generation_policy(bytes:[u8],vocabulary:u64,alias:Option<str>)->Re
     }
     let .Some(ids)=prompt else{return .Err(400)}
     let .Some(n)=steps else{return .Err(400)}
+    if !altra.generation_config.http_budget(ids.len(),n){return .Err(400)}
     if selected.is_some()&&selected!=alias{return .Err(404)}
     .Ok(Generation{prompt:move ids,steps:n})
 }

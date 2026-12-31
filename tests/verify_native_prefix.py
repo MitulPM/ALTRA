@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Actual pinned Tiny owner/session KV reuse with fresh state/logit bit parity."""
-import hashlib,json,os,re,secrets,shutil,socket,subprocess,sys,tempfile,time,urllib.error,urllib.request
+import hashlib,json,os,re,secrets,shutil,socket,struct,subprocess,sys,tempfile,time,urllib.error,urllib.request
 from pathlib import Path
 import verify_catalog_lifecycle as checker
 TINY_SHA=checker.TINY_SHA
@@ -55,6 +55,16 @@ class Prefix:
         if extra:body.update(extra)
         return self.req(B+"generate",body,role)
     def status(self,role="a"):return self.req(B+"status",role=role)[1]
+    def disconnect(self,session,ids,steps,delay,role="a"):
+        data=json.dumps({"session_id":sid(session),"alias":"tiny","sha256":TINY_SHA,"input_ids":ids,"max_tokens":steps}).encode()
+        c=socket.create_connection(("127.0.0.1",self.port),timeout=5)
+        c.sendall((f"POST {B}generate HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nAuthorization: Bearer {self.keys[role]}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n").encode()+data)
+        time.sleep(delay)
+        c.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack("ii",1,0));c.close()
+    def cancellation_logs(self):
+        self.log.seek(0)
+        return [dict(x.split("=",1) for x in l.split()[3:]) for l in self.log.read().decode().splitlines() if l.startswith("ALTRA sync cancelled family=tiny-prefix ")]
+
 def verify(binary,tiny):
     routes=audit();binary,tiny=map(lambda p:Path(p).resolve(strict=True),(binary,tiny))
     with tempfile.TemporaryDirectory(prefix="altra-prefix-") as d:
@@ -102,6 +112,22 @@ def verify(binary,tiny):
             c=socket.create_connection(("127.0.0.1",p.port),timeout=5)
             c.sendall(f"POST {B}generate HTTP/1.1\r\nHost: 127.0.0.1:{p.port}\r\nAuthorization: Bearer {p.keys['a']}\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{{".encode());c.close()
             assert p.status()==old
+            # Actual admitted full request, not a partial HTTP submission.
+            # Abort a divergent 64-ID prefill and a decode using the old
+            # accepted warm prefix. Neither candidate may commit any state.
+            old_b=p.status("b")
+            p.disconnect(99,[1]*64,16,.04)
+            assert p.status()==old and p.status("b")==old_b
+            p.disconnect(2,[1,306],16,.07)
+            assert p.status()==old and p.status("b")==old_b
+            cancellation=p.cancellation_logs()
+            assert len(cancellation)==2,cancellation
+            assert cancellation[0]["phase"]=="prefill" and int(cancellation[0]["completed"])<64
+            assert cancellation[1]["phase"]=="decode" and int(cancellation[1]["completed"])<16
+            accepted=p.generate(2,[1,306])[1]
+            assert accepted["prefill_reused_tokens"]==2 and accepted["prefill_computed_tokens"]==0
+            assert accepted["prefill_state_sha256"]==shorter["prefill_state_sha256"] and accepted["token_ids"]==shorter["token_ids"]
+            assert p.status("b")==old_b
             assert p.req(B+"evict",{})[1]["removed_payload_bytes"]==old["retained_payload_bytes"]
             assert p.status()["cached_prefix_tokens"]==p.status()["retained_payload_bytes"]==0
             assert p.status("b")["cached_prefix_tokens"]==3
@@ -120,5 +146,5 @@ def verify(binary,tiny):
             assert u.child.wait(timeout=5)==2
         finally:u.close()
         assert before=={str(x.relative_to(cat)):hashlib.sha256(x.read_bytes()).hexdigest() for x in cat.rglob("*") if x.is_file()}
-    return {"schema":1,"routes":routes,"binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),"model_sha256":TINY_SHA,"actual_identical_prefix_reuse":[2,0],"actual_extended_prefix_reuse":[2,1],"other_owner_fresh_computation":[0,3],"actual_extended_output_ids":extended["token_ids"],"fresh_vs_reused_native_kv_logits_sha256":extended["prefill_state_sha256"],"exact_state_and_output_parity":True,"owner_session_scope_isolated":True,"divergent_and_shorter_prefix_refused":True,"unsupported_template_tokenizer_adapter_mode_refused":True,"wrong_model_alias_and_digest_refused":True,"owner_eviction_releases_actual_payload_and_other_owner_unaffected":True,"incomplete_submit_no_cache_change":True,"same_size_stale_source_invalidated_and_refused":True,"no_persisted_raw_history_or_keys":True,"wire_validated_responses":p.validated+u.validated}
+    return {"schema":1,"routes":routes,"binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),"model_sha256":TINY_SHA,"actual_identical_prefix_reuse":[2,0],"actual_extended_prefix_reuse":[2,1],"other_owner_fresh_computation":[0,3],"actual_extended_output_ids":extended["token_ids"],"fresh_vs_reused_native_kv_logits_sha256":extended["prefill_state_sha256"],"exact_state_and_output_parity":True,"owner_session_scope_isolated":True,"divergent_and_shorter_prefix_refused":True,"unsupported_template_tokenizer_adapter_mode_refused":True,"wrong_model_alias_and_digest_refused":True,"owner_eviction_releases_actual_payload_and_other_owner_unaffected":True,"incomplete_submit_no_cache_change":True,"actual_prefill_and_decode_disconnect_no_cache_or_metrics_commit":True,"native_cancellation_logs":cancellation,"prior_owner_prefix_after_cancel_exact_reuse":True,"same_size_stale_source_invalidated_and_refused":True,"no_persisted_raw_history_or_keys":True,"wire_validated_responses":p.validated+u.validated}
 if __name__=="__main__":print(json.dumps(verify(*sys.argv[1:]),indent=2))

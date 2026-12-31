@@ -6,7 +6,9 @@ pub fn formats()->str {
     for code in 0..144 {
         if altra.quant_formats.layout(code.to_u32()) is .Some(l){
             if !first{out.push(",")};first=false
-            out.push("{\"code\":${code},\"block_elements\":${l.elements},\"block_bytes\":${l.bytes}}")
+            let ext=if code==143{std.json.encode(altra.gguf.quant_extension_id())}else{"null"}
+            let role=if code==34||code==35||code==39||code==40||code==41||code==42||code==43||code==143{"\"llama-ffn-down-reference-only\""}else{"null"}
+            out.push("{\"code\":${code},\"block_elements\":${l.elements},\"block_bytes\":${l.bytes},\"versioned_extension\":$ext,\"scoped_graph_role\":$role}")
         }
     }
     out.push("]}\n")
@@ -19,6 +21,7 @@ pub fn row_probe(path:str,tensor:str,row:u64)->u8 needs {std.sys.Fs,std.sys.Stdi
     if before.kind!=.File||before.len==0{return 2}
     let prefix=std.sys.Fs.read_exact_at(fd,0,std.num.min(before.len,16*1024*1024))?
     let .Ok(h)=altra.gguf.inspect_header(prefix,before.len) else{return 2}
+    if h.big_endian||!altra.gguf.quant_extension_allowed(prefix,h){return 2}
     for t in h.tensors{
         if t.name!=tensor{continue}
         if t.dims.len()!=2||t.dims[0]==0||t.dims[0]>32768||row>=t.dims[1]{return 2}
@@ -36,6 +39,62 @@ pub fn row_probe(path:str,tensor:str,row:u64)->u8 needs {std.sys.Fs,std.sys.Stdi
         return 0
     }
     2
+}
+// Stream every selected packed row through native scalar decoder, hash
+// canonical little-endian finite FP32 values (signed zeros normalize to +0)
+// and exact raw bytes. This verifies the row codec on actual model payload
+// without exporting weights, mapping full tensor or claiming graph runtime.
+pub fn tensor_proof(path:str,expected:str,names:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !altra.local_artifact.valid_sha(expected)||!altra.model_catalog.plain_ancestors(path)||names.len()==0||names.len()>128{return 2}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return 2}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return 2}
+    if st.kind!=.File||st.len==0||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    let .Some(d)=altra.local_artifact.digest_fd(fd,st) else{return 2}
+    if std.enc.hex_str(d)!=expected{return 2}
+    let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024)) else{return 2}
+    let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{return 2}
+    if h.big_endian||!altra.gguf.quant_extension_allowed(prefix,h){return 2}
+    let requested=Vec.new<str>()
+    for n in names{if n.len()==0||requested.contains(n){return 2};requested.push(n.clone())}
+    let result="{\"schema\":1,\"model_sha256\":\"$expected\",\"whole_model_validated\":false,\"finite_fp32_canonical_zero\":true,\"tensors\":["
+    let work:u64=0
+    for name in names{
+        let found:Option<u64>=.None
+        for i in 0..h.tensors.len(){if h.tensors[i].name==name{found=.Some(i);break}}
+        let .Some(i)=found else{return 2}
+        let t=h.tensors[i]
+        if t.dims.len()!=2||t.dims[0]==0||t.dims[0]>32768||t.dims[1]==0||t.dims[1]>1048576||t.dims[1]>64000000/t.dims[0]{return 2}
+        work+=t.dims[0]*t.dims[1];if work>64000000{return 2}
+        let .Some(l)=altra.quant_formats.layout(t.type_code) else{return 2}
+        let .Some(stride)=altra.quant_formats.row_bytes(t.type_code,t.dims[0]) else{return 2}
+        if stride*t.dims[1]!=t.byte_len||t.offset>st.len||t.byte_len>st.len-t.offset{return 2}
+        let packed_hash=std.crypto.Sha256.new()
+        let decoded_hash=std.crypto.Sha256.new()
+        let scratch=Vec.filled<f32>(l.elements,0.0)
+        let encoded=std.bytes.Bytes.with_capacity(t.dims[0]*4)
+        for r in 0..t.dims[1]{
+            if std.tasks.scope_cancelled(){return 2}
+            let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,t.offset+r*stride,stride) else{return 2}
+            packed_hash.update(raw)
+            encoded.clear()
+            for b in 0..t.dims[0]/l.elements{
+                if (try altra.quant_formats.decode_block(t.type_code,raw[b*l.bytes..(b+1)*l.bytes],mut scratch)).is_err(){return 2}
+                for v in scratch{
+                    if !std.f32.is_finite(v){return 2}
+                    encoded.push_u32_le(if v==0.0{0}else{std.f32.to_bits(v)})
+                }
+            }
+            decoded_hash.update(std.bytes.Bytes.view_of(encoded))
+        }
+        if name!=names[0]{result.push(",")}
+        result.push("{\"name\":${std.json.encode(name)},\"type_code\":${t.type_code},\"rows\":${t.dims[1]},\"columns\":${t.dims[0]},\"packed_sha256\":\"${std.enc.hex_str(packed_hash.finish())}\",\"decoded_f32_sha256\":\"${std.enc.hex_str(decoded_hash.finish())}\"}")
+    }
+    let .Some(after)=altra.local_artifact.digest_fd(fd,st) else{return 2}
+    if d!=after||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    result.push("]}\n")
+    std.sys.Stdio.write_out(result)?
+    0
 }
 test "parser and executable scalar layout agree for every row codec" {
     let n:u64=0

@@ -419,7 +419,11 @@ use the same absolute 5-second transport budget.
 
 Real synchronous Tiny and Qwen fixed generation, including plain
 Chat/Responses/Messages, and resident Tiny/Qwen raw catalog/router dispatch
-check peer readability/hangup at native token boundaries. If the complete
+and the owner-scoped Tiny prefix-cache path check peer readability/hangup
+at native token boundaries. A cancelled prefix prefill/decode discards the
+new candidate and leaves both owners’ accepted cache and counters unchanged;
+a cache update requires a successful local full response write (not a claim
+of remote application receipt). If the complete
 request's socket is closed or receives forbidden pipelined data, the
 request is cancelled, tentative outputs are discarded, and no successful
 JSON result is published. Inference still has a 30-second absolute
@@ -427,7 +431,11 @@ boundary deadline; a native graph step already executing may finish
 before the next check. SSE does not compute the next token until the
 current text event has been written. No hard mid-kernel interruption,
 external cancel API for fixed single-request connections, or fallback is
-claimed. Source-only MoE qualification is independent.
+claimed. The separately admitted official CPU MoE raw route uses the same
+peer and deadline boundaries over its existing exact compat graph steps.
+Its real cancellation witness is qualified independently on the existing
+hosted official-MoE workflow (full 8.87 GB published artifact required);
+source checks do not establish hosted acceptance.
 
 `altra transport-backpressure-probe` is a separate synthetic diagnostic,
 not an inference benchmark: it sends a bounded 16 MiB generated local

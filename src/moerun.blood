@@ -770,6 +770,14 @@ pub fn generate(program:Program,prompt:[u64],steps:u64,max_range:u64,max_total:u
                 largest_range:largest,routed_count:route_count}
 }
 
+// HTTP embedding uses the same exact compat graph and per-token resource
+// ceilings, but owns its socket boundary checks independently of the CLI.
+pub fn http_compat_step(program:Program,mut state:State,token:u64,need_logits:bool)->StepResult
+    needs {std.sys.Fs,std.tasks.Tasks}
+    fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError}{
+    step_compat(program,mut state,token,16*1024*1024,2*1024*1024*1024,0,need_logits)?
+}
+
 pub fn generate_compat(program:Program,prompt:[u64],steps:u64,max_range:u64,max_total:u64,
     workers:u64,max_state_bytes:u64) -> Generation
     needs {std.sys.Fs,std.tasks.Tasks,std.sys.Clock}

@@ -25,8 +25,48 @@ priv fn moe_result(r:altra.moerun.Generation,prompt_count:u64,steps:u64)->altra.
     body.push("],\"finish_reason\":\"${if eos{"eos"}else{"length"}}\"}")
     altra.local_http.Reply{status:200,json:body}
 }
-priv fn dispatch_moe(program:altra.moerun.Program,path:str,r:Received,diagnostics:str)->altra.local_http.Reply
-    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo}{
+// Same validated compat steps and all actual committed token accounting as
+// the ordinary MoE generation loop. No model fallback or partial success.
+priv fn moe_generate_peer(fd:std.os.Fd,program:altra.moerun.Program,path:str,prompt:[u64],steps:u64)->Result<altra.moerun.Generation,u64>
+    needs {std.sys.Fs,std.tasks.Tasks,std.sys.Clock,std.sys.Poll,std.sys.Stdio}{
+    let deadline=std.perf.now_ns()+INFER_NS
+    let .Ok(poll)=try std.sys.Poll.open() else{return .Err(500)}
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))).is_err(){return .Err(500)}
+    let .Some(s):Option<altra.moerun.State>=try altra.moerun.state_new(program,prompt.len()+steps,MOE_STATE_MAX) else{return .Err(500)}
+    let logits=Vec.new<f32>()
+    let read_bytes:u64=0;let largest:u64=0;let routed:u64=0
+    for i in 0..prompt.len(){
+        if sync_cancelled(mut poll,"moe","prefill",i,prompt.len()){return .Err(400)}
+        if std.perf.now_ns()>=deadline{return .Err(504)}
+        if !altra.moerun.program_unchanged(program,path){return .Err(503)}
+        let result:Option<altra.moerun.StepResult>=try altra.moerun.http_compat_step(program,mut s,prompt[i],i+1==prompt.len())
+        if sync_cancelled(mut poll,"moe","prefill",i+1,prompt.len()){return .Err(400)}
+        if std.perf.now_ns()>=deadline{return .Err(504)}
+        if !altra.moerun.program_unchanged(program,path){return .Err(503)}
+        let .Some(r)=result else{return .Err(500)}
+        read_bytes+=r.bytes_read;largest=std.num.max(largest,r.largest_range);routed+=r.routed_experts.len();logits=move r.logits
+    }
+    let emitted=Vec.with_capacity<u64>(steps)
+    for i in 0..steps{
+        if sync_cancelled(mut poll,"moe","decode",i,steps){return .Err(400)}
+        if std.perf.now_ns()>=deadline{return .Err(504)}
+        if !altra.moerun.program_unchanged(program,path){return .Err(503)}
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{return .Err(500)}
+        let result:Option<altra.moerun.StepResult>=try altra.moerun.http_compat_step(program,mut s,next,next!=7&&i+1<steps)
+        if sync_cancelled(mut poll,"moe","decode",i+1,steps){return .Err(400)}
+        if std.perf.now_ns()>=deadline{return .Err(504)}
+        if !altra.moerun.program_unchanged(program,path){return .Err(503)}
+        let .Some(r)=result else{return .Err(500)}
+        read_bytes+=r.bytes_read;largest=std.num.max(largest,r.largest_range);routed+=r.routed_experts.len()
+        emitted.push(next);logits=move r.logits
+        if next==7{break}
+    }
+    if sync_cancelled(mut poll,"moe","publication",emitted.len(),steps){return .Err(400)}
+    .Ok(altra.moerun.Generation{emitted:move emitted,committed:altra.moerun.position(s),bytes_read:read_bytes,largest_range:largest,routed_count:routed})
+}
+priv fn dispatch_moe(fd:std.os.Fd,program:altra.moerun.Program,path:str,r:Received,diagnostics:str)->altra.local_http.Reply
+    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo,std.sys.Poll,std.sys.Stdio}{
     let openai=r.head.route==.OpenAIModels||r.head.route==.OpenAICompletions
     if openai{return altra.openai_subset.http_error(404)}
     if !altra.moerun.program_unchanged(program,path){return altra.local_http.error(503)}
@@ -38,26 +78,21 @@ priv fn dispatch_moe(program:altra.moerun.Program,path:str,r:Received,diagnostic
             let .Some(request)=altra.local_http.parse_moe_generation(r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len]) else{return altra.local_http.error(400)}
             if request.prompt.len()+request.steps>MOE_CONTEXT{return altra.local_http.error(400)}
             if (altra.host.discover().available_ram_upper_bound_bytes??0)<MOE_HEADROOM{return altra.local_http.error(503)}
-            let deadline=std.perf.now_ns()+INFER_NS
-            // Every call constructs a fresh State in generate_compat_until;
-            // the retained Program holds immutable FD/descriptor graph only.
-            let result:Option<altra.moerun.Generation>=try altra.moerun.generate_compat_until(program,request.prompt,request.steps,
-                MOE_RANGE,MOE_STEP_MAX,0,MOE_STATE_MAX,deadline)
-            if !altra.moerun.program_unchanged(program,path){return altra.local_http.error(503)}
-            if std.perf.now_ns()>=deadline{return altra.local_http.error(504)}
-            let .Some(g)=result else{return altra.local_http.error(500)}
+            let result=moe_generate_peer(fd,program,path,request.prompt,request.steps)
+            if result is .Err(status){return altra.local_http.error(status)}
+            let .Ok(g)=result else{return altra.local_http.error(500)}
             moe_result(g,request.prompt.len(),request.steps)
         },
         _=>altra.local_http.error(404)
     }
 }
 priv fn serve_moe_one(fd:std.os.Fd,port:u64,secret:str,program:altra.moerun.Program,path:str,diagnostics:str)->bool
-    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.tasks.Tasks,altra.host.MemoryIo} fails {std.sys.IoError}{
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.tasks.Tasks,altra.host.MemoryIo,std.sys.Stdio} fails {std.sys.IoError}{
     let req=receive(fd,port,secret)?
     match req{
         .Closed=>false,
         .Reject{status,openai,anthropic:_}=>respond(fd,if openai{altra.openai_subset.http_error(status)}else{altra.local_http.error(status)})?,
-        .Request{value}=>respond(fd,dispatch_moe(program,path,value,diagnostics))?
+        .Request{value}=>respond(fd,dispatch_moe(fd,program,path,value,diagnostics))?
     }
 }
 

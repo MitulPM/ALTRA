@@ -21,7 +21,7 @@ for r in doc["flags"]:
     assert r["value_type"] and r["units"] and r["scope"] and r["state"]
     assert all(r[k] for k in ("available_values","default","constraints","effect","evidence_tier","active_report"))
 help_text=ok("generate","--help").stdout.decode()
-generate_flags={"--model","--sha256","--max-tokens","--context","--threads","--mode","--ids","--config","--named-profile","--prompt","--prompt-file","--stdin","--ids-file","--ids-stdin","--interactive","--output","--log"}
+generate_flags={"--env","--model","--sha256","--max-tokens","--context","--threads","--mode","--ids","--config","--named-profile","--prompt","--prompt-file","--stdin","--ids-file","--ids-stdin","--interactive","--output","--log"}
 assert {k for c,k in keys if c=="generate"}==generate_flags
 assert all(k in help_text for k in generate_flags)
 sample_help=ok("sample-ids-help").stdout.decode()

@@ -83,7 +83,7 @@ priv fn parse_policy(bytes:[u8],allow_text:bool)->ParsedPrompt fails {RequestErr
             ids=.Some(move prompt)
         } else if key=="max_tokens" {
             let .Ok(n)=try std.json.Cursor.as_u64(field.value) else{fail .InvalidMaxTokens}
-            if n==0||n>altra.local_http.GENERATION_LIMIT{fail .InvalidMaxTokens}
+            if !altra.generation_config.http_output(n){fail .InvalidMaxTokens}
             steps=n
         } else if key=="stream" {
             let .Ok(flag)=try std.json.Cursor.as_bool(field.value) else{fail .InvalidStream}

@@ -51,6 +51,34 @@ priv fn optional_float(data:[u8],h:altra.gguf.ModelHeader,key:str,fallback:f64)-
 }
 pub fn qwen3_official_sha()->str {"9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"}
 pub fn qwen_official_sha()->str {"ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"}
+// Explicit opt-in linear scaling on the generic Llama CPU scalar graph.
+@derive(Copy,Eq)
+pub enum RopePolicy{Original,Linear2,Linear4}
+pub fn rope_policy(raw:str)->Option<RopePolicy>{
+    match raw{"none"|"original"=>.Some(.Original),"linear:2"=>.Some(.Linear2),"linear:4"=>.Some(.Linear4),_=>.None}
+}
+pub fn rope_factor(policy:RopePolicy)->u64{match policy{.Original=>1,.Linear2=>2,.Linear4=>4}}
+priv struct RopeMetadata{factor:u64,original:u64}
+priv fn checked_rope(data:[u8],h:altra.gguf.ModelHeader,arch:str,policy:RopePolicy)->RopeMetadata fails {Error}{
+    let declared=uint(data,h,"$arch.context_length")?
+    let original_key="$arch.rope.scaling.original_context_length"
+    let type_key="$arch.rope.scaling.type"
+    let factor_key="$arch.rope.scaling.factor"
+    if policy==.Original{
+        if altra.gguf.metadata_index(h,type_key).is_some()&&altra.gguf.metadata_string(data,h,type_key)!=.Ok("none"){fail .UnsupportedMetadata}
+        if optional_float(data,h,factor_key,1.0)?!=1.0||altra.gguf.metadata_index(h,original_key).is_some(){fail .UnsupportedMetadata}
+        return RopeMetadata{factor:1,original:declared}
+    }
+    if arch!="llama"||altra.gguf.metadata_string(data,h,type_key)!=.Ok("linear"){fail .UnsupportedMetadata}
+    let factor=rope_factor(policy)
+    let .Ok(actual)=altra.gguf.metadata_float(data,h,factor_key) else{fail .UnsupportedMetadata}
+    if !std.f64.is_finite(actual)||actual!=factor.to_f64(){fail .UnsupportedMetadata}
+    let original=uint(data,h,original_key)?
+    // Both original training window and explicitly scaled declared window
+    // must be present. Do not multiply an already-scaled context silently.
+    if original==0||original>1048576/factor||declared!=original*factor{fail .UnsupportedMetadata}
+    RopeMetadata{factor:factor,original:original}
+}
 priv fn known_arch_key(k:str,arch:str)->bool {
     if !k.starts_with("$arch."){return false}
     match k[arch.len()+1..k.len()] {
@@ -58,11 +86,14 @@ priv fn known_arch_key(k:str,arch:str)->bool {
         "context_length"|"attention.head_count"|"attention.head_count_kv"|
         "rope.dimension_count"|"rope.freq_base"|"attention.layer_norm_rms_epsilon"|
         "vocab_size"|"attention.key_length"|"attention.value_length"|
-        "rope.scaling.type"|"rope.scaling.factor" => true
+        "rope.scaling.type"|"rope.scaling.factor"|"rope.scaling.original_context_length" => true
         _=>false
     }
 }
 pub fn dimensions(data:[u8],h:altra.gguf.ModelHeader)->Dimensions fails {Error} {
+    dimensions_policy(data,h,.Original)?
+}
+priv fn dimensions_policy(data:[u8],h:altra.gguf.ModelHeader,policy:RopePolicy)->Dimensions fails {Error}{
     let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{fail .UnsupportedArchitecture}
     if arch!="llama" && arch!="qwen2" && arch!="qwen3"{fail .UnsupportedArchitecture}
     if !altra.gguf.external_semantics_allowed(data,h){fail .UnsupportedMetadata}
@@ -81,9 +112,7 @@ pub fn dimensions(data:[u8],h:altra.gguf.ModelHeader)->Dimensions fails {Error} 
         if (entry.key.starts_with("$arch.") && !known_arch_key(entry.key,arch)) ||
            entry.key.starts_with("adapter.") {fail .UnsupportedMetadata}
     }
-    if altra.gguf.metadata_index(h,"$arch.rope.scaling.type").is_some() &&
-        altra.gguf.metadata_string(data,h,"$arch.rope.scaling.type")!=.Ok("none"){fail .UnsupportedMetadata}
-    if optional_float(data,h,"$arch.rope.scaling.factor",1.0)?!=1.0{fail .UnsupportedMetadata}
+    let _=checked_rope(data,h,arch,policy)?
     let emb=uint(data,h,"$arch.embedding_length")?
     let ff=uint(data,h,"$arch.feed_forward_length")?
     let layers=uint(data,h,"$arch.block_count")?
@@ -151,12 +180,20 @@ priv struct Graph {
     q8_only:bool
     qwen2:bool
     qwen3:bool
+    rope_factor:u64
+    rope_original_context:u64
     layers:Vec<Layer>
 }
-priv fn allowed_matrix(code:u32)->bool {
+priv fn allowed_matrix(code:u32,name:str)->bool {
     // Explicit supported row decoder paths; other GGUF layout recognition
     // is deliberately not treated as architecture-level execution support.
-    match code {0|1|2|3|6|7|8|10|11|12|13|14|30=>true,_=>false}
+    match code {
+        0|1|2|3|6|7|8|10|11|12|13|14|30=>true,
+        // Scoped lower-bit reference path: exact validated FFN-down matrix
+        // roles only. No embedding/output, norm, attention or GPU claim.
+        34|35|39|40|41|42|43|143=>name.starts_with("blk.")&&name.ends_with(".ffn_down.weight"),
+        _=>false
+    }
 }
 priv fn resolve(h:altra.gguf.ModelHeader,file_len:u64,name:str,cols:u64,rows:u64,vector:bool)->Span fails {Error} {
     for t in h.tensors {
@@ -166,7 +203,7 @@ priv fn resolve(h:altra.gguf.ModelHeader,file_len:u64,name:str,cols:u64,rows:u64
             if t.type_code!=0{fail .UnsupportedEncoding}
         }else{
             if t.dims.len()!=2 || t.dims[0]!=cols || t.dims[1]!=rows{fail .Shape}
-            if !allowed_matrix(t.type_code){fail .UnsupportedEncoding}
+            if !allowed_matrix(t.type_code,name){fail .UnsupportedEncoding}
         }
         let .Some(stride)=altra.quant_formats.row_bytes(t.type_code,cols) else{fail .BadTensor}
         if rows==0 || rows>std.u64.MAX/stride || t.byte_len!=rows*stride ||
@@ -180,7 +217,12 @@ priv fn has(h:altra.gguf.ModelHeader,name:str)->bool {
     false
 }
 priv fn compile_graph(data:[u8],h:altra.gguf.ModelHeader,file_len:u64)->Graph fails {Error} {
-    let dims=dimensions(data,h)?
+    compile_graph_policy(data,h,file_len,.Original)?
+}
+priv fn compile_graph_policy(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,policy:RopePolicy)->Graph fails {Error}{
+    let dims=dimensions_policy(data,h,policy)?
+    let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{fail .UnsupportedArchitecture}
+    let rope=checked_rope(data,h,arch,policy)?
     let qwen=altra.gguf.metadata_string(data,h,"general.architecture")==.Ok("qwen2")
     let qwen3=altra.gguf.metadata_string(data,h,"general.architecture")==.Ok("qwen3")
     let emb=dims.embedding
@@ -222,7 +264,7 @@ priv fn compile_graph(data:[u8],h:altra.gguf.ModelHeader,file_len:u64)->Graph fa
         layers.push(move layer)
     }
     if (qwen||qwen3) && !q8{fail .UnsupportedEncoding}
-    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,qwen2:qwen,qwen3:qwen3,layers:move layers}
+    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,qwen2:qwen,qwen3:qwen3,rope_factor:rope.factor,rope_original_context:rope.original,layers:move layers}
 }
 
 pub struct Fit { pub state_bytes:u64, pub scratch_bytes:u64, pub workspace_bytes:u64 }
@@ -262,12 +304,16 @@ pub linear struct Program {
 }
 pub fn compile(move model:altra.session.MappedModel,capacity:u64)->Program
     needs {std.sys.Fs} fails {Error,altra.policy.AdmissionError} {
+    compile_rope(move model,capacity,.Original)?
+}
+pub fn compile_rope(move model:altra.session.MappedModel,capacity:u64,policy:RopePolicy)->Program
+    needs {std.sys.Fs} fails {Error,altra.policy.AdmissionError} {
     errdefer {let _:Option<()>=try altra.session.close(move model)}
     if !altra.session.unchanged(model){fail .StaleModel}
     let data=altra.session.view_of(model)
     if data.len()==0 || data.len()>3*1024*1024*1024{fail Error.Budget}
     let .Ok(h)=altra.gguf.inspect(data) else{fail .BadTensor}
-    let g=compile_graph(data,h,data.len())?
+    let g=compile_graph_policy(data,h,data.len(),policy)?
     let f=fit(g.dims,capacity)?
     let accounting=altra.session.accounting(model)?
     if f.workspace_bytes>accounting.workspace_reserved{fail .Budget}
@@ -293,6 +339,7 @@ pub fn model_bytes(p:Program)->[u8] from {p}{altra.session.view_of(p.model)}
 priv struct State {
     priv identity:[u8;32]
     priv mode:Mode
+    priv rope_factor:u64
     priv kv:altra.kv.Store
     priv position:u64
     priv capacity:u64
@@ -303,10 +350,11 @@ priv fn state_for(g:Graph,identity:[u8;32],capacity:u64,mode:Mode)->State fails 
 }
 priv fn state_for_precision(g:Graph,identity:[u8;32],capacity:u64,mode:Mode,kt:altra.kv.Precision,vt:altra.kv.Precision)->State fails {Error,altra.kv.Error} {
     let _=fit(g.dims,capacity)?
+    if g.rope_factor!=1&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedMetadata}
     if (mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4) && !g.q8_only{fail Error.UnsupportedEncoding}
     if mode==.Q8Zen4 && g.dims.head_dim!=64 && !g.qwen3{fail Error.UnsupportedMetadata}
     let store=altra.kv.new_typed(g.dims.layers,g.dims.kv_heads*g.dims.head_dim,capacity,kt,vt)?
-    State{identity:identity,mode:mode,kv:move store,position:0,capacity:capacity,valid:true}
+    State{identity:identity,mode:mode,rope_factor:g.rope_factor,kv:move store,position:0,capacity:capacity,valid:true}
 }
 priv fn position(s:State)->u64 {s.position}
 priv fn resident_state_bytes(s:State)->u64 {altra.kv.resident_bytes(s.kv)}
@@ -388,6 +436,13 @@ priv fn rotate(mut q:[f32],head:u64,rot:u64,pos:u64,theta:f64,split:bool) fails 
     if head==0 || q.len()%head!=0{fail .Shape}
     for h in 0..q.len()/head {
         let .Ok(y)=altra.model.rope(q[h*head..(h+1)*head],rot,pos,theta,if split{.SplitHalf}else{.Interleaved}) else{fail .NonFinite}
+        for i in 0..head{q[h*head+i]=y[i]}
+    }
+}
+priv fn rotate_linear(mut q:[f32],head:u64,rot:u64,pos:u64,theta:f64,factor:u64) fails {Error}{
+    if head==0||q.len()%head!=0{fail .Shape}
+    for h in 0..q.len()/head{
+        let .Ok(y)=altra.model.rope_linear(q[h*head..(h+1)*head],rot,pos,theta,factor) else{fail .NonFinite}
         for i in 0..head{q[h*head+i]=y[i]}
     }
 }
@@ -590,7 +645,7 @@ priv fn norm_heads(data:[u8],weights:Option<Span>,mut values:[f32],head:u64,epsi
 }
 priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)->Vec<f32>
     fails {Error,altra.cpu.CpuError,altra.kv.Error} {
-    if !state.valid || state.identity!=identity{fail Error.StateIdentity}
+    if !state.valid || state.identity!=identity||state.rope_factor!=g.rope_factor{fail Error.StateIdentity}
     let pos=state.position
     if pos>=state.capacity{fail Error.ContextFull}
     if token>=g.dims.vocab{fail Error.TokenOutOfRange}
@@ -610,8 +665,8 @@ priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)
             norm_heads(data,g.layers[i].q_norm,mut q,g.dims.head_dim,g.dims.epsilon,state.mode)?
             norm_heads(data,g.layers[i].k_norm,mut k,g.dims.head_dim,g.dims.epsilon,state.mode)?
         }
-        if state.mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
-        if state.mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
+        if g.rope_factor!=1{rotate_linear(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if state.mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
+        if g.rope_factor!=1{rotate_linear(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if state.mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
         altra.kv.write(mut state.kv,i,pos,k,v)?
         let a=if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention(q,state.kv,i,pos,g.dims)?}
         let ao=multiply(data,g.layers[i].out,a,state.mode)?
@@ -643,16 +698,20 @@ pub fn step(mut r:Runtime,token:u64)->Vec<f32>
 // Metadata-only preflight uses the authoritative ordinary single-file parser.
 // Mapping identity is established later with exact digest+snapshot and all
 // shape/role checks are repeated against that retained mapping.
+pub struct RopeFit{pub fit:Fit,pub dims:Dimensions,pub factor:u64,pub original_context:u64}
 pub fn preflight(path:str,capacity:u64)->Fit needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    preflight_rope(path,capacity,.Original)?.fit
+}
+pub fn preflight_rope(path:str,capacity:u64,policy:RopePolicy)->RopeFit needs {std.sys.Fs} fails {Error,std.sys.IoError}{
     let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
     defer {std.sys.Fs.close_quiet(move fd)}
     let st=std.sys.Fs.stat_fd(fd)?
     if st.kind!=.File || st.len==0 || st.len>3*1024*1024*1024{fail Error.Budget}
     let prefix=std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024))?
     let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{fail Error.BadTensor}
-    let g=compile_graph(prefix,h,st.len)?
+    let g=compile_graph_policy(prefix,h,st.len,policy)?
     if std.sys.Fs.stat_fd(fd)?!=st || std.sys.Fs.lstat(path)?!=st{fail Error.StaleModel}
-    fit(g.dims,capacity)?
+    RopeFit{fit:fit(g.dims,capacity)?,dims:g.dims, factor:g.rope_factor,original_context:g.rope_original_context}
 }
 
 
@@ -872,7 +931,7 @@ pub fn kv_precision_compare(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precisio
         if n==p.graph.dims.eos||i+1==steps{break}
         if i==0{
             let copy=altra.kv.copy_prefix_as(typed.kv,typed.position,p.capacity,kt,vt)?
-            let cached=State{identity:typed.identity,mode:typed.mode,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
+            let cached=State{identity:typed.identity,mode:typed.mode,rope_factor:typed.rope_factor,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
             let bad=typed.identity
             bad[0]=bad[0]^1
             let denied:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,bad,mut cached,n)
@@ -891,4 +950,51 @@ pub fn kv_precision_compare(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precisio
     let parity=if cache_equal is .Some(x){if x{"true"}else{"false"}}else{"null"}
     trace.push("],\"baseline_decode_ids\":${kv_ids_json(base_ids)},\"typed_teacher_forced_argmax_ids\":${kv_ids_json(typed_ids)},\"prefill_argmax_gate_passed\":$prefill_match,\"decode_argmax_gate_passed\":$match_all,\"all_argmax_gate_passed\":${prefill_match&&match_all},\"cached_continuation_exact_logits\":$parity,\"changed_dtype_refused\":$dtype_refused,\"changed_model_identity_refused\":$model_refused,\"committed_positions\":${typed.position},\"page_tokens\":${altra.kv.PAGE_TOKENS},\"pages\":${altra.kv.page_count(typed.kv)},\"reserved_kv_payload_bytes\":${altra.kv.reserved_bytes(typed.kv)},\"allocated_kv_payload_bytes\":$allocated,\"f32_reference_reserved_bytes\":${p.fit.state_bytes},\"f32_reference_allocated_bytes\":${altra.kv.allocated_payload_bytes(baseline.kv)},\"comparison_workspace_reserved_bytes\":${accounting.workspace_reserved},\"causal_attention\":true,\"recurrence_supported\":false,\"quality_scope\":\"bounded exact prefill and decode argmax on identical teacher-forced inputs; no broad qualification\"}")
     trace
+}
+
+// Explicit scalar linear-RoPE runtime, never selected by ordinary model APIs.
+pub fn rope_linear_execute(p:Program,prompt:[u64],steps:u64,positions:[u64],score:bool)->str
+ needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    if p.graph.rope_factor<=1||p.graph.qwen2||p.graph.qwen3||prompt.len()==0||prompt.len()>p.capacity{fail .UnsupportedMetadata}
+    if !score&&(steps==0||steps>p.capacity-prompt.len()){fail .ContextFull}
+    if score&&(positions.len()==0||positions.len()>16){fail Error.Shape}
+    for id in prompt{if id>=p.graph.dims.vocab{fail .TokenOutOfRange}}
+    let state=state_for(p.graph,p.identity,p.capacity,.Scalar)?
+    // Explicit KG cache identity includes the effective RoPE factor even if
+    // an internal caller incorrectly attempts to reuse the same digest.
+    let wrong=state_for(p.graph,p.identity,p.capacity,.Scalar)?
+    wrong.rope_factor=1
+    let denied:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut wrong,prompt[0])
+    let policy_refused=denied.is_none()&&wrong.position==0&&resident_state_bytes(wrong)==0
+    discard_state(move wrong)
+    let out="{\"schema\":1,\"model_sha256\":${std.json.encode(std.enc.hex_32(p.identity))},\"rope_effective\":\"linear\",\"rope_factor\":${p.graph.rope_factor},\"original_context\":${p.graph.rope_original_context},\"model_declared_context\":${p.graph.dims.context},\"engine_context_cap\":${altra.kv.MAX_CONTEXT},\"allocation_context\":${p.capacity},\"mode\":\"scalar\",\"K_precision\":\"f32\",\"V_precision\":\"f32\",\"wrong_rope_state_refused\":$policy_refused,\"positions\":["
+    let logits=Vec.new<f32>()
+    let emitted:u64=0
+    for i in 0..prompt.len(){
+        logits=kv_step_checked(p,mut state,prompt[i])?
+        if score{
+            let selected=false
+            for n in positions{if n==i+1{selected=true;break}}
+            if selected{
+                let bytes=std.bytes.Bytes.with_capacity(logits.len()*4)
+                for x in logits{bytes.push_u32_le(std.f32.to_bits(x))}
+                if emitted>0{out.push(",")}
+                out.push("{\"position\":${i+1},\"argmax\":${kv_argmax(logits)?},\"logits_f32le_hex\":${std.json.encode(std.enc.hex_str(bytes.view_of()))},\"logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(bytes.view_of())))}}")
+                emitted+=1
+            }
+        }
+    }
+    if score&&emitted!=positions.len(){fail Error.Shape}
+    let ids=Vec.new<u64>()
+    if !score{
+        for i in 0..steps{
+            let n=kv_argmax(logits)?
+            ids.push(n)
+            if n==p.graph.dims.eos||i+1==steps{break}
+            logits=kv_step_checked(p,mut state,n)?
+        }
+    }
+    if !altra.session.unchanged(p.model){fail .StaleModel}
+    out.push("],\"token_ids\":${kv_ids_json(ids)},\"committed_positions\":${state.position},\"reserved_kv_bytes\":${altra.kv.reserved_bytes(state.kv)},\"allocated_kv_bytes\":${altra.kv.allocated_payload_bytes(state.kv)},\"no_truncation\":true,\"no_context_reset\":true,\"long_context_quality_verified\":false}")
+    out
 }

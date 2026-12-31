@@ -1,0 +1,106 @@
+namespace altra.support_contract
+
+// Atomic operation and protocol selectors are intentionally narrower than
+// the historical free-text record; no inferred Cartesian support.
+priv struct Selector{operation:str,api:str}
+priv fn sel(op:str,api:str)->Selector{Selector{operation:op.clone(),api:api.clone()}}
+priv fn selectors(c:Cell)->Vec<Selector>{
+    match c.id{
+        "tiny-linux-x64"=>[sel("raw-generation","cli"),sel("loopback-completion","native-http")],
+        "tiny-linux-arm64"|"tiny-windows-x64"=>[sel("raw-generation","cli")],
+        "tiny-macos-arm64"=>[sel("raw-generation","cli"),sel("installed-session-proof","cli")],
+        "tiny-q8-simd-resident"=>[sel("raw-resident-generation","cli")],
+        "lfm-dense-raw"|"lfm-moe-raw"|"qwen3-pinned-raw"=>[sel("raw-generation","cli")],
+        "smol-llama-raw"=>[sel("raw-generation","cli"),sel("plain-chat","cli")],
+        "qwen2-pinned-raw"=>[sel("raw-generation","cli"),sel("plain-chat","cli"),sel("tokenize","cli"),sel("token-count","cli"),sel("detokenize","cli")],
+        "qwen2-resident-raw"|"moe-resident-cpu"=>[sel("resident-raw-generation","native-http")],
+        "tiny-token-http"=>[sel("tokenize","native-http"),sel("token-count","native-http"),sel("detokenize","native-http")],
+        "qwen2-token-http"|"lfm-dense-token-http"|"smol-token-http"=>[sel("tokenize","native-http"),sel("token-count","native-http"),sel("detokenize","native-http"),sel("apply-template","native-http")],
+        "tiny-catalog-lifecycle"|"qwen2-catalog-lifecycle"=>[sel("resident-raw-generation","catalog-http"),sel("load","catalog-http"),sel("unload","catalog-http"),sel("ttl","catalog-http"),sel("drain","catalog-http"),sel("stop","catalog-http")],
+        "windows-abi-exports"|"macos-abi-shared"=>[sel("shared-codec","c-abi-v1")],
+        "windows-abi-static"|"macos-abi-static"=>[sel("static-codec","c-abi-v1")],
+        "linux-abi-v2-tiny"=>[sel("raw-generation","c-abi-v2"),sel("context-lifecycle","c-abi-v2"),sel("tokenize","c-abi-v2"),sel("detokenize","c-abi-v2"),sel("token-count","c-abi-v2")],
+        "tiny-playground"|"lfm-playground"|"qwen2-playground"=>[sel("interactive","terminal")],
+        "tiny-completion-openai-sse"=>[sel("completion-stream","openai-completions")],
+        "qwen2-chat-sse"=>[sel("plain-chat-stream","openai-chat")],
+        "qwen2-context-256"|"smol-context-1024"=>[sel("raw-generation","cli")],
+        "qwen2-chat-http"=>[sel("plain-chat","openai-chat")],
+        "qwen2-wire-http"=>[sel("plain-chat","openai-responses"),sel("plain-chat","anthropic-messages"),sel("token-count","anthropic-messages")],
+        "q8-row-fixture"=>[sel("row-codec","cli"),sel("integer-dot","cli")],
+        "macos-x64-ir"|"windows-arm64-ir"=>[sel("compile-ir-only","compiler")],
+        "opencl-physical-gpu"|"other-gpu-backends"=>[sel("gpu-dispatch","native")],
+        _=>[]
+    }
+}
+priv fn string_array(values:[str])->str{
+    let out="[";for i in 0..values.len(){if i>0{out.push(",")};out.push(std.json.encode(values[i]))};out.push("]");out
+}
+priv fn parts(raw:str)->Vec<str>{let out=Vec.new<str>();for item in raw.split(","){out.push(item.trim().clone())};out}
+priv fn selector_json(c:Cell)->str{
+    let out="[";let rows=selectors(c)
+    for i in 0..rows.len(){if i>0{out.push(",")};out.push("{\"operation\":${std.json.encode(rows[i].operation)},\"api\":${std.json.encode(rows[i].api)}}")}
+    out.push("]");out
+}
+priv fn catalog_sha(id:str)->str{
+    for m in altra.model_catalog.official(){if m.id==id{return m.sha256.clone()}}
+    ""
+}
+// The row-codec inventory and graph candidates are generated from the actual
+// respective native registry functions, not an independently maintained list.
+// Operator/device declaration is intentionally separate from model support.
+priv fn domains()->str{
+    let rows=altra.architecture_registry.json().trim();let catalog=altra.model_catalog.official_json().trim()
+    let codecs=altra.quant_cli.formats().trim();let format=altra.format_policy.json().trim();let flags=altra.feature_flags.json().trim()
+    let capabilities="{\"cpu\":{\"status\":\"scoped-evidence-only\",\"operator_inventory\":\"architecture_registry and scalar_row_codecs\",\"memory_types\":[\"host-owned\",\"read-only-mapping\"],\"device_limit\":null,\"driver_version\":null},\"opencl\":{\"status\":\"hardware-access-blocked\",\"operators\":[{\"operator\":\"matvec\",\"weight_dtype\":\"F32\",\"activation_dtype\":\"F32\",\"residency\":[\"temporary-device-buffer\"]},{\"operator\":\"matvec\",\"weight_dtype\":\"Q8_0\",\"activation_dtype\":\"F32\",\"residency\":[\"temporary-device-buffer\",\"resident-device-buffer\",\"chunked\",\"host-device-partition\"]},{\"operator\":\"matvec\",\"weight_dtype\":\"Q4_K\",\"activation_dtype\":\"F32\",\"residency\":[\"temporary-device-buffer\",\"session-device-buffer\",\"chunked\",\"host-device-partition\"]}],\"memory_types\":[\"host-staging\",\"device-buffer\"],\"device_limit\":null,\"driver_version\":null,\"discovery\":\"native OpenCL loader; doctor --json reports live descriptor and limits without qualification\",\"plugin_abi_available\":false,\"full_graph_gpu_qualified\":false},\"unsupported_gpu_backends\":[\"cuda\",\"metal\",\"hip\",\"rocm\",\"vulkan\",\"sycl\"],\"unknown_operator\":\"unqualified-refuse\"}"
+    "{\"architecture_registry\":$rows,\"official_catalog\":$catalog,\"scalar_row_codecs\":$codecs,\"format_policy\":$format,\"feature_flags\":$flags,\"unified_modes\":${string_array(altra.feature_flags.modes())},\"backend_contracts\":$capabilities,\"device_observations\":null,\"live_device_command\":\"doctor --json\",\"device_enumeration_is_not_support\":true}"
+}
+
+priv struct Query{model:str,sha:str,architecture:str,quant:str,target:str,backend:str,operation:str,api:str,mode:str,context:u64}
+priv fn parse_query(args:[str])->Option<Query>{
+    if args.len()!=10{return .None}
+    for a in args{if a.len()==0||a.len()>128{return .None}}
+    let .Some(n):Option<u64>=try std.num.parse_u64(args[9]) else{return .None}
+    if n>1048576||!(args[1]=="-"||altra.local_artifact.valid_sha(args[1])){return .None}
+    if (args[0]=="-")!=(args[1]=="-"){return .None}
+    .Some(Query{model:args[0].clone(),sha:args[1].clone(),architecture:args[2].clone(),quant:args[3].clone(),target:args[4].clone(),backend:args[5].clone(),operation:args[6].clone(),api:args[7].clone(),mode:args[8].clone(),context:n})
+}
+priv fn query_matches(c:Cell,q:Query)->bool{
+    let model=if c.model==""{"-"}else{c.model}
+    let sha=if c.model==""{"-"}else{catalog_sha(c.model)}
+    let quant=if c.model==""{"-"}else{"Q8_0"}
+    if model!=q.model||sha!=q.sha||quant!=q.quant||c.architecture!=q.architecture||!parts(c.target).contains(q.target)||!parts(c.backend).contains(q.backend)||c.mode!=q.mode||c.context!=q.context{return false}
+    for s in selectors(c){if s.operation==q.operation&&s.api==q.api{return true}}
+    false
+}
+priv fn unsupported_backend(b:str)->bool{for x in ["cuda","metal","hip","rocm","vulkan","sycl"]{if x==b{return true}};false}
+priv fn probe(q:Query)->str{
+    let found=Vec.new<str>();let evidence="[";let matched_status="unqualified"
+    for c in cells(){
+        if query_matches(c,q){
+            if found.len()>0{evidence.push(",")}
+            found.push(c.id.clone());matched_status=c.status.clone()
+            evidence.push("{\"record_id\":${std.json.encode(c.id)},\"status\":${std.json.encode(c.status)},\"evidence\":${std.json.encode(c.evidence)},\"limit\":${std.json.encode(c.limit)}}")
+        }
+    }
+    // Unsupported backend is a declared absence across all model combinations,
+    // not an observed negative execution or availability result.
+    let reason=if found.len()>0{"exact-evidence-record"}else if unsupported_backend(q.backend){matched_status="unsupported";"backend-not-implemented"}else{"no-exact-evidence-record"}
+    evidence.push("]")
+    "{\"schema\":1,\"registry_version\":2,\"kind\":\"exact-support-probe\",\"status\":${std.json.encode(matched_status)},\"reason\":${std.json.encode(reason)},\"matching_records\":$evidence,\"requested\":{\"model\":${std.json.encode(q.model)},\"artifact_sha256\":${std.json.encode(q.sha)},\"architecture\":${std.json.encode(q.architecture)},\"quant\":${std.json.encode(q.quant)},\"target\":${std.json.encode(q.target)},\"backend\":${std.json.encode(q.backend)},\"operation\":${std.json.encode(q.operation)},\"api\":${std.json.encode(q.api)},\"mode\":${std.json.encode(q.mode)},\"configured_context\":${q.context}},\"runtime_availability_checked\":false,\"execution_authorized\":false,\"unknown_combinations\":\"unqualified-refuse\"}\n"
+}
+pub fn run_probe(args:[str])->u8 needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(q)=parse_query(args) else{std.sys.Stdio.eprintln("support-matrix --probe <model|-> <sha256|-> <architecture> <quant|-> <target> <backend> <operation> <api> <mode> <configured-context>");return 2}
+    // A successful query is not permission to execute. Status and evidence
+    // are data; callers must explicitly reject unqualified combinations.
+    std.sys.Stdio.write_out(probe(q))?;0
+}
+test "support probe exact dimension matching, unknown combinations and absent hardware"{
+    let id="stories15m-q8";let sha=catalog_sha(id)
+    let .Some(q)=parse_query([id,sha,"llama","Q8_0","windows-x64","cpu","raw-generation","cli","reference","128"]) else{assert false;return}
+    assert probe(q).contains("\"status\":\"verified-real-installed\"")
+    q.context=129;assert probe(q).contains("\"status\":\"unqualified\"")
+    q.context=128;q.api="openai-chat";assert probe(q).contains("\"status\":\"unqualified\"")
+    q.backend="cuda";assert probe(q).contains("\"status\":\"unsupported\"")
+    assert probe(q).contains("\"execution_authorized\":false")
+    assert parse_query(["bad"]).is_none()
+}

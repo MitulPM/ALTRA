@@ -60,6 +60,7 @@ Usage:
   altra architecture-registry  # versioned candidate/validator declarations
   altra architecture-check <model.gguf> <context>
   altra support-matrix  # scoped evidence, not live detection
+  altra support-matrix --probe <model|-> <sha256|-> <architecture> <quant|-> <target> <backend> <operation> <api> <mode> <configured-context>
   altra feature-flags  # versioned controls and runtime receipt contract
   altra format-policy  # native admission versus inspection-only formats
   altra catalog-official
@@ -96,6 +97,7 @@ Usage:
   altra quant-estimate <type-code> <rows> <columns>
   altra quantize-row <type-code> <values...>
   altra aux-row <model.gguf> <tensor-name> <row-index>  # integer/F64 inspection only
+  altra quant-tensor-proof <absolute model.gguf> <trusted SHA> <exact tensor names...>
   altra quant-row <model.gguf> <tensor-name> <row-index>
   altra artifact-roles <absolute manifest.json>  # read-only separate artifact identity, no execution
   altra verify-model <local file> <trusted lowercase SHA-256>
@@ -105,7 +107,7 @@ Usage:
   altra host-memory-probe
   altra host-session-proof
   altra plan <model.gguf> <context>
-  altra context-budget <model> <trusted SHA> <mode> <context> <prompt-count> <max-output> <none|original>
+  altra context-budget <model> <trusted SHA> <mode> <context> <prompt-count> <max-output> <none|original|linear:2|linear:4>
   altra resource-estimate <model.gguf> <context> <storage-dir> <auto|hypothetical-device-MiB>
   altra dry-run --model <path> --sha256 <trusted SHA> --max-tokens <n> [--context <n>] [--threads <n>] [--mode <CPU mode>] --ids <IDs...>
   altra monitor <catalog|queue> <port> <expected-alias> <expected-sha> <owner|admin|owner-a|owner-b>
@@ -189,7 +191,9 @@ Usage:
   altra logs-status <dir>
   altra logs-recover <dir> DISCARD-INCOMPLETE-LOG
   altra generate --log <dir> <error|warn|info|debug> <redacted|content> <direct bounded generate options>
-  altra generate [--config <profile>] --model <path> [--sha256 <expected>] --max-tokens <n> [--context <n>] [--threads <n>] [--mode scalar|fast|fused|q8a|compat|q8zen4] --ids <IDs...>
+  altra generation-config-schema
+  altra generation-config-man
+  altra generate [--env] [--config <profile>] --model <path> [--sha256 <expected>] --max-tokens <n> [--context <n>] [--threads <n>] [--mode scalar|fast|fused|q8a|compat|q8zen4] --ids <IDs...>
   altra generate [--config <profile>] --model <path> --max-tokens <n> [--output ids|text|json|jsonl] [--prompt <text>|--prompt-file <file>|--stdin|--ids-file <file>|--ids-stdin|--interactive|--ids <IDs...>]
   altra profile
   altra telemetry
@@ -255,6 +259,8 @@ Usage:
   altra run-auto <TinyStories Q8_0.gguf> <steps> <prompt>
   altra lfm-run-ids <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
   altra lfm-stochastic-trial <model> <steps 1..8> <seed 1..2147483646> <target|lookup|point> <point-id (0 unless point)> <prompt IDs...>
+  altra llama-rope-run <derived-model> <trusted-sha> <linear:2|linear:4> <context> <steps> <IDs...>
+  altra llama-rope-score <derived-model> <trusted-sha> <linear:2|linear:4> <context> <positions-csv> <IDs...>
   altra llama-kv-run-ids <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
   altra llama-kv-compare <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
   altra kv-precision-codec <f16|bf16> <decimal FP32 bit words...>
@@ -861,6 +867,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="architecture-registry"&&args.len()==1{std.sys.Stdio.write_out(altra.architecture_registry.json())?;return 0}
         if args[0]=="architecture-check"&&args.len()==3{return altra.architecture_registry.check(args[1],std.num.parse_u64(args[2])??0)?}
         if args[0]=="support-matrix" && args.len()==1 {std.sys.Stdio.write_out(altra.support_contract.json())?;return 0}
+        if args[0]=="support-matrix"&&args.len()>1&&args[1]=="--probe"{return altra.support_contract.run_probe(args[2..args.len()])?}
         if (args[0]=="capabilities" || args[0]=="--capabilities") && args.len()==1 {std.sys.Stdio.write_out(altra.unified.capabilities())?;return 0}
         if args[0]=="format-policy" && args.len()==1 {std.sys.Stdio.write_out(altra.format_policy.json())?;return 0}
         if args[0]=="catalog-generate" && args.len()>=5{
@@ -902,6 +909,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="quantize-row" && args.len()>=3{return altra.quant_encode.encode_cli(args[1],args[2..args.len()])?}
         if args[0]=="quant-formats" && args.len()==1{std.sys.Stdio.write_out(altra.quant_cli.formats())?;return 0}
         if args[0]=="aux-row" && args.len()==4{return altra.aux_row.run(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
+        if args[0]=="quant-tensor-proof"&&args.len()>=4{return altra.quant_cli.tensor_proof(args[1],args[2],args[3..args.len()])?}
         if args[0]=="quant-row" && args.len()==4{return altra.quant_cli.row_probe(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
         if args[0]=="model-info" && args.len()==2{return altra.unified.info(args[1])?}
         if args[0]=="dry-run"{
@@ -993,14 +1001,17 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             if args.len()<6{std.sys.Stdio.eprintln("Use generate --log DIR LEVEL redacted|content followed by direct bounded options.");return 2}
             return altra.logged_generate.run(args[2],args[3],args[4],args[5..args.len()])?
         }
+        if args[0]=="generation-config-schema"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.schema())?;return 0}
+        if args[0]=="generation-config-man"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.man())?;return 0}
         if args[0]=="generate" {
-            if altra.generate_input.requested(args[1..args.len()]){
-                let code=altra.generate_input.run(args[1..args.len()])?
+            let .Some(raw)=altra.generation_config.resolve(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid opted-in generation environment. See altra generation-config-schema.");return 2}
+            if altra.generate_input.requested(raw){
+                let code=altra.generate_input.run(raw)?
                 if code!=0{std.sys.Stdio.eprintln("Generation input or output refused. Check model, UTF-8, size and supported mode.")}
                 return code
             }
-            if !altra.cli_help.generate_shape(args[1..args.len()]){std.sys.Stdio.eprintln("Invalid generate option, missing value, duplicate, or profile position. See altra generate --help; --ids must be last.");return 2}
-            let .Some(expanded)=altra.profile_registry.expand(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid or unreadable ALTRA profile. Check its path, revision and format; see altra generate --help.");return 2}
+            if !altra.cli_help.generate_shape(raw){std.sys.Stdio.eprintln("Invalid generate option, missing value, duplicate, or profile position. See altra generate --help; --ids must be last.");return 2}
+            let .Some(expanded)=altra.profile_registry.expand(raw) else{std.sys.Stdio.eprintln("Invalid or unreadable ALTRA profile. Check its path, revision and format; see altra generate --help.");return 2}
             let .Some(cfg)=altra.unified.parse(expanded) else{std.sys.Stdio.eprintln("Invalid generate arguments. See altra generate --help for required model, max-tokens, token IDs and limits. Only explicit CPU modes are accepted.");return 2}
             let status=altra.unified.generate(cfg)?
             if status!=0{std.sys.Stdio.eprintln("Generation refused. Check exact model SHA, tokenizer IDs, context, memory via altra plan and supported mode via altra support-matrix.")}
@@ -1051,6 +1062,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="lfm-stochastic-trial" && args.len()>=7 {
             return altra.stochastic_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[4],std.num.parse_u64(args[5]) ?? std.u64.MAX,args[6..args.len()])?
         }
+        if (args[0]=="llama-rope-run"||args[0]=="llama-rope-score")&&args.len()>=7{return altra.rope_cli.run(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5],args[6..args.len()],args[0]=="llama-rope-score")?}
         if (args[0]=="llama-kv-run-ids"||args[0]=="llama-kv-compare")&&args.len()>=8{return altra.kv_precision_cli.run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5],args[6],args[7..args.len()],args[0]=="llama-kv-compare")?}
         if args[0]=="kv-precision-codec"&&args.len()>=3{return altra.kv_precision_cli.codec(args[1],args[2..args.len()])?}
         if args[0]=="lfm-kv-trial" && args.len()>=4 {

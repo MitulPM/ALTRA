@@ -37,10 +37,12 @@ pub fn merge_checked(p:altra.config_file.Profile,args:[str])->Option<Vec<str>>
     }
     let .Some(path)=model else{return .None}
     if expected.is_some()&&expected!=.Some(sha.clone()){return .None}
-    if observed(path,sha)!=p.scope_hardware{return .None}
     let out=Vec.new<str>()
     if expected.is_none(){out.push("--sha256");out.push(sha.clone())}
     for x in altra.config_file.merge(p,args){out.push(x.clone())}
+    // Reject malformed effective scalar options before hashing or reading the model.
+    if altra.unified.parse(out).is_none(){return .None}
+    if observed(path,sha)!=p.scope_hardware{return .None}
     .Some(out)
 }
 test "profile scope parses complete triple and rejects partial or unsafe metadata"{

@@ -151,6 +151,28 @@ pub fn rope(x: [f32], rotary_dim: u64, position: u64,
     .Ok(move out)
 }
 
+// Explicit linear position scaling for the opt-in Llama scalar path.
+// Original rope() retains its exact integer-position arithmetic.
+pub fn rope_linear(x:[f32],rotary_dim:u64,position:u64,theta:f64,factor:u64)->Result<Vec<f32>,ModelError>{
+    if factor!=2&&factor!=4{return .Err(.InvalidArgument)}
+    if rotary_dim==0||rotary_dim%2!=0||rotary_dim>x.len(){return .Err(.Shape)}
+    if !finite(x)||!std.f64.is_finite(theta){return .Err(.NonFinite)}
+    if theta<=0.0||position>9007199254740992{return .Err(.InvalidArgument)}
+    let out=x.to_vec()
+    let half=rotary_dim/2
+    for i in 0..half{
+        let angle=(position.to_f64()/factor.to_f64())*std.f64.pow(theta,-(2.0*i.to_f64()/rotary_dim.to_f64()))
+        if !std.f64.is_finite(angle){return .Err(.Overflow)}
+        let (sin,cos)=std.f64.sin_cos(angle)
+        let a=i*2;let b=a+1
+        let u=x[a].to_f64();let w=x[b].to_f64()
+        let r=(u*cos-w*sin).to_f32();let s=(u*sin+w*cos).to_f32()
+        if !std.f32.is_finite(r)||!std.f32.is_finite(s){return .Err(.Overflow)}
+        out[a]=r;out[b]=s
+    }
+    .Ok(move out)
+}
+
 pub struct Route {
     pub expert_ids: Vec<u64>
     pub weights: Vec<f32>

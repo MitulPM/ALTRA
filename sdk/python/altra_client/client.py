@@ -175,18 +175,45 @@ class LocalEngine:
         raw=self._call(args)
         return [int(v) for v in raw.splitlines()] if token_ids else raw.decode("utf-8")
 
-    def generate_ids(self,model,ids,*,max_tokens=16,sha256=None,mode="scalar",context=None):
+    def generation_config_schema(self):
+        """Read the installed native contract, without loading a model."""
+        payload=json.loads(self._call(["generation-config-schema"]))
+        if payload.get("schema")!=1 or payload.get("kind")!="altra-generation-config":
+            raise AltraError("Incompatible generation configuration contract")
+        return payload
+
+    def generate_ids(self,model,ids,*,max_tokens=None,sha256=None,mode=None,context=None,
+                     threads=None,profile=None,use_environment=False):
+        """Explicit native CLI wrapper. Environment is ignored unless opted in.
+
+        Legacy no-profile/no-environment defaults remain 16 tokens and scalar.
+        With profile or environment, omitted settings follow native precedence.
+        """
         ids=_ids(ids)
-        steps=_integer(max_tokens,1,8192,"max_tokens")
-        if mode not in {"scalar","fast","fused","q8a","compat","q8zen4"}:
-            raise ValueError("Unknown native arithmetic mode")
-        args=["generate","--model",self._model(model),"--max-tokens",str(steps),"--mode",mode]
+        if type(use_environment) is not bool:
+            raise ValueError("use_environment must be Boolean")
+        args=["generate"]
+        if use_environment: args.append("--env")
+        if profile is not None:
+            args.extend(["--config",str(Path(profile).absolute())])
+        args.extend(["--model",self._model(model)])
+        if not use_environment and profile is None:
+            if max_tokens is None: max_tokens=16
+            if mode is None: mode="scalar"
+        if max_tokens is not None:
+            args.extend(["--max-tokens",str(_integer(max_tokens,1,8192,"max_tokens"))])
+        if mode is not None:
+            if mode not in {"scalar","fast","fused","q8a","compat","q8zen4"}:
+                raise ValueError("Unknown native arithmetic mode")
+            args.extend(["--mode",mode])
         if sha256 is not None:
             if not isinstance(sha256,str) or not re.fullmatch("[0-9a-f]{64}",sha256):
                 raise ValueError("Expected SHA-256 lowercase hex")
             args.extend(["--sha256",sha256])
         if context is not None:
             args.extend(["--context",str(_integer(context,1,8192,"context"))])
+        if threads is not None:
+            args.extend(["--threads",str(_integer(threads,1,64,"threads"))])
         args.extend(["--ids",*map(str,ids)])
         return [int(v) for v in self._call(args).splitlines()]
 

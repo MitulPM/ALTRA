@@ -137,11 +137,14 @@ priv fn prefix_state_sha(s:altra.reference.State,logits:[f32])->str{
     for x in logits{b.push_u32_le(std.f32.to_bits(x))}
     std.enc.hex_str(std.crypto.sha256(b.view_of()))
 }
-priv fn prefix_run(model:altra.session.MappedModel,h:altra.gguf.ModelHeader,p:Pinned,req:PrefixReq,scope:str,entry:Option<PrefixEntry>)->Option<PrefixOutput>
- needs {std.sys.Fs,std.sys.Clock}{
-    if req.alias!=p.alias||req.sha!=p.sha||!altra.session.unchanged(model)||!current(p){return .None}
+priv fn prefix_run(fd:std.os.Fd,model:altra.session.MappedModel,h:altra.gguf.ModelHeader,p:Pinned,req:PrefixReq,scope:str,entry:Option<PrefixEntry>)->Result<PrefixOutput,u64>
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Poll,std.sys.Stdio}{
+    if req.alias!=p.alias||req.sha!=p.sha||!altra.session.unchanged(model)||!current(p){return .Err(503)}
     let data=altra.session.view_of(model)
     let deadline=std.perf.now_ns()+INFER_NS
+    let .Ok(poll)=try std.sys.Poll.open() else{return .Err(500)}
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))).is_err(){return .Err(500)}
     let reuse:u64=0
     let state=altra.reference.state_new()
     let logits=Vec.new<f32>()
@@ -150,11 +153,14 @@ priv fn prefix_run(model:altra.session.MappedModel,h:altra.gguf.ModelHeader,p:Pi
         if reuse>0{state=copy_state(e.state);logits=e.logits.clone()}
     }
     for i in reuse..req.ids.len(){
-        if std.tasks.scope_cancelled()||std.perf.now_ns()>=deadline||!altra.session.unchanged(model){return .None}
-        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(data,h,mut state,req.ids[i],.F32Scalar) else{return .None}
+        if sync_cancelled(mut poll,"tiny-prefix","prefill",i,req.ids.len()){return .Err(400)}
+        if std.tasks.scope_cancelled()||std.perf.now_ns()>=deadline{return .Err(504)}
+        if !altra.session.unchanged(model){return .Err(503)}
+        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(data,h,mut state,req.ids[i],.F32Scalar) else{return .Err(500)}
         logits=next
     }
-    if state.position!=req.ids.len()||logits.len()!=PREFIX_LOGITS{return .None}
+    if sync_cancelled(mut poll,"tiny-prefix","prefill",req.ids.len(),req.ids.len()){return .Err(400)}
+    if state.position!=req.ids.len()||logits.len()!=PREFIX_LOGITS{return .Err(500)}
     // Preserve genuine prefill KV/logits, and run decode on an independent
     // copy. Never cache generated state or mutate the accepted existing slot.
     let saved=PrefixEntry{scope:scope.clone(),ids:req.ids.clone(),state:copy_state(state),logits:logits.clone()}
@@ -162,16 +168,20 @@ priv fn prefix_run(model:altra.session.MappedModel,h:altra.gguf.ModelHeader,p:Pi
     let out=Vec.new<u64>()
     let eos=false
     for i in 0..req.steps{
-        if std.tasks.scope_cancelled()||std.perf.now_ns()>=deadline||!altra.session.unchanged(model){return .None}
-        let .Some(n):Option<u64>=try altra.reference.greedy(logits) else{return .None}
+        if sync_cancelled(mut poll,"tiny-prefix","decode",i,req.steps){return .Err(400)}
+        if std.tasks.scope_cancelled()||std.perf.now_ns()>=deadline{return .Err(504)}
+        if !altra.session.unchanged(model){return .Err(503)}
+        let .Some(n):Option<u64>=try altra.reference.greedy(logits) else{return .Err(500)}
         out.push(n)
         if n==2{eos=true;break}
         if i+1==req.steps{break}
-        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(data,h,mut state,n,.F32Scalar) else{return .None}
+        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(data,h,mut state,n,.F32Scalar) else{return .Err(500)}
         logits=next
     }
-    if std.tasks.scope_cancelled()||std.perf.now_ns()>=deadline||!altra.session.unchanged(model)||!current(p){return .None}
-    .Some(PrefixOutput{entry:saved,output:out,reuse:reuse,computed:req.ids.len()-reuse,state_sha:digest,eos:eos})
+    if sync_cancelled(mut poll,"tiny-prefix","publication",out.len(),req.steps){return .Err(400)}
+    if std.tasks.scope_cancelled()||std.perf.now_ns()>=deadline{return .Err(504)}
+    if !altra.session.unchanged(model)||!current(p){return .Err(503)}
+    .Ok(PrefixOutput{entry:saved,output:out,reuse:reuse,computed:req.ids.len()-reuse,state_sha:digest,eos:eos})
 }
 priv fn prefix_payload(e:PrefixEntry)->u64{
     e.state.keys.len()*4+e.state.values.len()*4+e.logits.len()*4+e.ids.len()*8
@@ -272,16 +282,23 @@ pub fn run_prefix_server(dir:str,alias:str,sha:str,port_arg:u64,maximum:u64)->u8
                     let .Some(req)=prefix_input(r) else{let _=try respond(client,altra.local_http.error(400));continue}
                     if req.alias!=p.alias||req.sha!=p.sha{let _=try respond(client,altra.local_http.error(400));continue}
                     let scope=prefix_scope(identity,owner,req.session)
-                    let .Some(out)=prefix_run(model,h,p,req,scope,slots[owner]) else{
+                    let result=prefix_run(client,model,h,p,req,scope,slots[owner])
+                    if result is .Err(code){
                         if !prefix_same(identity)||!altra.session.unchanged(model)||!current(p){
                             slots[0]=.None;slots[1]=.None
                             let _=try respond(client,altra.local_http.error(503));return 2
                         }
-                        let _=try respond(client,altra.local_http.error(503));continue
+                        let _=try respond(client,altra.local_http.error(code));continue
                     }
+                    let .Ok(out)=result else{let _=try respond(client,altra.local_http.error(500));continue}
                     if !prefix_same(identity)||!altra.session.unchanged(model)||!current(p){
                         slots[0]=.None;slots[1]=.None;let _=try respond(client,altra.local_http.error(503));return 2
                     }
+                    let .Ok(publication)=try std.sys.Poll.open() else{let _=try respond(client,altra.local_http.error(500));continue}
+                    defer{let _=try std.sys.Poll.close(mut publication)}
+                    if (try std.sys.Poll.register_fd(mut publication,client.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))).is_err(){let _=try respond(client,altra.local_http.error(500));continue}
+                    if sync_cancelled(mut publication,"tiny-prefix","publication",out.output.len(),req.steps){continue}
+                    // Commit owner cache/metrics only after full local write.
                     if (try respond(client,prefix_output(p,req,out)))==.Ok(true){
                         if out.reuse>0{metrics[owner].hits+=1}else{metrics[owner].misses+=1}
                         metrics[owner].reused+=out.reuse;metrics[owner].computed+=out.computed

@@ -1,0 +1,108 @@
+namespace altra.generation_config
+
+// Shared generation limits. Server restrictions remain stricter than CLI.
+// This contract does not grant model, tokenizer, mode or backend admission.
+pub const HTTP_CONTEXT:u64=128
+pub const HTTP_PROMPT_MAX:u64=64
+pub const HTTP_OUTPUT_MAX:u64=16
+pub fn budget(prompt_count:u64,steps:u64,context:u64)->bool{
+    prompt_count>0&&steps>0&&context>0&&context<=altra.feature_flags.CONTEXT_MAX&&prompt_count<=context&&steps<=context-prompt_count
+}
+pub fn http_output(n:u64)->bool{n>0&&n<=HTTP_OUTPUT_MAX}
+pub fn http_budget(prompt_count:u64,steps:u64)->bool{prompt_count<=HTTP_PROMPT_MAX&&http_output(steps)&&budget(prompt_count,steps,HTTP_CONTEXT)}
+pub struct Setting{pub flag:str,pub field:str,pub env:str,pub unit:str,pub default_value:str,pub min:u64,pub max:u64}
+pub fn settings()->Vec<Setting>{
+    [Setting{flag:"--context",field:"context",env:"ALTRA_GENERATE_CONTEXT",unit:"tokens",default_value:"prompt_count + max_tokens",min:1,max:altra.feature_flags.CONTEXT_MAX},
+     Setting{flag:"--max-tokens",field:"max_tokens",env:"ALTRA_GENERATE_MAX_TOKENS",unit:"tokens",default_value:"required unless provided by profile or opted-in environment",min:1,max:altra.feature_flags.STEPS_MAX},
+     Setting{flag:"--threads",field:"threads",env:"ALTRA_GENERATE_THREADS",unit:"workers",default_value:"1",min:1,max:altra.feature_flags.THREAD_MAX},
+     Setting{flag:"--mode",field:"mode",env:"ALTRA_GENERATE_MODE",unit:"enum",default_value:altra.feature_flags.DEFAULT_MODE,min:0,max:0}]
+}
+pub fn valid(s:Setting,v:str)->bool{
+    if s.flag=="--mode"{return altra.feature_flags.valid_mode(v)}
+    let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return false}
+    if v.len()==0||v.len()>20{return false}
+    for b in std.bytes.of_str(v){if b<48||b>57{return false}}
+    n>=s.min&&n<=s.max
+}
+priv fn profile_prefix(args:[str])->Option<u64>{
+    if args.len()>0&&args[0]=="--config"{if args.len()<2{return .None};return .Some(2)}
+    if args.len()>0&&args[0]=="--named-profile"{if args.len()<4{return .None};return .Some(4)}
+    .Some(0)
+}
+priv fn explicit(args:[str],key:str)->bool{
+    let i:u64=0
+    while i<args.len(){
+        let k=args[i]
+        if k=="--ids"{break}
+        if k==key{return true}
+        if k=="--stdin"||k=="--ids-stdin"||k=="--interactive"{i+=1}else{i+=2}
+    }
+    false
+}
+pub struct Expanded{pub args:Vec<str>,pub used:Vec<str>,pub shadowed:Vec<str>}
+// Values are read only with exact first-position --env. CLI settings shadow
+// environment values, including malformed shadowed values, by design.
+pub fn merge(args:[str],values:[Option<str>])->Option<Expanded>{
+    let rows=settings()
+    if values.len()!=rows.len(){return .None}
+    let .Some(prefix)=profile_prefix(args) else{return .None}
+    let out=Vec.new<str>();let used=Vec.new<str>();let shadowed=Vec.new<str>()
+    for i in 0..prefix{out.push(args[i].clone())}
+    for i in 0..rows.len(){
+        let row=rows[i]
+        if values[i] is .Some(v){
+            if explicit(args[prefix..args.len()],row.flag){shadowed.push(row.field.clone());continue}
+            if !valid(row,v){return .None}
+            out.push(row.flag.clone());out.push(v.clone());used.push(row.field.clone())
+        }
+    }
+    for i in prefix..args.len(){out.push(args[i].clone())}
+    .Some(Expanded{args:move out,used:move used,shadowed:move shadowed})
+}
+priv fn read_env(args:[str])->Option<Expanded> needs {std.sys.Env}{
+    let values=Vec.new<Option<str>>()
+    for row in settings(){values.push(std.sys.Env.var(row.env))}
+    merge(args,values)
+}
+pub fn resolve(args:[str])->Option<Vec<str>> needs {std.sys.Env,std.sys.Stdio}{
+    if args.len()>0&&args[0]=="--env"{
+        let .Some(r)=read_env(args[1..args.len()]) else{return .None}
+        std.sys.Stdio.eprintln("ALTRA config-sources {\"schema\":1,\"environment_opt_in\":true,\"environment_selected_fields\":${std.json.encode(r.used)},\"environment_shadowed_fields\":${std.json.encode(r.shadowed)},\"precedence\":[\"explicit-cli\",\"opted-in-environment\",\"explicit-profile\",\"ordinary-default\"],\"admitted\":false}")
+        return .Some(move r.args)
+    }
+    let out=Vec.new<str>();for a in args{out.push(a.clone())}
+    .Some(out)
+}
+pub fn schema()->str{
+    let out="{\"schema\":1,\"kind\":\"altra-generation-config\",\"scope\":\"ordinary generation and narrow existing HTTP routes\",\"environment_opt_in\":\"--env must be first after generate/run\",\"precedence\":[\"explicit-cli\",\"opted-in-environment\",\"explicit-profile\",\"ordinary-default\"],\"settings\":["
+    let rows=settings()
+    for i in 0..rows.len(){
+        let s=rows[i];if i>0{out.push(",")}
+        let bounds=if s.flag=="--mode"{"\"values\":${std.json.encode(altra.feature_flags.modes())}"}else{"\"minimum\":${s.min},\"maximum\":${s.max}"}
+        out.push("{\"cli\":${std.json.encode(s.flag)},\"profile\":${std.json.encode(s.flag[2..s.flag.len()])},\"environment\":${std.json.encode(s.env)},\"field\":${std.json.encode(s.field)},\"units\":${std.json.encode(s.unit)},\"default\":${std.json.encode(s.default_value)},$bounds}")
+    }
+    out.push("],\"input\":{\"model\":\"explicit local path; never environment/profile\",\"sha256\":\"optional explicit expected digest; exact pinned families independently require identity\",\"prompt\":\"exactly one text/IDs/file/stdin/independent interactive source\",\"max_input_bytes\":${altra.feature_flags.INPUT_BYTES_MAX},\"id_max_exclusive\":${altra.feature_flags.ID_MAX_EXCLUSIVE},\"tokenizer\":\"model-selected only; unsupported tokenizer refuses\"},\"http\":{\"context_tokens\":${HTTP_CONTEXT},\"max_prompt_tokens\":${HTTP_PROMPT_MAX},\"max_output_tokens\":${HTTP_OUTPUT_MAX},\"workers\":1,\"arithmetic\":\"fixed by server route\",\"identity\":\"server pinned artifact; explicit alias on OpenAI request\",\"request_overrides\":[\"max_tokens\"],\"unsupported_overrides\":\"strict refusal; no profile/environment request settings\"},\"effective\":\"ALTRA feature-state on successful CLI; native HTTP capabilities active_configuration; no universal compatibility\",\"evidence_tier\":\"scoped-native-existing-routes\"}\n")
+    out
+}
+pub fn help()->str{
+    let out="Ordinary generation configuration: explicit CLI > opted-in environment > explicit profile > ordinary defaults. Use --env first, then optional --config FILE or --named-profile DIR NAME REVISION. Model and prompt are never sourced from environment.\n"
+    for s in settings(){
+        let bounds=if s.flag=="--mode"{"scalar|fast|fused|q8a|compat|q8zen4"}else{"${s.min}..${s.max}"}
+        out.push("${s.flag} $bounds (${s.unit})  default: ${s.default_value}; env: ${s.env}\n")
+    }
+    out.push("HTTP uses fixed server context ${HTTP_CONTEXT}, one worker, request output 1..${HTTP_OUTPUT_MAX}, prompt up to ${HTTP_PROMPT_MAX} IDs. No profile/environment per-request overrides. See generation-config-schema.\n")
+    out
+}
+pub fn man()->str{
+    ".TH ALTRA-GENERATION 1\n.SH NAME\naltra generation configuration\n.SH SYNOPSIS\n.B altra generate\n[--env] [--config FILE] --model MODEL --max-tokens N --ids ID...\n.SH OPTIONS\n.nf\n${help()}.fi\n.SH VALIDATION\nExact family limits and model identity still apply.\n"
+}
+test "opt-in values obey explicit CLI profile and opaque source ordering"{
+    let .Some(x)=merge(["--config","p","--model","m","--threads","2","--prompt","--mode"],[.Some("64"),.Some("3"),.Some("bad"),.Some("fast")]) else{assert false;return}
+    assert x.args==["--config","p","--context","64","--max-tokens","3","--mode","fast","--model","m","--threads","2","--prompt","--mode"]
+    assert x.used==["context","max_tokens","mode"]&&x.shadowed==["threads"]
+    assert merge(["--model","m","--ids","1"],[.Some("0"),.None,.None,.None]).is_none()
+    assert merge(["--model","m","--ids","1"],[.None,.Some("1"),.None,.Some("gpu")]).is_none()
+    assert merge(["--model","m","--stdin","--threads","1"],[.None,.None,.Some("invalid"),.None]).is_some()
+    assert budget(4,2,6)&&!budget(4,3,6)&&!budget(8192,1,8192)
+    assert http_budget(64,16)&&!http_budget(65,1)&&!http_budget(1,17)
+}

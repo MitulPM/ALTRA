@@ -1,0 +1,32 @@
+namespace altra.rope_cli
+// User must opt in with the exact matching metadata policy before any I/O.
+pub fn run(path:str,expected:str,policy_raw:str,capacity:u64,steps_raw:str,raw:[str],score:bool)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    let .Some(policy)=altra.llama_dense.rope_policy(policy_raw) else{return 2}
+    if policy==.Original||!altra.local_artifact.valid_sha(expected)||capacity==0||capacity>altra.kv.MAX_CONTEXT||raw.len()==0||raw.len()>capacity{return 2}
+    let ids=Vec.new<u64>()
+    for x in raw{let .Some(n):Option<u64>=try std.num.parse_u64(x) else{return 2};ids.push(n)}
+    let steps:u64=0
+    let positions=Vec.new<u64>()
+    if score{
+        let list=steps_raw.split(",")
+        if list.len()==0||list.len()>16{return 2}
+        let prev:u64=0
+        for x in list{
+            let .Some(n):Option<u64>=try std.num.parse_u64(x) else{return 2}
+            if n<=prev||n>ids.len(){return 2};positions.push(n);prev=n
+        }
+    }else{
+        steps=std.num.parse_u64(steps_raw)??0
+        if steps==0||steps>capacity-ids.len(){return 2}
+    }
+    let fit=altra.llama_dense.preflight_rope(path,capacity,policy)?
+    let m=altra.session.open(path,3*1024*1024*1024,fit.fit.workspace_bytes)?
+    let p=altra.llama_dense.compile_rope(move m,capacity,policy)?
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=expected{return 2}
+    let result=altra.llama_dense.rope_linear_execute(p,ids,steps,positions,score)?
+    std.sys.Stdio.write_out("$result\n")?
+    0
+}

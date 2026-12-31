@@ -96,7 +96,7 @@ pub fn parse(raw:[str])->Option<Config> {
     let .Some(n)=steps else{return .None}
     if ids.len()==0 || ids.len()+n>altra.feature_flags.CONTEXT_MAX{return .None}
     let c=context ?? (ids.len()+n)
-    if c<ids.len()+n{return .None}
+    if !altra.generation_config.budget(ids.len(),n,c){return .None}
     .Some(Config{model:move model,expected_sha:move expected,steps:n,context:c,workers:workers??altra.feature_flags.DEFAULT_THREADS,mode:mode??.Scalar,ids:move ids})
 }
 
@@ -237,7 +237,7 @@ pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->
     // Repeat the ordinary parser invariant before graph/model admission.
     // The final output slot remains conservatively reserved; never trim
     // supplied IDs or shift/reset context to make an invalid request fit.
-    if config.context==0||config.steps==0||config.ids.len()==0||config.ids.len()>config.context||config.steps>config.context-config.ids.len(){return 2}
+    if !altra.generation_config.budget(config.ids.len(),config.steps,config.context){return 2}
     let emitted=Vec.new<u64>()
     let ended=false
     let .Some(h)=read_header(config.model) else{return 2}

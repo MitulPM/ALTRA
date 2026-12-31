@@ -54,8 +54,8 @@ stable={k for k,v in records.items() if v["stability"]=="stable-v1"}
 expected={"help","version","status","completion","cli-contract","capabilities","support-matrix",
           "feature-flags","catalog-official","model-info","inspect-gguf","verify-model","plan",
           "tokenizer-info","token-count-model","tokenize-model","detokenize",
-          "detokenize-stream","prompt-inspect","generate","serve-local","doctor",
-          "run","tokenize","chat","serve","check","list","pull","import","show","remove","ps","load","unload","pause","resume","drain","stop","cache-clear","restart-plan","convert","quantize","quantize-plan","quantize-mixed","quantize-mixed-plan","monitor","auto-plan","catalog-fetch-gated","candidate-init","candidate-stage","candidate-promote","candidate-rollback","candidate-status"}
+          "detokenize-stream","prompt-inspect","generate","generation-config-schema","generation-config-man","serve-local","doctor",
+          "run","tokenize","chat","serve","check","list","pull","import","show","remove","ps","load","unload","pause","resume","drain","stop","cache-clear","restart-plan","convert","quantize","quantize-plan","quantize-mixed","quantize-mixed-plan","quant-tensor-proof","monitor","auto-plan","catalog-fetch-gated","candidate-init","candidate-stage","candidate-promote","candidate-rollback","candidate-status"}
 assert stable==expected
 assert b"not qualified" in run("status")
 for verb,args in {

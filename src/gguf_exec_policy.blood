@@ -3,8 +3,27 @@ namespace altra.gguf
 // Container inspection preserves unknown well-formed records. Runtime does not
 // translate unrecognized graph switches, adapters, or multimodal directives.
 // Other unknown extension keys are informational and never executed.
+// PTQ1_0 is a high-numbered pinned GGML extension. The structural
+// container layout is recognized, but executable interpretation requires
+// exact typed namespace/version/code identity. Future/fork labels refuse;
+// spelling alone never remaps another numeric code.
+pub fn quant_extension_key()->str{"altra.quant.extension.143"}
+pub fn quant_extension_id()->str{"ggml-org/llama.cpp:b13368:143:PTQ1_0"}
+pub fn quant_extension_allowed(data:[u8],h:ModelHeader)->bool{
+    let required=false
+    for t in h.tensors{if t.type_code==143{required=true}}
+    let present=false
+    for m in h.metadata{
+        if m.key.starts_with("altra.quant.extension."){
+            if m.key!=quant_extension_key()||present{return false}
+            if metadata_string(data,h,m.key)!=.Ok(quant_extension_id()){return false}
+            present=true
+        }
+    }
+    present==required
+}
 pub fn external_semantics_allowed(data:[u8],h:ModelHeader)->bool{
-    if h.big_endian{return false}
+    if h.big_endian||!quant_extension_allowed(data,h){return false}
     if metadata_index(h,"general.type").is_some()&&metadata_string(data,h,"general.type")!=.Ok("model"){return false}
     for m in h.metadata{
         let k=m.key

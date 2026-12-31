@@ -39,6 +39,7 @@ priv fn report_plan(h:altra.unified.Header,p:Option<altra.resource_estimate.Host
 pub fn run(path:str,sha:str,mode:str,requested_raw:str,prompt_raw:str,output_raw:str,rope:str)->u8
     needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError}{
     // Unsupported requested scaling refuses without opening a model path.
+    if rope=="linear:2"||rope=="linear:4"{return linear_budget(path,sha,mode,requested_raw,prompt_raw,output_raw,rope)?}
     if rope!="none"&&rope!="original"{std.sys.Stdio.write_out(refusal("unsupported-rope-policy","Use none/original; extrapolating RoPE policies are not qualified."))?;return 2}
     let requested=std.num.parse_u64(requested_raw)??0
     let prompt=std.num.parse_u64(prompt_raw)??0
@@ -95,4 +96,51 @@ test "context budgeting mode caps preserve Tiny fixed allocation and Dense compa
     assert mode_cap(.Qwen2Experimental,"q8zen4")==8192
     assert mode_cap(.Moe,"moe-compat")==4096
     assert mode_cap(.Tiny,"fused")==0
+}
+
+
+// Read-only exact caller-pinned derived artifact budget for explicitly
+// supported linear scaling; no mapping or quality inference.
+priv fn linear_plan(d:altra.llama_dense.Dimensions,c:u64,bytes:u64)->Option<altra.resource_estimate.HostPlan>{
+    let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.fit(d,c) else{return .None}
+    .Some(altra.resource_estimate.HostPlan{kv:f.state_bytes,recurrent:0,state:f.state_bytes,scratch:f.scratch_bytes,headroom:256*1024*1024,streamed:false})
+}
+priv fn linear_total(bytes:u64,p:altra.resource_estimate.HostPlan)->u64{bytes+p.state+p.scratch+p.headroom}
+priv fn linear_report(bytes:u64,p:Option<altra.resource_estimate.HostPlan>)->str{
+    let .Some(v)=p else{return "null"}
+    "{\"mapped_weight_reserve_bytes\":$bytes,\"kv_reserved_bytes\":${v.kv},\"recurrent_reserved_bytes\":0,\"state_reserved_bytes\":${v.state},\"scratch_reserved_bytes\":${v.scratch},\"headroom_bytes\":${v.headroom},\"host_total_reserve_bytes\":${linear_total(bytes,v)},\"streamed_weight_path\":false}"
+}
+priv fn linear_budget(path:str,sha:str,mode:str,requested_raw:str,prompt_raw:str,output_raw:str,rope:str)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError}{
+    let .Some(policy)=altra.llama_dense.rope_policy(rope) else{return 2}
+    if policy==.Original||mode!="scalar"{std.sys.Stdio.write_out(refusal("unsupported-mode-or-family","Explicit linear RoPE requires the qualified generic Llama scalar CPU path."))?;return 2}
+    let requested=std.num.parse_u64(requested_raw)??0
+    let prompt=std.num.parse_u64(prompt_raw)??0
+    let output=std.num.parse_u64(output_raw)??0
+    if !altra.local_artifact.valid_sha(sha)||requested==0||prompt==0||output==0||requested>1048576||prompt>1048576||output>1048576{std.sys.Stdio.write_out(refusal("invalid-request","Use exact SHA and positive context/prompt/output."))?;return 2}
+    let .Ok(before)=try std.sys.Fs.lstat(path) else{std.sys.Stdio.write_out(refusal("artifact-unavailable","Supply exact caller-pinned local Llama GGUF."))?;return 2}
+    let .Some(info):Option<altra.llama_dense.RopeFit>=try altra.llama_dense.preflight_rope(path,1,policy) else{std.sys.Stdio.write_out(refusal("unsupported-model-rope-scaling","Explicit linear factor, original context, declared scaled context and graph roles must match."))?;return 2}
+    let .Some(f)=altra.local_artifact.fingerprint(path) else{return 2}
+    if f.sha256!=sha||f.bytes!=before.len||(try std.sys.Fs.lstat(path))!=.Ok(before){std.sys.Stdio.write_out(refusal("artifact-digest-mismatch","Do not reuse changed derived artifact identity."))?;return 2}
+    let cap=std.num.min(info.dims.context,altra.kv.MAX_CONTEXT)
+    let observed=altra.host.discover().available_ram_upper_bound_bytes
+    let lo:u64=0;let hi=cap+1
+    if observed is .Some(available){
+        while lo+1<hi{
+            let mid=lo+(hi-lo)/2
+            if linear_plan(info.dims,mid,f.bytes) is .Some(p){if linear_total(f.bytes,p)<=available{lo=mid;continue}}
+            hi=mid
+        }
+    }
+    let plan:Option<altra.resource_estimate.HostPlan>=if requested<=cap{linear_plan(info.dims,requested,f.bytes)}else{.None}
+    let reason=if requested>cap{"context-exceeds-model-mode-cap"}else if prompt+output>requested{"prompt-plus-output-exceeds-context"}else if observed.is_none(){"host-bound-unavailable"}else if plan.is_none(){"state-budget-refused"}else if requested>lo{"host-memory-fit-refused"}else{"fits-estimate"}
+    if (try std.sys.Fs.lstat(path))!=.Ok(before){return 2}
+    let ok=reason=="fits-estimate"
+    let fitting=if observed.is_some(){"$lo"}else{"null"}
+    let remaining=if observed.is_some(){"${if lo>prompt{lo-prompt}else{0}}"}else{"null"}
+    let maxplan:Option<altra.resource_estimate.HostPlan>=if lo>0{linear_plan(info.dims,lo,f.bytes)}else{.None}
+    let allocation=if plan.is_some(){"$requested"}else{"null"}
+    let availability=if observed is .Some(n){"$n"}else{"null"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"context-budget\",\"status\":${std.json.encode(if ok{"estimated-fit"}else{"refused"})},\"reason\":${std.json.encode(reason)},\"artifact_sha256\":${std.json.encode(sha)},\"catalog_id\":null,\"artifact_digest_verified\":true,\"model_file_bytes\":${f.bytes},\"family\":\"llama-dense-linear-derived\",\"mode\":\"scalar\",\"model_declared_context\":${info.dims.context},\"engine_mode_context_cap\":${altra.kv.MAX_CONTEXT},\"metadata_and_mode_cap\":$cap,\"requested_context\":$requested,\"requested_prompt_tokens\":$prompt,\"requested_max_output\":$output,\"reserved_prompt_plus_output\":${prompt+output},\"allocation_context_if_admitted\":$allocation,\"available_host_upper_bound_bytes\":$availability,\"max_fitting_context\":$fitting,\"max_output_for_prompt_at_fitting_context\":$remaining,\"requested_plan\":${linear_report(f.bytes,plan)},\"max_fitting_plan\":${linear_report(f.bytes,maxplan)},\"rope_requested\":${std.json.encode(rope)},\"rope_effective\":\"linear\",\"rope_model_scaling_type\":\"linear\",\"rope_model_scaling_factor\":${info.factor},\"rope_original_context\":${info.original_context},\"rope_frequency_base\":${info.dims.theta},\"rope_linear_execution_supported\":true,\"rope_extrapolation_supported\":false,\"swap_counted_as_ram\":false,\"weights_mapped\":false,\"runtime_admitted\":false,\"inference_run\":false,\"network_requests\":false,\"input_truncated\":false,\"context_reset\":false,\"long_context_quality_verified\":false,\"scope\":\"caller-pinned derived Llama linear scalar estimate within declared model and engine cap; no quality extrapolation\",\"remedy\":\"Reduce requested output/context or choose a smaller model; never truncate input or silently alter scaling.\"}\n")?
+    if ok{0}else{2}
 }
