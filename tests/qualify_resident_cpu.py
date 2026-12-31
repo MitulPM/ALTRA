@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Matched resident HTTP task witness for the exact TinyStories CPU reference.
+"""Matched resident HTTP task witness for exact pinned CPU reference profiles.
 
 Both engines load the same pinned model once before the timed interval. Every
 paired task starts from separate empty inference state (ALTRA fresh request
@@ -31,6 +31,11 @@ from qualify_model_matrix import (
 )
 
 PROFILE = "stories15m-q8"
+PROFILE_MOE = "lfm2-moe-q8"
+MODE_MOE = "x86-q8-moe-comparator"
+COMMANDS = {"scalar":"serve-local", "x86-q8-activation":"serve-local-q8a",
+            MODE_MOE:"serve-local-moe-compat"}
+MODEL_IDS = {32000:"tinystories-llama-reference",65536:"lfm2-moe-pinned-q8"}
 
 class Refused(RuntimeError):
     pass
@@ -38,8 +43,9 @@ class Refused(RuntimeError):
 def qualify_altra(obj, case, profile):
     if not isinstance(obj, dict):
         return "invalid_response"
+    if profile.get("vocab") not in MODEL_IDS:return "model_identity_mismatch"
     if (obj.get("schema"), obj.get("model"), obj.get("sha256")) != (
-        1, "tinystories-llama-reference", profile["model_sha256"]
+        1, MODEL_IDS.get(profile["vocab"]), profile["model_sha256"]
     ):
         return "model_identity_mismatch"
     tokens = obj.get("token_ids")
@@ -104,7 +110,7 @@ def summarize(profile, pairs, repeats, stable, startup_ok, clean, mode):
             "reason":"CPU-only resident complete-request boundary; no phase, laptop, GPU, sustained, energy or best-tuned claim."}
 
 def start_altra(binary,model,secret,connections,mode,timeout,log):
-    cmd="serve-local-q8a" if mode=="x86-q8-activation" else "serve-local"
+    cmd=COMMANDS[mode]
     args=[str(binary),cmd,str(model),"0",str(connections)]
     begin=time.monotonic_ns()
     child=subprocess.Popen(args,env={**ENV,"ALTRA_HTTP_TOKEN":secret},stdout=log,stderr=subprocess.PIPE,
@@ -141,8 +147,34 @@ def wait_llama(server,model,secret,profile,timeout,log,opener):
     except BaseException:
         child.kill();child.wait();raise
 
-def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout):
-    if not 5<=repeats<=20 or mode not in ("scalar","x86-q8-activation") or not 1<=timeout<=180:
+def moe_preflight(opener,url,key,timeout):
+    """Five untimed actual requests before timing; no stored bearer key."""
+    cap=request(opener,url+"/altra/v1/capabilities",key,timeout=timeout)
+    if (cap.get("protocol")!="altra-native-http-v1" or cap.get("input")!="raw-token-ids"
+          or cap.get("persistent_kv") is not False or cap.get("openai_compatible") is not False
+          or cap.get("streaming") is not False or cap.get("max_prompt_tokens")!=64
+          or cap.get("max_new_tokens")!=16 or cap.get("loopback_only") is not True
+          or cap.get("concurrent_inference")!=1 or cap.get("network_fallback") is not False):
+        raise Refused("MoE raw capability mismatch")
+    preflight={"capabilities":cap,"statuses":[]}
+    for route,auth,body,want in (
+        ("/health","invalid",None,401),
+        ("/v1/models",key,None,404),
+        ("/altra/v1/generate",key,{"input_ids":[65536],"max_tokens":1},400),
+        ("/altra/v1/generate",key,{"input_ids":[1],"max_tokens":17},400),
+    ):
+        try:request(opener,url+route,auth,body,timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code!=want:raise Refused("MoE unsafe/unsupported request status mismatch") from e
+            preflight["statuses"].append({"route":route,"status":e.code})
+            e.close()
+        else:raise Refused("MoE unsafe/unsupported request unexpectedly succeeded")
+    return preflight
+
+def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout,profile_id=PROFILE):
+    allowed=((profile_id==PROFILE and mode in ("scalar","x86-q8-activation")) or
+             (profile_id==PROFILE_MOE and mode==MODE_MOE))
+    if not allowed or not 5<=repeats<=20 or not 1<=timeout<=180:
         raise ValueError("invalid benchmark configuration")
     if not hasattr(os,"sched_getaffinity"):
         raise ValueError("Linux CPU affinity required")
@@ -155,12 +187,13 @@ def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout):
     v=subprocess.run([str(server),"--version"],env=ENV,stdin=subprocess.DEVNULL,capture_output=True,check=False,timeout=10)
     version=(v.stdout+v.stderr).decode(errors="replace")
     if v.returncode or f"build {BUILD}, commit {COMMIT}" not in version:raise ValueError("pinned comparator version mismatch")
-    report={"schema":1,"profile_id":PROFILE,"profile":profile,"manifest_sha256":manifest_hash,
+    report={"schema":1,"profile_id":profile_id,"profile":profile,"manifest_sha256":manifest_hash,
             "identities":identities,"comparator_libraries":libs,"llama_version":version,
             "host":{"os":platform.system(),"release":platform.release(),"machine":platform.machine()},
             "cpu_affinity_before":sorted(original),"cpu_affinity_benchmark":[cpu],
             "clock":"monotonic_ns","timing_boundary":"resident HTTP request begin through parsed complete response, same client",
-            "cache_policy":"OS page cache uncontrolled; model resident both; no KV reuse; sequential calls; one warmup per case per engine",
+            "cache_policy":"OS page cache uncontrolled; resident verified program/model both; no KV reuse; sequential calls; one warmup per case per engine",
+            "execution_note":("MoE retains FD+descriptor graph, streamed selected weights; ALTRA commits final output token and may execute more internal work than llama.cpp" if mode==MODE_MOE else "Tiny mapped reference; different internal arithmetic and batching"),
             "environment":ENV,"network_scope":"loopback only","repeats":repeats,"arithmetic_mode":mode,
             "pairs":[],"status":"started"}
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -171,11 +204,17 @@ def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout):
             os.sched_setaffinity(0,{cpu})
             # ALTRA exact cap ensures successful completion of all scheduled
             # requests and natural exit. Health and model listing are untimed.
-            count=2+len(profile["cases"])*(repeats+1)
+            count=2+len(profile["cases"])*(repeats+1)+(5 if mode==MODE_MOE else 0)
+            # Comparator first for large MoE so the ALTRA 60s idle deadline
+            # never includes a potentially long comparator loading phase.
+            if mode==MODE_MOE:
+                l,pl,tl,la=wait_llama(server,model,keys["llama"],profile,timeout,llog,opener)
+                children["llama"]=l;ports["llama"]=pl
             a,pa,ta,aa=start_altra(binary,model,keys["altra"],count,mode,timeout,alog)
             children["altra"]=a;ports["altra"]=pa
-            l,pl,tl,la=wait_llama(server,model,keys["llama"],profile,timeout,llog,opener)
-            children["llama"]=l;ports["llama"]=pl
+            if mode!=MODE_MOE:
+                l,pl,tl,la=wait_llama(server,model,keys["llama"],profile,timeout,llog,opener)
+                children["llama"]=l;ports["llama"]=pl
             report["startup_ns"]={"altra":ta,"llama":tl}
             report["argv"]={"altra":aa,"llama":la}
             urls={e:f"http://127.0.0.1:{p}" for e,p in ports.items()}
@@ -184,10 +223,13 @@ def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout):
             report["altra_health"]=health;report["altra_models"]=models
             if health.get("status")!="ready" or health.get("workers")!=1 or health.get("model_validated") is not True:
                 raise Refused("ALTRA readiness contract mismatch")
-            expected_backend="cpu-q8-activation" if mode=="x86-q8-activation" else "cpu-scalar"
+            expected_backend={"scalar":"cpu-scalar","x86-q8-activation":"cpu-q8-activation",MODE_MOE:"cpu-moe-compat"}[mode]
             if not any(m.get("sha256")==profile["model_sha256"] and m.get("context")==profile["context"] and
-                       m.get("backend")==expected_backend for m in models.get("models",[])):
+                       m.get("backend")==expected_backend and m.get("id")==MODEL_IDS[profile["vocab"]] and
+                       m.get("vocabulary")==profile["vocab"] for m in models.get("models",[])):
                 raise Refused("ALTRA model identity or arithmetic mismatch")
+            if mode==MODE_MOE:
+                report["moe_raw_safety_preflight"]=moe_preflight(opener,urls["altra"],keys["altra"],timeout)
             startup_ok=True
             for case in profile["cases"]:
                 for pair in range(repeats+1):
@@ -233,12 +275,13 @@ def main():
     p.add_argument("--manifest",type=Path,default=Path(__file__).with_name("benchmark_profiles.json"))
     p.add_argument("--altra",type=Path,required=True);p.add_argument("--server",type=Path,required=True)
     p.add_argument("--model",type=Path,required=True);p.add_argument("--output",type=Path,required=True)
-    p.add_argument("--mode",choices=("scalar","x86-q8-activation"),default="scalar")
+    p.add_argument("--profile",choices=(PROFILE,PROFILE_MOE),default=PROFILE)
+    p.add_argument("--mode",choices=tuple(COMMANDS),default="scalar")
     p.add_argument("--repeats",type=int,default=5);p.add_argument("--timeout",type=int,default=30)
     a=p.parse_args()
-    profile,h=load_profile(a.manifest,PROFILE)
+    profile,h=load_profile(a.manifest,a.profile)
     with a.output.open("x") as out:
-        try:report=run(a.altra.resolve(strict=True),a.server.resolve(strict=True),a.model.resolve(strict=True),profile,h,a.repeats,a.mode,a.timeout)
+        try:report=run(a.altra.resolve(strict=True),a.server.resolve(strict=True),a.model.resolve(strict=True),profile,h,a.repeats,a.mode,a.timeout,a.profile)
         except (OSError,ValueError,subprocess.SubprocessError) as e:
             report={"schema":1,"status":"configuration_or_identity_failure","error":str(e),
                     "summary":{"matched_short_resident_task_observed":False,"v8_performance_gate_passed":False}}

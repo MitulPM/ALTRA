@@ -51,4 +51,25 @@ class MatchedQualificationTests(unittest.TestCase):
         response["token_ids"]=[3]*7
         self.assertEqual(qualify_altra(response,case,self.profile),"incomplete_or_eos_not_matched")
 
+
+class MoeResidentWitnessTests(unittest.TestCase):
+    def setUp(self):
+        from qualify_resident_cpu import PROFILE_MOE
+        self.p,_=load_profile(Path(__file__).with_name("benchmark_profiles.json"),PROFILE_MOE)
+    def test_model_identity_and_eos_bounds_separate(self):
+        case=self.p["cases"][0]
+        response={"schema":1,"model":"lfm2-moe-pinned-q8","sha256":self.p["model_sha256"],
+                  "finish_reason":"length","token_ids":[37009,535,835]}
+        self.assertEqual(qualify_altra(response,case,self.p),"success")
+        response["model"]="tinystories-llama-reference"
+        self.assertEqual(qualify_altra(response,case,self.p),"model_identity_mismatch")
+        response["model"]="lfm2-moe-pinned-q8";response["token_ids"]=[37009,65536,835]
+        self.assertEqual(qualify_altra(response,case,self.p),"invalid_tokens")
+        response["token_ids"]=[7,535,835]
+        self.assertEqual(qualify_altra(response,case,self.p),"incomplete_or_eos_not_matched")
+    def test_mode_profile_mismatch_refuses_before_io(self):
+        from qualify_resident_cpu import run,PROFILE_MOE
+        with self.assertRaisesRegex(ValueError,"invalid benchmark configuration"):
+            run(Path("/missing"),Path("/missing"),Path("/missing"),self.p,"hash",5,"scalar",30,PROFILE_MOE)
+
 if __name__=="__main__":unittest.main()

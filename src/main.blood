@@ -14,6 +14,7 @@ Usage:
   altra status
   altra serve-local <TinyStories model> <port; 0=ephemeral> <max-connections 1..1024>
   altra serve-local-q8a <TinyStories model> <port> <max-connections> (explicit raw comparator arithmetic)
+  altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
   altra support-matrix  # scoped evidence, not live detection
   altra catalog-official
@@ -38,9 +39,13 @@ Usage:
   altra detokenize-stream <model.gguf> <token IDs...>  # JSONL UTF-8 & exact bytes
   altra tokenize-model <model.gguf> <prompt>
   altra smol-tokenize <model.gguf> <model|bos|no-bos> <text>
+  altra qwen-tokenize <model.gguf> <model|bos|no-bos> <text>
   altra smol-token-count <model.gguf> <model|bos|no-bos> <text>
+  altra qwen-token-count <model.gguf> <model|bos|no-bos> <text>
   altra smol-tokenize-batch <model.gguf> <model|bos|no-bos> <texts...>
+  altra qwen-tokenize-batch <model.gguf> <model|bos|no-bos> <texts...>
   altra smol-detokenize <model.gguf> <skip|include> <IDs...>
+  altra qwen-detokenize <model.gguf> <skip|include> <IDs...>
   altra smol-chat-help
   altra smol-chat-render <model.gguf> <generate|complete> <role> <text>...
   altra smol-chat-tokenize <model.gguf> <generate|complete> <role> <text>...
@@ -640,6 +645,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="serve-local" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-q8a" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_mode(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,.X86Q8Activation)?}}
+        if args[0]=="serve-local-moe-compat" && args.len()==4{return altra.http_cli.run_moe_compat(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
         if args[0] == "status" {
             std.sys.Stdio.write_out(readiness_text())?
             return 0
@@ -676,7 +682,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if (args[0]=="smol-chat-render" || args[0]=="smol-chat-tokenize") && args.len()>=5{return altra.smolchat_cli.format(args[1],args[2],args[3..args.len()],args[0]=="smol-chat-tokenize")?}
         if (args[0]=="smol-chat" || args[0]=="smol-chat-ids") && args.len()>=7{return altra.smolchat_cli.generate(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],args[0]=="smol-chat-ids")?}
         if (args[0]=="smol-tokenize" || args[0]=="smol-token-count" || args[0]=="smol-tokenize-batch") && args.len()>=4 {return altra.smoltokenizer_cli.encode(args[1],args[2],args[3..args.len()],args[0]=="smol-token-count",args[0]=="smol-tokenize-batch")?}
+        if (args[0]=="qwen-tokenize" || args[0]=="qwen-token-count" || args[0]=="qwen-tokenize-batch") && args.len()>=4 {return altra.qwentokenizer_cli.encode(args[1],args[2],args[3..args.len()],args[0]=="qwen-token-count",args[0]=="qwen-tokenize-batch")?}
         if args[0]=="smol-detokenize" && args.len()>=3{return altra.smoltokenizer_cli.decode(args[1],args[2],args[3..args.len()])?}
+        if args[0]=="qwen-detokenize" && args.len()>=3{return altra.qwentokenizer_cli.decode(args[1],args[2],args[3..args.len()])?}
         if args[0]=="tokenizer-info" && args.len()==2{return altra.token_api.describe(args[1])?}
         if args[0]=="token-count-model" && args.len()==3{return altra.token_api.count(args[1],args[2])?}
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}

@@ -6,6 +6,7 @@ priv enum Decoder {
     Tiny(altra.tokenizer.Vocabulary)
     Lfm(altra.lfmtokenizer.LfmTokenizer)
     Smol(altra.lfmtokenizer.SmolTokenizer)
+    Qwen(altra.lfmtokenizer.QwenTokenizer)
 }
 priv fn load(h:altra.unified.Header)->Option<Decoder> {
     if h.family==.Tiny {
@@ -20,6 +21,10 @@ priv fn load(h:altra.unified.Header)->Option<Decoder> {
         let .Ok(t)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return .None}
         return .Some(.Smol(move t))
     }
+    if h.family==.Qwen2Experimental {
+        let .Ok(t)=altra.lfmtokenizer.load_qwen(h.bytes,h.model) else{return .None}
+        return .Some(.Qwen(move t))
+    }
     .None
 }
 priv fn encode(d:Decoder,text:str)->Option<Vec<u64>> {
@@ -27,6 +32,7 @@ priv fn encode(d:Decoder,text:str)->Option<Vec<u64>> {
         .Tiny(t)=>{let .Ok(ids)=try altra.tokenizer.encode(t,text) else{return .None};.Some(move ids)}
         .Lfm(t)=>{let .Ok(ids)=altra.lfmtokenizer.encode_unicode(t,text,true) else{return .None};.Some(move ids)}
         .Smol(t)=>{let .Ok(ids)=altra.lfmtokenizer.encode_smol(t,text,.Model) else{return .None};.Some(move ids)}
+        .Qwen(t)=>{let .Ok(ids)=altra.lfmtokenizer.encode_qwen(t,text,.Model) else{return .None};.Some(move ids)}
     }
 }
 priv fn piece(d:Decoder,id:u64)->Option<Vec<u8>> {
@@ -34,6 +40,7 @@ priv fn piece(d:Decoder,id:u64)->Option<Vec<u8>> {
         .Tiny(t)=>{let .Ok(bytes)=try altra.tokenizer.decode(t,[id]) else{return .None};.Some(std.bytes.Bytes.into_vec(move bytes))}
         .Lfm(t)=>{let .Ok(bytes)=altra.lfmtokenizer.decode_bytes(t,[id],false) else{return .None};.Some(move bytes)}
         .Smol(t)=>{let .Ok(bytes)=altra.lfmtokenizer.decode_smol(t,[id],false) else{return .None};.Some(move bytes)}
+        .Qwen(t)=>{let .Ok(bytes)=altra.lfmtokenizer.decode_qwen(t,[id],false) else{return .None};.Some(move bytes)}
     }
 }
 pub fn count(path:str,text:str)->u8 needs {std.sys.Fs,std.sys.Stdio}
@@ -58,13 +65,14 @@ pub fn error_event(index:u64,code:str)->str {
 pub fn stream(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio}
     fails {std.sys.IoError} {
     if raw.len()==0||raw.len()>8192{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{std.sys.Stdio.eprintln("Tokenizer header refused.");return 2}
+    let limit=if h.family==.Qwen2Experimental{151936}else{128000}
     let ids=Vec.with_capacity<u64>(raw.len())
     for r in raw {
         let .Some(id):Option<u64>=try std.num.parse_u64(r) else{return 2}
-        if id>=128000{return 2}
+        if id>=limit{return 2}
         ids.push(id)
     }
-    let .Some(h)=altra.unified.read_header(path) else{std.sys.Stdio.eprintln("Tokenizer header refused.");return 2}
     let .Some(d)=load(h) else{std.sys.Stdio.eprintln("Tokenizer metadata unsupported.");return 2}
     let pending=altra.openai_sse.new()
     for i in 0..ids.len() {

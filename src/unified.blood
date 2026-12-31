@@ -49,7 +49,7 @@ pub fn read_header(path:str)->Option<Header> needs {std.sys.Fs} {
 
 pub fn capabilities()->str {
     """
-{"schema":1,"engine":"ALTRA","registry":[{"family":"tinystories-llama-reference","operation":"cpu-raw","evidence":"real-source-reference","context_cap":128},{"family":"lfm2.5-dense-q8-reference","operation":"cpu-raw","evidence":"explicit-compat-frozen-quality-passed","context_cap":8192},{"family":"lfm2-moe-pinned-q8","operation":"cpu-raw","evidence":"explicit-compat-full-model-frozen-quality-passed","context_cap":4096}],"formats":{"gguf":"v2-v3-little-endian-single-file-runtime; v3-big-endian-and-split-inspection-only","safetensors":"metadata-preflight-only"},"backends":{"cpu":"linux-x64-arm64-windows-x64-macos-arm64-narrow-reference-witnesses","opencl":"hardware-unqualified","cuda":"unsupported","metal":"unsupported","vulkan":"unsupported","rocm":"unsupported"},"quant_reference_row_decode_codes":32,"quant_reference_row_encode_codes":15,"native_http":"fixed-tiny-loopback-raw","constraints":"finite-token-grammar; tiny-boolean-and-string-enum","catalog":"native-offline-reference-only","profile_persistence":"explicit-private-no-replace","qwen2":"exact pinned Q8_0 raw CPU only; text tokenizer and chat refused","generic_llama":"experimental-gqa-cpu-real-smollm; explicit q8zen4 reference observation","smollm_chat":"pinned plain ChatML template","gguf_write":"native-le-split-merge; bounded-explicit-lossy-q8-requantize","openai_completion_wire_subset":"pinned TinyStories text/raw greedy nonstream and true SSE","openai_compatible":false,"anthropic_compatible":false,"support_matrix_command":"support-matrix","universal_model_compatibility":false,"network_fallback":false}
+{"schema":1,"engine":"ALTRA","registry":[{"family":"tinystories-llama-reference","operation":"cpu-raw","evidence":"real-source-reference","context_cap":128},{"family":"lfm2.5-dense-q8-reference","operation":"cpu-raw","evidence":"explicit-compat-frozen-quality-passed","context_cap":8192},{"family":"lfm2-moe-pinned-q8","operation":"cpu-raw","evidence":"explicit-compat-full-model-frozen-quality-passed","context_cap":4096}],"formats":{"gguf":"v2-v3-little-endian-single-file-runtime; v3-big-endian-and-split-inspection-only","safetensors":"metadata-preflight-only"},"backends":{"cpu":"linux-x64-arm64-windows-x64-macos-arm64-narrow-reference-witnesses","opencl":"hardware-unqualified","cuda":"unsupported","metal":"unsupported","vulkan":"unsupported","rocm":"unsupported"},"quant_reference_row_decode_codes":32,"quant_reference_row_encode_codes":15,"native_http":"fixed-tiny-loopback-plus-explicit-moe-raw","constraints":"finite-token-grammar; tiny-boolean-and-string-enum","catalog":"native-offline-reference-only","profile_persistence":"explicit-private-no-replace","qwen2":"exact pinned Q8_0 raw CPU; pinned Qwen2 text tokenizer; no chat template","generic_llama":"experimental-gqa-cpu-real-smollm; explicit q8zen4 reference observation","smollm_chat":"pinned plain ChatML template","gguf_write":"native-le-split-merge; bounded-explicit-lossy-q8-requantize","openai_completion_wire_subset":"pinned TinyStories text/raw greedy nonstream and true SSE","openai_compatible":false,"anthropic_compatible":false,"support_matrix_command":"support-matrix","universal_model_compatibility":false,"network_fallback":false}
 """
 }
 
@@ -167,6 +167,10 @@ pub fn tokenize(path:str,prompt:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails 
         let .Ok(v)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return 2}
         let .Ok(n)=altra.lfmtokenizer.encode_smol(v,prompt,.Model) else{return 2}
         n
+    }else if h.family==.Qwen2Experimental{
+        let .Ok(v)=altra.lfmtokenizer.load_qwen(h.bytes,h.model) else{return 2}
+        let .Ok(n)=altra.lfmtokenizer.encode_qwen(v,prompt,.Model) else{return 2}
+        n
     }else{return 2}
     for id in ids{std.sys.Stdio.write_out("${id}\n")?}
     0
@@ -174,13 +178,14 @@ pub fn tokenize(path:str,prompt:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails 
 
 pub fn detokenize(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,altra.tokenizer.TokenizerError} {
     if raw.len()==0||raw.len()>8192{return 2}
+    let .Some(h)=read_header(path) else{return 2}
+    let limit=if h.family==.Qwen2Experimental{151936}else{128000}
     let ids=Vec.with_capacity<u64>(raw.len())
     for r in raw{
         let .Some(n):Option<u64>=try std.num.parse_u64(r) else{return 2}
-        if n>=128000{return 2}
+        if n>=limit{return 2}
         ids.push(n)
     }
-    let .Some(h)=read_header(path) else{return 2}
     if h.family==.Tiny{
         let v=altra.tokenizer.load(h.bytes,h.model)?
         let result=altra.tokenizer.decode(v,ids)?
@@ -192,6 +197,10 @@ pub fn detokenize(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails
     }else if h.family==.LlamaExperimental{
         let .Ok(v)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return 2}
         let .Ok(result)=altra.lfmtokenizer.decode_smol(v,ids,false) else{return 2}
+        std.sys.Stdio.write_out(result)?
+    }else if h.family==.Qwen2Experimental{
+        let .Ok(v)=altra.lfmtokenizer.load_qwen(h.bytes,h.model) else{return 2}
+        let .Ok(result)=altra.lfmtokenizer.decode_qwen(v,ids,false) else{return 2}
         std.sys.Stdio.write_out(result)?
     }else{return 2}
     0

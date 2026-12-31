@@ -143,6 +143,14 @@ pub struct Generation {
 // Strict request object. Duplicate/unknown fields, trailing JSON and invalid
 // token IDs are refused; never silently coerce a request to valid.
 pub fn parse_generation(bytes:[u8])->Option<Generation>{
+    parse_generation_vocab(bytes,32000)
+}
+// Same bound/framing/JSON rules; only the exact separately admitted MoE
+// vocabulary differs. No caller-defined limits.
+pub fn parse_moe_generation(bytes:[u8])->Option<Generation>{
+    parse_generation_vocab(bytes,65536)
+}
+priv fn parse_generation_vocab(bytes:[u8],vocabulary:u64)->Option<Generation>{
     if bytes.len()==0 || bytes.len()>BODY_LIMIT{return .None}
     let stream=std.json.Cursor.new(bytes)
     let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
@@ -164,7 +172,7 @@ pub fn parse_generation(bytes:[u8])->Option<Generation>{
                 let .Ok(elem)=try std.json.Cursor.next_elem(mut value) else{return .None}
                 let .Some(item)=elem else{break}
                 let .Ok(id)=try std.json.Cursor.as_u64(item) else{return .None}
-                if id>=32000 || ids.len()>=PROMPT_LIMIT{return .None}
+                if id>=vocabulary || ids.len()>=PROMPT_LIMIT{return .None}
                 ids.push(id)
             }
             if ids.len()==0{return .None}
@@ -230,5 +238,14 @@ test "local-http JSON strict input IDs limits and duplicate fields" {
     assert ok.steps==8 && ok.prompt==[9038,2501]
     for bad in ["{\"input_ids\":[1],\"max_tokens\":0}","{\"input_ids\":[32000],\"max_tokens\":1}","{\"input_ids\":[1],\"max_tokens\":1,\"extra\":0}","{\"input_ids\":[1],\"max_tokens\":1,\"max_tokens\":2}","{\"input_ids\":[1],\"max_tokens\":1}{}","{\"input_ids\":[-1],\"max_tokens\":1}","{\"input_ids\":[],\"max_tokens\":1}"]{
         assert parse_generation(std.bytes.of_str(bad).view_of()).is_none()
+    }
+}
+
+test "MoE raw request separately admits exact 65536 vocabulary and inherits strict limits" {
+    let .Some(ok)=parse_moe_generation(std.bytes.of_str("{\"input_ids\":[1,37009,65535],\"max_tokens\":3}").view_of()) else{assert false;return}
+    assert ok.prompt==[1,37009,65535]&&ok.steps==3
+    assert parse_generation(std.bytes.of_str("{\"input_ids\":[37009],\"max_tokens\":3}").view_of()).is_none()
+    for invalid in ["{\"input_ids\":[65536],\"max_tokens\":1}","{\"input_ids\":[1],\"max_tokens\":17}","{\"input_ids\":[1],\"max_tokens\":0}","{\"input_ids\":[1],\"max_tokens\":2,\"stream\":false}","{\"input_ids\":[1],\"input_ids\":[2],\"max_tokens\":1}"] {
+        assert parse_moe_generation(std.bytes.of_str(invalid).view_of()).is_none()
     }
 }

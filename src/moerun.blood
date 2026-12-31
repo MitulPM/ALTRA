@@ -18,6 +18,7 @@ pub enum RunError {
     InvalidToken
     NonFinite
     UnverifiedModel
+    Deadline
 }
 
 @derive(Copy)
@@ -276,6 +277,14 @@ pub fn close(move program:Program) needs {std.sys.Fs} {
     let Program{fd,observed:_,graph:_,header:_,prefix:_,verified:_}=move program
     std.sys.Fs.close_quiet(move fd)
 }
+// Expose only the admitted identity, not the descriptor or graph. The
+// retained descriptor and named path must still reference the same stat.
+pub fn program_unchanged(program:Program,path:str)->bool needs {std.sys.Fs}{
+    program.verified &&
+        (try std.sys.Fs.stat_fd(program.fd))==.Ok(program.observed) &&
+        (try std.sys.Fs.lstat(path))==.Ok(program.observed)
+}
+pub fn official_sha()->str {std.enc.hex_32(OFFICIAL_SHA256)}
 pub fn program_header(program:Program) -> view altra.gguf.ModelHeader from {program} {program.header}
 pub fn program_prefix(program:Program) -> [u8] from {program} {program.prefix}
 pub fn state_bytes(program:Program,capacity:u64) -> u64 fails {RunError} {
@@ -763,8 +772,19 @@ pub fn generate(program:Program,prompt:[u64],steps:u64,max_range:u64,max_total:u
 
 pub fn generate_compat(program:Program,prompt:[u64],steps:u64,max_range:u64,max_total:u64,
     workers:u64,max_state_bytes:u64) -> Generation
-    needs {std.sys.Fs,std.tasks.Tasks}
+    needs {std.sys.Fs,std.tasks.Tasks,std.sys.Clock}
     fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError} {
+    generate_compat_until(program,prompt,steps,max_range,max_total,workers,max_state_bytes,0)?
+}
+
+// Deadline is absolute monotonic ns. Zero retains the ordinary CLI's
+// no-deadline policy. Boundaries before/after each complete token; a
+// blocking syscall is not interrupted. No partial generation published.
+pub fn generate_compat_until(program:Program,prompt:[u64],steps:u64,max_range:u64,max_total:u64,
+    workers:u64,max_state_bytes:u64,deadline:u64) -> Generation
+    needs {std.sys.Fs,std.tasks.Tasks,std.sys.Clock}
+    fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError} {
+    check_compat_deadline(deadline)?
     if prompt.len()==0 || steps==0 || steps>4096 || prompt.len()>4096 || prompt.len()+steps>4096 {
         fail RunError.ContextFull
     }
@@ -775,14 +795,17 @@ pub fn generate_compat(program:Program,prompt:[u64],steps:u64,max_range:u64,max_
     let largest:u64=0
     let route_count:u64=0
     for i in 0..prompt.len() {
+        check_compat_deadline(deadline)?
         let r=step_compat(program,mut s,prompt[i],max_range,max_total,workers,i+1==prompt.len())?
         read_bytes+=r.bytes_read
         largest=std.num.max(largest,r.largest_range)
         route_count+=r.routed_experts.len()
         logits=move r.logits
+        check_compat_deadline(deadline)?
     }
     let emitted=Vec.with_capacity<u64>(steps)
     for i in 0..steps {
+        check_compat_deadline(deadline)?
         let .Ok(next)=altra.model.greedy_argmax(logits) else {fail RunError.NonFinite}
         let r=step_compat(program,mut s,next,max_range,max_total,workers,next!=7 && i+1<steps)?
         read_bytes+=r.bytes_read
@@ -790,10 +813,18 @@ pub fn generate_compat(program:Program,prompt:[u64],steps:u64,max_range:u64,max_
         route_count+=r.routed_experts.len()
         emitted.push(next)
         logits=move r.logits
+        check_compat_deadline(deadline)?
         if next==7 {break}
     }
+    check_compat_deadline(deadline)?
     Generation {emitted:move emitted,committed:s.position,bytes_read:read_bytes,
                 largest_range:largest,routed_count:route_count}
+}
+
+
+priv fn check_compat_deadline(deadline:u64)
+    needs {std.sys.Clock} fails {RunError}{
+    if deadline!=0 && std.perf.now_ns()>=deadline {fail RunError.Deadline}
 }
 
 pub struct RuntimeStepResult {
@@ -1321,4 +1352,76 @@ pub fn generate_runtime(program:Program,prompt:[u64],steps:u64,max_range:u64,max
     let placement=altra.moe_placement.new(mode,false,0)
     generate_runtime_planned(program,prompt,steps,max_range,max_total,workers,max_state_bytes,
         source,mut runtime,mut gpu,mut placement,predict)?
+}
+
+// Real positional Q8 bytes on a small synthetic two-layer graph. The
+// fixture-only private Program construction is not a production admission
+// path: open_verified still demands exact official size + complete SHA256.
+priv fn compat_fixture_q8(mut bytes:Vec<u8>,mut tensors:Vec<altra.gguf.TensorDesc>,name:str,move dims:Vec<u64>) {
+    let offset=bytes.len()
+    let count:u64=1
+    for d in dims{count*=d}
+    for b in 0..count/32{
+        bytes.push(0x00);bytes.push(0x18)
+        for j in 0..32{bytes.push(((j*7+b*11)%19).to_u8())}
+    }
+    tensors.push(altra.gguf.TensorDesc{name:name.clone(),dims:move dims,type_code:8,
+        offset:offset,relative_offset:offset,byte_len:bytes.len()-offset})
+}
+
+test "synthetic retained Q8 compat program repeats fresh state, refuses expired deadline and replaced pathname" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let temp=std.test.TempDir.new()?
+        defer {std.test.TempDir.close_quiet(move temp)}
+        let path=temp.join("compat-q8.bin")?
+        let replaced=temp.join("compat-q8-old.bin")?
+        let bytes=Vec.new<u8>()
+        let ts=Vec.new<altra.gguf.TensorDesc>()
+        let ones=Vec.filled<f32>(64,1.0)
+        let taps=Vec.filled<f32>(192,0.125)
+        compat_fixture_q8(mut bytes,mut ts,"token_embd.weight",[64,4])
+        fixture_add(mut bytes,mut ts,"token_embd_norm.weight",[64],ones)
+        fixture_add(mut bytes,mut ts,"blk.0.attn_norm.weight",[64],ones)
+        fixture_add(mut bytes,mut ts,"blk.0.shortconv.conv.weight",[3,64],taps)
+        compat_fixture_q8(mut bytes,mut ts,"blk.0.shortconv.in_proj.weight",[64,192])
+        compat_fixture_q8(mut bytes,mut ts,"blk.0.shortconv.out_proj.weight",[64,64])
+        fixture_add(mut bytes,mut ts,"blk.0.ffn_norm.weight",[64],ones)
+        for role in ["ffn_gate","ffn_up","ffn_down"]{
+            compat_fixture_q8(mut bytes,mut ts,"blk.0.${role}.weight",[64,64])
+        }
+        fixture_add(mut bytes,mut ts,"blk.1.attn_norm.weight",[64],ones)
+        fixture_add(mut bytes,mut ts,"blk.1.attn_q_norm.weight",[64],ones)
+        fixture_add(mut bytes,mut ts,"blk.1.attn_k_norm.weight",[64],ones)
+        for role in ["attn_q","attn_k","attn_v","attn_output"]{
+            compat_fixture_q8(mut bytes,mut ts,"blk.1.${role}.weight",[64,64])
+        }
+        fixture_add(mut bytes,mut ts,"blk.1.ffn_norm.weight",[64],ones)
+        fixture_add(mut bytes,mut ts,"blk.1.ffn_gate_inp.weight",[64,2],Vec.filled<f32>(128,0.0))
+        fixture_add(mut bytes,mut ts,"blk.1.exp_probs_b.bias",[2],[0.0,1.0])
+        for role in ["ffn_gate_exps","ffn_up_exps","ffn_down_exps"]{
+            compat_fixture_q8(mut bytes,mut ts,"blk.1.${role}.weight",[64,64,2])
+        }
+        let h=altra.gguf.ModelHeader{version:3,tensor_count:ts.len(),metadata_count:0,alignment:4,
+            data_offset:0,metadata:Vec.new<altra.gguf.MetadataEntry>(),tensors:move ts}
+        let mc=altra.moe.Config{hidden:64,intermediate:64,experts:2,topk:1,layers:2,dense_leading:1}
+        let p=Profile{hidden:64,heads:1,kvheads:1,dense_ff:64,moe:mc,vocab:4,attention_count:1,rope:1000000.0,code:8}
+        std.sys.Fs.write_durable(path,bytes,.Stable)?
+        let observed=std.sys.Fs.lstat(path)?
+        let g=compile_graph(h,observed.len,p,[0,1])?
+        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+        let program=Program{fd:move fd,observed:observed,graph:move g,header:move h,prefix:[],verified:true}
+        defer {close(move program)}
+        assert program_unchanged(program,path)
+        let a=generate_compat(program,[1,2],2,1024*1024,4*1024*1024,0,1024*1024)?
+        let except:Option<Generation>=try generate_compat_until(program,[1,2],2,1024*1024,4*1024*1024,0,1024*1024,1)
+        assert except.is_none()
+        let b=generate_compat_until(program,[3],2,1024*1024,4*1024*1024,0,1024*1024,std.perf.now_ns()+5000000000)?
+        assert b.committed==3 && b.emitted.len()==2
+        let c=generate_compat_until(program,[1,2],2,1024*1024,4*1024*1024,0,1024*1024,std.perf.now_ns()+5000000000)?
+        assert a.emitted==c.emitted && a.committed==4 && c.committed==4
+        assert a.bytes_read==c.bytes_read && a.routed_count==c.routed_count
+        std.sys.Fs.rename(path,replaced)?
+        std.sys.Fs.write_durable(path,bytes,.Stable)?
+        assert !program_unchanged(program,path)
+    }
 }

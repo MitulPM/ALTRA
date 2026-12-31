@@ -16,6 +16,7 @@ PINNED = {
     "tiny": "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
     "lfm": "1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9",
     "smol": "a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220",
+    "qwen": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e",
 }
 
 
@@ -128,6 +129,7 @@ def main():
     p.add_argument("--tiny",type=pathlib.Path)
     p.add_argument("--lfm",type=pathlib.Path)
     p.add_argument("--smol",type=pathlib.Path)
+    p.add_argument("--qwen",type=pathlib.Path)
     a=p.parse_args()
     models=[(k,getattr(a,k)) for k in PINNED if getattr(a,k)]
     assert models
