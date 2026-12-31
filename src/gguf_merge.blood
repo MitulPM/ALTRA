@@ -205,10 +205,50 @@ priv fn output_parent(path:str)->str needs {std.sys.Fs} fails {std.sys.IoError,M
 // temporary; it cannot expose a partially generated final file.
 pub fn merge(input:str,output:str)->MergeResult
     needs {std.sys.Fs} fails {std.sys.IoError,altra.split_inspect.SplitError,MergeError} {
+    let r=altra.split_inspect.inspect_path(input,false)?
+    merge_report(r,output,std.sys.MAX_FILE_LEN)?
+}
+
+// Explicit stage mode passes the already pinned ordered shard report and an
+// operator-selected output budget. Ordinary merge retains its prior behavior.
+pub fn planned_bytes(r:altra.split_inspect.SplitReport)->u64 needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    let p=plan(r)?
+    checked_add(p.header.len(),p.payload)?
+}
+// Compute the exact canonical merged-file digest without writing another copy.
+// Used to verify a retained stage against its original ordered source, rather
+// than treating an editable receipt as proof of source equivalence.
+pub fn expected_digest(r:altra.split_inspect.SplitReport,max_bytes:u64)->str
+    needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    let p=plan(r)?
+    if checked_add(p.header.len(),p.payload)?>max_bytes {fail .Overflow}
+    let h=std.crypto.Sha256.new();h.update(p.header)
+    let relative:u64=0
+    let zero:[u8;4096]=[0;4096]
+    for s in r.shards{
+        let fd=std.sys.Fs.open(s.path,.ReadNonBlockNoFollow)?
+        defer{std.sys.Fs.close_quiet(move fd)}
+        ensure_same(s.path,fd,s.observed)?
+        for t in s.header.tensors{
+            let next=align_up(relative,r.shards[0].header.alignment)?
+            while relative<next{let n=std.num.min(next-relative,4096);h.update(zero[0..n]);relative+=n}
+            let at:u64=0
+            while at<t.byte_len{let n=std.num.min(t.byte_len-at,COPY_CHUNK);h.update(std.sys.Fs.read_exact_at(fd,t.offset+at,n)?);at+=n}
+            relative=checked_add(relative,t.byte_len)?
+        }
+        ensure_same(s.path,fd,s.observed)?
+    }
+    while relative<p.payload{let n=std.num.min(p.payload-relative,4096);h.update(zero[0..n]);relative+=n}
+    for s in r.shards{if std.sys.Fs.lstat(s.path)?!=s.observed{fail .Changed}}
+    std.enc.hex_str(h.finish())
+}
+
+pub fn merge_report(r:altra.split_inspect.SplitReport,output:str,max_bytes:u64)->MergeResult
+    needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
     let parent=output_parent(output)?
     let identity=std.sys.Fs.lstat(parent)?
-    let r=altra.split_inspect.inspect_path(input,false)?
     let p=plan(r)?
+    if checked_add(p.header.len(),p.payload)?>max_bytes {fail .Overflow}
     let temp=std.sys.AtomicFile.create(output,384)?
     let (temp_path,fd)=std.sys.AtomicFile.into_parts(move temp)
     errdefer {let _:Option<()>=try std.sys.Fs.remove_os(temp_path)}

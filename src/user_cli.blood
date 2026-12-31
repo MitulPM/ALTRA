@@ -1,0 +1,70 @@
+namespace altra.user_cli
+// One ordinary entry vocabulary. Route only explicitly selected existing
+// contracts, preserving all old spellings and exact admission checks.
+pub fn canonical(args:[str])->Option<Vec<str>>{
+    if args.len()==0{return .Some(Vec.new<str>())}
+    let k=args[0]
+    let target=k.clone()
+    let start:u64=1
+    if k=="run"&&args.len()>1&&args[1].starts_with("--"){target="generate"}
+    else if k=="tokenize"&&args.len()>1&&args[1]=="--model"{
+        if args.len()!=5||args[3]!="--prompt"||args[2].starts_with("-")||args[2].len()==0{return .None}
+        return .Some(["tokenize-model",args[2].clone(),args[4].clone()])
+    }else if k=="chat"{
+        if args.len()<2{return .None}
+        if args[1]=="dense"&&args.len()>=6&&(args.len()-4)%2==0{target="lfm-chat-multi"}
+        else if args[1]=="qwen"&&args.len()>=8&&(args.len()-6)%2==0{target="qwen-chat"}
+        else if args[1]=="smol"&&args.len()>=8&&(args.len()-6)%2==0{target="smol-chat"}
+        else{return .None}
+        start=2
+    }else if k=="serve"{
+        if args.len()==5{
+            target=match args[1]{"tiny"=>"serve-local","qwen"=>"serve-local-qwen","qwen-chat"=>"serve-local-qwen-chat","moe-compat"=>"serve-local-moe-compat",_=>return .None}
+        }else if args.len()==6&&args[1]=="tokenizer"{target="serve-local-tokenizer"}
+        else if (args.len()==8||args.len()==9)&&args[1]=="catalog"{target="serve-local-catalog"}
+        else{return .None}
+        start=2
+    }else if k=="check"{
+        if args.len()!=3||!altra.local_artifact.valid_sha(args[2]){return .None}
+        target="verify-model"
+    }else if k=="list"{
+        if args.len()!=2{return .None}
+        if args[1]=="official"{return .Some(["catalog-official"])}
+        target="catalog-list"
+    }else if k=="pull"{
+        if args.len()!=4||args[3]!="allow-network"{return .None}
+        target="catalog-fetch"
+    }else if k=="import"{
+        if args.len()!=6||!altra.local_artifact.valid_sha(args[5])||(args[3]!="new"&&!altra.local_artifact.valid_sha(args[3])){return .None}
+        target="catalog-import"
+    }else if k=="show"{
+        if args.len()!=3{return .None}
+        target="catalog-show"
+    }else if k=="remove"{
+        if args.len()!=4||!altra.local_artifact.valid_sha(args[3]){return .None}
+        target="catalog-remove"
+    }else if k=="convert"{
+        if args.len()==5&&args[1]=="split"{target="split-gguf"}
+        else if args.len()==4&&args[1]=="merge"{target="merge-gguf"}
+        else{return .None}
+        start=2
+    }else if k=="quantize"{
+        if args.len()<7||!altra.local_artifact.valid_sha(args[3])||args[5]!="allow-lossy"{return .None}
+        target="requantize-gguf"
+    }
+    let out=Vec.new<str>()
+    out.push(target)
+    for a in args[start..args.len()]{out.push(a.clone())}
+    .Some(out)
+}
+test "ordinary CLI routes existing typed contracts and fails closed before model IO"{
+    assert canonical(["serve","unknown","a","0","1"]).is_none()
+    assert canonical(["pull","id","out","allow"]).is_none()
+    assert canonical(["quantize","a","b","bad","8","allow-lossy","all-linear"]).is_none()
+    assert canonical(["convert","unsupported","a","b"]).is_none()
+    assert canonical(["tokenize","--model","a","--extra","hello"]).is_none()
+    assert canonical(["run","a","1","hello"])==.Some(["run","a","1","hello"])
+    assert canonical(["run","--model","a"])==.Some(["generate","--model","a"])
+    assert canonical(["tokenize","--model","a","--prompt","--hello"])==.Some(["tokenize-model","a","--hello"])
+    assert canonical(["list","official"])==.Some(["catalog-official"])
+}

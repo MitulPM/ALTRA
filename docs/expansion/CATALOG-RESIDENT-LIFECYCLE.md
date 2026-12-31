@@ -67,4 +67,5 @@ readiness, and Linux /proc/PID/maps inspection before and after release.
 No claim about physical OS page residency, actual RSS reclaimed, parallel
 inference, dynamic multi-model routing or broad model coverage.
 
-For the additive drain/stop routes and optional exact restart SHA, see [catalog graceful drain](CATALOG-GRACEFUL-DRAIN.md) and the version 1.1.0 [OpenAPI contract](../openapi-catalog-v1.json).
+For the additive drain/stop routes and optional exact restart SHA, see [catalog graceful drain](CATALOG-GRACEFUL-DRAIN.md) and the version 1.2.0 [OpenAPI contract](../openapi-catalog-v1.json).
+For owner pause/resume and explicit zero-cache semantics, see [catalog admin controls](CATALOG-ADMIN-CONTROLS.md).

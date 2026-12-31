@@ -1,0 +1,184 @@
+namespace altra.private_session
+
+// Explicit local owner-only immutable token histories. Re-prefill on every
+// continuation: no serialized KV, implicit session, text/token logging,
+// network, or sharing across OS authorities.
+priv const TINY:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+priv const QWEN:str="ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+priv const ZERO:str="0000000000000000000000000000000000000000000000000000000000000000"
+priv const MAX_FILE:u64=4096
+priv struct Revision{model:str,binary:str,hardware:str,owner:str,parent:str,ids:Vec<u64>}
+priv fn model_ok(s:str)->bool{s==TINY||s==QWEN}
+priv fn tokens_ok(ids:[u64],model:str)->bool{
+    if ids.len()==0||ids.len()>80{return false}
+    let limit=if model==TINY{32000u64}else{151936u64}
+    for n in ids{if n>=limit{return false}}
+    true
+}
+priv fn ids_text(ids:[u64])->str{
+    let text=""
+    for i in 0..ids.len(){if i!=0{text.push(",")};text.push("${ids[i]}")}
+    text
+}
+priv fn parse_ids(s:str)->Option<Vec<u64>>{
+    if s.len()==0||s.len()>1024{return .None}
+    let out=Vec.new<u64>()
+    for item in s.split(","){
+        if item.len()==0||item.len()>6||out.len()>=80{return .None}
+        for b in std.bytes.of_str(item){if b<48||b>57{return .None}}
+        let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None}
+        if "${n}"!=item{return .None}
+        out.push(n)
+    }
+    .Some(out)
+}
+priv fn render(r:Revision)->str{
+    "ALTRA-PRIVATE-TOKEN-HISTORY-1\n${r.model}\n${r.binary}\n${r.hardware}\n${r.owner}\n${r.parent}\n${ids_text(r.ids)}\n"
+}
+priv fn parse(s:str)->Option<Revision>{
+    if s.len()>MAX_FILE{return .None}
+    let fields=s.split("\n")
+    if fields.len()!=8||fields[0]!="ALTRA-PRIVATE-TOKEN-HISTORY-1"||fields[7]!=""{return .None}
+    for i in 1..6{if !altra.local_artifact.valid_sha(fields[i]){return .None}}
+    if !model_ok(fields[1]){return .None}
+    let .Some(ids)=parse_ids(fields[6]) else{return .None}
+    if !tokens_ok(ids,fields[1]){return .None}
+    let r=Revision{model:fields[1].clone(),binary:fields[2].clone(),hardware:fields[3].clone(),owner:fields[4].clone(),parent:fields[5].clone(),ids:ids}
+    if render(r)!=s{return .None}
+    .Some(r)
+}
+priv fn posix_path(p:str)->bool needs {std.sys.Fs}{
+    if std.os.target() is .Windows||!altra.model_catalog.valid_path(p){return false}
+    for i in 1..p.len(){
+        if p.byte(i)==47{let .Ok(st)=try std.sys.Fs.lstat(p[0..i]) else{return false};if st.kind!=.Dir{return false}}
+    }
+    true
+}
+priv fn directory(p:str)->Option<std.sys.Stat> needs {std.sys.Fs}{
+    if !posix_path(p){return .None}
+    let .Ok(st)=try std.sys.Fs.lstat(p) else{return .None}
+    if st.kind!=.Dir||(st.mode&63)!=0||(st.mode&448)!=448{return .None}
+    .Some(st)
+}
+priv fn owner(st:std.sys.Stat)->str{
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("ALTRA-LOCAL-OWNER-DIRECTORY-1:${st.dev}:${st.inode}:${st.inode_hi}")))
+}
+priv fn read(path:str,dir:str,identity:str)->Option<str> needs {std.sys.Fs}{
+    if !posix_path(path)||std.path.parent_view(path)!=.Some(dir){return .None}
+    let .Some(before)=directory(dir) else{return .None}
+    if owner(before)!=identity{return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>MAX_FILE||(st.mode&63)!=0{return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    if !(directory(dir) is .Some(after)&&owner(after)==identity){return .None}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
+    .Some(text)
+}
+priv fn publish(dir:str,identity:str,path:str,text:str)->bool needs {std.sys.Fs}{
+    if !posix_path(path)||std.path.parent_view(path)!=.Some(dir)||!path.ends_with(".altra-session")||text.len()>MAX_FILE{return false}
+    if !(directory(dir) is .Some(st)&&owner(st)==identity){return false}
+    match (try std.sys.Fs.lstat(path)){.Ok(_)=>return false,.Err(e)=>{if e.kind!=.NotFound{return false}}}
+    let .Ok(tmp)=try std.sys.AtomicFile.create(path,384) else{return false}
+    let (name,fd)=std.sys.AtomicFile.into_parts(move tmp)
+    defer{std.sys.Fs.close_quiet(move fd)}
+    defer{let _:Option<()>=try std.sys.Fs.remove_os(name)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(text))).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return false}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return false}
+    if st.kind!=.File||st.len!=text.len()||(st.mode&63)!=0||(try std.sys.Fs.stat_os(name))!=.Ok(st){return false}
+    if !(directory(dir) is .Some(now)&&owner(now)==identity){return false}
+    if (try std.sys.Fs.link_os(name,std.path.OsPath.from_str(path))).is_err(){return false}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_err(){return false}
+    true
+}
+priv fn actual(model:str,sha:str,ids:[u64],steps:u64)->Option<Vec<u64>>
+ needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    if !tokens_ok(ids,sha)||ids.len()>64||steps==0||steps>16||ids.len()+steps>80{return .None}
+    if sha==TINY{
+        let .Some(m):Option<altra.session.MappedModel>=try altra.session.open(model,26671328,32*1024*1024) else{return .None}
+        defer{let _:Option<()>=try altra.session.close(move m)}
+        let .Some(hash)=altra.session.digest(m) else{return .None}
+        if std.enc.hex_str(hash)!=sha{return .None}
+        let bytes=altra.session.view_of(m)
+        let .Ok(h)=altra.gguf.inspect(bytes) else{return .None}
+        if (try altra.reference.validate_model(bytes,h)).is_err(){return .None}
+        let state=altra.reference.state_new()
+        let logits=Vec.new<f32>()
+        let end=std.perf.now_ns()+30000000000
+        for n in ids{
+            if std.perf.now_ns()>=end||!altra.session.unchanged(m){return .None}
+            let .Some(l):Option<Vec<f32>>=try altra.reference.step_mode(bytes,h,mut state,n,.F32Scalar) else{return .None}
+            logits=l
+        }
+        let output=Vec.new<u64>()
+        for i in 0..steps{
+            if std.perf.now_ns()>=end||!altra.session.unchanged(m){return .None}
+            let .Some(n):Option<u64>=try altra.reference.greedy(logits) else{return .None}
+            output.push(n)
+            if n==2||i+1==steps{break}
+            let .Some(l):Option<Vec<f32>>=try altra.reference.step_mode(bytes,h,mut state,n,.F32Scalar) else{return .None}
+            logits=l
+        }
+        if std.perf.now_ns()>=end||!altra.session.unchanged(m){return .None}
+        return .Some(output)
+    }
+    let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(model,128) else{return .None}
+    let .Some(m):Option<altra.session.MappedModel>=try altra.session.open(model,675710816,f.workspace_bytes) else{return .None}
+    let .Some(p):Option<altra.llama_dense.Program>=try altra.llama_dense.compile(move m,128) else{return .None}
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_str(altra.llama_dense.model_sha256(p))!=sha{return .None}
+    let .Some(out):Option<Vec<u64>>=try altra.llama_dense.qwen_generate(p,ids,steps,std.perf.now_ns()+30000000000) else{return .None}
+    if !altra.llama_dense.qwen_program_unchanged(p){return .None}
+    .Some(out)
+}
+pub fn run(output:str,model:str,sha:str,input:str,steps:u64,prior:Option<str>,expected:Option<str>)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if !model_ok(sha)||!posix_path(output)||!output.ends_with(".altra-session")||steps==0||steps>16{return 2}
+    let .Some(dir_view)=std.path.parent_view(output) else{return 2}
+    let dir=dir_view.to_owned()
+    let .Some(st)=directory(dir) else{return 2}
+    let identity=owner(st)
+    let .Some(binary)=altra.calibration_certificate.self_digest() else{return 2}
+    let .Some(hardware)=altra.calibration_certificate.current_identity() else{return 2}
+    let parent=ZERO.clone()
+    let ids=Vec.new<u64>()
+    let previous_count:u64=0
+    if prior is .Some(p){
+        let .Some(x)=expected else{return 2}
+        if !altra.local_artifact.valid_sha(x)||!p.ends_with(".altra-session"){return 2}
+        let .Some(raw)=read(p,dir,identity) else{return 2}
+        if std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(raw)))!=x{return 2}
+        let .Some(r)=parse(raw) else{return 2}
+        if r.model!=sha||r.binary!=binary||r.hardware!=hardware||r.owner!=identity{return 2}
+        parent=x.clone()
+        for n in r.ids{ids.push(n)}
+        previous_count=ids.len()
+    }else if expected.is_some(){return 2}
+    let .Some(raw)=read(input,dir,identity) else{return 2}
+    let .Some(add)=parse_ids(raw.trim()) else{return 2}
+    for n in add{ids.push(n)}
+    if !tokens_ok(ids,sha)||ids.len()>64||ids.len()+steps>80{return 2}
+    match (try std.sys.Fs.lstat(output)){.Ok(_)=>return 2,.Err(e)=>{if e.kind!=.NotFound{return 2}}}
+    let prefill=ids.len()
+    let .Some(out)=actual(model,sha,ids,steps) else{return 2}
+    if altra.calibration_certificate.current_identity()!=.Some(hardware.clone())||altra.calibration_certificate.self_digest()!=.Some(binary.clone()){return 2}
+    if prior is .Some(path){
+        let .Some(current)=read(path,dir,identity) else{return 2}
+        if std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(current)))!=parent{return 2}
+    }
+    for n in out{ids.push(n)}
+    let r=Revision{model:sha.clone(),binary:binary,hardware:hardware,owner:identity.clone(),parent:parent.clone(),ids:ids}
+    let text=render(r)
+    if parse(text).is_none()||!publish(dir,identity,output,text){return 2}
+    let digest=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+    std.sys.Stdio.write_out("{\"schema\":1,\"revision_sha256\":${std.json.encode(digest)},\"previous_revision_sha256\":${std.json.encode(parent)},\"model_sha256\":${std.json.encode(sha)},\"recovered_history_tokens\":$previous_count,\"prefill_computed_tokens\":$prefill,\"kv_reused_tokens\":0,\"stored_tokens\":${r.ids.len()},\"output_ids\":[${ids_text(out)}],\"raw_token_history_stored\":true,\"durable\":true,\"network\":false}\n")?
+    0
+}
+test "private session canonical token history rejects altered identity and noncanonical IDs"{
+    let r=Revision{model:TINY.clone(),binary:ZERO.clone(),hardware:ZERO.clone(),owner:ZERO.clone(),parent:ZERO.clone(),ids:[1u64,2,3]}
+    assert parse(render(r)).is_some()
+    assert parse(render(r).replace("1,2,3","01,2,3")).is_none()
+    assert parse(render(r).replace("1,2,3","1,32000")).is_none()
+}

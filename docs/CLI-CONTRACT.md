@@ -154,3 +154,61 @@ request, use `generate --log <private-dir> <error|warn|info|debug>
 unchanged; a failed logged request cannot return a successful partial output.
 The logged route is bounded and buffered, not a substitute for interactive or
 unbounded streaming generation.
+
+## Ordinary user vocabulary
+
+Every operation delegates to the same strict native parser, model admission,
+catalog revision and output contract as its historically longer spelling.
+Older commands remain available. The short vocabulary is a stable *dispatch
+surface*, not universal format/model/backend support.
+
+```sh
+altra run --model /path/model.gguf --max-tokens 8 --prompt "Once upon"
+altra tokenize --model /path/model.gguf --prompt "Once upon"
+altra detokenize /path/model.gguf 1 9038
+altra check /path/model.gguf TRUSTED_SHA256
+altra list official
+altra catalog-managed-init /private/new-catalog
+altra import /private/new-catalog local new /path/model.gguf TRUSTED_SHA256
+altra list /private/new-catalog
+altra show /private/new-catalog local
+altra remove /private/new-catalog local CURRENT_REVISION_SHA256
+```
+
+Use an explicit official catalog ID, new absolute artifact path and
+`allow-network` for `pull`; missing authority refuses before networking.
+Managed import/remove preserve source files and history. Physical reclaim is
+a separate confirmation-bound operation. No environmental defaults select a
+catalog, alias, file or account.
+
+```sh
+altra chat qwen /path/qwen.gguf 128 8 scalar user "Hello"
+altra chat dense /path/lfm.gguf 8 user "Hello"
+altra serve catalog /private/catalog local 0 250 60000 lazy
+altra ps PORT
+altra load PORT
+altra unload PORT
+```
+
+Chat requires the explicitly selected qualified family and exact role/template
+constraints. The legacy Tiny text workflow remains stateless; it is not
+model-native chat. Serve also supports explicit `tiny`, `qwen`,
+`moe-compat` and metadata-only `tokenizer` selectors. Lifecycle `ps`, `load`
+and `unload` are actual authenticated native HTTP clients against the catalog
+service; they require an explicit loopback port and environment-held
+`ALTRA_HTTP_TOKEN`, never echo the token. A load/unload response reports the
+current transition rather than falsely declaring completed residency; poll
+`ps` for final state. No implicit daemon discovery, process enumeration,
+remote URL or cross-model load. Responses are size- and deadline-bounded.
+
+`convert split` and `convert merge` expose the supported GGUF shard
+transformations only (no generic HF/safetensors conversion).
+`quantize` exposes the exact digest-bound, no-overwrite GGUF requantization
+path with explicit supported encoding code, selected tensors and
+`allow-lossy`. The existing `bench`, `calibrate`, `score`, `doctor`,
+`inspect`, `generate`, `detokenize` and `version` contracts are unchanged.
+
+`serve qwen-chat <exact Qwen2.5 GGUF> <port> <connections>` explicitly enables
+the resident plain synchronous Chat Completions profile with mandatory local
+bearer and no SSE. `serve-local-qwen-chat` is the equivalent verb. Existing
+`serve qwen` remains native raw generation and tokenizer/template only.

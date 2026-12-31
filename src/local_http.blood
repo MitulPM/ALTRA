@@ -10,7 +10,7 @@ pub const PROMPT_LIMIT:u64=64
 pub const GENERATION_LIMIT:u64=16
 
 @derive(Copy,Eq)
-pub enum Route { Health, Models, Capabilities, Generate, Tokenize, TokenCount, Detokenize, ApplyTemplate, OpenAIModels, OpenAICompletions }
+pub enum Route { Health, Models, Capabilities, Generate, Tokenize, TokenCount, Detokenize, ApplyTemplate, OpenAIModels, OpenAICompletions, OpenAIChatCompletions }
 @derive(Copy)
 pub struct Head {
     pub route:Route
@@ -72,6 +72,9 @@ pub fn wants_openai(bytes:[u8])->bool {
     false
 }
 pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
+    parse_head_profile(bytes,port,token,false)
+}
+pub fn parse_head_profile(bytes:[u8],port:u64,token:str,qwen_chat:bool)->Parse {
     if bytes.len()>REQUEST_LIMIT{return .Reject{status:413}}
     let .Some(at)=header_at(bytes) else {
         return if bytes.len()>=HEAD_LIMIT{.Reject{status:431}}else{.Incomplete}
@@ -91,7 +94,7 @@ pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
         "POST /altra/v1/apply-template HTTP/1.1"=>.Some(.ApplyTemplate),
         "GET /v1/models HTTP/1.1"=>.Some(.OpenAIModels),
         "POST /v1/completions HTTP/1.1"=>.Some(.OpenAICompletions),
-        _=>.None
+        _=>if qwen_chat&&lines[0]=="POST /v1/chat/completions HTTP/1.1"{.Some(.OpenAIChatCompletions)}else{.None}
     }
     let host_seen=false
     let auth_seen=false
@@ -130,7 +133,7 @@ pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
     if !host_seen{return .Reject{status:400}}
     if !auth_seen || !authenticated || !valid_token(token){return .Reject{status:401}}
     let .Some(r)=route else{return .Reject{status:404}}
-    if r==.Generate || r==.OpenAICompletions || r==.Tokenize || r==.TokenCount || r==.Detokenize || r==.ApplyTemplate {
+    if r==.Generate || r==.OpenAICompletions || r==.OpenAIChatCompletions || r==.Tokenize || r==.TokenCount || r==.Detokenize || r==.ApplyTemplate {
         if length.is_none(){return .Reject{status:411}}
         if length==.Some(0){return .Reject{status:400}}
         if !json_seen{return .Reject{status:415}}

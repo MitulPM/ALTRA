@@ -1,0 +1,160 @@
+namespace altra.split_generation
+
+// Explicit local staging only. Ordinary direct split admission remains refused.
+// The operator supplies both the independently trusted ordered digest and a
+// maximum output-byte budget. No automatic network, conversion or external engine.
+priv const DISK_RESERVE:u64=64*1024*1024
+priv const MARKER:str="ALTRA-SPLIT-STAGE-v1\n"
+priv fn marker(d:str)->str{std.path.join(d,".altra-stage-incomplete")}
+priv fn receipt(d:str)->str{std.path.join(d,"ALTRA-SPLIT-STAGE")}
+priv fn model(d:str)->str{std.path.join(d,"merged.gguf")}
+priv fn safe(path:str)->bool needs {std.sys.Fs}{altra.model_catalog.plain_ancestors(path)}
+priv fn absent(path:str)->bool needs {std.sys.Fs}{
+    match (try std.sys.Fs.lstat(path)){.Err(e)=>e.kind==.NotFound,.Ok(_)=>false}
+}
+priv fn private_read(path:str,limit:u64)->Option<str> needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.mode&63!=0||st.len==0||st.len>limit||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(data)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    try std.bytes.to_str(data)
+}
+priv fn write_new(path:str,value:str) needs {std.sys.Fs} fails {std.sys.IoError}{
+    let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
+    defer{std.sys.Fs.close_quiet(move fd)}
+    std.sys.Fs.write_all(fd,std.bytes.of_str(value))?
+    std.sys.Fs.sync(fd,.Stable)?
+}
+priv fn ordered(r:altra.split_inspect.SplitReport)->Option<str>{
+    if !r.hashed||r.shards.len()<2{return .None}
+    let message="ALTRA-SPLIT-SET-v1\n${r.shards.len()}\n"
+    for i in 0..r.shards.len(){
+        let part=r.shards[i]
+        let .Some(sha)=part.sha256 else{return .None}
+        if !altra.local_artifact.valid_sha(sha){return .None}
+        message.push("${i+1}:${part.observed.len}:$sha\n")
+    }
+    .Some(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(message))))
+}
+priv fn report(path:str,hashed:bool)->Option<altra.split_inspect.SplitReport> needs {std.sys.Fs}{
+    if !safe(path){return .None}
+    let r:Option<altra.split_inspect.SplitReport>=try altra.split_inspect.inspect_path(path,hashed)
+    let .Some(r)=r else{return .None}
+    for s in r.shards{if !safe(s.path)||s.header.big_endian{return .None}}
+    .Some(move r)
+}
+priv fn identity_json(r:altra.split_inspect.SplitReport,sha:str)->str{
+    let out="{\"schema\":1,\"ordered_set_sha256\":\"$sha\",\"shard_count\":${r.shards.len()},\"source_bytes\":${r.total_bytes},\"contents_verified\":true,\"trusted_provenance\":false,\"direct_split_generation\":false,\"parts\":["
+    for i in 0..r.shards.len(){
+        if i!=0{out.push(",")};let s=r.shards[i];let hash=s.sha256??""
+        out.push("{\"index\":${i+1},\"bytes\":${s.observed.len},\"sha256\":\"$hash\"}")
+    }
+    out.push("]}");out
+}
+pub fn identify(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(r)=report(path,true) else{std.sys.Stdio.eprintln("Invalid or incomplete little-endian split set; restore missing/conflicting members from trusted source.");return 2}
+    let .Some(sha)=ordered(r) else{return 2}
+    std.sys.Stdio.write_out("${identity_json(r,sha)}\n")?;0
+}
+priv struct Stage{sha:str,bytes:u64}
+priv fn stage_wire(set:str,s:Stage)->str{"$MARKER$set\n${s.sha}\n${s.bytes}\n"}
+priv fn from_receipt(d:str,set:str,bytes:u64)->Option<Stage> needs {std.sys.Fs}{
+    if !absent(marker(d)){return .None}
+    let .Some(w)=private_read(receipt(d),512) else{return .None}
+    let fields=w.split("\n")
+    if fields.len()!=5||fields[1]!=set||!altra.local_artifact.valid_sha(fields[2]){return .None}
+    let s=Stage{sha:fields[2].clone(),bytes:bytes}
+    if w!=stage_wire(set,s){return .None}
+    let p=model(d)
+    let .Ok(st)=try std.sys.Fs.lstat(p) else{return .None}
+    if st.kind!=.File||st.mode&63!=0||st.len!=bytes{return .None}
+    let .Some(f)=altra.local_artifact.fingerprint(p) else{return .None}
+    if f.sha256!=s.sha||f.bytes!=bytes||(try std.sys.Fs.lstat(p))!=.Ok(st){return .None}
+    .Some(s)
+}
+priv fn create_stage(d:str,r:altra.split_inspect.SplitReport,set:str,bytes:u64)->Option<Stage> needs {std.sys.Fs}{
+    let .Ok(_)=try write_new(marker(d),MARKER) else{return .None}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))).is_err(){return .None}
+    let merged:Option<altra.gguf_merge.MergeResult>=try altra.gguf_merge.merge_report(r,model(d),bytes)
+    let .Some(merged)=merged else{return .None}
+    if !merged.durable||!merged.temp_clean||merged.bytes!=bytes{return .None}
+    // Full rehash every original member after the bounded merge. The source
+    // files remain read-only, and changed/reordered/replaced data is refused.
+    let .Some(after)=report(r.shards[0].path,true) else{return .None}
+    if ordered(after)!=.Some(set.clone()){return .None}
+    for i in 0..r.shards.len(){if r.shards[i].observed!=after.shards[i].observed{return .None}}
+    let s=Stage{sha:merged.sha256.clone(),bytes:bytes}
+    if (try write_new(receipt(d),stage_wire(set,s))).is_err(){return .None}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))).is_err(){return .None}
+    if (try std.sys.Fs.remove(marker(d))).is_err(){return .None}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))).is_err(){return .None}
+    .Some(s)
+}
+priv fn build_args(d:str,sha:str,flags:[str])->Vec<str>{
+    let raw:Vec<str>=["--model",model(d),"--sha256",sha.clone()]
+    for x in flags{raw.push(x.clone())};raw
+}
+priv fn valid_flags(d:str,flags:[str])->bool{
+    let raw=build_args(d,"0000000000000000000000000000000000000000000000000000000000000000",flags)
+    if altra.generate_input.requested(raw){return altra.generate_input.direct_typed_shape(raw)}
+    altra.cli_help.generate_shape(raw)&&altra.unified.parse(raw).is_some()
+}
+pub fn generate(input:str,d:str,set:str,max_bytes:u64,flags:[str])->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if !altra.local_artifact.valid_sha(set)||max_bytes==0||max_bytes>std.sys.MAX_FILE_LEN||!safe(d)||!valid_flags(d,flags){return 2}
+    let .Some(pre)=report(input,false) else{std.sys.Stdio.eprintln("Split set absent, duplicate, conflicting, nonregular or invalid; recover original shard members first.");return 2}
+    let planned:Option<u64>=try altra.gguf_merge.planned_bytes(pre)
+    let .Some(bytes)=planned else{return 2}
+    if bytes>max_bytes{std.sys.Stdio.eprintln("Explicit merge stage byte budget exceeded; no staging performed.");return 2}
+    let .Some(r)=report(input,true) else{return 2}
+    if ordered(r)!=.Some(set.clone())||r.shards.len()!=pre.shards.len(){std.sys.Stdio.eprintln("Ordered split identity mismatch; no staging performed.");return 2}
+    for i in 0..r.shards.len(){if r.shards[i].observed!=pre.shards[i].observed{return 2}}
+    let fresh=absent(d)
+    if fresh{
+        let .Some(parent)=std.path.parent_view(d) else{return 2}
+        let .Ok(before)=try std.sys.Fs.lstat(parent) else{return 2}
+        if before.kind!=.Dir||before.mode&18!=0{return 2}
+        // Same fail-closed Linux space probe used by official model download.
+        // This observes available space, not an exclusive disk allocation.
+        if bytes>std.sys.MAX_FILE_LEN-DISK_RESERVE||(altra.model_fetch.disk_available(parent)??0)<bytes+DISK_RESERVE{
+            std.sys.Stdio.eprintln("Split staging refused: full merged copy plus 64 MiB observed disk reserve required. Space probe unavailable or insufficient.");return 2
+        }
+        std.sys.Fs.create_dir_mode(d,448)?
+        let .Ok(now)=try std.sys.Fs.lstat(parent) else{return 2}
+        if now.kind!=.Dir||now.dev!=before.dev||now.inode!=before.inode||now.inode_hi!=before.inode_hi||now.mode&18!=0{return 2}
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    }
+    let .Some(anchor)=altra.model_catalog.private_dir(d) else{return 2}
+    // Do not even create a lock file in unrelated preexisting directories.
+    // Interrupted or unknown staging remains untouched; retry a fresh path.
+    if !fresh&&(!absent(marker(d))||private_read(receipt(d),512).is_none()){
+        std.sys.Stdio.eprintln("Existing stage incomplete or unrecognized. Preserve it and retry a new private staging directory.");return 2
+    }
+    let .Some(lock)=std.sys.Fs.try_lock_path(std.path.join(d,"mutation"))? else{std.sys.Stdio.eprintln("Split staging directory busy; no recovery attempted.");return 2}
+    defer{std.sys.Fs.Lock.release(move lock)}
+    let .Some(current)=altra.model_catalog.private_dir(d) else{return 2}
+    if !altra.model_catalog.same_dir(current,anchor){return 2}
+    let stage:Option<Stage>=if fresh{create_stage(d,r,set,bytes)}else{
+        let existing=from_receipt(d,set,bytes)
+        let expected:Option<str>=try altra.gguf_merge.expected_digest(r,bytes)
+        if existing is .Some(e)&&expected==.Some(e.sha.clone()){.Some(e)}else{Option.None}
+    }
+    let .Some(s)=stage else{std.sys.Stdio.eprintln("Split stage incomplete or changed. Preserve it; retry with a new private staging directory after restoring exact shards. No prior files removed.");return 2}
+    let .Some(final_dir)=altra.model_catalog.private_dir(d) else{return 2}
+    if !altra.model_catalog.same_dir(final_dir,anchor){return 2}
+    for shard in r.shards{if (try std.sys.Fs.lstat(shard.path))!=.Ok(shard.observed){return 2}}
+    std.sys.Stdio.eprintln("ALTRA split-stage {\"schema\":1,\"ordered_set_sha256\":\"$set\",\"merged_sha256\":\"${s.sha}\",\"bytes\":${s.bytes},\"explicit_merge\":true,\"stage_reused\":${!fresh},\"direct_split_mapping\":false,\"source_changed\":false,\"stage_retained\":true,\"stage_budget_bytes\":${max_bytes},\"disk_reserve_bytes\":${DISK_RESERVE}}")
+    let raw=build_args(d,s.sha,flags)
+    if altra.generate_input.requested(raw){return altra.generate_input.run(raw)?}
+    let .Some(c)=altra.unified.parse(raw) else{return 2}
+    altra.unified.generate(c)?
+}
+
+test "ordered split staging receipt has strict digest-bound format"{
+    assert stage_wire("set",Stage{sha:"sha",bytes:42})=="ALTRA-SPLIT-STAGE-v1\nset\nsha\n42\n"
+    assert !valid_flags("/tmp/stage",["--model","other","--max-tokens","1","--ids","2"])
+    assert valid_flags("/tmp/stage",["--max-tokens","1","--ids","2"])
+}

@@ -26,6 +26,10 @@ priv struct Received {head:altra.local_http.Head, data:std.bytes.Bytes}
 priv enum Incoming{Closed, Reject{status:u64,openai:bool}, Request{value:Received}}
 priv fn receive(fd:std.os.Fd,port:u64,token:str)->Incoming
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    receive_profile(fd,port,token,false)?
+}
+priv fn receive_profile(fd:std.os.Fd,port:u64,token:str,qwen_chat:bool)->Incoming
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
     let deadline=std.perf.now_ns()+READ_NS
     let poll=std.sys.Poll.open()?
     defer {let _=try std.sys.Poll.close(mut poll)}
@@ -33,7 +37,7 @@ priv fn receive(fd:std.os.Fd,port:u64,token:str)->Incoming
     let bytes=std.bytes.Bytes.with_capacity(altra.local_http.HEAD_LIMIT)
     while true{
         if std.perf.now_ns()>=deadline{return .Reject{status:408,openai:altra.local_http.wants_openai(bytes.view_of())}}
-        let result=altra.local_http.parse_head(bytes.view_of(),port,token)
+        let result=altra.local_http.parse_head_profile(bytes.view_of(),port,token,qwen_chat)
         match result{
             .Reject{status}=>return .Reject{status:status,openai:altra.local_http.wants_openai(bytes.view_of())},
             .Ready{head}=>{
@@ -141,7 +145,8 @@ priv fn dispatch(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,s
         }
         .ApplyTemplate=>altra.local_http.error(404),
         .OpenAIModels=>altra.openai_subset.models(vocabulary.is_some(),registered)
-        .OpenAICompletions=>altra.openai_subset.http_error(500) // handled directly by serve_one with one parse.
+        .OpenAICompletions=>altra.openai_subset.http_error(500), // handled directly by serve_one with one parse.
+        .OpenAIChatCompletions=>altra.openai_subset.http_error(404)
 
     }
 }

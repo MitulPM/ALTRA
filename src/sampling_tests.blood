@@ -164,3 +164,54 @@ test "sampling stop buffer worst-case repeated prefix commits exact bytes withou
     let b=stop_push(mut stop,[98,120])?
     assert b.stopped && b.visible.len()==0 && b.consumed==1
 }
+
+test "advanced sampler DRY penalties and entropy temperature match analytic weights"{
+    let cfg=defaults();cfg.temperature=1.0
+    let a=advanced_defaults();a.dry_multiplier=1.0;a.dry_base=2.0
+    let d=base_distribution([2.0,2.0,2.0],[0,1,2,0,1],cfg,[],[],a)?
+    let denom=2.0+std.f64.exp(-1.0)
+    assert d.len()==3&&d[0].token==0&&d[1].token==1&&d[2].token==2
+    assert near(d[0].probability,1.0/denom)&&near(d[2].probability,std.f64.exp(-1.0)/denom)
+    a.dry_window=3
+    let short=base_distribution([2.0,2.0,2.0],[0,1,2,0,1],cfg,[],[],a)?
+    assert near(short[2].probability,1.0/3.0)
+    a.dry_multiplier=0.0;a.dynamic_range=0.4;a.dynamic_exponent=2.0
+    let e=base_distribution([0.0,1.0,2.0],[],cfg,[],[],a)?
+    let z=1.0+std.f64.exp(-1.0)+std.f64.exp(-2.0)
+    let h:f64=0.0
+    let weights:Vec<f64>=[1.0,std.f64.exp(-1.0),std.f64.exp(-2.0)];for v in weights{let p=v/z;h-=p*std.f64.ln(p)}
+    let t=0.6+0.8*std.f64.pow(h/std.f64.ln(3.0),2.0)
+    let expected=1.0/(1.0+std.f64.exp(-1.0/t)+std.f64.exp(-2.0/t))
+    assert near(e[0].probability,expected)
+}
+test "advanced sampler XTC, adaptive v2 Mirostat and seeded state match mathematical oracle"{
+    let cfg=defaults();cfg.temperature=1.0
+    let a=advanced_defaults();a.xtc_probability=1.0;a.xtc_threshold=0.2
+    let rng=seeded(42);let state=adaptive(a)
+    let d=advanced_distribution(mut rng,[0.0,1.0,2.0],[],cfg,[],[],a,state)?
+    assert d.len()==2&&d[0].token==1&&d[1].token==0
+    assert near(d[0].probability,1.0/(1.0+std.f64.exp(-1.0)))
+    a.xtc_probability=0.0;a.mirostat_tau=.Some(0.5)
+    let adap=adaptive(a)
+    let m=advanced_distribution(mut rng,[0.0,1.0,2.0],[],cfg,[],[],a,adap)?
+    assert m.len()==1&&m[0].token==2&&m[0].probability==1.0
+    adaptive_update(mut adap,a,m[0])?
+    assert near(adap.mu,1.05)
+    a.mirostat_tau=.Some(3.0);a.xtc_probability=0.5;a.dynamic_range=0.2
+    let left=adaptive(a);let right=adaptive(a);let r1=seeded(98);let r2=seeded(98)
+    for i in 0..50{
+        let x=advanced_distribution(mut r1,[0.0,1.0,2.0],[],cfg,[],[],a,left)?
+        let y=advanced_distribution(mut r2,[0.0,1.0,2.0],[],cfg,[],[],a,right)?
+        let cx=draw(mut r1,x)?;let cy=draw(mut r2,y)?
+        assert cx.token==cy.token&&near(cx.probability,cy.probability)
+        adaptive_update(mut left,a,cx)?;adaptive_update(mut right,a,cy)?
+        assert near(left.mu,right.mu)
+    }
+}
+test "advanced sampler fails closed on incompatible or nonfinite controls"{
+    let cfg=defaults();let a=advanced_defaults()
+    a.xtc_probability=0.5;assert (try validate_advanced(a,cfg)).is_err()
+    cfg.temperature=0.7;a.dynamic_range=0.7;assert (try validate_advanced(a,cfg)).is_err()
+    a.dynamic_range=0.0;a.dry_multiplier=1.0;a.dry_window=2;assert (try validate_advanced(a,cfg)).is_err()
+    a.dry_multiplier=0.0;a.mirostat_tau=.Some(std.f64.NAN);assert (try validate_advanced(a,cfg)).is_err()
+}

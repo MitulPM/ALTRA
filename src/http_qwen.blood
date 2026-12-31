@@ -1,6 +1,6 @@
 namespace altra.http_cli
 
-// Explicit single-artifact Qwen raw service. No text/API/cache or fallback.
+// Explicit single-artifact Qwen raw or opt-in synchronous chat service.
 priv const QWEN_ID:str="qwen25-pinned-q8"
 priv const QWEN_CONTEXT:u64=128
 
@@ -17,14 +17,52 @@ priv fn qwen_reply(tokens:[u64],steps:u64)->altra.local_http.Reply {
     body.push("],\"finish_reason\":\"${if eos{"eos"}else{"length"}}\"}")
     altra.local_http.Reply{status:200,json:body}
 }
-priv fn dispatch_qwen(p:altra.llama_dense.Program,r:Received,diagnostics:str,tokenizer:Option<altra.lfmtokenizer.QwenChat>)->altra.local_http.Reply
-    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo}{
-    if r.head.route==.OpenAIModels||r.head.route==.OpenAICompletions{return altra.openai_subset.http_error(404)}
+priv fn chat_reply(p:altra.llama_dense.Program,v:altra.lfmtokenizer.QwenChat,body:[u8])->altra.local_http.Reply
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random,altra.host.MemoryIo}{
+    let request=try altra.openai_qwen_chat.parse(body)
+    if request is .Err(e){return altra.openai_qwen_chat.request_error(e)}
+    let .Ok(r)=request else{return altra.openai_subset.http_error(400)}
+    let .Ok(prompt)=altra.lfmtokenizer.encode_qwen_chat(v,r.messages,true) else{return altra.openai_qwen_chat.request_error(.InvalidMessages)}
+    if prompt.len()==0||prompt.len()>altra.local_http.PROMPT_LIMIT||prompt.len()+r.steps>QWEN_CONTEXT{
+        return altra.openai_subset.error(400,"context_limit","Rendered conversation exceeds 64 input tokens or 128 total tokens; no truncation.",.Some("messages"))
+    }
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(p).workspace_bytes{return altra.openai_subset.http_error(503)}
+    let deadline=std.perf.now_ns()+INFER_NS
+    let result:Option<Vec<u64>>=try altra.llama_dense.qwen_generate(p,prompt,r.steps,deadline)
+    if !altra.llama_dense.qwen_program_unchanged(p){return altra.openai_subset.http_error(503)}
+    if std.perf.now_ns()>=deadline{return altra.openai_subset.http_error(504)}
+    let .Some(ids)=result else{return altra.openai_subset.http_error(500)}
+    if ids.len()==0||ids.len()>r.steps{return altra.openai_subset.http_error(500)}
+    let eos=altra.lfmtokenizer.qwen_chat_eos(v)
+    let stop=ids[ids.len()-1]==eos
+    if !stop&&ids.len()!=r.steps{return altra.openai_subset.http_error(500)}
+    for i in 0..ids.len(){
+        if !altra.lfmtokenizer.qwen_chat_output_allowed(v,ids[i])||(ids[i]==eos&&i+1!=ids.len()){
+            return altra.openai_subset.error(500,"unsupported_generated_control","Generated control token is outside the supported plain chat protocol; no partial response.",.None)
+        }
+    }
+    let .Ok(bytes)=altra.lfmtokenizer.decode_qwen_chat(v,ids) else{return altra.openai_subset.http_error(500)}
+    let .Ok(text)=try std.text.from_utf8_slice(bytes) else{return altra.openai_subset.error(500,"output_utf8_unrepresentable","Completion did not end in valid UTF-8; no partial text returned.",.None)}
+    if !altra.llama_dense.qwen_program_unchanged(p){return altra.openai_subset.http_error(503)}
+    let .Ok(id_bytes)=try std.sys.Random.bytes(16) else{return altra.openai_subset.http_error(500)}
+    if id_bytes.len()!=16{return altra.openai_subset.http_error(500)}
+    altra.openai_qwen_chat.completion("chatcmpl-altra-${std.enc.hex_str(id_bytes)}",wall_seconds(),text,prompt.len(),ids.len(),stop)
+}
+priv fn dispatch_qwen(p:altra.llama_dense.Program,r:Received,diagnostics:str,tokenizer:Option<altra.lfmtokenizer.QwenChat>,chat:bool,registered:u64)->altra.local_http.Reply
+    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo,std.sys.Random}{
+    if r.head.route==.OpenAIModels||r.head.route==.OpenAIChatCompletions||r.head.route==.OpenAICompletions{
+        if !chat{return altra.openai_subset.http_error(404)}
+        if r.head.route==.OpenAICompletions{return altra.openai_qwen_chat.http_error(404)}
+        if !altra.llama_dense.qwen_program_unchanged(p){return altra.openai_subset.http_error(503)}
+        let .Some(v)=tokenizer else{return altra.openai_subset.http_error(503)}
+        if r.head.route==.OpenAIModels{return altra.openai_qwen_chat.models(registered)}
+        return chat_reply(p,v,r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len])
+    }
     if !altra.llama_dense.qwen_program_unchanged(p){return altra.local_http.error(503)}
     match r.head.route{
         .Health=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"status\":\"ready\",\"model_validated\":true,\"workers\":1}"},
         .Models=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"models\":[{\"id\":\"${QWEN_ID}\",\"sha256\":\"${altra.llama_dense.qwen_official_sha()}\",\"backend\":\"cpu-qwen-q8zen4\",\"vocabulary\":151936,\"context\":${QWEN_CONTEXT},\"evidence\":\"pinned-native-artifact\"}]}"},
-        .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"input\":\"raw-token-ids\",\"max_prompt_tokens\":${altra.local_http.PROMPT_LIMIT},\"max_new_tokens\":${altra.local_http.GENERATION_LIMIT},\"streaming\":false,\"openai_compatible\":false,\"persistent_kv\":false,\"concurrent_inference\":1,\"network_fallback\":false,\"loopback_only\":true,\"active_configuration\":${altra.support_contract.active(QWEN_ID,altra.llama_dense.qwen_official_sha(),"cpu-qwen-q8zen4","q8zen4",QWEN_CONTEXT,151936,false,false)},\"tokenizer_routes\":${tokenizer.is_some()},\"apply_template\":${tokenizer.is_some()},\"tokenizer_special_decode\":${tokenizer.is_some()},\"diagnostics\":${diagnostics}}"},
+        .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"input\":\"raw-token-ids\",\"max_prompt_tokens\":${altra.local_http.PROMPT_LIMIT},\"max_new_tokens\":${altra.local_http.GENERATION_LIMIT},\"streaming\":false,\"openai_compatible\":false,${if chat{ "\"openai_models_subset\":true,\"openai_chat_completions_subset\":true,\"openai_chat_completions_streaming_subset\":false,\"openai_chat_default_temperature\":0,\"openai_chat_default_max_tokens\":16," }else{""}}\"persistent_kv\":false,\"concurrent_inference\":1,\"network_fallback\":false,\"loopback_only\":true,\"active_configuration\":${altra.support_contract.active(QWEN_ID,altra.llama_dense.qwen_official_sha(),"cpu-qwen-q8zen4","q8zen4",QWEN_CONTEXT,151936,false,false)},\"tokenizer_routes\":${tokenizer.is_some()},\"apply_template\":${tokenizer.is_some()},\"tokenizer_special_decode\":${tokenizer.is_some()},\"diagnostics\":${diagnostics}}"},
         .Generate=>{
             let .Some(request)=altra.local_http.parse_qwen_generation(r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len]) else{return altra.local_http.error(400)}
             if request.prompt.len()+request.steps>QWEN_CONTEXT{return altra.local_http.error(400)}
@@ -45,16 +83,21 @@ priv fn dispatch_qwen(p:altra.llama_dense.Program,r:Received,diagnostics:str,tok
         _=>altra.local_http.error(404)
     }
 }
-priv fn serve_qwen_one(fd:std.os.Fd,port:u64,secret:str,p:altra.llama_dense.Program,diagnostics:str,tokenizer:Option<altra.lfmtokenizer.QwenChat>)->bool
-    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.tasks.Tasks,altra.host.MemoryIo} fails {std.sys.IoError}{
-    match receive(fd,port,secret)?{
+priv fn serve_qwen_one(fd:std.os.Fd,port:u64,secret:str,p:altra.llama_dense.Program,diagnostics:str,tokenizer:Option<altra.lfmtokenizer.QwenChat>,chat:bool,registered:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.tasks.Tasks,altra.host.MemoryIo,std.sys.Random} fails {std.sys.IoError}{
+    match receive_profile(fd,port,secret,chat)?{
         .Closed=>false,
-        .Reject{status,openai}=>respond(fd,if openai{altra.openai_subset.http_error(status)}else{altra.local_http.error(status)})?,
-        .Request{value}=>respond(fd,dispatch_qwen(p,value,diagnostics,tokenizer))?
+        .Reject{status,openai}=>respond(fd,if openai{if chat{altra.openai_qwen_chat.http_error(status)}else{altra.openai_subset.http_error(status)}}else{altra.local_http.error(status)})?,
+        .Request{value}=>respond(fd,dispatch_qwen(p,value,diagnostics,tokenizer,chat,registered))?
     }
 }
 pub fn run_qwen(path:str,requested_port:u64,connections:u64)->u8
-    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo}
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo,std.sys.Random}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    run_qwen_profile(path,requested_port,connections,false)?
+}
+pub fn run_qwen_profile(path:str,requested_port:u64,connections:u64,chat:bool)->u8
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo,std.sys.Random}
     fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
     if requested_port>65535 || connections==0 || connections>1024{return 2}
     let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2}
@@ -71,6 +114,8 @@ pub fn run_qwen(path:str,requested_port:u64,connections:u64)->u8
     let smoke=altra.llama_dense.qwen_generate(program,[9707u64],1,std.perf.now_ns()+INFER_NS)?
     if smoke.len()!=1 || smoke[0]!=271 || !altra.llama_dense.qwen_program_unchanged(program){return 2}
     let tokenizer:Option<altra.lfmtokenizer.QwenChat>=if token_budget>0{altra.llama_dense.qwen_chat_adapter(program)}else{.None}
+    if chat&&tokenizer.is_none(){std.sys.Stdio.eprintln("Qwen chat requires exact admitted tokenizer and workspace; refusing startup.");return 2}
+    let registered=wall_seconds()
     let diagnostics=altra.doctor_json.service_identity(connections)
     let options=std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None}
     std.sys.Process.ignore_sigpipe()
@@ -88,7 +133,7 @@ pub fn run_qwen(path:str,requested_port:u64,connections:u64)->u8
         if !until(mut poll,std.perf.now_ns()+IDLE_NS,false)?{break}
         let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{break}
         defer{std.sys.Net.close_quiet(move client)}
-        let _=try serve_qwen_one(client,port,secret,program,diagnostics,tokenizer)
+        let _=try serve_qwen_one(client,port,secret,program,diagnostics,tokenizer,chat,registered)
         completed+=1
         if !altra.llama_dense.qwen_program_unchanged(program){return 2}
     }

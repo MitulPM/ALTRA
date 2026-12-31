@@ -13,7 +13,14 @@ on:
       - src/catalog_discovery.blood
       - src/model_catalog.blood
       - src/http_qwen.blood
+      - src/openai_qwen_chat.blood
+      - tests/verify_qwen_chat_http.py
       - src/http_lifecycle.blood
+      - src/private_session.blood
+      - src/user_cli.blood
+      - src/lifecycle_cli_client.blood
+      - tests/verify_user_cli.py
+      - tests/verify_private_session.py
       - src/prompt_inspect.blood
       - tests/verify_prompt_inspection.py
       - tests/verify_http_tokens.py
@@ -92,6 +99,7 @@ jobs:
           python3 tests/verify_qwen_chat.py --altra "$bin" --llama-server "$server" --model "$model" --output "$RUNNER_TEMP/qwen-chat.json"
           python3 tests/verify_capabilities.py --altra "$bin" --qwen "$model"
           python3 tests/verify_openapi_contract.py --altra "$bin" --qwen "$model"
+          python3 tests/verify_qwen_chat_http.py --altra "$bin" --qwen "$model"
           python3 tests/verify_qwen_resident.py --altra "$bin" --model "$model" --wrong-model "$RUNNER_TEMP/llama.tar.gz"
           python3 tests/verify_generate_input.py --altra "$bin" --qwen "$model"
           python3 tests/verify_prompt_inspection.py --altra "$bin" --qwen "$model" --generate-real
@@ -102,6 +110,9 @@ jobs:
           python3 tests/verify_catalog_discovery.py "$bin" "$tiny" "$model"
           python3 tests/verify_catalog_lifecycle.py "$bin" "$tiny" "$model"
           python3 tests/verify_catalog_drain.py "$bin" "$tiny" "$model"
+          python3 tests/verify_catalog_admin.py "$bin" "$tiny" "$model"
+          python3 tests/verify_private_session.py "$bin" "$tiny" "$model"
+          python3 tests/verify_user_cli.py "$bin" "$tiny" --qwen "$model"
           python3 tests/verify_gguf_defensive_admission.py --binary "$bin" --tiny "$tiny" --qwen "$model"
           python3 -m venv "$RUNNER_TEMP/sdk-build"
           "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r sdk/python/build-requirements.lock

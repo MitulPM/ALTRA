@@ -1,0 +1,80 @@
+namespace altra.http_cli
+// Direct native bounded loopback client. No shell/curl, external host,
+// token arguments, automatic server creation, or model replacement.
+priv fn lifecycle_response(raw:[u8])->Option<str>{
+    if raw.len()==0||raw.len()>65536{return .None}
+    let sep:u64=0
+    if raw.len()<4{return .None}
+    for i in 0..raw.len()-3{
+        if raw[i]==13&&raw[i+1]==10&&raw[i+2]==13&&raw[i+3]==10{sep=i;break}
+    }
+    if sep==0||sep>8192{return .None}
+    let .Ok(head)=try std.bytes.to_str_ascii(raw[0..sep]) else{return .None}
+    let fields=head.split("\r\n")
+    if fields.len()==0||fields[0]!="HTTP/1.1 200 OK"{return .None}
+    let length:Option<u64>=.None
+    let media:bool=false
+    for h in fields[1..fields.len()]{
+        if h.starts_with("Content-Length: "){
+            if length.is_some(){return .None}
+            let .Some(n):Option<u64>=try std.num.parse_u64(h[16..h.len()]) else{return .None}
+            length=.Some(n)
+        }else if h=="Content-Type: application/json"{media=true}
+        else if h.starts_with("Transfer-Encoding:"){return .None}
+    }
+    let .Some(n)=length else{return .None}
+    if !media||n==0||raw.len()-sep-4!=n{return .None}
+    let body=raw[sep+4..raw.len()]
+    let .Ok(obj)=try std.json.Value.parse_bytes(body) else{return .None}
+    let .Ok(st)=try obj.get("status") else{return .None}
+    let .Some(state)=st.as_str() else{return .None}
+    if state!="ready"&&state!="unloaded"&&state!="loading"&&state!="unloading"&&state!="faulted"&&state!="draining"&&state!="drained"&&state!="stopping"{return .None}
+    let .Ok(digest)=try obj.get("expected_model_sha256") else{return .None}
+    let .Some(sha)=digest.as_str() else{return .None}
+    if !altra.local_artifact.valid_sha(sha){return .None}
+    let .Ok(s)=try std.bytes.to_str(body) else{return .None}
+    .Some(s)
+}
+pub fn lifecycle_client(k:str,raw_port:str)->u8
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError}{
+    let .Some(port):Option<u64>=try std.num.parse_u64(raw_port) else{return 2}
+    if port==0||port>65535{return 2}
+    let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2}
+    if !altra.local_http.valid_token(secret){return 2}
+    let method=if k=="ps"{"GET"}else{"POST"}
+    let path=match k{"ps"=>"status","load"=>"load","unload"=>"unload",_=>return 2}
+    let framing=if k=="ps"{"\r\n"}else{"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"}
+    let tx=std.bytes.Bytes.new()
+    tx.push_str("${method} /altra/v1/lifecycle/${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${secret}\r\nConnection: close\r\n${framing}")
+    std.sys.Process.ignore_sigpipe()
+    let .Ok(fd)=try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()),.Some(std.os.Timespec{sec:5,nsec:0})) else{return 2}
+    defer{std.sys.Net.close_quiet(move fd)}
+    std.sys.Net.set_nonblocking(fd,true)?
+    let wp=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut wp)}
+    std.sys.Poll.register_fd(mut wp,fd.borrow(),std.sys.Token{raw:11},std.sys.Interest.of(.Writable))?
+    let deadline=std.perf.now_ns()+5000000000
+    let at:u64=0
+    while at<tx.len(){
+        if !until(mut wp,deadline,true)?{return 2}
+        let n=std.sys.Net.send_from(fd,tx,at)?
+        if n==0{return 2}
+        at+=n
+    }
+    let rp=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut rp)}
+    std.sys.Poll.register_fd(mut rp,fd.borrow(),std.sys.Token{raw:12},std.sys.Interest.of(.Readable))?
+    let rx=std.bytes.Bytes.new()
+    let read_deadline=std.perf.now_ns()+5000000000
+    while rx.len()<65536{
+        if !until(mut rp,read_deadline,false)?{return 2}
+        let n=std.sys.Net.recv_upto(fd,mut rx,std.num.min(4096,65536-rx.len()))?
+        if n==0{
+            let .Some(body)=lifecycle_response(rx.view_of()) else{return 2}
+            std.sys.Stdio.write_out("${body}\n")?
+            return 0
+        }
+    }
+    2
+}

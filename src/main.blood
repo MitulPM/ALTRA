@@ -14,9 +14,30 @@ Usage:
   altra cli-contract  # versioned public CLI inventory
   altra version  # also -V, --version
   altra status
+  altra run --model <path> --max-tokens <n> --prompt <text>  # same options as generate
+  altra tokenize --model <path> --prompt <text>
+  altra chat dense <model> <steps> <role> <text>...
+  altra chat qwen <model> <context> <steps> <mode> <role> <text>...
+  altra chat smol <model> <context> <steps> <mode> <role> <text>...
+  altra serve <tiny|qwen|qwen-chat|moe-compat> <model> <port> <connections>
+  altra serve tokenizer <model> <SHA> <port> <connections>
+  altra serve catalog <dir> <alias> <port> <connections> <ttl-ms> <lazy|startup> [SHA]
+  altra check <model> <trusted SHA>
+  altra list <official|catalog-dir>
+  altra pull <official-id> <new absolute path> allow-network
+  altra import <catalog-dir> <alias> <new|revision-sha> <absolute source> <SHA>
+  altra show <catalog-dir> <alias>
+  altra remove <catalog-dir> <alias> <revision-sha>
+  altra ps <loopback-port>
+  altra load <loopback-port>
+  altra unload <loopback-port>
+  altra convert split <model.gguf> <new private dir> <max-tensors>
+  altra convert merge <shard.gguf> <new output.gguf>
+  altra quantize <input> <new output> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
   altra serve-local <TinyStories model> <port; 0=ephemeral> <max-connections 1..1024>
   altra serve-local-q8a <TinyStories model> <port> <max-connections> (explicit raw comparator arithmetic)
   altra serve-local-qwen <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (raw-only CPU)
+  altra serve-local-qwen-chat <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (synchronous plain chat)
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
@@ -113,6 +134,8 @@ Usage:
   altra profiles-bind <dir> <name> <current-revision-sha> <model> <model-sha> <usage>
   altra profiles-select <dir> <usage> <model> <model-sha> <refuse|defaults>
   altra profiles-run <dir> <usage> <model> <model-sha> <refuse|defaults> <generate options, excluding --model/--sha256>
+  altra private-session-start <new .altra-session> <exact-model> <model-sha> <private-ids-file> <steps>
+  altra private-session-continue <prior .altra-session> <revision-sha> <new .altra-session> <exact-model> <model-sha> <private-ids-file> <steps>
   altra profile-preset-approve <dir> <name> <current-revision-sha> <model> <model-sha>
   altra profile-preset-check <preset-json> <preset-sha> <model>
   altra profile-preset-run <preset-json> <preset-sha> <model> <IDs...>
@@ -156,6 +179,9 @@ Usage:
   altra verify-split <first shard.gguf>
   altra inspect-safetensors <model.safetensors>
   altra merge-gguf <any shard> <new output.gguf>
+  altra split-identity <absolute shard>
+  altra inspect-tensor-range <GGUF or any shard> <tensor-name> <relative byte offset> <bytes 1..1048576>
+  altra generate-split <absolute shard> <private stage directory> <ordered set SHA> <max staged bytes> <generate options without model/SHA>
   altra split-gguf <input.gguf> <new private dir> <max-tensors>
   altra requantize-gguf <absolute input> <new absolute output> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
   altra llama-help
@@ -172,6 +198,7 @@ Usage:
   altra tokenize <TinyStories Q8_0.gguf> <prompt>
   altra run-ids-cancellable <model> <steps> <scalar|fast> <deadline-ms> <IDs...>
   altra lfm-run-ids-cancellable <model> <steps> <scalar|fast> <deadline-ms> <IDs...>
+  altra sealed-run <TinyStories model> <trusted SHA> <steps> <IDs...>  # Linux explicit <=64 MiB anonymous immutable snapshot
   altra run-ids <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra run <TinyStories Q8_0.gguf> <steps> <prompt>
   altra run-ids-fast <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
@@ -304,6 +331,31 @@ priv fn reference_run(path: str, steps: u64, ids: [str], arithmetic: altra.refer
         return 2
     }
     print_ids(generate_mode(bytes, header, tokens, steps, arithmetic)?)?
+    0
+}
+
+priv fn sealed_reference_run(path:str,sha:str,steps:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo,altra.session.Seals,std.os.Libc}
+    fails {std.sys.IoError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if std.os.target()!=.Linux||sha!=altra.openai_subset.official_sha()||steps==0||steps>128||raw.len()==0||raw.len()+steps>129{return 2}
+    let tokens=Vec.with_capacity<u64>(raw.len())
+    for id in raw{let n=std.num.parse_u64(id)??std.u64.MAX;if n>=32000{return 2};tokens.push(n)}
+    let model=altra.session.open_sealed(path,sha,16*1024*1024)?
+    defer{let closed:Option<()>=try altra.session.close(move model);if closed.is_none(){std.sys.Stdio.eprintln("Sealed model close failed.")}}
+    let bytes=altra.session.view_of(model)
+    let .Ok(header)=altra.gguf.inspect(bytes) else{return 2}
+    altra.reference.validate_model(bytes,header)?
+    if !altra.session.is_sealed(model)||!altra.session.sealed_current(model){return 2}
+    // Ready marker is emitted only after sealed exact SHA and graph checks,
+    // enabling independent process-level mutation qualification.
+    std.sys.Stdio.eprintln("ALTRA sealed snapshot ready; exact SHA, write/shrink/grow refused by kernel.")
+    let ids=generate_mode(bytes,header,tokens,steps,.F32Scalar)?
+    let .Some(h)=altra.session.digest(model) else{return 2}
+    if std.enc.hex_str(h)!=sha||!altra.session.sealed_current(model){return 2}
+    let out="{\"schema\":1,\"sha256\":\"${sha}\",\"artifact_bytes\":${bytes.len()},\"kernel_seals\":15,\"write_shrink_grow_refused\":true,\"immutable_snapshot\":true,\"source_modified_by_engine\":false,\"token_ids\":["
+    for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")}
+    out.push("]}\n")
+    std.sys.Stdio.write_out(out)?
     0
 }
 
@@ -693,28 +745,33 @@ priv fn select_vector(data: [u8], header: altra.gguf.ModelHeader, width: u64) ->
 
 pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampling.SamplingError, std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError, altra.context.ContextError, altra.transfer.TransferError,altra.replay.ReplayError,altra.moe.MoeError,altra.moerun.RunError,altra.expert_runtime.RuntimeError,altra.forecast.ForecastError,altra.gpu.KernelError } {
     provide { std.sys.Host, std.tasks.PoolTasks,std.Unsafe,altra.gpu.Loader,altra.gpu.CL ,altra.host.MemoryIo} {
-        let args = std.os.args()
-        if args.len()==0 {std.sys.Stdio.write_out(help_text())?;return 0}
-        if args[0]=="help"||args[0]=="--help"||args[0]=="-h" {
-            if args.len()==1 {std.sys.Stdio.write_out(help_text())?;return 0}
-            if args.len()==2 {
-                let topic=if args[1]=="--help"||args[1]=="-h"{"help"}else{args[1]}
+        let raw_args = std.os.args()
+        if raw_args.len()==0 {std.sys.Stdio.write_out(help_text())?;return 0}
+        if raw_args[0]=="help"||raw_args[0]=="--help"||raw_args[0]=="-h" {
+            if raw_args.len()==1 {std.sys.Stdio.write_out(help_text())?;return 0}
+            if raw_args.len()==2 {
+                let topic=if raw_args[1]=="--help"||raw_args[1]=="-h"{"help"}else{raw_args[1]}
                 if altra.cli_help.command_help(help_text(),topic) is .Some(h){std.sys.Stdio.write_out(h)?;return 0}
             }
             std.sys.Stdio.eprintln("Unknown help topic or extra arguments. Run altra --help for valid commands.");return 2
         }
-        if args.len()==2 && (args[1]=="--help"||args[1]=="-h") {
-            if altra.cli_help.command_help(help_text(),args[0]) is .Some(h){std.sys.Stdio.write_out(h)?;return 0}
+        if raw_args.len()==2 && (raw_args[1]=="--help"||raw_args[1]=="-h") {
+            if altra.cli_help.command_help(help_text(),raw_args[0]) is .Some(h){std.sys.Stdio.write_out(h)?;return 0}
             std.sys.Stdio.eprintln("Unknown command. Run altra --help for valid commands.");return 2
         }
-        if (args[0]=="version"||args[0]=="--version"||args[0]=="-V")&&args.len()==1{
+        if (raw_args[0]=="version"||raw_args[0]=="--version"||raw_args[0]=="-V")&&raw_args.len()==1{
             std.sys.Stdio.write_out("${version_text()}\n")?;return 0
         }
-        if args[0]=="completion"||args[0]=="--completion"{
-            if args.len()==2{
-                if altra.cli_help.completion(help_text(),args[1]) is .Some(c){std.sys.Stdio.write_out(c)?;return 0}
+        if raw_args[0]=="completion"||raw_args[0]=="--completion"{
+            if raw_args.len()==2{
+                if altra.cli_help.completion(help_text(),raw_args[1]) is .Some(c){std.sys.Stdio.write_out(c)?;return 0}
             }
             std.sys.Stdio.eprintln("Select a supported shell: altra completion bash|zsh. Loading a script is opt-in.");return 2
+        }
+        let .Some(args)=altra.user_cli.canonical(raw_args) else{std.sys.Stdio.eprintln("Invalid ordinary command arguments. Use altra COMMAND --help.");return 2}
+        if args[0]=="ps"||args[0]=="load"||args[0]=="unload"{
+            if args.len()!=2{return 2}
+            return altra.http_cli.lifecycle_client(args[0],args[1])?
         }
         // Stable positional workflows accept no option tokens except the
         // explicitly typed flags of doctor/generate. Literal text remains
@@ -731,6 +788,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local-tokenizer"&&args.len()==5{return altra.http_cli.run_metadata(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
         if args[0]=="serve-local-catalog"&&(args.len()==7||args.len()==8){return altra.http_cli.run_catalog_lifecycle(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,args[6],if args.len()==8{.Some(args[7].clone())}else{.None})?}
         if args[0]=="serve-local-qwen" && args.len()==4{return altra.http_cli.run_qwen(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
+        if args[0]=="serve-local-qwen-chat" && args.len()==4{return altra.http_cli.run_qwen_profile(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true)?}
         if args[0]=="serve-local-moe-compat" && args.len()==4{return altra.http_cli.run_moe_compat(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
         if args[0] == "status" && args.len()==1 {
             std.sys.Stdio.write_out(readiness_text())?
@@ -813,6 +871,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="constrain-json" && args.len()>=5{return altra.constraint_cli.json(args[1],args[2],args[3..args.len()])?}
         if args[0]=="logit-compare" && args.len()==4{return altra.logit_eval.run(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="score" && args.len()>=4{return altra.scoring.run(args[1],args[2..args.len()])?}
+        if args[0]=="private-session-start"&&args.len()==6{return altra.private_session.run(args[1],args[2],args[3],args[4],std.num.parse_u64(args[5])??0,.None,.None)?}
+        if args[0]=="private-session-continue"&&args.len()==8{return altra.private_session.run(args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,.Some(args[1].clone()),.Some(args[2].clone()))?}
         if args[0]=="profile-preset-approve"&&args.len()==6{return altra.approved_preset.approve(args[1],args[2],args[3],args[4],args[5])?}
         if args[0]=="profile-preset-check"&&args.len()==4{return altra.approved_preset.check(args[1],args[2],args[3])?}
         if args[0]=="profile-preset-run"&&args.len()>=5{
@@ -1003,6 +1063,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="inspect-moe-header" && args.len()==3 {let n=std.num.parse_u64(args[2]) ?? 0; if n==0{return 2}; return altra.moe_cli.inspect(args[1],n)?}
         if args[0]=="inspect-split" && args.len()==2{return altra.split_inspect.run(args[1],false)?}
         if args[0]=="requantize-gguf" && args.len()>=7{return altra.gguf_merge.run_requant(args[1..args.len()])?}
+        if args[0]=="inspect-tensor-range"&&args.len()==5{return altra.gguf_byte_range.run(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX,std.num.parse_u64(args[4])??0)?}
+        if args[0]=="split-identity"&&args.len()==2{return altra.split_generation.identify(args[1])?}
+        if args[0]=="generate-split"&&args.len()>=9{return altra.split_generation.generate(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5..args.len()])?}
         if args[0]=="merge-gguf" && args.len()==3{return altra.gguf_merge.run(args[1],args[2])?}
         if args[0]=="split-gguf" && args.len()==4{return altra.gguf_merge.run_split(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}
@@ -1013,6 +1076,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="verify-split" && args.len()==2{return altra.split_inspect.run(args[1],true)?}
         if args[0] == "inspect" && args.len() == 2 {
             return inspect_model(args[1])?
+        }
+        if args[0]=="sealed-run"&&args.len()>=5{
+            return provide {altra.session.Seals,std.os.Libc}{sealed_reference_run(args[1],args[2],std.num.parse_u64(args[3])??0,args[4..args.len()])?}
         }
         if (args[0] == "run-ids" || args[0] == "run-ids-fast" || args[0] == "run-ids-q8a") && args.len() >= 4 {
             let steps = std.num.parse_u64(args[2]) ?? 0

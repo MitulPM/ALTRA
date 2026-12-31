@@ -9,6 +9,7 @@ pub linear struct MappedModel {
     priv fd:std.os.Fd
     priv path: str
     priv observed: std.sys.Stat
+    priv sealed:bool
     priv workspace:u64
     priv ledger: altra.policy.Ledger
     priv lease: altra.policy.LeaseId
@@ -41,7 +42,115 @@ pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
     altra.policy.mark_allocated(mut ledger, lease)?
     altra.policy.mark_ready(mut ledger, lease)?
     let reader = altra.policy.retain_read(mut ledger, lease)?
-    MappedModel {map: move mapped,fd:move fd, path:path.clone(), observed:st,workspace:workspace, ledger: move ledger, lease, reader}
+    MappedModel {map: move mapped,fd:move fd, path:path.clone(), observed:st,sealed:false,workspace:workspace, ledger: move ledger, lease, reader}
+}
+
+// Explicit, bounded Linux kernel-sealed anonymous memfd snapshot. This is
+// not a general filesystem promise: we copy only eligible small artifacts,
+// never change the source, and reserve both source/cache and copy capacity.
+pub extern service Seals {
+    @target(os:"linux")
+    fn create(name:std.ffi.CStr,flags:u32)->i32 = "memfd_create"
+}
+priv const SEALED_CAP:u64=64*1024*1024
+priv const COPY_CHUNK:u64=1024*1024
+priv const ALL_SEALS:i32=15 // SEAL, SHRINK, GROW, WRITE; Linux UAPI
+priv fn create_sealed()->Option<std.os.Fd> needs {Seals}{
+    if std.os.target() is .Linux{
+        let raw=Seals.create(c"altra-sealed-gguf",3) // CLOEXEC | ALLOW_SEALING
+        if raw<0{return .None}
+        return .Some(std.os.from_raw(raw))
+    }
+    .None
+}
+// Linux may update mtime/ctime even when a hostile external write fails
+// EPERM. Compare object identity/length and re-read irreversible seals,
+// rather than treating incidental timestamp churn as a data mutation.
+priv fn sealed_identity(fd:std.os.Fd,observed:std.sys.Stat)->bool needs {std.sys.Fs}{
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return false}
+    st.kind==.File&&st.kind==observed.kind&&st.len==observed.len&&st.dev==observed.dev&&st.inode==observed.inode&&st.inode_hi==observed.inode_hi
+}
+priv fn sealed_current_fd(fd:std.os.Fd,observed:std.sys.Stat)->bool needs {std.sys.Fs,std.os.Libc}{
+    if std.os.target() is .Linux{
+        let .Ok(mask)=try std.os.Libc.fcntl(fd.borrow().raw_fd(),1034,0) else{return false}
+        return mask&ALL_SEALS==ALL_SEALS&&sealed_identity(fd,observed)
+    }
+    false
+}
+priv fn sealed_digest_fd(fd:std.os.Fd,observed:std.sys.Stat)->Option<[u8;32]> needs {std.sys.Fs,std.os.Libc}{
+    if !sealed_current_fd(fd,observed){return .None}
+    let sha=std.crypto.Sha256.new()
+    let at:u64=0
+    while at<observed.len{
+        if std.tasks.scope_cancelled(){return .None}
+        let count=std.num.min(observed.len-at,COPY_CHUNK)
+        let .Ok(bytes)=try std.sys.Fs.read_exact_at(fd,at,count) else{return .None}
+        if bytes.len()!=count{return .None}
+        sha.update(bytes);at+=count
+    }
+    if !sealed_current_fd(fd,observed){return .None}
+    .Some(sha.finish())
+}
+pub fn open_sealed(path:str,expected:str,workspace:u64)->MappedModel
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo,Seals,std.os.Libc}
+    fails {std.sys.IoError,altra.policy.AdmissionError}{
+    if std.os.target()!=.Linux||!altra.local_artifact.valid_sha(expected){fail .Stale}
+    let source=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move source)}
+    let st=std.sys.Fs.stat_fd(source)?
+    if st.kind!=.File||st.len==0||st.len>SEALED_CAP{fail .NoCapacity}
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
+    let available=altra.host.discover().available_ram_upper_bound_bytes??0
+    let budget=altra.policy.Budget{
+        topology:.Discrete,
+        capacity:altra.policy.Bytes{host:available,device:0,pinned:0},
+        headroom:altra.policy.Bytes{host:256*1024*1024,device:0,pinned:0},
+        mandatory_min:altra.policy.zero_bytes()
+    }
+    let ledger=altra.policy.ledger_new(move budget,2,2)?
+    let copy_reserve=altra.policy.add_checked(st.len,st.len)?
+    let claim=altra.policy.Bytes{host:altra.policy.add_checked(altra.policy.add_checked(copy_reserve,COPY_CHUNK)?,workspace)?,device:0,pinned:0}
+    let lease=altra.policy.reserve(mut ledger,claim,.Mandatory)?
+    let .Some(fd)=create_sealed() else{fail .NoCapacity}
+    errdefer{std.sys.Fs.close_quiet(move fd)}
+    let at:u64=0
+    while at<st.len{
+        if std.tasks.scope_cancelled(){fail .Stale}
+        let count=std.num.min(st.len-at,COPY_CHUNK)
+        let bytes=std.sys.Fs.read_exact_at(source,at,count)?
+        if bytes.len()!=count||std.sys.Fs.write_at(fd,at,bytes)?!=count{fail .Stale}
+        at+=count
+    }
+    if (try std.sys.Fs.stat_fd(source))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
+    let raw=fd.borrow().raw_fd()
+    // Seal before any map is created; verify all four seal bits on the
+    // actual copy descriptor, not merely a planned mask.
+    let .Ok(_)=try std.os.Libc.fcntl(raw,1033,ALL_SEALS) else{fail .Stale}
+    let .Ok(mask)=try std.os.Libc.fcntl(raw,1034,0) else{fail .Stale}
+    if mask&ALL_SEALS!=ALL_SEALS{fail .Stale}
+    // Actual kernel enforcement probes touch only the disposable anonymous
+    // copy. EPERM is required, not generic failure or read-only-mode refusal.
+    let write=try std.os.Fd.pwrite(fd,[0u8],0)
+    if write is .Err(e){if e.code!=1{fail .Stale}}else{fail .Stale}
+    let shrink=try std.os.ftruncate(mut fd,st.len-1)
+    if shrink is .Err(e){if e.code!=1{fail .Stale}}else{fail .Stale}
+    let grow=try std.os.ftruncate(mut fd,st.len+1)
+    if grow is .Err(e){if e.code!=1{fail .Stale}}else{fail .Stale}
+    let observed=std.sys.Fs.stat_fd(fd)?
+    if observed.len!=st.len||observed.kind!=.File{fail .Stale}
+    let .Some(hash)=sealed_digest_fd(fd,observed) else{fail .Stale}
+    if std.enc.hex_str(hash)!=expected{fail .Stale}
+    let mapped=std.sys.Fs.mmap_ro_fd(fd)?
+    errdefer{let _=try std.ReadMap.close(move mapped)}
+    if !sealed_current_fd(fd,observed)||mapped.len()!=observed.len{fail .Stale}
+    altra.policy.mark_allocated(mut ledger,lease)?
+    altra.policy.mark_ready(mut ledger,lease)?
+    let reader=altra.policy.retain_read(mut ledger,lease)?
+    MappedModel{map:move mapped,fd:move fd,path:path.clone(),observed:observed,sealed:true,workspace:workspace,ledger:move ledger,lease,reader}
+}
+pub fn is_sealed(model:MappedModel)->bool{model.sealed}
+pub fn sealed_current(model:MappedModel)->bool needs {std.sys.Fs,std.os.Libc}{
+    model.sealed&&sealed_current_fd(model.fd,model.observed)
 }
 
 pub fn view_of(model: MappedModel) -> [u8] from { model } {
@@ -51,6 +160,7 @@ pub fn view_of(model: MappedModel) -> [u8] from { model } {
 // A stable-path snapshot is a conservative lifecycle check, not a defense
 // against an uncooperative writer truncating an actively mapped file.
 pub fn unchanged(model:MappedModel)->bool needs {std.sys.Fs} {
+    if model.sealed{return sealed_identity(model.fd,model.observed)}
     let observed=try std.sys.Fs.lstat(model.path)
     let opened=try std.sys.Fs.stat_fd(model.fd)
     if observed is .Ok(st) {return st==model.observed && opened==.Ok(model.observed)}
@@ -60,7 +170,7 @@ pub fn unchanged(model:MappedModel)->bool needs {std.sys.Fs} {
 pub fn close(move model: MappedModel)
     needs {std.sys.Fs}
     fails { std.os.Errno, altra.policy.AdmissionError } {
-    let MappedModel {map,fd,path:_,observed:_,workspace:_,ledger,lease,reader}=move model
+    let MappedModel {map,fd,path:_,observed:_,sealed:_,workspace:_,ledger,lease,reader}=move model
     defer {std.sys.Fs.close_quiet(move fd)}
     // At this point the caller cannot hold a live borrowed slice. Map
     // teardown actually happens before the accounting entry is retired.
@@ -101,6 +211,11 @@ test "mapped source replacement is invalidated without touching the original map
 // and descriptor snapshot are checked before and after the native pass.
 pub fn digest(model:MappedModel)->Option<[u8;32]> needs {std.sys.Fs} {
     if !unchanged(model){return .None}
+    if model.sealed{
+        let hash=std.crypto.sha256(model.map.view_of())
+        if !unchanged(model){return .None}
+        return .Some(hash)
+    }
     let .Some(hash)=altra.local_artifact.digest_fd(model.fd,model.observed) else{return .None}
     if !unchanged(model){return .None}
     .Some(hash)

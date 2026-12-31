@@ -43,6 +43,8 @@ for k, v in forms.items():
 root=Path(__file__).resolve().parents[1]
 main=(root/"src/main.blood").read_text().split("pub fn main()",1)[1]
 dispatch=set(re.findall(r'args\[0\]\s*==\s*"([^"]+)"',main))
+user_cli=(root/"src/user_cli.blood").read_text()
+dispatch.update(re.findall(r'k=="([^"]+)"',user_cli))
 profiles=(root/"src/profile_registry.blood").read_text()
 dispatch.update(re.findall(r'command\s*==\s*"(profiles-[^"]+)"',profiles))
 aliases={alias for item in records.values() for alias in item["aliases"]}
@@ -52,7 +54,8 @@ stable={k for k,v in records.items() if v["stability"]=="stable-v1"}
 expected={"help","version","status","completion","cli-contract","capabilities","support-matrix",
           "feature-flags","catalog-official","model-info","inspect-gguf","verify-model","plan",
           "tokenizer-info","token-count-model","tokenize-model","detokenize",
-          "detokenize-stream","prompt-inspect","generate","serve-local","doctor"}
+          "detokenize-stream","prompt-inspect","generate","serve-local","doctor",
+          "run","tokenize","chat","serve","check","list","pull","import","show","remove","ps","load","unload","convert","quantize"}
 assert stable==expected
 assert b"not qualified" in run("status")
 for verb,args in {
@@ -75,6 +78,7 @@ for args in (("no-such-command",),("cli-contract","unexpected"),
     assert not run(*args,code=2)
 print(json.dumps({"status":"passed","cli_contract":"1.0","inventory_forms":sum(map(len,forms.values())),
                   "commands":len(records),"stable_commands":len(stable),
-                  "direct_runtime_stable_commands":len(stable)-1,
+                  "direct_runtime_stable_commands":21,
+                  "ordinary_verb_verification":"tests/verify_user_cli.py",
                   "serve_local_verification":"tests/verify_python_sdk.py",
                   "dispatch_help_contract_equal":True,"invalid_cases":6}))

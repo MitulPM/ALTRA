@@ -42,6 +42,50 @@ pub fn defaults()->Config {
     }
 }
 
+// Advanced options are explicit opt-ins. Defaults preserve v8 behavior.
+pub struct Advanced {
+    pub dry_multiplier:f64
+    pub dry_base:f64
+    pub dry_allowed:u64
+    pub dry_window:u64
+    pub dynamic_range:f64
+    pub dynamic_exponent:f64
+    pub xtc_probability:f64
+    pub xtc_threshold:f64
+    pub mirostat_tau:Option<f64>
+    pub mirostat_eta:f64
+}
+pub fn advanced_defaults()->Advanced{
+    Advanced{dry_multiplier:0.0,dry_base:1.75,dry_allowed:2,dry_window:64,dynamic_range:0.0,dynamic_exponent:1.0,
+        xtc_probability:0.0,xtc_threshold:0.1,mirostat_tau:.None,mirostat_eta:0.1}
+}
+pub fn validate_advanced(a:Advanced,c:Config) fails {SamplingError}{
+    for x in [a.dry_multiplier,a.dry_base,a.dynamic_range,a.dynamic_exponent,a.xtc_probability,a.xtc_threshold,a.mirostat_eta]{
+        if !std.f64.is_finite(x){fail .NonFinite}
+    }
+    if a.dry_multiplier<0.0||a.dry_multiplier>10.0||a.dry_base<1.0||a.dry_base>3.0||a.dry_allowed<1||a.dry_allowed>16||a.dry_window>128||
+       (a.dry_multiplier>0.0&&a.dry_window<=a.dry_allowed)||a.dynamic_range<0.0||a.dynamic_range>999.0||
+       a.dynamic_exponent<0.1||a.dynamic_exponent>5.0||a.xtc_probability<0.0||a.xtc_probability>1.0||
+       a.xtc_threshold<=0.0||a.xtc_threshold>0.5||a.mirostat_eta<=0.0||a.mirostat_eta>1.0{fail .InvalidParameter}
+    if a.dynamic_range>0.0&&(c.temperature-a.dynamic_range<0.000001||c.temperature+a.dynamic_range>1000.0){fail .InvalidParameter}
+    if c.temperature==0.0&&(a.xtc_probability>0.0||a.mirostat_tau.is_some()){fail .InvalidParameter}
+    if a.mirostat_tau is .Some(t){if !std.f64.is_finite(t)||t<0.1||t>20.0{fail .InvalidParameter}}
+}
+// For each candidate, the longest previous suffix continuation in a bounded
+// history window; O(window^2 + vocab), never scan all vocabulary×history.
+priv fn dry_lengths(history:[u64],vocab:u64,a:Advanced)->Vec<u64>{
+    if a.dry_multiplier==0.0{return Vec.new<u64>()}
+    let lengths=Vec.filled<u64>(vocab,0)
+    let start=history.len()-std.num.min(history.len(),a.dry_window)
+    for j in start..history.len(){
+        let n:u64=0
+        while j>start+n&&history[j-1-n]==history[history.len()-1-n]{n+=1}
+        if n>lengths[history[j]]{lengths[history[j]]=n}
+    }
+    lengths
+}
+pub struct Adaptive{pub mu:f64}
+pub fn adaptive(a:Advanced)->Adaptive{Adaptive{mu:if a.mirostat_tau is .Some(t){2.0*t}else{0.0}}}
 @derive(Copy)
 pub struct Bias { pub token:u64, pub amount:f64 }
 @derive(Copy)
@@ -100,6 +144,10 @@ priv fn normalization(mut rows:Vec<Work>) fails {SamplingError} {
 }
 
 pub fn distribution(logits:[f32], history:[u64], config:Config, biases:[Bias], banned:[u64]) -> Vec<Candidate> fails {SamplingError} {
+    base_distribution(logits,history,config,biases,banned,advanced_defaults())?
+}
+pub fn base_distribution(logits:[f32], history:[u64], config:Config, biases:[Bias], banned:[u64], a:Advanced) -> Vec<Candidate> fails {SamplingError} {
+    validate_advanced(a,config)?
     validate(config,logits.len(),biases,banned)?
     if history.len()>MAX_HISTORY {fail .Limit}
     let penalized=config.repeat_last_n>0 && (config.repetition_penalty!=1.0 ||
@@ -111,7 +159,8 @@ pub fn distribution(logits:[f32], history:[u64], config:Config, biases:[Bias], b
         if id>=logits.len() {fail .InvalidToken}
         if penalized && i>=start {counts[id]+=1}
     }
-    if config.temperature==0.0 && !penalized && biases.len()==0 && banned.len()==0 {
+    let dry=dry_lengths(history,logits.len(),a)
+    if config.temperature==0.0 && !penalized && dry.is_empty() && biases.len()==0 && banned.len()==0 {
         let .Ok(best)=altra.model.greedy_argmax(logits) else {fail .NonFinite}
         return [Candidate{token:best,probability:1.0,log_probability:0.0}]
     }
@@ -132,6 +181,9 @@ pub fn distribution(logits:[f32], history:[u64], config:Config, biases:[Bias], b
         if n>0 {
             z=if z>0.0 {z/config.repetition_penalty} else {z*config.repetition_penalty}
             z-=config.presence_penalty+config.frequency_penalty*n.to_f64()
+        }
+        if !dry.is_empty()&&dry[i]>=a.dry_allowed{
+            z-=std.num.min(1000.0,a.dry_multiplier*std.f64.pow(a.dry_base,(dry[i]-a.dry_allowed).to_f64()))
         }
         if !std.f64.is_finite(z) {fail .NonFinite}
         if !found || z>high {high=z;best=i;found=true}
@@ -158,7 +210,21 @@ pub fn distribution(logits:[f32], history:[u64], config:Config, biases:[Bias], b
         if a.logit>b.logit {.Less} else if a.logit<b.logit {.Greater} else {a.token.cmp(b.token)}
     }
     if config.top_k>0 && rows.len()>config.top_k {rows.truncate(config.top_k)}
-    for i in 0..rows.len() {rows[i].weight=std.f64.exp((rows[i].logit-high)/config.temperature)}
+    let temperature=config.temperature
+    if a.dynamic_range>0.0&&rows.len()>1{
+        // Entropy at base temperature over the sigma/top-k support. Low
+        // entropy -> cooler, high entropy -> warmer. No feedback loop.
+        let sum:f64=0.0
+        for row in rows{sum+=std.f64.exp((row.logit-high)/config.temperature)}
+        let entropy:f64=0.0
+        for row in rows{
+            let p=std.f64.exp((row.logit-high)/config.temperature)/sum
+            if p>0.0{entropy-=p*std.f64.ln(p)}
+        }
+        let normalized=std.num.max(0.0,std.num.min(1.0,entropy/std.f64.ln(rows.len().to_f64())))
+        temperature=config.temperature-a.dynamic_range+2.0*a.dynamic_range*std.f64.pow(normalized,a.dynamic_exponent)
+    }
+    for i in 0..rows.len() {rows[i].weight=std.f64.exp((rows[i].logit-high)/temperature)}
     // Stable exponent is in [0,1]; exact zero (underflow) cannot be drawn.
     let nonzero=Vec.with_capacity<Work>(rows.len())
     for row in rows {if row.weight>0.0 {nonzero.push(row)}}
@@ -245,6 +311,45 @@ pub fn sample(mut rng:Random, logits:[f32], history:[u64], config:Config, biases
     draw_trusted(mut rng,d,total)
 }
 
+// Stochastic XTC excludes highest-probability candidates down to the last
+// candidate meeting its threshold, retaining that candidate and the tail.
+// Mirostat v2 then limits surprise in bits; update uses sampled normalized
+// post-filter surprise with a bounded integral state for numerical safety.
+pub fn advanced_distribution(mut rng:Random, logits:[f32],history:[u64],c:Config,biases:[Bias],banned:[u64],a:Advanced,state:Adaptive)->Vec<Candidate> fails {SamplingError}{
+    let d=base_distribution(logits,history,c,biases,banned,a)?
+    if a.xtc_probability>0.0&&d.len()>1{
+        if unit(mut rng)<a.xtc_probability{
+            let qualifying:u64=0
+            for row in d{if row.probability<a.xtc_threshold{break};qualifying+=1}
+            if qualifying>=2{
+                let kept=Vec.with_capacity<Candidate>(d.len()-qualifying+1)
+                for i in qualifying-1..d.len(){kept.push(d[i])}
+                d=move kept
+                renormalize(mut d)?
+            }
+        }
+    }
+    if a.mirostat_tau.is_some()&&d.len()>1{
+        if !std.f64.is_finite(state.mu)||state.mu<0.0||state.mu>64.0{fail .InvalidParameter}
+        let count:u64=0
+        for row in d{if -row.log_probability/0.6931471805599453>state.mu{break};count+=1}
+        d.truncate(std.num.max(1,count))
+        renormalize(mut d)?
+    }
+    d
+}
+priv fn renormalize(mut d:Vec<Candidate>) fails {SamplingError}{
+    let total:f64=0.0
+    for row in d{total+=row.probability}
+    if !std.f64.is_finite(total)||total<=0.0{fail .NoCandidates}
+    for i in 0..d.len(){d[i].probability/=total;d[i].log_probability=std.f64.ln(d[i].probability)}
+}
+pub fn adaptive_update(mut state:Adaptive,a:Advanced,selected:Candidate) fails {SamplingError}{
+    if a.mirostat_tau is .Some(t){
+        if !std.f64.is_finite(selected.log_probability)||selected.probability<=0.0||selected.probability>1.0||!std.f64.is_finite(state.mu){fail .InvalidParameter}
+        state.mu=std.num.max(0.0,std.num.min(64.0,state.mu-a.mirostat_eta*(-selected.log_probability/0.6931471805599453-t)))
+    }
+}
 // Byte-oriented stop matching: chunks may bisect UTF-8 codepoints. Preserve
 // the exact longest suffix that could become a stop; never expose it until
 // it cannot match or finish() is explicitly called. A completed stop and the

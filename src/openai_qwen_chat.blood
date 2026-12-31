@@ -1,0 +1,81 @@
+namespace altra.openai_qwen_chat
+
+pub fn model_id()->str{"qwen25-pinned-q8"}
+pub struct Request {pub messages:Vec<altra.lfmtokenizer.ChatMessage>,pub steps:u64}
+pub enum Error {Malformed,Unknown,Duplicate,ModelRequired,ModelNotFound,InvalidMessages,Limit,Stream,Greedy,Single}
+
+pub fn parse(bytes:[u8])->Request fails {Error}{
+    if bytes.len()==0||bytes.len()>altra.local_http.BODY_LIMIT{fail .Malformed}
+    let cursor=std.json.Cursor.new(bytes)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{fail .Malformed}
+    if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None)){fail .Malformed}
+    if (try std.json.Cursor.kind(doc))!=.Ok(.Object){fail .Malformed}
+    let seen=Vec.new<str>();let model=false;let messages:Option<Vec<altra.lfmtokenizer.ChatMessage>>=.None
+    let steps:u64=altra.local_http.GENERATION_LIMIT
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{fail .Malformed}
+        let .Some(field)=next else{break}
+        let .Ok(key)=try std.json.Field.key_str(field) else{fail .Malformed}
+        if seen.contains(key){fail .Duplicate}
+        seen.push(key.clone())
+        if key=="model"{
+            let .Ok(value)=try std.json.Cursor.as_str(field.value) else{fail .ModelRequired}
+            if value!=model_id(){fail .ModelNotFound}
+            model=true
+        }else if key=="messages"{
+            let .Some(m)=altra.http_tokens.parse_messages(field.value) else{fail .InvalidMessages}
+            messages=.Some(move m)
+        }else if key=="max_tokens"{
+            let .Ok(value)=try std.json.Cursor.as_u64(field.value) else{fail .Limit}
+            if value==0||value>altra.local_http.GENERATION_LIMIT{fail .Limit}
+            steps=value
+        }else if key=="stream"{
+            // Do not turn buffered generation into fake SSE.
+            if (try std.json.Cursor.as_bool(field.value))!=.Ok(false){fail .Stream}
+        }else if key=="temperature"||key=="presence_penalty"||key=="frequency_penalty"{
+            if (try std.json.Cursor.as_f64(field.value))!=.Ok(0.0){fail .Greedy}
+        }else if key=="top_p"{
+            if (try std.json.Cursor.as_f64(field.value))!=.Ok(1.0){fail .Greedy}
+        }else if key=="n"{
+            if (try std.json.Cursor.as_u64(field.value))!=.Ok(1){fail .Single}
+        }else{fail .Unknown}
+    }
+    if !model{fail .ModelRequired}
+    let .Some(m)=messages else{fail .InvalidMessages}
+    Request{messages:move m,steps:steps}
+}
+pub fn http_error(status:u64)->altra.local_http.Reply{
+    if status==404{return altra.openai_subset.error(404,"unsupported_endpoint","This profile supports GET /v1/models and POST /v1/chat/completions.",.None)}
+    altra.openai_subset.http_error(status)
+}
+pub fn request_error(e:Error)->altra.local_http.Reply{
+    match e{
+        .Malformed=>altra.openai_subset.http_error(400)
+        .Unknown=>altra.openai_subset.error(400,"unsupported_parameter","Only plain chat parameters are supported; tools, media, reasoning and structured responses are unavailable.",.None)
+        .Duplicate=>altra.openai_subset.error(400,"duplicate_parameter","Each parameter must occur once.",.None)
+        .ModelRequired=>altra.openai_subset.error(400,"model_required","Supply the listed model ID.",.Some("model"))
+        .ModelNotFound=>altra.openai_subset.error(404,"model_not_found","This service does not serve that model.",.Some("model"))
+        .InvalidMessages=>altra.openai_subset.error(400,"invalid_messages","Supply plain system/user/assistant messages; final role must be user.",.Some("messages"))
+        .Limit=>altra.openai_subset.error(400,"max_tokens_out_of_range","max_tokens must be an integer from 1 through 16.",.Some("max_tokens"))
+        .Stream=>altra.openai_subset.error(400,"stream_unsupported","Only stream=false is supported; no buffered pseudo-streaming.",.Some("stream"))
+        .Greedy=>altra.openai_subset.error(400,"greedy_only","Only temperature=0, top_p=1 and zero penalties are supported.",.None)
+        .Single=>altra.openai_subset.error(400,"single_choice_only","Only n=1 is supported.",.Some("n"))
+    }
+}
+pub fn models(created:u64)->altra.local_http.Reply{
+    altra.local_http.Reply{status:200,json:"{\"object\":\"list\",\"data\":[{\"id\":\"${model_id()}\",\"object\":\"model\",\"created\":${created},\"owned_by\":\"altra\"}]}"}
+}
+pub fn completion(id:str,created:u64,text:str,prompt_tokens:u64,completion_tokens:u64,eos:bool)->altra.local_http.Reply{
+    altra.local_http.Reply{status:200,json:"{\"id\":${std.json.encode(id)},\"object\":\"chat.completion\",\"created\":${created},\"model\":\"${model_id()}\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(text)}},\"finish_reason\":\"${if eos{"stop"}else{"length"}}\"}],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${completion_tokens},\"total_tokens\":${prompt_tokens+completion_tokens}}}"}
+}
+test "Qwen chat OpenAI strict request/response shape"{
+    let good="{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":5,\"stream\":false,\"n\":1,\"temperature\":0}"
+    let r=parse(std.bytes.of_str(good))?
+    assert r.messages.len()==2&&r.steps==5
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"stream\":true}"))) is .Err(.Stream)
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"tool\",\"content\":\"Hi\"}]}"))) is .Err(.InvalidMessages)
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[]}"))) is .Err(.Unknown)
+    let doc=std.json.Cursor.new(std.bytes.of_str(completion("chatcmpl-test",3,"hello",10,2,true).json))
+    assert doc.field("object")?.as_str()?=="chat.completion"
+    assert doc.field("usage")?.field("total_tokens")?.as_u64()?==12
+}

@@ -62,6 +62,16 @@ priv fn sample_controls()->Vec<Control>{
       Control{command:c.clone(),flag:"--presence-penalty",values:"-1000..1000",default_value:"0",constraints:"finite",effect:"presence penalty",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--frequency-penalty",values:"-1000..1000",default_value:"0",constraints:"finite",effect:"frequency penalty",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--repeat-last-n",values:"0..128",default_value:"64",constraints:"bounded sampler context; zero with nondefault penalties refused",effect:"penalty window",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--dry-multiplier",values:"0..10",default_value:"0",constraints:"0 disabled; history bounded",effect:"penalize repeated continuation suffixes",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--dry-base",values:"1..3",default_value:"1.75",constraints:"DRY active only",effect:"exponential DRY penalty base",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--dry-allowed-length",values:"1..16",default_value:"2",constraints:"DRY active only; less than window",effect:"minimum repeated suffix length",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--dry-last-n",values:"0..128",default_value:"64",constraints:"DRY active only; exceeds allowed length",effect:"bounded DRY history",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--dynatemp-range",values:"0..999",default_value:"0",constraints:"temperature +/- range in 0.000001..1000",effect:"entropy-scaled temperature",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--dynatemp-exponent",values:"0.1..5",default_value:"1",constraints:"dynamic temperature active only",effect:"entropy response exponent",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--xtc-probability",values:"0..1",default_value:"0",constraints:"positive temperature; seeded",effect:"probability of exclude-top-choice",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--xtc-threshold",values:">0..0.5",default_value:"0.1",constraints:"XTC active only",effect:"minimum probability eligible to exclude",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--mirostat-tau",values:"0.1..20",default_value:"none",constraints:"positive temperature; v2 bounded feedback",effect:"target surprise in bits",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--mirostat-eta",values:">0..1",default_value:"0.1",constraints:"Mirostat active only",effect:"adaptive state learning rate",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--bias",values:"ID:F",default_value:"none",constraints:"distinct IDs in vocabulary, finite amount -1000000..1000000; cannot also ban",effect:"logit bias; only count reported",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--ban-token",values:"in-vocabulary ID",default_value:"none",constraints:"distinct IDs; reject exhausted support",effect:"remove token; only count reported",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--stop-hex",values:"1..1024 byte hex sequence",default_value:"none",constraints:"bounded stop buffer",effect:"byte boundary stop; only count reported",tier:t.clone(),active_report:r.clone()},
@@ -106,7 +116,7 @@ priv fn experiments()->Vec<Control>{
     for command in ["llama-run-ids","llama-score-ids","smol-chat","smol-chat-ids","qwen-chat","qwen-chat-ids"] {
         r.push(experiment(command,"mode","scalar|fast|q8a|q8compat|q8zen4","exact graph/format admission; command-specific mode restrictions","decoder-only CPU arithmetic",e,"stderr selected mode; no unified structured receipt"))
     }
-    for command in ["run-fast","run-ids-fast","run-ids-q8a","run-auto","lfm-run-ids-prefill","lfm-run-ids-fast","lfm-run-ids-compat","lfm-run-fast","lfm-run-auto","serve-local-q8a","serve-local-qwen","serve-local-moe-compat"] {
+    for command in ["run-fast","run-ids-fast","run-ids-q8a","run-auto","lfm-run-ids-prefill","lfm-run-ids-fast","lfm-run-ids-compat","lfm-run-fast","lfm-run-auto","serve-local-q8a","serve-local-qwen","serve-local-qwen-chat","serve-local-moe-compat"] {
         r.push(experiment(command,"command-selection","explicit verb only","exact model and runtime admission","select fixed experimental route or bounded auto mode",e,"route-specific logs/capabilities; no unified structured receipt"))
     }
     r

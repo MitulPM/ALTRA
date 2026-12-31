@@ -81,7 +81,7 @@ JSON native errors contain a string `error`; /v1 wire errors contain an object w
 
 Use the independently versioned [catalog lifecycle OpenAPI 3.1 contract](openapi-catalog-v1.json)
 for `serve-local-catalog`, **not** the preceding fixed-model contract.
-This is a separate native server with nine explicit method/path pairs (schema 1.1.0),
+This is a separate native server with twelve explicit method/path pairs (schema 1.2.0),
 one pinned catalog alias per process, and raw generation only:
 
 ```sh
@@ -99,7 +99,7 @@ a request.
 
 | Method/path | Lifecycle profile contract |
 |---|---|
-| GET /health | Ready 200; loading, unloaded, unloading, draining, drained or faulted 503 |
+| GET /health | Ready 200; loading, unloaded, unloading, paused, paused-unloaded, draining, drained or faulted 503 |
 | GET /altra/v1/models | Lifecycle status envelope; actual models list only when ready |
 | GET /altra/v1/capabilities | Lifecycle status envelope, raw-only capability and state |
 | GET /altra/v1/lifecycle/status | Inspect lifecycle state without renewing TTL |
@@ -107,9 +107,12 @@ a request.
 | POST /altra/v1/lifecycle/unload | Exact wire body `{}`; requests release, then status confirms completion |
 | POST /altra/v1/lifecycle/drain | Exact wire body `{}`; latches owner drain, finishes already-dispatched serial work, releases model, rejects new admission |
 | POST /altra/v1/lifecycle/stop | Exact wire body `{}`; only after drained, exits cleanly |
+| POST /altra/v1/lifecycle/pause | Exact body `{}`; pause new admission without cancelling dispatched work |
+| POST /altra/v1/lifecycle/resume | Exact body `{}`; resumes retained model or wakes same pinned alias |
+| POST /altra/v1/lifecycle/cache-clear | Exact body `{}`; reports zero because no persistent cross-request KV exists |
 | POST /altra/v1/generate | Exact pinned vocabulary, independent raw token requests; lazy request may initiate load and return 503 |
 
-Load/unload/drain/stop bodies are the literal two bytes `{}`, not arbitrary
+All administrative control bodies are the literal two bytes `{}`, not arbitrary
 JSON objects with model/path fields or whitespace. For example:
 
 ```sh
@@ -141,12 +144,12 @@ Actual native schema and lifecycle regression:
 python3 tests/verify_catalog_lifecycle.py /local/altra /models/stories15M-q8_0.gguf /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf
 ```
 
-The independent verifier audits the exact nine source routes and
+The independent verifier audits the exact twelve source routes and
 validates every observed JSON response against this contract while
 exercising real Tiny/Qwen2.5 startup, lazy loading, isolated requests,
 TTL, unload, reload, authentication, stale source and unsupported
 operations. It uses disposable catalogs and model copies and observes
-mapping removal through local process maps. See [graceful drain](expansion/CATALOG-GRACEFUL-DRAIN.md) and `tests/verify_catalog_drain.py` for actual owner drain, exact restart and fault recovery; no model download, external
+mapping removal through local process maps. See [graceful drain](expansion/CATALOG-GRACEFUL-DRAIN.md) and `tests/verify_catalog_drain.py` for actual owner drain, exact restart and fault recovery. [Admin controls](expansion/CATALOG-ADMIN-CONTROLS.md) document pause, resume, TTL sleep/wake and explicit zero cache-clear; no model download, external
 network or public API qualification is implied.
 
 ## Separate metadata-only tokenizer profile
@@ -156,7 +159,7 @@ documents a third explicit server profile, `serve-local-tokenizer`.
 It exposes the exact admitted dense LFM2.5 and SmolLM-Q8 tokenizer and
 plain template branches **without loading inference weights or a model
 graph**. It is separate from the fixed 10-route inference server and
-nine-route catalog lifecycle server.
+twelve-route catalog lifecycle server.
 
 ```sh
 altra serve-local-tokenizer /absolute/LFM2.5-2.6B-Q8_0.gguf <official-model-sha256> 8080 32
@@ -210,3 +213,60 @@ This checks seven exact source routes, real native SDK/CLI token counts,
 IDs, decode and both plain template variants, explicit BOS and special
 decode, exact SHA/size and stale-source refusal, generation refusal,
 and process mappings observed on Linux. No model downloads or publication.
+
+## Explicit Qwen2.5 plain synchronous OpenAI chat profile
+
+For the exact official Qwen2.5-0.5B-Instruct Q8_0 GGUF (SHA256
+`ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e`)
+choose the *separate*, opt-in resident service:
+
+```sh
+# ALTRA_HTTP_TOKEN must already contain a fresh random 64-hex secret.
+altra serve qwen-chat /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf 0 20
+# Same explicit command:
+# altra serve-local-qwen-chat /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf 0 20
+```
+
+No weights or keys downloaded; it refuses startup unless the exact native
+graph, Qwen plain-chat tokenizer/template, known startup projection, and
+workspace admission all pass. It retains the same eight authenticated
+native /health and /altra/v1 routes, and additionally GET /v1/models
+and POST /v1/chat/completions. The former reports only the exact resident
+`qwen25-pinned-q8` ID. The ten-route original fixed contract
+(`serve-local`, `serve-local-qwen`, etc.) stays unchanged; Tiny chat remains
+unsupported, raw Qwen still refuses all OpenAI endpoints. Separate, offline
+[profile OpenAPI 3.1](openapi-qwen-chat-v1.json) references the unchanged
+fixed native schemas for the common routes.
+
+```sh
+curl --header "Authorization: Bearer $ALTRA_HTTP_TOKEN" \
+  --header 'Content-Type: application/json' \
+  --data '{"model":"qwen25-pinned-q8","messages":[{"role":"system","content":"Answer only yes."},{"role":"user","content":"Is 1+1=2?"}],"max_tokens":8,"temperature":0,"stream":false}' \
+  http://127.0.0.1:<actual-port>/v1/chat/completions
+```
+
+One plain-text system/user/assistant conversation, optional leading
+system, strict alternation and final user; no tool/media/control literals.
+16 messages maximum, 1024 UTF-8 bytes per message, 64 rendered input
+tokens, 16 generated tokens (default 16), no truncation. The exact model
+template inserts its default system message when absent. One greedy
+choice, default temperature 0; only top_p=1 and zero penalties, n=1.
+Unknown/duplicate parameters or alternate model IDs are refused.
+
+Response is `chat.completion` with an independent random request ID,
+wall-clock creation seconds, choice index 0, assistant role/content,
+stop on actual admitted EOG or length on actual token limit, and usage
+computed from the rendered input and actual emitted IDs (including EOG).
+Generated unsupported control tokens or incomplete UTF-8 cause complete
+structured refusal rather than silently dropping characters or guessing.
+No SSE: **stream=true is refused**, not buffered or replayed. There is
+no cross-request state, tool execution, Anthropic, Responses, audio/image,
+parallel inference, remote fallback, or generic OpenAI compatibility.
+Synchronous graph execution has boundary deadline checks, not an
+independently qualified per-token socket-disconnect cancellation path.
+See `/altra/v1/capabilities` for explicit profile flags.
+
+```sh
+python3 tests/verify_qwen_chat_http.py --altra /local/altra \
+  --qwen /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf
+```

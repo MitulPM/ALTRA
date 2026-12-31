@@ -7,7 +7,7 @@ SPEC=json.loads(DOC.read_bytes())
 EXPECTED_PATHS={
     ("GET","/health"),("GET","/altra/v1/models"),("GET","/altra/v1/capabilities"),
     ("GET","/altra/v1/lifecycle/status"),("POST","/altra/v1/lifecycle/load"),
-    ("POST","/altra/v1/lifecycle/unload"),("POST","/altra/v1/lifecycle/drain"),("POST","/altra/v1/lifecycle/stop"),("POST","/altra/v1/generate")}
+    ("POST","/altra/v1/lifecycle/unload"),("POST","/altra/v1/lifecycle/drain"),("POST","/altra/v1/lifecycle/stop"),("POST","/altra/v1/lifecycle/pause"),("POST","/altra/v1/lifecycle/resume"),("POST","/altra/v1/lifecycle/cache-clear"),("POST","/altra/v1/generate")}
 def valid(value,schema):
     if "$ref" in schema:
         assert schema["$ref"].startswith("#/components/schemas/")
@@ -32,14 +32,14 @@ def valid(value,schema):
     if type(value) is str and "pattern" in schema and not re.fullmatch(schema["pattern"],value):return False
     return True
 def audit_schema():
-    assert SPEC["openapi"]=="3.1.0" and SPEC["info"]["version"]=="1.1.0"
+    assert SPEC["openapi"]=="3.1.0" and SPEC["info"]["version"]=="1.2.0"
     actual=set(re.findall(r'"(GET|POST) (/[\w/-]+) HTTP/1\.1"=>\.',(DOC.parent.parent/"src/http_lifecycle.blood").read_text()))
     declared={(m.upper(),p) for p,op in SPEC["paths"].items() for m in op}
     assert actual==declared==EXPECTED_PATHS,(actual,declared)
     assert SPEC["security"]==[{"localBearer":[]}] and not any(SPEC["x-altra-optional-protocols"].values())
     assert valid({},SPEC["components"]["schemas"]["EmptyControlRequest"])
     assert not valid({"model":"other"},SPEC["components"]["schemas"]["EmptyControlRequest"])
-    for name in ("load","unload","drain","stop"):
+    for name in ("load","unload","drain","stop","pause","resume","cache-clear"):
         req=SPEC["paths"]["/altra/v1/lifecycle/"+name]["post"]["requestBody"]["content"]["application/json"]["schema"]
         assert valid({},req) and not valid({"force":True},req)
     assert valid({"input_ids":[31999],"max_tokens":16},SPEC["components"]["schemas"]["RawInputTiny"])
@@ -63,6 +63,9 @@ def validate_wire(path,method,status,payload):
     assert valid(payload,schema),(path,status,payload)
     if "status" in payload:
         assert payload["release_count"]<=payload["load_count"]
+        if payload["status"]=="paused":
+            assert payload["ready"] is False and payload["admission_open"] is False and payload["models"]==[]
+            assert payload["mapped_model_bytes"]==(26671328 if payload["expected_model_sha256"]==TINY_SHA else 675710816)
         if payload["ready"]:
             assert payload["models"][0]["id"]==payload["catalog_alias"]
             assert payload["models"][0]["sha256"]==payload["expected_model_sha256"]
@@ -216,7 +219,7 @@ def verify(binary,tiny,qwen):
             n,stopping=q.req("/altra/v1/lifecycle/stop",{})
             assert n==200 and stopping["status"]=="stopping" and q.child.wait(timeout=5)==0
         finally:q.close()
-    return {"schema":1,"wire_schema":"1.1.0","source_exact_routes":declared,"schema_validated_responses":s.validated_responses+q.validated_responses,"actual_model_sha256":[TINY_SHA,QWEN_SHA],"lazy_startup_both_observed":True,"loading_health_503_observed":True,
+    return {"schema":1,"wire_schema":"1.2.0","source_exact_routes":declared,"schema_validated_responses":s.validated_responses+q.validated_responses,"actual_model_sha256":[TINY_SHA,QWEN_SHA],"lazy_startup_both_observed":True,"loading_health_503_observed":True,
             "tiny_same_mapping_three_requests":True,"qwen_same_mapping_three_requests":True,"A_B_A_exact":True,
             "explicit_unload_reclaimed_mapping_and_reservation":True,"ttl_eviction_with_status_polling":True,"actual_proc_mapping_absence_after_release":True,
             "lazy_reload_exact":True,"stale_source_refused":True,"private_auth_and_arbitrary_path_refused":True,"no_os_rss_claim":True}

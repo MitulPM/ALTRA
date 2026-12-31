@@ -4,10 +4,11 @@ namespace altra.sampling_cli
 // families. Raw token IDs as input; JSON-lines output. Decoded bytes are
 // hex-encoded so incomplete UTF-8 token boundaries are never corrupted.
 pub fn usage()->str {
-    "altra sample-ids <tiny|lfm> <model> <steps> [--seed N] [--temperature F] [--top-k N] [--top-p F] [--min-p F] [--typical-p F] [--top-n-sigma F] [--repeat-penalty F] [--presence-penalty F] [--frequency-penalty F] [--repeat-last-n N] [--bias ID:F] [--ban-token ID] [--ignore-eos] [--stop-hex HEX] [--top-logprobs N] [--deadline-ms N] [--fast] [--preflight] -- <prompt IDs...>"
+    "altra sample-ids <tiny|lfm> <model> <steps> [--seed N] [--temperature F] [--top-k N] [--top-p F] [--min-p F] [--typical-p F] [--top-n-sigma F] [--repeat-penalty F] [--presence-penalty F] [--frequency-penalty F] [--repeat-last-n N] [--dry-multiplier F] [--dry-base F] [--dry-allowed-length N] [--dry-last-n N] [--dynatemp-range F] [--dynatemp-exponent F] [--xtc-probability F] [--xtc-threshold F] [--mirostat-tau F] [--mirostat-eta F] [--bias ID:F] [--ban-token ID] [--ignore-eos] [--stop-hex HEX] [--top-logprobs N] [--deadline-ms N] [--fast] [--preflight] -- <prompt IDs...>"
 }
 priv struct Options {
     cfg:altra.sampling.Config
+    advanced:altra.sampling.Advanced
     seed:u64
     ignore_eos:bool
     fast:bool
@@ -21,7 +22,7 @@ priv struct Options {
 }
 priv fn parse(raw:[str],vocabulary:u64,steps:u64)->Option<Options> {
     if raw.len()>2048 || steps==0 || steps>128 {return .None}
-    let options=Options{cfg:altra.sampling.defaults(),seed:0,ignore_eos:false,fast:false,preflight:false,
+    let options=Options{cfg:altra.sampling.defaults(),advanced:altra.sampling.advanced_defaults(),seed:0,ignore_eos:false,fast:false,preflight:false,
         deadline_ms:0,top_logprobs:0,biases:Vec.new<altra.sampling.Bias>(),banned:Vec.new<u64>(),
         stops:Vec.new<Vec<u8>>(),tokens:Vec.new<u64>()}
     let seen=Set.new<str>()
@@ -56,7 +57,7 @@ priv fn parse(raw:[str],vocabulary:u64,steps:u64)->Option<Options> {
             if value.len()==0 || value.len()>2048 {return .None}
             let .Ok(bytes)=try std.enc.hex_decode_vec(value) else{return .None}
             options.stops.push(move bytes)
-        } else if arg=="--seed" || arg=="--top-k" || arg=="--repeat-last-n" || arg=="--top-logprobs" || arg=="--deadline-ms" {
+        } else if arg=="--seed" || arg=="--top-k" || arg=="--repeat-last-n" || arg=="--top-logprobs" || arg=="--deadline-ms" || arg=="--dry-allowed-length" || arg=="--dry-last-n" {
             let parsed:Option<u64>=try std.num.parse_u64(value)
             let .Some(n)=parsed else{return .None}
             if arg=="--seed" {options.seed=n}
@@ -64,6 +65,8 @@ priv fn parse(raw:[str],vocabulary:u64,steps:u64)->Option<Options> {
             if arg=="--repeat-last-n" {options.cfg.repeat_last_n=n}
             if arg=="--top-logprobs" {options.top_logprobs=n}
             if arg=="--deadline-ms" {options.deadline_ms=n}
+            if arg=="--dry-allowed-length"{options.advanced.dry_allowed=n}
+            if arg=="--dry-last-n"{options.advanced.dry_window=n}
         } else {
             let parsed:Option<f64>=try std.num.parse_f64(value)
             let .Some(n)=parsed else{return .None}
@@ -75,6 +78,14 @@ priv fn parse(raw:[str],vocabulary:u64,steps:u64)->Option<Options> {
             else if arg=="--repeat-penalty" {options.cfg.repetition_penalty=n}
             else if arg=="--presence-penalty" {options.cfg.presence_penalty=n}
             else if arg=="--frequency-penalty" {options.cfg.frequency_penalty=n}
+            else if arg=="--dry-multiplier" {options.advanced.dry_multiplier=n}
+            else if arg=="--dry-base" {options.advanced.dry_base=n}
+            else if arg=="--dynatemp-range" {options.advanced.dynamic_range=n}
+            else if arg=="--dynatemp-exponent" {options.advanced.dynamic_exponent=n}
+            else if arg=="--xtc-probability" {options.advanced.xtc_probability=n}
+            else if arg=="--xtc-threshold" {options.advanced.xtc_threshold=n}
+            else if arg=="--mirostat-tau" {options.advanced.mirostat_tau=.Some(n)}
+            else if arg=="--mirostat-eta" {options.advanced.mirostat_eta=n}
             else {return .None}
         }
     }
@@ -87,6 +98,13 @@ priv fn parse(raw:[str],vocabulary:u64,steps:u64)->Option<Options> {
         options.tokens.push(id)
     }
     if (try altra.sampling.validate(options.cfg,vocabulary,options.biases,options.banned)).is_err(){return .None}
+    if (try altra.sampling.validate_advanced(options.advanced,options.cfg)).is_err(){return .None}
+    // Modifiers cannot appear alone: refuse inactive settings rather than
+    // implying that a flag has an effect which it cannot have.
+    if options.advanced.dry_multiplier==0.0&&(seen.contains("--dry-base")||seen.contains("--dry-allowed-length")||seen.contains("--dry-last-n")){return .None}
+    if options.advanced.dynamic_range==0.0&&seen.contains("--dynatemp-exponent"){return .None}
+    if options.advanced.xtc_probability==0.0&&seen.contains("--xtc-threshold"){return .None}
+    if options.advanced.mirostat_tau.is_none()&&seen.contains("--mirostat-eta"){return .None}
     // A bias on a banned ID cannot have its advertised effect.
     for bias in options.biases{if options.banned.contains(bias.token){return .None}}
     if options.cfg.repeat_last_n==0 && (options.cfg.repetition_penalty!=1.0 || options.cfg.presence_penalty!=0.0 || options.cfg.frequency_penalty!=0.0){return .None}
@@ -153,6 +171,10 @@ priv fn same_header(a:Admission,data:[u8],h:altra.gguf.ModelHeader)->bool{
     data.len()==a.file_bytes&&h.data_offset==a.header_bytes&&a.header_bytes<=data.len()&&
         std.enc.hex_str(std.crypto.sha256(data[0..a.header_bytes]))==a.header_sha
 }
+priv fn advanced_profile(a:altra.sampling.Advanced)->str{
+    let tau=if a.mirostat_tau is .Some(n){"$n"}else{"null"}
+    "{\"dry_multiplier\":${a.dry_multiplier},\"dry_base\":${a.dry_base},\"dry_allowed_length\":${a.dry_allowed},\"dry_last_n\":${a.dry_window},\"dry_active\":${a.dry_multiplier>0.0},\"dynatemp_range\":${a.dynamic_range},\"dynatemp_exponent\":${a.dynamic_exponent},\"dynatemp_active\":${a.dynamic_range>0.0},\"xtc_probability\":${a.xtc_probability},\"xtc_threshold\":${a.xtc_threshold},\"xtc_active\":${a.xtc_probability>0.0},\"mirostat_tau\":$tau,\"mirostat_eta\":${a.mirostat_eta},\"mirostat_active\":${a.mirostat_tau.is_some()},\"mirostat_variant\":\"v2-bounded-mu\"}"
+}
 priv fn profile(o:Options,a:Admission,steps:u64)->str{
     let stochastic=o.cfg.temperature>0.0
     let penalties=o.cfg.repeat_last_n>0&&(o.cfg.repetition_penalty!=1.0||o.cfg.presence_penalty!=0.0||o.cfg.frequency_penalty!=0.0)
@@ -162,22 +184,23 @@ priv fn profile(o:Options,a:Admission,steps:u64)->str{
     "{\"requested\":{\"seed\":${o.seed},\"temperature\":${o.cfg.temperature},\"top_k\":${o.cfg.top_k},\"top_p\":${o.cfg.top_p},\"min_p\":${o.cfg.min_p},\"typical_p\":${o.cfg.typical_p},\"top_n_sigma\":$sigma,\"repeat_last_n\":${o.cfg.repeat_last_n},\"repeat_penalty\":${o.cfg.repetition_penalty},\"presence_penalty\":${o.cfg.presence_penalty},\"frequency_penalty\":${o.cfg.frequency_penalty},\"ignore_eos\":${o.ignore_eos},\"fast\":${o.fast},\"deadline_ms\":${o.deadline_ms},\"bias_count\":${o.biases.len()},\"ban_count\":${o.banned.len()},\"stop_count\":${o.stops.len()},\"top_logprobs\":${o.top_logprobs},\"max_tokens\":$steps},\"effective\":{\"seed\":${if stochastic{"${o.seed}"}else{"null"}},\"temperature\":${o.cfg.temperature},\"top_k\":${if stochastic{"${o.cfg.top_k}"}else{"null"}},\"top_p\":${if stochastic{"${o.cfg.top_p}"}else{"null"}},\"min_p\":${if stochastic{"${o.cfg.min_p}"}else{"null"}},\"typical_p\":${if stochastic{"${o.cfg.typical_p}"}else{"null"}},\"top_n_sigma\":${if stochastic{sigma}else{"null"}},\"penalties_active\":$penalties,\"repeat_penalty\":${if penalties{o.cfg.repetition_penalty}else{1.0}},\"presence_penalty\":${if penalties{o.cfg.presence_penalty}else{0.0}},\"frequency_penalty\":${if penalties{o.cfg.frequency_penalty}else{0.0}},\"history_window_upper_bound\":$repeat_window,\"bias_count\":${o.biases.len()},\"ban_count\":${o.banned.len()},\"stop_count\":${o.stops.len()},\"deadline_ms\":${o.deadline_ms},\"candidate_upper_bound\":$ceiling,\"top_logprobs_upper_bound\":${std.num.min(o.top_logprobs,ceiling)},\"eos_stop_active\":${!o.ignore_eos&&!o.banned.contains(a.eos)},\"arithmetic\":\"${if o.fast{"cpu-fast"}else{"cpu-scalar"}}\",\"vocabulary\":${a.vocabulary},\"model_context\":${a.model_context},\"sampler_context\":128,\"prompt_tokens\":${o.tokens.len()},\"max_tokens\":$steps,\"eos_token\":${a.eos}}}"
 }
 priv fn emit_preflight(o:Options,a:Admission,steps:u64,kind:str) needs {std.sys.Stdio} fails {std.sys.IoError}{
-    std.sys.Stdio.write_out("{\"type\":\"preflight\",\"schema\":1,\"model\":\"$kind\",\"payload_mapped\":false,\"runtime_validated\":false,\"header_bytes\":${a.header_bytes},\"probe_prefix_bytes\":${a.probe_bytes},\"file_bytes\":${a.file_bytes},\"header_sha256\":\"${a.header_sha}\",\"profile\":${profile(o,a,steps)}}\n")?
+    std.sys.Stdio.write_out("{\"type\":\"preflight\",\"schema\":1,\"model\":\"$kind\",\"payload_mapped\":false,\"runtime_validated\":false,\"header_bytes\":${a.header_bytes},\"probe_prefix_bytes\":${a.probe_bytes},\"file_bytes\":${a.file_bytes},\"header_sha256\":\"${a.header_sha}\",\"advanced\":${advanced_profile(o.advanced)},\"profile\":${profile(o,a,steps)}}\n")?
 }
 priv fn emit_config(o:Options,kind:str,a:Admission,steps:u64) needs {std.sys.Stdio} fails {std.sys.IoError} {
     let sigma=match o.cfg.top_n_sigma {.Some(n)=>"$n",.None=>"null"}
-    let obj="{\"type\":\"config\",\"schema\":1,\"model\":\"$kind\",\"seed\":${o.seed},\"generation_mode\":\"${if o.cfg.temperature==0.0 {"greedy"}else{"seeded"}}\",\"stochastic_filters_active\":${if o.cfg.temperature==0.0 {"false"}else{"true"}},\"temperature\":${o.cfg.temperature},\"top_k\":${o.cfg.top_k},\"top_p\":${o.cfg.top_p},\"min_p\":${o.cfg.min_p},\"typical_p\":${o.cfg.typical_p},\"top_n_sigma\":$sigma,\"repetition_penalty\":${o.cfg.repetition_penalty},\"presence_penalty\":${o.cfg.presence_penalty},\"frequency_penalty\":${o.cfg.frequency_penalty},\"repeat_last_n\":${o.cfg.repeat_last_n},\"ignore_eos\":${if o.ignore_eos {"true"}else{"false"}},\"fast\":${if o.fast {"true"}else{"false"}},\"deadline_ms\":${o.deadline_ms},\"top_logprobs\":${o.top_logprobs},\"bias_count\":${o.biases.len()},\"ban_count\":${o.banned.len()},\"stop_count\":${o.stops.len()},\"sampler_order\":\"bias,penalties,temperature,sigma,top_k,min_p,top_p,typical\",\"probability_distribution\":\"post_filter\",\"header_bound_to_mapping\":true,\"header_sha256\":\"${a.header_sha}\",\"profile\":${profile(o,a,steps)}}\n"
+    let obj="{\"type\":\"config\",\"schema\":1,\"model\":\"$kind\",\"seed\":${o.seed},\"generation_mode\":\"${if o.cfg.temperature==0.0 {"greedy"}else{"seeded"}}\",\"stochastic_filters_active\":${if o.cfg.temperature==0.0 {"false"}else{"true"}},\"temperature\":${o.cfg.temperature},\"top_k\":${o.cfg.top_k},\"top_p\":${o.cfg.top_p},\"min_p\":${o.cfg.min_p},\"typical_p\":${o.cfg.typical_p},\"top_n_sigma\":$sigma,\"repetition_penalty\":${o.cfg.repetition_penalty},\"presence_penalty\":${o.cfg.presence_penalty},\"frequency_penalty\":${o.cfg.frequency_penalty},\"repeat_last_n\":${o.cfg.repeat_last_n},\"ignore_eos\":${if o.ignore_eos {"true"}else{"false"}},\"fast\":${if o.fast {"true"}else{"false"}},\"deadline_ms\":${o.deadline_ms},\"top_logprobs\":${o.top_logprobs},\"bias_count\":${o.biases.len()},\"ban_count\":${o.banned.len()},\"stop_count\":${o.stops.len()},\"sampler_order\":\"bias,penalties,dry,sigma,top_k,dynamic_temperature,min_p,top_p,typical,xtc,mirostat_v2\",\"probability_distribution\":\"post_filter\",\"header_bound_to_mapping\":true,\"header_sha256\":\"${a.header_sha}\",\"advanced\":${advanced_profile(o.advanced)},\"profile\":${profile(o,a,steps)}}\n"
     std.sys.Stdio.write_out(obj)?
 }
-priv fn emit_token(c:altra.sampling.Candidate,d:[altra.sampling.Candidate],visible:[u8],n:u64)
+priv fn emit_token(c:altra.sampling.Candidate,d:[altra.sampling.Candidate],visible:[u8],n:u64,mu:Option<f64>)
     needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let feedback=if mu is .Some(x){"$x"}else{"null"}
     let pairs="["
     for i in 0..std.num.min(d.len(),n) {
         if i>0 {pairs.push(",")}
         pairs.push("{\"id\":${d[i].token},\"logprob\":${d[i].log_probability}}")
     }
     pairs.push("]")
-    std.sys.Stdio.write_out("{\"type\":\"token\",\"id\":${c.token},\"logprob\":${c.log_probability},\"probability\":${c.probability},\"top_logprobs\":$pairs,\"visible_hex\":\"${std.enc.hex_str(visible)}\"}\n")?
+    std.sys.Stdio.write_out("{\"type\":\"token\",\"id\":${c.token},\"logprob\":${c.log_probability},\"probability\":${c.probability},\"top_logprobs\":$pairs,\"mirostat_mu_after\":$feedback,\"visible_hex\":\"${std.enc.hex_str(visible)}\"}\n")?
 }
 priv fn emit_finish(reason:str,committed:u64,tail:[u8]) needs {std.sys.Stdio} fails {std.sys.IoError} {
     std.sys.Stdio.write_out("{\"type\":\"finish\",\"reason\":\"$reason\",\"generated_tokens\":$committed,\"visible_hex\":\"${std.enc.hex_str(tail)}\"}\n")?
@@ -209,6 +232,7 @@ priv fn run_tiny(path:str,steps:u64,o:Options,a:Admission)->u8
     let state=altra.reference.state_new()
     let history=o.tokens.clone()
     let rng=altra.sampling.seeded(o.seed)
+    let adaptive=altra.sampling.adaptive(o.advanced)
     let stops=altra.sampling.stop_buffer(o.stops)?
     let logits=Vec.new<f32>()
     emit_config(o,"tiny",a,steps)?
@@ -221,7 +245,12 @@ priv fn run_tiny(path:str,steps:u64,o:Options,a:Admission)->u8
         if cancelled(watch,start,limit,"decode",i)? is .Some(code){return code}
         let d=Vec.new<altra.sampling.Candidate>()
         let c=altra.sampling.Candidate{token:0,probability:0.0,log_probability:0.0}
-        if o.top_logprobs>0 {
+        let advanced_active=o.advanced.dry_multiplier>0.0||o.advanced.dynamic_range>0.0||o.advanced.xtc_probability>0.0||o.advanced.mirostat_tau.is_some()
+        if advanced_active{
+            d=altra.sampling.advanced_distribution(mut rng,logits,history,o.cfg,o.biases,o.banned,o.advanced,adaptive)?
+            c=altra.sampling.draw(mut rng,d)?
+            altra.sampling.adaptive_update(mut adaptive,o.advanced,c)?
+        }else if o.top_logprobs>0 {
             d=altra.sampling.distribution(logits,history,o.cfg,o.biases,o.banned)?
             c=altra.sampling.draw(mut rng,d)?
         } else {
@@ -231,7 +260,7 @@ priv fn run_tiny(path:str,steps:u64,o:Options,a:Admission)->u8
         let chunk=altra.sampling.stop_push(mut stops,piece.view_of())?
         if cancelled(watch,start,limit,"decode",i)? is .Some(code){return code}
         if !altra.session.unchanged(data){return 2}
-        emit_token(c,d,chunk.visible,o.top_logprobs)?
+        emit_token(c,d,chunk.visible,o.top_logprobs,if o.advanced.mirostat_tau.is_some(){.Some(adaptive.mu)}else{.None})?
         history.push(c.token)
         if chunk.stopped {emit_finish("stop_sequence",i+1,[])?;return 0}
         if c.token==2 && !o.ignore_eos {emit_finish("eos",i+1,altra.sampling.stop_finish(mut stops)?)?;return 0}
@@ -259,6 +288,7 @@ priv fn run_lfm(path:str,steps:u64,o:Options,a:Admission)->u8
     let state=altra.lfm.state_new(128)?
     let history=o.tokens.clone()
     let rng=altra.sampling.seeded(o.seed)
+    let adaptive=altra.sampling.adaptive(o.advanced)
     let stops=altra.sampling.stop_buffer(o.stops)?
     let logits=Vec.new<f32>()
     emit_config(o,"lfm",a,steps)?
@@ -271,7 +301,12 @@ priv fn run_lfm(path:str,steps:u64,o:Options,a:Admission)->u8
         if cancelled(watch,start,limit,"decode",i)? is .Some(code){return code}
         let d=Vec.new<altra.sampling.Candidate>()
         let c=altra.sampling.Candidate{token:0,probability:0.0,log_probability:0.0}
-        if o.top_logprobs>0 {
+        let advanced_active=o.advanced.dry_multiplier>0.0||o.advanced.dynamic_range>0.0||o.advanced.xtc_probability>0.0||o.advanced.mirostat_tau.is_some()
+        if advanced_active{
+            d=altra.sampling.advanced_distribution(mut rng,logits,history,o.cfg,o.biases,o.banned,o.advanced,adaptive)?
+            c=altra.sampling.draw(mut rng,d)?
+            altra.sampling.adaptive_update(mut adaptive,o.advanced,c)?
+        }else if o.top_logprobs>0 {
             d=altra.sampling.distribution(logits,history,o.cfg,o.biases,o.banned)?
             c=altra.sampling.draw(mut rng,d)?
         } else {
@@ -281,7 +316,7 @@ priv fn run_lfm(path:str,steps:u64,o:Options,a:Admission)->u8
         let chunk=altra.sampling.stop_push(mut stops,piece)?
         if cancelled(watch,start,limit,"decode",i)? is .Some(code){return code}
         if !altra.lfm.program_unchanged(p){return 2}
-        emit_token(c,d,chunk.visible,o.top_logprobs)?
+        emit_token(c,d,chunk.visible,o.top_logprobs,if o.advanced.mirostat_tau.is_some(){.Some(adaptive.mu)}else{.None})?
         history.push(c.token)
         if chunk.stopped {emit_finish("stop_sequence",i+1,[])?;return 0}
         if c.token==tokenizer.eos_id && !o.ignore_eos {emit_finish("eos",i+1,altra.sampling.stop_finish(mut stops)?)?;return 0}

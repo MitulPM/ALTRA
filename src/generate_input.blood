@@ -100,6 +100,15 @@ priv fn raw_ids(text:str)->Option<Vec<str>>{
     .Some(ids)
 }
 pub fn valid_shape(args:[str])->bool{options(args).is_some()}
+// Direct options only, for callers preparing explicit model staging. Parse
+// actual numeric bounds before any disk mutation; textual/file/stdin input is
+// still resolved by ordinary generation after model admission.
+pub fn direct_typed_shape(args:[str])->bool{
+    let .Some(o)=options(args) else{return false}
+    let raw=o.base.clone();raw.push("--ids")
+    if o.source is .RawArgs{ids:values}{for v in values{raw.push(v.clone())}}else{raw.push("1")}
+    altra.unified.parse(raw).is_some()
+}
 priv fn with_ids(base:[str],ids:[str])->Option<altra.unified.Config> needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
     let args=Vec.new<str>();for x in base{args.push(x.clone())}
     args.push("--ids");for id in ids{args.push(id.clone())}

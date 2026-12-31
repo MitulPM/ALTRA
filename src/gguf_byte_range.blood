@@ -1,0 +1,32 @@
+namespace altra.gguf_byte_range
+
+// Bounded positioned-read witness for 64-bit tensor spans. Inspection only;
+// no map, decode, execution, or claim that unobserved payload is authentic.
+priv const MAX_BYTES:u64=1024*1024
+priv fn probe(path:str,st:std.sys.Stat,t:altra.gguf.TensorDesc,at:u64,n:u64)->Option<str> needs {std.sys.Fs}{
+    if st.kind!=.File||n==0||n>MAX_BYTES||at>t.byte_len||n>t.byte_len-at||t.offset>st.len||at>st.len-t.offset||n>st.len-t.offset-at{return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let absolute=t.offset+at
+    let .Ok(data)=try std.sys.Fs.read_exact_at(fd,absolute,n) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let sha=std.enc.hex_str(std.crypto.sha256(data))
+    .Some("{\"schema\":1,\"tensor\":${std.json.encode(t.name)},\"tensor_bytes\":${t.byte_len},\"tensor_relative_offset\":$at,\"absolute_file_offset\":$absolute,\"bytes_read\":$n,\"sha256\":\"$sha\",\"full_tensor_verified\":false,\"generation_admitted\":false}\n")
+}
+pub fn run(path:str,name:str,at:u64,n:u64)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if n==0||n>MAX_BYTES||name.len()==0||name.len()>65535{return 2}
+    let answer:Option<str>=.None
+    if altra.split_inspect.split_name(path).is_some(){
+        let r:Option<altra.split_inspect.SplitReport>=try altra.split_inspect.inspect_path(path,false)
+        let .Some(r)=r else{return 2}
+        for s in r.shards{for t in s.header.tensors{if t.name==name{answer=probe(s.path,s.observed,t,at,n)}}}
+        for s in r.shards{if (try std.sys.Fs.lstat(s.path))!=.Ok(s.observed){return 2}}
+    }else{
+        let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
+        let r:Option<altra.gguf_portable.Report>=try altra.gguf_portable.inspect_file(path,false)
+        let .Some(r)=r else{return 2}
+        for t in r.model.tensors{if t.name==name{answer=probe(path,st,t,at,n)}}
+    }
+    let .Some(s)=answer else{return 2};std.sys.Stdio.write_out(s)?;0
+}
