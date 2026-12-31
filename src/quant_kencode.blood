@@ -87,7 +87,7 @@ priv fn affine_group(x:[f32],weights:[f32],maxq:i32,rmin:f32,delta:f32,trials:u6
     }
     Fit{scale:scale,minimum:-lo}
 }
-priv fn affine_k(code:u32,x:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
+priv fn affine_k(code:u32,x:[f32],importance:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
     let q2=code==10
     let group_len:u64=if q2{16}else{32}
     let groups=256/group_len
@@ -106,7 +106,7 @@ priv fn affine_k(code:u32,x:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
             for v in xx{rms+=v*v}
             rms=std.f32.sqrt(finite(rms)?/32.0)
         }
-        for i in 0..group_len{weights[i]=rms+std.f32.abs(xx[i])}
+        for i in 0..group_len{weights[i]=if importance.len()==0{rms+std.f32.abs(xx[i])}else{importance[p+i]}}
         let fit=affine_group(xx,weights,maxq,if code==12{-1.0}else{-0.5},0.1,if code==12{20}else{15},q2,mut quant[p..p+group_len])?
         scales[g]=fit.scale;mins[g]=fit.minimum
         max_scale=std.num.max(max_scale,fit.scale)
@@ -293,9 +293,33 @@ pub fn encode_block(code:u32,x:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
     if x.len()!=256||out.len()!=layout.bytes{fail .Shape}
     for v in x{if !std.f32.is_finite(v){fail .NonFiniteInput}}
     for i in 0..out.len(){out[i]=0}
-    if code==10||code==12||code==13{affine_k(code,x,mut out)?}
+    if code==10||code==12||code==13{affine_k(code,x,[],mut out)?}
     else if code==11||code==14{signed_k(code,x,mut out)?}
     else{q8k(x,mut out)?}
+}
+// Custom activation-weighted Q4_K fit: same documented wire layout as
+// reference, but solve per-group weighted least squares using actual column
+// importance. Compare decoded weighted distortion against ordinary encoding;
+// retain ordinary on ties or worse objective, never assert quality from fit.
+pub fn importance_q4_block(x:[f32],weights:[f32],mut out:[u8])->bool fails {altra.cpu.CpuError}{
+    if x.len()!=256||weights.len()!=256||out.len()!=144{fail .Shape}
+    for w in weights{if !std.f32.is_finite(w)||w<=0.0||w>8192.0{fail .NonFiniteInput}}
+    encode_block(12,x,mut out)?
+    let weighted=Vec.filled<u8>(144,0)
+    affine_k(12,x,weights,mut weighted)?
+    let baseline=Vec.filled<f32>(256,0.0)
+    let candidate=Vec.filled<f32>(256,0.0)
+    altra.quant_formats.decode_block(12,out,mut baseline)?
+    altra.quant_formats.decode_block(12,weighted,mut candidate)?
+    let a:f64=0.0;let b:f64=0.0
+    for i in 0..256{
+        let first=baseline[i].to_f64()-x[i].to_f64()
+        let second=candidate[i].to_f64()-x[i].to_f64()
+        a+=weights[i].to_f64()*first*first
+        b+=weights[i].to_f64()*second*second
+    }
+    if !std.f64.is_finite(a)||!std.f64.is_finite(b){fail .NonFiniteInput}
+    if b<a{for i in 0..144{out[i]=weighted[i]};true}else{false}
 }
 test "K reference nearest finite ties and malformed caller guards"{
     assert nearest(0.5)?==0&&nearest(1.5)?==2&&nearest(-2.5)?==-2

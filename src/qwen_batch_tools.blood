@@ -1,0 +1,230 @@
+namespace altra.lfmtokenizer
+
+// Finite batch protocol v2. Separate routes preserve single-call v1.
+priv fn batch_request(raw:[u8])->Option<FiniteRequest>{
+    if raw.len()==0||raw.len()>8192{return .None}
+    let stream=std.json.Cursor.new(raw);let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .None}
+    let ts:Option<Vec<FiniteTool>>=.None;let ms:Option<Vec<ChatMessage>>=.None;let choice:Option<str>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None};let .Some(f)=n else{break};let .Ok(k)=try std.json.Field.key_str(f) else{return .None}
+        if k=="tools"&&ts.is_none(){ts=finite_tools(f.value);if ts.is_none(){return .None}}
+        else if k=="messages"&&ms.is_none(){ms=altra.http_tokens.parse_messages(f.value);if ms.is_none(){return .None}}
+        else if k=="tool_choice"&&choice.is_none(){choice=match (try std.json.Cursor.as_str(f.value)){.Ok("required")=>.Some("required"),.Ok("auto")=>.Some("auto"),.Ok("none")=>.Some("none"),_=>named_choice(f.value)};if choice.is_none(){return .None}}
+        else{return .None}
+    }
+    let .Some(t)=ts else{return .None};let .Some(m)=ms else{return .None};let .Some(c)=choice else{return .None}
+    if c!="required"&&c!="auto"&&c!="none"&&!c.starts_with("named:"){return .None}
+    let total:u64=0;let found=false
+    for tool in t{if c=="required"||c=="auto"||c=="none"||c=="named:${tool.name}"{found=true;total+=tool.arguments.len()}}
+    if !found||total==0||total>altra.structured_grammar.MAX_ALTERNATIVES{return .None}
+    .Some(FiniteRequest{tools:t,messages:m,choice:c,request_sha:finite_sha(raw)})
+}
+priv struct BatchGrammar{g:altra.constraint.Grammar,alternatives:Vec<Vec<u64>>,bodies:Vec<Vec<str>>}
+priv struct BatchReceipt{request:str,nonce:str,model:str,mode:str,context:u64,minimum:u64,maximum:u64,parallel:bool,parent:str,result:str,target:str,ids:Vec<u64>,bodies:Vec<str>}
+priv struct BatchResults{suffix:str,failed:Vec<str>,sha:str}
+priv fn batch_prompt(t:QwenChat,r:FiniteRequest)->Option<Vec<u64>>{
+    let req=FiniteRequest{tools:r.tools.clone(),messages:r.messages.clone(),choice:if r.choice=="auto"{"required"}else{r.choice.clone()},request_sha:r.request_sha.clone()}
+    let .Some(text)=finite_prompt(t,req) else{return .None}
+    let .Ok(ids)=try tool_tokens(t,text) else{return .None};.Some(ids)
+}
+priv fn batch_grammar(t:QwenChat,r:FiniteRequest,minimum:u64,maximum:u64,parallel:bool)->Option<BatchGrammar>{
+    if maximum==0||maximum>2||minimum>maximum||(!parallel&&maximum>1)||r.choice=="none"||((minimum==0)!=(r.choice=="auto")){return .None}
+    let req=FiniteRequest{tools:r.tools.clone(),messages:r.messages.clone(),choice:if r.choice=="auto"{"required"}else{r.choice.clone()},request_sha:r.request_sha.clone()}
+    let .Some(base)=finite_grammar(t,req) else{return .None}
+    let .Ok(newline)=qwen_chat_plain_encode(t,"\n",.Omit) else{return .None}
+    if newline.len()!=1{return .None}
+    let alternatives=Vec.new<Vec<u64>>();let bodies=Vec.new<Vec<str>>()
+    if minimum==0{alternatives.push([FINITE_END]);bodies.push(Vec.new<str>())}
+    for i in 0..base.alternatives.len(){
+        if minimum<=1{
+            alternatives.push(base.alternatives[i].clone());bodies.push([base.bodies[i].clone()])
+        }
+        if maximum==2{
+            for j in 0..base.alternatives.len(){
+                if alternatives.len()>=altra.structured_grammar.MAX_ALTERNATIVES{return .None}
+                let a=base.alternatives[i];let b=base.alternatives[j];let seq=Vec.new<u64>()
+                for id in a[0..a.len()-1]{seq.push(id)};seq.push(newline[0]);for id in b{seq.push(id)}
+                if seq.len()>altra.structured_grammar.MAX_BYTES{return .None}
+                alternatives.push(seq);bodies.push([base.bodies[i].clone(),base.bodies[j].clone()])
+            }
+        }
+        if alternatives.len()>altra.structured_grammar.MAX_ALTERNATIVES{return .None}
+    }
+    let .Ok(g)=try altra.constraint.compile_structured(alternatives,t.tokenizer.inner.tokens.len(),FINITE_SENTINEL) else{return .None}
+    .Some(BatchGrammar{g:g,alternatives:alternatives,bodies:bodies})
+}
+priv fn batch_match(g:BatchGrammar,ids:[u64])->Option<Vec<str>>{
+    if !altra.constraint.validates(g.g,ids){return .None}
+    for i in 0..g.alternatives.len(){if g.alternatives[i]==ids{return .Some(g.bodies[i].clone())}};.None
+}
+priv fn batch_binding(c:BatchReceipt)->str{
+    finite_sha(std.bytes.of_str("ALTRA-QWEN-BATCH-V2:${c.request}:${c.model}:${c.mode}:${c.context}:${c.minimum}:${c.maximum}:${c.parallel}:${c.parent}:${c.result}:${c.target}:${c.nonce}:${finite_sha(std.bytes.of_str(finite_ids(c.ids)))}"))
+}
+priv fn batch_call_id(c:BatchReceipt,index:u64)->str{
+    "call_${finite_sha(std.bytes.of_str("ALTRA-QWEN-BATCH-CALL-V2:${batch_binding(c)}:$index:${finite_sha(std.bytes.of_str(c.bodies[index]))}"))}"
+}
+priv fn batch_render(c:BatchReceipt)->str{
+    let out="{\"type\":\"tool_batch_complete\",\"schema\":2,\"request_sha256\":\"${c.request}\",\"model_sha256\":\"${c.model}\",\"nonce\":\"${c.nonce}\",\"mode\":\"${c.mode}\",\"context\":${c.context},\"minimum_calls\":${c.minimum},\"maximum_calls\":${c.maximum},\"parallel_allowed\":${c.parallel},\"parent_receipt_sha256\":\"${c.parent}\",\"parent_results_sha256\":\"${c.result}\",\"retry_call_id\":\"${c.target}\",\"batch_id\":${std.json.encode(batch_binding(c))},\"token_ids\":${finite_ids(c.ids)},\"calls\":["
+    for i in 0..c.bodies.len(){if i>0{out.push(",")};out.push("{\"call_id\":${std.json.encode(batch_call_id(c,i))},\"raw_call_json\":${std.json.encode(c.bodies[i])}}")}
+    out.push("],\"constrained_native_model_output\":true,\"tool_execution_supported\":false,\"client_execution_only\":true,\"receipt_authenticity_claimed\":false}\n");out
+}
+priv fn batch_read(t:QwenChat,req:FiniteRequest,raw:[u8])->Option<BatchReceipt>{
+    let c=std.json.Cursor.new(raw)
+    let .Some(request)=finite_text(c,"request_sha256") else{return .None};let .Some(model)=finite_text(c,"model_sha256") else{return .None};let .Some(nonce)=finite_text(c,"nonce") else{return .None}
+    let .Some(mode)=finite_text(c,"mode") else{return .None};let .Some(parent)=finite_text(c,"parent_receipt_sha256") else{return .None};let .Some(result)=finite_text(c,"parent_results_sha256") else{return .None};let .Some(target)=finite_text(c,"retry_call_id") else{return .None}
+    let .Ok(cf)=try c.field("context") else{return .None};let .Ok(context)=try cf.as_u64() else{return .None}
+    let .Ok(mf)=try c.field("minimum_calls") else{return .None};let .Ok(minimum)=try mf.as_u64() else{return .None}
+    let .Ok(xf)=try c.field("maximum_calls") else{return .None};let .Ok(maximum)=try xf.as_u64() else{return .None}
+    let .Ok(pf)=try c.field("parallel_allowed") else{return .None};let .Ok(parallel)=try pf.as_bool() else{return .None}
+    if request!=req.request_sha||model!=altra.llama_dense.qwen_official_sha()||nonce.len()!=32||!altra.local_artifact.valid_sha("${nonce}${nonce}")||finite_mode(mode).is_none()||context==0||context>1024||((parent!="")!=(result!=""))||((parent!="")!=(target!=""))||(target!=""&&(!target.starts_with("call_")||target.len()!=69||!altra.local_artifact.valid_sha(target[5..target.len()])))||(parent!=""&&(!altra.local_artifact.valid_sha(parent)||!altra.local_artifact.valid_sha(result))){return .None}
+    let .Ok(arr)=try c.field("token_ids") else{return .None};if (try arr.kind())!=.Ok(.Array){return .None}
+    let ids=Vec.new<u64>();while true{let .Ok(n)=try std.json.Cursor.next_elem(mut arr) else{return .None};let .Some(x)=n else{break};let .Ok(id)=try x.as_u64() else{return .None};if ids.len()>=96{return .None};ids.push(id)}
+    let .Some(g)=batch_grammar(t,req,minimum,maximum,parallel) else{return .None}
+    let .Some(bodies)=batch_match(g,ids) else{return .None}
+    let rec=BatchReceipt{request:request,nonce:nonce,model:model,mode:mode,context:context,minimum:minimum,maximum:maximum,parallel:parallel,parent:parent,result:result,target:target,ids:ids,bodies:bodies}
+    if raw!=std.bytes.of_str(batch_render(rec)){return .None};.Some(rec)
+}
+priv fn batch_results(t:QwenChat,c:BatchReceipt,raw:[u8])->Option<BatchResults>{
+    if c.bodies.len()==0{return .None}
+    let stream=std.json.Cursor.new(raw);let .Ok(.Some(arr))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None))||(try arr.kind())!=.Ok(.Array){return .None}
+    let suffix="\n<|im_start|>user\n";let failed=Vec.new<str>();let i:u64=0
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_elem(mut arr) else{return .None};let .Some(item)=n else{break}
+        if i>=c.bodies.len()||(try item.kind())!=.Ok(.Object){return .None}
+        let id:Option<str>=.None;let status:Option<str>=.None;let result:Option<str>=.None
+        while true{
+            let .Ok(f)=try std.json.Cursor.next_field(mut item) else{return .None};let .Some(field)=f else{break};let .Ok(k)=try std.json.Field.key_str(field) else{return .None}
+            if k=="call_id"&&id.is_none(){let .Ok(x)=try field.value.as_str() else{return .None};id=.Some(x)}
+            else if k=="status"&&status.is_none(){let .Ok(x)=try field.value.as_str() else{return .None};if x!="ok"&&x!="error"{return .None};status=.Some(x)}
+            else if k=="result"&&result.is_none(){let .Ok(x)=try field.value.raw() else{return .None};let .Ok(v)=try std.text.from_utf8_slice(x) else{return .None};if v.len()>1024||!finite_safe(t,v){return .None};result=.Some(v.clone())}
+            else{return .None}
+        }
+        let .Some(cid)=id else{return .None};let .Some(st)=status else{return .None};let .Some(value)=result else{return .None}
+        if cid!=batch_call_id(c,i){return .None};if st=="error"{failed.push(cid.clone())}
+        if i>0{suffix.push("\n")};suffix.push("<tool_response>\n{\"status\":${std.json.encode(st)},\"result\":$value}\n</tool_response>")
+        i+=1
+    }
+    if i!=c.bodies.len(){return .None};suffix.push("<|im_end|>\n<|im_start|>assistant\n")
+    .Some(BatchResults{suffix:suffix,failed:failed,sha:finite_sha(raw)})
+}
+priv fn batch_generate(path:str,sha:str,req:FiniteRequest,prompt:[u64],grammar:BatchGrammar,context:u64,mode:str,minimum:u64,maximum:u64,parallel:bool,parent:str,results:str,target:str)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.sys.Random,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if prompt.len()==0||prompt.len()+altra.constraint.max_depth(grammar.g)>context{return 2}
+    let .Some(m)=finite_mode(mode) else{return 2}
+    let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)};let start=std.sys.Clock.now()
+    let fit=altra.llama_dense.preflight(path,context)?;let map=altra.session.open(path,3*1024*1024*1024,fit.workspace_bytes)?;let p=altra.llama_dense.compile(move map,context)?
+    let .Ok(t)=load_qwen_chat(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p)) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let .Some(g)=batch_grammar(t,req,minimum,maximum,parallel) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha||g.alternatives!=grammar.alternatives||g.bodies!=grammar.bodies{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let runtime=altra.llama_dense.start(move p,m)?;defer{let _:Option<()>=try altra.llama_dense.runtime_close(move runtime)}
+    std.sys.Stdio.write_out("{\"type\":\"tool_batch_config\",\"schema\":2,\"model_sha256\":\"$sha\",\"request_sha256\":\"${req.request_sha}\",\"prompt_tokens\":${prompt.len()},\"prompt_ids_sha256\":${std.json.encode(finite_sha(std.bytes.of_str(finite_ids(prompt))))},\"alternatives\":${g.alternatives.len()},\"max_tokens\":${altra.constraint.max_depth(g.g)},\"selection\":\"masked-native-logit-argmax\"}\n")?
+    let logits=Vec.new<f32>();for id in prompt{if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-batch-prefill",0)};logits=altra.llama_dense.step(mut runtime,id)?}
+    let cursor=altra.constraint.start();let ids=Vec.new<u64>()
+    while !altra.constraint.complete(g.g,cursor){
+        if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-batch-decode",ids.len())}
+        let .Ok(id)=try altra.constraint.choose(g.g,cursor,logits) else{return 2};if id==FINITE_SENTINEL{return 2}
+        let .Some(event)=finite_event(t,altra.constraint.legal_ids(g.g,cursor),logits,id,ids.len()) else{return 2}
+        if (try altra.constraint.advance(g.g,mut cursor,id)).is_err(){return 2};logits=altra.llama_dense.step(mut runtime,id)?;ids.push(id);std.sys.Stdio.write_out(event)?
+    }
+    if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-batch-decode",ids.len())}
+    let .Some(bodies)=batch_match(g,ids) else{return 2};let .Ok(n)=try std.sys.Random.bytes(16) else{return 2}
+    let receipt=BatchReceipt{request:req.request_sha.clone(),nonce:std.enc.hex_str(n),model:sha.clone(),mode:mode.clone(),context:context,minimum:minimum,maximum:maximum,parallel:parallel,parent:parent.clone(),result:results.clone(),target:target.clone(),ids:ids,bodies:bodies}
+    std.sys.Stdio.write_out(batch_render(receipt))?;0
+}
+pub fn qwen_tool_batch(path:str,sha:str,request:str,context:u64,mode:str,minimum:u64,maximum:u64,parallel:bool)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.sys.Random,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if sha!=altra.llama_dense.qwen_official_sha()||context==0||context>1024||finite_mode(mode).is_none(){return 2}
+    let .Some(raw)=finite_file(request,8192) else{return 2};let .Some(req)=batch_request(raw) else{return 2}
+    if req.choice=="none"{
+        if minimum!=0||maximum!=0||parallel{return 2}
+        // Policy abstention, not a generated completion. No model is mapped.
+        std.sys.Stdio.write_out("{\"type\":\"tool_batch_disabled\",\"schema\":2,\"request_sha256\":\"${req.request_sha}\",\"model_mapped\":false,\"calls\":[],\"constrained_native_model_output\":false,\"tool_execution_supported\":false}\n")?;return 0
+    }
+    let .Some(h)=altra.unified.read_header(path) else{return 2};if h.family!=.Qwen2Experimental{return 2};let .Ok(t)=load_qwen_chat(h.bytes,h.model) else{return 2}
+    let .Some(prompt)=batch_prompt(t,req) else{return 2};let .Some(g)=batch_grammar(t,req,minimum,maximum,parallel) else{return 2}
+    batch_generate(path,sha,req,prompt,g,context,mode,minimum,maximum,parallel,"","","")?
+}
+priv fn batch_add_result(t:QwenChat,prompt:Vec<u64>,r:BatchReceipt,results:BatchResults)->Option<Vec<u64>>{
+    let out=prompt.clone();for id in r.ids{out.push(id)}
+    let .Ok(extra)=try tool_tokens(t,results.suffix) else{return .None};for id in extra{out.push(id)};.Some(out)
+}
+priv fn batch_retry_request(req:FiniteRequest,r:BatchReceipt,results:BatchResults,id:str)->Option<FiniteRequest>{
+    if !results.failed.contains(id){return .None}
+    for i in 0..r.bodies.len(){if batch_call_id(r,i)==id{
+        let .Some(name)=finite_name(r.bodies[i]) else{return .None};return .Some(FiniteRequest{tools:req.tools.clone(),messages:req.messages.clone(),choice:"named:$name",request_sha:req.request_sha.clone()})
+    }};.None
+}
+priv fn batch_continue(path:str,sha:str,req:FiniteRequest,prompt:[u64],context:u64,mode:str,steps:u64,receipt_sha:str,result_sha:str)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if steps==0||steps>8||prompt.len()+steps>context{return 2}
+    let .Some(m)=finite_mode(mode) else{return 2};let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)};let start=std.sys.Clock.now()
+    let fit=altra.llama_dense.preflight(path,context)?;let map=altra.session.open(path,3*1024*1024*1024,fit.workspace_bytes)?;let p=altra.llama_dense.compile(move map,context)?
+    let .Ok(t)=load_qwen_chat(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p)) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let runtime=altra.llama_dense.start(move p,m)?;defer{let _:Option<()>=try altra.llama_dense.runtime_close(move runtime)}
+    let logits=Vec.new<f32>();for id in prompt{if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-batch-result-prefill",0)};logits=altra.llama_dense.step(mut runtime,id)?}
+    let out=Vec.new<u64>()
+    for i in 0..steps{
+        if altra.cancel.inspect(watch,start,FINITE_LIMIT)? is .Some(stop){return altra.cancel.cancelled(stop,"tool-batch-result-decode",out.len())}
+        let .Ok(id)=altra.model.greedy_argmax(logits) else{return 2};if !qwen_chat_output_allowed(t,id){return 2};logits=altra.llama_dense.step(mut runtime,id)?;out.push(id);if id==FINITE_END{break}
+    }
+    let .Ok(decoded)=qwen_chat_plain_decode(t,out,false) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":2,\"type\":\"tool_batch_result_continuation\",\"request_sha256\":\"${req.request_sha}\",\"receipt_sha256\":\"$receipt_sha\",\"results_sha256\":\"$result_sha\",\"model_sha256\":\"$sha\",\"prompt_tokens\":${prompt.len()},\"prompt_ids_sha256\":${std.json.encode(finite_sha(std.bytes.of_str(finite_ids(prompt))))},\"continuation_token_ids\":${finite_ids(out)},\"continuation_hex\":${std.json.encode(std.enc.hex_str(decoded))},\"finish_reason\":\"${if out[out.len()-1]==FINITE_END{"eos"}else{"length"}}\",\"tool_execution_supported\":false,\"client_supplied_result\":true}\n")?;0
+}
+pub fn qwen_tool_batch_result(path:str,sha:str,request:str,receipt:str,receipt_sha:str,result_path:str,context:u64,mode:str,action:str,steps:u64,retry_path:str,retry_sha:str,retry_result_path:str)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.sys.Random,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if sha!=altra.llama_dense.qwen_official_sha()||context==0||context>1024||!altra.local_artifact.valid_sha(receipt_sha)||finite_mode(mode).is_none(){return 2}
+    let .Some(raw)=finite_file(request,8192) else{return 2};let .Some(req)=batch_request(raw) else{return 2}
+    let .Some(receipt_raw)=finite_file(receipt,8192) else{return 2};if finite_sha(receipt_raw)!=receipt_sha{return 2}
+    let .Some(result_raw)=finite_file(result_path,4096) else{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2};if h.family!=.Qwen2Experimental{return 2};let .Ok(t)=load_qwen_chat(h.bytes,h.model) else{return 2}
+    let .Some(r)=batch_read(t,req,receipt_raw) else{return 2};if r.parent!=""||r.result!=""||r.model!=sha||r.mode!=mode{return 2}
+    let .Some(results)=batch_results(t,r,result_raw) else{return 2}
+    let .Some(initial)=batch_prompt(t,req) else{return 2};if initial.len()+r.ids.len()>r.context{return 2}
+    let .Some(prompt)=batch_add_result(t,initial,r,results) else{return 2}
+    if action=="continue"{
+        if retry_path!=""||retry_sha!=""||retry_result_path!=""{return 2}
+        return batch_continue(path,sha,req,prompt,context,mode,steps,receipt_sha,results.sha)?
+    }
+    if !action.starts_with("retry:"){return 2};let id=action[6..action.len()]
+    let .Some(rr)=batch_retry_request(req,r,results,id) else{return 2}
+    if retry_path==""{
+        if retry_sha!=""||retry_result_path!=""||steps!=0{return 2}
+        let .Some(g)=batch_grammar(t,rr,1,1,false) else{return 2}
+        return batch_generate(path,sha,rr,prompt,g,context,mode,1,1,false,receipt_sha,results.sha,id)?
+    }
+    if !altra.local_artifact.valid_sha(retry_sha){return 2}
+    let .Some(retry_raw)=finite_file(retry_path,8192) else{return 2};if finite_sha(retry_raw)!=retry_sha{return 2}
+    let .Some(retry)=batch_read(t,rr,retry_raw) else{return 2}
+    if retry.parent!=receipt_sha||retry.result!=results.sha||retry.target!=id||retry.minimum!=1||retry.maximum!=1||retry.parallel||retry.mode!=mode||prompt.len()+retry.ids.len()>retry.context{return 2}
+    let .Some(final_raw)=finite_file(retry_result_path,4096) else{return 2};let .Some(final_result)=batch_results(t,retry,final_raw) else{return 2}
+    let .Some(final_prompt)=batch_add_result(t,prompt,retry,final_result) else{return 2}
+    batch_continue(path,sha,req,final_prompt,context,mode,steps,retry_sha,final_result.sha)?
+}
+
+pub fn qwen_tool_batch_capabilities(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    let template=if altra.gguf.metadata_string(h.bytes,h.model,"tokenizer.chat_template") is .Ok(t){finite_sha(std.bytes.of_str(t))}else{""}
+    let candidate=h.family==.Qwen2Experimental&&template==TOOL_QWEN_SHA
+    std.sys.Stdio.write_out("{\"schema\":2,\"native_tool_format\":\"${if candidate{"qwen-xml-json-finite"}else{"unsupported"}}\",\"finite_cli_candidate\":$candidate,\"required_model_sha256\":${std.json.encode(altra.llama_dense.qwen_official_sha())},\"artifact_payload_verified\":false,\"max_parallel_calls\":${if candidate{2u64}else{0u64}},\"finite_choice_modes\":${if candidate{"[\"required\",\"named\",\"auto\",\"none\"]"}else{"[]"}},\"auto_scope\":\"finite-calls-or-empty-abstention\",\"max_explicit_retries\":${if candidate{1u64}else{0u64}},\"ordered_client_results\":$candidate,\"tool_execution_supported\":false,\"generic_http_tool_support\":false}\n")?;0
+}
+
+test "batch finite v2 binds index nonce and retry target without claiming authentication"{
+    let b=BatchReceipt{request:"r",nonce:"n",model:"m",mode:"scalar",context:512,minimum:2,maximum:2,parallel:true,parent:"",result:"",target:"",ids:[1u64,2],bodies:["a","a"]}
+    assert(batch_call_id(b,0)!=batch_call_id(b,1))
+    let before=batch_call_id(b,0);b.nonce="changed";assert(batch_call_id(b,0)!=before)
+    let before=batch_call_id(b,0);b.parent="p";b.result="q";b.target="x";assert(batch_call_id(b,0)!=before)
+    let before=batch_call_id(b,0);b.target="y";assert(batch_call_id(b,0)!=before)
+}
+test "batch finite v2 admits explicit auto choice and rejects duplicate unknown schema fields"{
+    let req="{\"messages\":[{\"role\":\"user\",\"content\":\"Check\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"status\",\"description\":\"check\",\"parameters\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}],\"tool_choice\":\"auto\"}"
+    let .Some(r)=batch_request(std.bytes.of_str(req)) else{assert(false);return};assert(r.choice=="auto")
+    assert(finite_request(std.bytes.of_str(req)).is_none())
+    assert(batch_request(std.bytes.of_str("${req[0..req.len()-1]},\"unknown\":true}")).is_none())
+}

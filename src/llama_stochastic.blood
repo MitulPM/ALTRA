@@ -1,0 +1,120 @@
+namespace altra.llama_dense
+
+// Exact bounded one-token speculative law on a shared immutable Tiny map.
+// Target=full scalar; distinct proposal=Q8 activation graph. The draft
+// advances tentatively before verification, then either promotes its real
+// KV or discards it, replays the replacement and aligns both committed states.
+priv fn stochastic_copy(s:State)->State fails {altra.kv.Error}{
+    State{identity:s.identity,mode:s.mode,rope_factor:s.rope_factor,kv:altra.kv.copy_prefix(s.kv,s.position,s.capacity)?,position:s.position,capacity:s.capacity,valid:s.valid}
+}
+priv fn logits_hex_stochastic(logits:[f32])->str{
+    let bytes=std.bytes.Bytes.with_capacity(logits.len()*4)
+    for f in logits{bytes.push_u32_le(std.f32.to_bits(f))}
+    std.enc.hex_str(bytes.view_of())
+}
+priv fn masses_hex_stochastic(weights:[u64])->str{
+    let bytes=std.bytes.Bytes.with_capacity(weights.len()*4)
+    for n in weights{bytes.push_u32_le(n.to_u32())}
+    std.enc.hex_str(bytes.view_of())
+}
+// Hash actual initialized K/V bytes, not merely history or logical positions.
+priv fn stochastic_state_hash(p:Program,s:State)->str fails {altra.kv.Error}{
+    let bytes=std.bytes.Bytes.with_capacity(s.position*p.graph.dims.layers*p.graph.dims.kv_heads*p.graph.dims.head_dim*8)
+    for pos in 0..s.position{
+        for l in 0..p.graph.dims.layers{
+            let k=altra.kv.key_part_decoded(s.kv,l,pos,0,p.graph.dims.kv_heads*p.graph.dims.head_dim)?
+            let v=altra.kv.value_part_decoded(s.kv,l,pos,0,p.graph.dims.kv_heads*p.graph.dims.head_dim)?
+            for f in k{bytes.push_u32_le(std.f32.to_bits(f))}
+            for f in v{bytes.push_u32_le(std.f32.to_bits(f))}
+        }
+    }
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+pub fn stochastic_execute(p:Program,prompt:[u64],steps:u64,seed:u64,mode:str,trace:bool)->str
+ needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error,altra.policy.AdmissionError,altra.stochastic.Error}{
+    if std.enc.hex_32(p.identity)!=altra.openai_subset.official_sha()||p.graph.qwen2||p.graph.qwen3||!p.graph.q8_only||p.graph.rope_factor!=1{fail .UnsupportedMetadata}
+    if !kv_run_valid(p,prompt,steps)||steps>8||steps>p.capacity-prompt.len(){fail .ContextFull}
+    if mode!="greedy"&&mode!="normal"&&mode!="speculative"{fail Error.Shape}
+    let spec=mode=="speculative"
+    let accounting=altra.session.accounting(p.model)?
+    // Hash scratch can be a full state as well as target/draft/staging.
+    if accounting.workspace_reserved<p.fit.workspace_bytes+4*p.fit.state_bytes+32*1024*1024{fail .Budget}
+    let random=altra.stochastic.rng(seed)?
+    let target=state_for(p.graph,p.identity,p.capacity,.Scalar)?
+    let draft=state_for(p.graph,p.identity,p.capacity,.Q8Activation)?
+    let a=Vec.new<f32>()
+    let b=Vec.new<f32>()
+    for t in prompt{
+        a=kv_step_checked(p,mut target,t)?
+        if spec{b=kv_step_checked(p,mut draft,t)?}
+    }
+    let ids=Vec.new<u64>()
+    let context=prompt.to_vec()
+    let text="{\"schema\":1,\"model_sha256\":${std.json.encode(std.enc.hex_32(p.identity))},\"mode\":${std.json.encode(mode)},\"target_arithmetic\":\"scalar\",\"draft_arithmetic\":${if spec{"\"q8a\""}else{"null"}},\"law\":\"stable-f64-temperature-1-cdf-integer-1e9\",\"seed\":$seed,\"rows\":["
+    let accepts:u64=0
+    let rejects:u64=0
+    let rollbacks:u64=0
+    let finish="length"
+    for i in 0..steps{
+        let before=altra.stochastic.seed_of(random)
+        let next:u64=0
+        if spec{
+            let pm=altra.stochastic.softmax_mass(a,1.0,1000000000)?
+            let qm=altra.stochastic.softmax_mass(b,1.0,1000000000)?
+            let law=altra.stochastic.pair(pm,qm)?
+            let x=altra.stochastic.sample_step(law,mut random)?
+            let staged=stochastic_copy(draft)?
+            let draft_next=kv_step_checked(p,mut staged,x.proposed)?
+            let before_hash=if trace{stochastic_state_hash(p,draft)?}else{""}
+            next=x.emitted
+            if trace{
+                if i!=0{text.push(",")}
+                text.push("{\"index\":$i,\"rng_before\":$before,\"rng_after\":${altra.stochastic.seed_of(random)},\"proposal\":${x.proposed},\"accepted\":${x.accepted},\"emitted\":$next,\"proposal_mass\":${qm[x.proposed]},\"target_mass\":${pm[x.proposed]},\"residual_mass\":${altra.stochastic.rejection_mass(law)},\"target_logits_f32le_hex\":${std.json.encode(logits_hex_stochastic(a))},\"draft_logits_f32le_hex\":${std.json.encode(logits_hex_stochastic(b))},\"target_u32le_masses_hex\":${std.json.encode(masses_hex_stochastic(pm))},\"draft_u32le_masses_hex\":${std.json.encode(masses_hex_stochastic(qm))},\"draft_prefix_sha256\":${std.json.encode(before_hash)},\"tentative_draft_sha256\":${std.json.encode(stochastic_state_hash(p,staged)?)}")
+            }
+            if x.accepted{
+                accepts+=1
+                discard_state(move draft)
+                draft=move staged
+                b=move draft_next
+            }else{
+                rejects+=1
+                discard_state(move staged)
+                if trace&&stochastic_state_hash(p,draft)?!=before_hash{fail .StateIdentity}
+                rollbacks+=1
+                b=kv_step_checked(p,mut draft,next)?
+            }
+            if trace{text.push(",\"committed_draft_sha256\":${std.json.encode(stochastic_state_hash(p,draft)?)}")}
+        }else{
+            let pm=Vec.new<u64>()
+            if mode=="greedy"{next=kv_argmax(a)?}else{pm=altra.stochastic.softmax_mass(a,1.0,1000000000)?;next=altra.stochastic.sample_weights(pm,mut random)?}
+            if trace{
+                if i!=0{text.push(",")}
+                text.push("{\"index\":$i,\"rng_before\":$before,\"rng_after\":${altra.stochastic.seed_of(random)},\"proposal\":null,\"emitted\":$next,\"target_logits_f32le_hex\":${std.json.encode(logits_hex_stochastic(a))}")
+                if mode=="normal"{text.push(",\"target_u32le_masses_hex\":${std.json.encode(masses_hex_stochastic(pm))}")}
+            }
+        }
+        // Commit exactly the chosen token, even EOS, to both states before
+        // publication. No stale or failed state is returned from this run.
+        a=kv_step_checked(p,mut target,next)?
+        ids.push(next);context.push(next)
+        if target.position!=context.len()||(spec&&draft.position!=context.len()){fail .StateIdentity}
+        if trace{text.push(",\"committed_positions\":${target.position},\"target_state_sha256\":${std.json.encode(stochastic_state_hash(p,target)?)}}")}
+        if next==p.graph.dims.eos{finish="eos";break}
+    }
+    // Independent fresh real graph replay from the same committed sequence:
+    // compare complete state and next logits, including after a rejection.
+    let replay=state_for(p.graph,p.identity,p.capacity,.Scalar)?
+    let out=Vec.new<f32>()
+    for t in context{out=kv_step_checked(p,mut replay,t)?}
+    let equal=stochastic_state_hash(p,replay)?==stochastic_state_hash(p,target)?&&logits_hex_stochastic(out)==logits_hex_stochastic(a)
+    discard_state(move replay)
+    let draft_equal=true
+    if spec{
+        let fresh=state_for(p.graph,p.identity,p.capacity,.Q8Activation)?
+        for t in context{out=kv_step_checked(p,mut fresh,t)?}
+        draft_equal=stochastic_state_hash(p,fresh)?==stochastic_state_hash(p,draft)?&&logits_hex_stochastic(out)==logits_hex_stochastic(b)
+    }
+    if !equal||!draft_equal||!altra.session.unchanged(p.model){fail .StateIdentity}
+    text.push("],\"token_ids\":${kv_ids_json(ids)},\"finish_reason\":${std.json.encode(finish)},\"proposed\":${accepts+rejects},\"accepted\":$accepts,\"rejected\":$rejects,\"discarded_tentative_states\":$rollbacks,\"committed\":${ids.len()},\"committed_positions\":${target.position},\"target_replay_exact\":$equal,\"draft_replay_exact\":${if spec{if draft_equal{"true"}else{"false"}}else{"null"}},\"rng_final\":${altra.stochastic.seed_of(random)},\"draft_depth\":${if spec{1u64}else{0u64}},\"speedup_claimed\":false,\"same_seed_serial_equivalence_claimed\":false}")
+    text
+}

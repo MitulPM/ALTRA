@@ -57,6 +57,9 @@ pub struct Config {
     pub context:u64
     pub workers:u64
     pub mode:Mode
+    pub k_precision:altra.kv.Precision
+    pub v_precision:altra.kv.Precision
+    pub rope:altra.llama_dense.RopePolicy
     pub ids:Vec<u64>
 }
 
@@ -67,6 +70,9 @@ pub fn parse(raw:[str])->Option<Config> {
     let context:Option<u64>=.None
     let workers:Option<u64>=.None
     let mode:Option<Mode>=.None
+    let k_precision:Option<altra.kv.Precision>=.None
+    let v_precision:Option<altra.kv.Precision>=.None
+    let rope:Option<altra.llama_dense.RopePolicy>=.None
     let ids=Vec.new<u64>()
     let i=0
     while i<raw.len(){
@@ -89,6 +95,9 @@ pub fn parse(raw:[str])->Option<Config> {
             else if key=="--context" && context.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if !altra.feature_flags.number_allowed(key,n){return .None};context=.Some(n)}
             else if key=="--threads" && workers.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if !altra.feature_flags.number_allowed(key,n){return .None};workers=.Some(n)}
             else if key=="--mode" && mode.is_none(){if !altra.feature_flags.valid_mode(item){return .None};mode=match item {"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"fused"=>.Some(.Fused),"q8a"=>.Some(.Q8Activation),"compat"=>.Some(.Compat),"q8zen4"=>.Some(.Q8Zen4),_=>return .None}}
+            else if key=="--k-precision"&&k_precision.is_none(){k_precision=altra.kv.precision(item);if k_precision.is_none(){return .None}}
+            else if key=="--v-precision"&&v_precision.is_none(){v_precision=altra.kv.precision(item);if v_precision.is_none(){return .None}}
+            else if key=="--rope"&&rope.is_none(){rope=altra.llama_dense.rope_policy(item);if rope.is_none(){return .None}}
             else{return .None}
         }
     }
@@ -97,7 +106,25 @@ pub fn parse(raw:[str])->Option<Config> {
     if ids.len()==0 || ids.len()+n>altra.feature_flags.CONTEXT_MAX{return .None}
     let c=context ?? (ids.len()+n)
     if !altra.generation_config.budget(ids.len(),n,c){return .None}
-    .Some(Config{model:move model,expected_sha:move expected,steps:n,context:c,workers:workers??altra.feature_flags.DEFAULT_THREADS,mode:mode??.Scalar,ids:move ids})
+    let result=Config{model:move model,expected_sha:move expected,steps:n,context:c,workers:workers??altra.feature_flags.DEFAULT_THREADS,mode:mode??.Scalar,k_precision:k_precision??.F32,v_precision:v_precision??.F32,rope:rope??.Original,ids:move ids}
+    if !policy_shape(result){return .None}
+    .Some(move result)
+}
+
+pub fn alternate_policy(c:Config)->bool{
+    c.k_precision!=.F32||c.v_precision!=.F32||c.rope!=.Original
+}
+pub fn rope_name(p:altra.llama_dense.RopePolicy)->str{
+    match p{.Original=>"original",.Linear2=>"linear:2",.Linear4=>"linear:4"}
+}
+// Reject unqualified combinations before any model I/O. The actual native
+// graph additionally verifies exact digest, shape, metadata and tensor roles.
+pub fn policy_shape(c:Config)->bool{
+    if !alternate_policy(c){return true}
+    let .Some(sha)=c.expected_sha else{return false}
+    if c.workers!=1{return false}
+    if c.rope!=.Original{return c.mode==.Scalar&&c.k_precision==.F32&&c.v_precision==.F32}
+    c.context<=128&&c.steps<=16&&sha==altra.openai_subset.official_sha()&&c.mode==.Scalar
 }
 
 pub fn effective_workers(request:u64,p:altra.host.HardwareProfile)->u64 {
@@ -238,6 +265,12 @@ pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->
     // The final output slot remains conservatively reserved; never trim
     // supplied IDs or shift/reset context to make an invalid request fit.
     if !altra.generation_config.budget(config.ids.len(),config.steps,config.context){return 2}
+    if !policy_shape(config){return 2}
+    if alternate_policy(config){
+        // Reuse exactly the qualified graph policy, without falling back to
+        // another arithmetic, dtype, or original RoPE on any refusal.
+        return altra.ordinary_policy.run(config,format)?
+    }
     let emitted=Vec.new<u64>()
     let ended=false
     let .Some(h)=read_header(config.model) else{return 2}
@@ -363,4 +396,17 @@ test "fit estimates preserve context and reject unknown or excessive models" {
     let .Some(b)=fit(.Dense,100,17) else{assert false;return}
     assert b.state_bytes>a.state_bytes
     assert b.total_bytes==100+b.state_bytes+b.workspace_bytes+b.headroom_bytes
+}
+
+test "ordinary graph policy refuses unsupported combinations before model I/O"{
+    let sha=altra.openai_subset.official_sha()
+    let q=altra.llama_dense.qwen_official_sha()
+    assert parse(["--model","x","--sha256",sha.clone(),"--k-precision","bf16","--v-precision","f16","--max-tokens","2","--context","16","--ids","1"]).is_some()
+    assert parse(["--model","x","--sha256",q.clone(),"--k-precision","f16","--mode","q8zen4","--max-tokens","1","--ids","1"]).is_none()
+    assert parse(["--model","x","--sha256",q.clone(),"--k-precision","f16","--max-tokens","1","--ids","1"]).is_none()
+    assert parse(["--model","x","--k-precision","f16","--max-tokens","1","--ids","1"]).is_none()
+    assert parse(["--model","x","--sha256",sha.clone(),"--rope","linear:2","--k-precision","f16","--max-tokens","1","--ids","1"]).is_none()
+    assert parse(["--model","x","--sha256",sha.clone(),"--rope","linear:4","--max-tokens","1","--ids","1"]).is_some()
+    assert parse(["--model","x","--sha256",sha.clone(),"--rope","linear:8","--max-tokens","1","--ids","1"]).is_none()
+    assert parse(["--model","x","--flash-attn","true","--max-tokens","1","--ids","1"]).is_none()
 }

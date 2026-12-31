@@ -15,10 +15,16 @@ pub fn settings()->Vec<Setting>{
     [Setting{flag:"--context",field:"context",env:"ALTRA_GENERATE_CONTEXT",unit:"tokens",default_value:"prompt_count + max_tokens",min:1,max:altra.feature_flags.CONTEXT_MAX},
      Setting{flag:"--max-tokens",field:"max_tokens",env:"ALTRA_GENERATE_MAX_TOKENS",unit:"tokens",default_value:"required unless provided by profile or opted-in environment",min:1,max:altra.feature_flags.STEPS_MAX},
      Setting{flag:"--threads",field:"threads",env:"ALTRA_GENERATE_THREADS",unit:"workers",default_value:"1",min:1,max:altra.feature_flags.THREAD_MAX},
-     Setting{flag:"--mode",field:"mode",env:"ALTRA_GENERATE_MODE",unit:"enum",default_value:altra.feature_flags.DEFAULT_MODE,min:0,max:0}]
+     Setting{flag:"--mode",field:"mode",env:"ALTRA_GENERATE_MODE",unit:"enum",default_value:altra.feature_flags.DEFAULT_MODE,min:0,max:0},
+     Setting{flag:"--k-precision",field:"k_precision",env:"ALTRA_GENERATE_K_PRECISION",unit:"enum",default_value:"f32",min:0,max:0},
+     Setting{flag:"--v-precision",field:"v_precision",env:"ALTRA_GENERATE_V_PRECISION",unit:"enum",default_value:"f32",min:0,max:0},
+     Setting{flag:"--rope",field:"rope",env:"ALTRA_GENERATE_ROPE",unit:"enum",default_value:"original",min:0,max:0}]
+}
+priv fn enum_options(flag:str)->Vec<str>{
+    match flag{"--mode"=>altra.feature_flags.modes(),"--k-precision"|"--v-precision"=>["f32","f16","bf16"],"--rope"=>["none","original","linear:2","linear:4"],_=>[]}
 }
 pub fn valid(s:Setting,v:str)->bool{
-    if s.flag=="--mode"{return altra.feature_flags.valid_mode(v)}
+    if s.unit=="enum"{return enum_options(s.flag).contains(v)}
     let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return false}
     if v.len()==0||v.len()>20{return false}
     for b in std.bytes.of_str(v){if b<48||b>57{return false}}
@@ -78,18 +84,20 @@ pub fn schema()->str{
     let rows=settings()
     for i in 0..rows.len(){
         let s=rows[i];if i>0{out.push(",")}
-        let bounds=if s.flag=="--mode"{"\"values\":${std.json.encode(altra.feature_flags.modes())}"}else{"\"minimum\":${s.min},\"maximum\":${s.max}"}
+        let bounds=if s.unit=="enum"{"\"values\":${std.json.encode(enum_options(s.flag))}"}else{"\"minimum\":${s.min},\"maximum\":${s.max}"}
         out.push("{\"cli\":${std.json.encode(s.flag)},\"profile\":${std.json.encode(s.flag[2..s.flag.len()])},\"environment\":${std.json.encode(s.env)},\"field\":${std.json.encode(s.field)},\"units\":${std.json.encode(s.unit)},\"default\":${std.json.encode(s.default_value)},$bounds}")
     }
     out.push("],\"input\":{\"model\":\"explicit local path; never environment/profile\",\"sha256\":\"optional explicit expected digest; exact pinned families independently require identity\",\"prompt\":\"exactly one text/IDs/file/stdin/independent interactive source\",\"max_input_bytes\":${altra.feature_flags.INPUT_BYTES_MAX},\"id_max_exclusive\":${altra.feature_flags.ID_MAX_EXCLUSIVE},\"tokenizer\":\"model-selected only; unsupported tokenizer refuses\"},\"http\":{\"context_tokens\":${HTTP_CONTEXT},\"max_prompt_tokens\":${HTTP_PROMPT_MAX},\"max_output_tokens\":${HTTP_OUTPUT_MAX},\"workers\":1,\"arithmetic\":\"fixed by server route\",\"identity\":\"server pinned artifact; explicit alias on OpenAI request\",\"request_overrides\":[\"max_tokens\"],\"unsupported_overrides\":\"strict refusal; no profile/environment request settings\"},\"effective\":\"ALTRA feature-state on successful CLI; native HTTP capabilities active_configuration; no universal compatibility\",\"evidence_tier\":\"scoped-native-existing-routes\"}\n")
     out
 }
+priv fn enum_text(flag:str)->str{let out="";for v in enum_options(flag){if out.len()>0{out.push("|")};out.push(v)};out}
 pub fn help()->str{
     let out="Ordinary generation configuration: explicit CLI > opted-in environment > explicit profile > ordinary defaults. Use --env first, then optional --config FILE or --named-profile DIR NAME REVISION. Model and prompt are never sourced from environment.\n"
     for s in settings(){
-        let bounds=if s.flag=="--mode"{"scalar|fast|fused|q8a|compat|q8zen4"}else{"${s.min}..${s.max}"}
+        let bounds=if s.unit=="enum"{enum_text(s.flag)}else{"${s.min}..${s.max}"}
         out.push("${s.flag} $bounds (${s.unit})  default: ${s.default_value}; env: ${s.env}\n")
     }
+    out.push("Reduced K/V requires exact pinned Tiny scalar SHA; Qwen2 mixed precision remains diagnostic-only after a quality divergence, one worker, context <=128 and output <=16. Linear RoPE requires explicit derived Llama digest and matching metadata, scalar/F32, raw IDs. No automatic scaling, arbitrary batch sizes, context shift or flash attention.\n")
     out.push("HTTP uses fixed server context ${HTTP_CONTEXT}, one worker, request output 1..${HTTP_OUTPUT_MAX}, prompt up to ${HTTP_PROMPT_MAX} IDs. No profile/environment per-request overrides. See generation-config-schema.\n")
     out
 }
@@ -97,12 +105,12 @@ pub fn man()->str{
     ".TH ALTRA-GENERATION 1\n.SH NAME\naltra generation configuration\n.SH SYNOPSIS\n.B altra generate\n[--env] [--config FILE] --model MODEL --max-tokens N --ids ID...\n.SH OPTIONS\n.nf\n${help()}.fi\n.SH VALIDATION\nExact family limits and model identity still apply.\n"
 }
 test "opt-in values obey explicit CLI profile and opaque source ordering"{
-    let .Some(x)=merge(["--config","p","--model","m","--threads","2","--prompt","--mode"],[.Some("64"),.Some("3"),.Some("bad"),.Some("fast")]) else{assert false;return}
+    let .Some(x)=merge(["--config","p","--model","m","--threads","2","--prompt","--mode"],[.Some("64"),.Some("3"),.Some("bad"),.Some("fast"),.None,.None,.None]) else{assert false;return}
     assert x.args==["--config","p","--context","64","--max-tokens","3","--mode","fast","--model","m","--threads","2","--prompt","--mode"]
     assert x.used==["context","max_tokens","mode"]&&x.shadowed==["threads"]
-    assert merge(["--model","m","--ids","1"],[.Some("0"),.None,.None,.None]).is_none()
-    assert merge(["--model","m","--ids","1"],[.None,.Some("1"),.None,.Some("gpu")]).is_none()
-    assert merge(["--model","m","--stdin","--threads","1"],[.None,.None,.Some("invalid"),.None]).is_some()
+    assert merge(["--model","m","--ids","1"],[.Some("0"),.None,.None,.None,.None,.None,.None]).is_none()
+    assert merge(["--model","m","--ids","1"],[.None,.Some("1"),.None,.Some("gpu"),.None,.None,.None]).is_none()
+    assert merge(["--model","m","--stdin","--threads","1"],[.None,.None,.Some("invalid"),.None,.None,.None,.None]).is_some()
     assert budget(4,2,6)&&!budget(4,3,6)&&!budget(8192,1,8192)
     assert http_budget(64,16)&&!http_budget(65,1)&&!http_budget(1,17)
 }

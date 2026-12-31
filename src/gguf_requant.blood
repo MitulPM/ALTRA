@@ -109,11 +109,13 @@ priv fn recipes(selectors:[str])->Vec<Recipe> fails {RequantError}{
     }
     result
 }
-priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str])->RequantPlan
+priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str],profile:altra.importance_quant.Profile)->RequantPlan
     fails {RequantError,MergeError}{
     if target!=MIXED&&(!requant_target(target)||!altra.quant_encode.can_encode(target)){fail RequantError.UnsupportedTarget}
     if selectors.len()==0||selectors.len()>262144{fail RequantError.Selection}
     let mixed=target==MIXED
+    let calibrated=profile.layers!=0
+    if calibrated&&(!mixed||profile.source_sha256!=expected||!altra.local_artifact.valid_sha(profile.sha256)||!altra.local_artifact.valid_sha(profile.prompt_sha256)){fail RequantError.Selection}
     let rules=if mixed{recipes(selectors)?}else{Vec.new<Recipe>()}
     let hits=Vec.filled<u64>(rules.len(),0)
     let all=!mixed&&selectors.len()==1&&selectors[0]=="all-linear"
@@ -155,6 +157,12 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
             wanted=found==1&&!keep
         }else if !all{for key in selectors{if key==t.name{wanted=true}}}
         if wanted&&!eligible(t,selected_code){fail RequantError.Selection}
+        if calibrated{
+            let expected_code=altra.importance_quant.expected_code(profile,t.name)
+            if wanted{
+                if expected_code!=.Some(selected_code)||t.dims[0]!=profile.cols{fail RequantError.Selection}
+            }else if expected_code.is_some(){fail RequantError.Selection}
+        }
         let code=if wanted{selected_code}else{t.type_code}
         let size=t.byte_len
         if wanted{
@@ -170,6 +178,7 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
     }
     if changed==0||(!mixed&&!all&&changed!=selectors.len()){fail RequantError.Selection}
     for n in hits{if n==0{fail RequantError.Selection}}
+    if calibrated&&changed!=profile.layers{fail RequantError.Selection}
     let recipe=""
     if mixed{
         let text="ALTRA-QUANT-RECIPE-v1\n"
@@ -181,6 +190,10 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
     if !qversion_missing&&altra.gguf.metadata_uint(source.prefix,h,"general.quantization_version")!=.Ok(2){fail RequantError.PriorQuantization}
     let count:u64=2+if qversion_missing{1}else{0}
     let header_bytes:u64=24+12+"altra.requant.source_sha256".len()+8+expected.len()+if mixed{12+"altra.requant.recipe_sha256".len()+8+recipe.len()}else{12+"altra.requant.target_type".len()+4}
+    if calibrated{
+        count+=2
+        header_bytes=checked_add(header_bytes,12+"altra.requant.importance_sha256".len()+8+profile.sha256.len()+12+"altra.requant.calibration_ids_sha256".len()+8+profile.prompt_sha256.len())?
+    }
     if qversion_missing{header_bytes=checked_add(header_bytes,12+"general.quantization_version".len()+4)?}
     for m in h.metadata{
         if m.key.starts_with("altra.requant."){fail RequantError.PriorQuantization}
@@ -202,6 +215,10 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
     if qversion_missing{write_string(mut b,"general.quantization_version");b.push_u32_le(4);b.push_u32_le(2)}
     write_string(mut b,"altra.requant.source_sha256");b.push_u32_le(8);write_string(mut b,expected)
     if mixed{write_string(mut b,"altra.requant.recipe_sha256");b.push_u32_le(8);write_string(mut b,recipe)}else{write_string(mut b,"altra.requant.target_type");b.push_u32_le(4);b.push_u32_le(target)}
+    if calibrated{
+        write_string(mut b,"altra.requant.importance_sha256");b.push_u32_le(8);write_string(mut b,profile.sha256)
+        write_string(mut b,"altra.requant.calibration_ids_sha256");b.push_u32_le(8);write_string(mut b,profile.prompt_sha256)
+    }
     for i in 0..h.tensors.len(){
         let t=h.tensors[i];let p=plans[i]
         write_string(mut b,t.name);b.push_u32_le(t.dims.len().to_u32())
@@ -214,14 +231,20 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
 }
 // Shared deterministic encoder; independent post-write pass recomputes each
 // selected source row, compares encoded bytes, and dequantizes every block.
-priv fn encode_source_row(src:[u8],source:u32,target:u32,mut row:[f32],mut packed:[u8])
+priv fn encode_source_row(src:[u8],source:u32,target:u32,weights:[f32],mut row:[f32],mut packed:[u8])
     fails {altra.cpu.CpuError}{
     let .Some(layout)=altra.quant_formats.layout(source) else{fail altra.cpu.CpuError.UnsupportedFormat}
     if row.len()%layout.elements!=0||src.len()!=row.len()/layout.elements*layout.bytes{fail altra.cpu.CpuError.Shape}
     for i in 0..row.len()/layout.elements{altra.quant_formats.decode_block(source,src[i*layout.bytes..(i+1)*layout.bytes],mut row[i*layout.elements..(i+1)*layout.elements])?}
-    altra.quant_encode.encode_row(target,row,mut packed)?
+    if weights.len()==0{altra.quant_encode.encode_row(target,row,mut packed)?}
+    else{
+        if target!=12||weights.len()!=row.len()||row.len()%256!=0||packed.len()!=row.len()/256*144{fail altra.cpu.CpuError.Shape}
+        for i in 0..row.len()/256{
+            let _=altra.quant_kencode.importance_q4_block(row[i*256..(i+1)*256],weights[i*256..(i+1)*256],mut packed[i*144..(i+1)*144])?
+        }
+    }
 }
-priv fn stream_payload(source_fd:std.os.Fd,out_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPlan,mut sha:std.crypto.Sha256)
+priv fn stream_payload(source_fd:std.os.Fd,out_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPlan,profile:altra.importance_quant.Profile,mut sha:std.crypto.Sha256)
     needs {std.sys.Fs} fails {std.sys.IoError,altra.cpu.CpuError,RequantError,MergeError}{
     let pos:u64=0
     for i in 0..h.tensors.len(){
@@ -233,10 +256,11 @@ priv fn stream_payload(source_fd:std.os.Fd,out_fd:std.os.Fd,h:altra.gguf.ModelHe
             let .Some(dst_stride)=altra.quant_formats.row_bytes(dst.code,t.dims[0]) else{fail RequantError.Selection}
             let row=Vec.filled<f32>(t.dims[0],0.0)
             let packed=Vec.filled<u8>(dst_stride,0)
+            let weights=altra.importance_quant.for_tensor(profile,t.name,dst.code)
             for r in 0..t.dims[1]{
                 if std.tasks.scope_cancelled(){fail RequantError.Cancelled}
                 let raw=std.sys.Fs.read_exact_at(source_fd,t.offset+r*src_stride,src_stride)?
-                encode_source_row(raw,t.type_code,dst.code,mut row,mut packed)?
+                encode_source_row(raw,t.type_code,dst.code,weights,mut row,mut packed)?
                 write_digest(out_fd,mut sha,packed)?
             }
         }else{
@@ -251,7 +275,7 @@ priv fn stream_payload(source_fd:std.os.Fd,out_fd:std.os.Fd,h:altra.gguf.ModelHe
     }
     pad(out_fd,mut sha,p.payload-pos)?
 }
-priv fn verify_requant(source_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPlan,temp:std.path.OsPath,sha:str)
+priv fn verify_requant(source_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPlan,profile:altra.importance_quant.Profile,temp:std.path.OsPath,sha:str)
     needs {std.sys.Fs} fails {std.sys.IoError,RequantError,MergeError,altra.cpu.CpuError}{
     let fd=std.sys.Fs.open_os(temp,.ReadNonBlockNoFollow)?
     defer{std.sys.Fs.close_quiet(move fd)}
@@ -274,11 +298,12 @@ priv fn verify_requant(source_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPla
             let row=Vec.filled<f32>(t.dims[0],0.0)
             let packed=Vec.filled<u8>(dst_stride,0)
             let decoded=Vec.filled<f32>(layout.elements,0.0)
+            let weights=altra.importance_quant.for_tensor(profile,t.name,planned.code)
             for r in 0..t.dims[1]{
                 if std.tasks.scope_cancelled(){fail RequantError.Cancelled}
                 let raw=std.sys.Fs.read_exact_at(source_fd,t.offset+r*src_stride,src_stride)?
                 let generated=std.sys.Fs.read_exact_at(fd,written.offset+r*dst_stride,dst_stride)?
-                encode_source_row(raw,t.type_code,planned.code,mut row,mut packed)?
+                encode_source_row(raw,t.type_code,planned.code,weights,mut row,mut packed)?
                 if generated!=packed{fail RequantError.VerifyFailed}
                 for block in 0..t.dims[0]/layout.elements{
                     altra.quant_formats.decode_block(planned.code,generated[block*layout.bytes..(block+1)*layout.bytes],mut decoded)?
@@ -300,6 +325,17 @@ priv fn verify_requant(source_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:RequantPla
 }
 pub fn requantize(input:str,output:str,expected:str,target:u32,selectors:[str])->RequantResult
     needs {std.sys.Fs} fails {std.sys.IoError,RequantError,MergeError,altra.cpu.CpuError}{
+    let profile=altra.importance_quant.empty()
+    requantize_with_profile(input,output,expected,target,selectors,profile)?
+}
+pub fn requantize_importance(input:str,output:str,expected:str,profile:altra.importance_quant.Profile)->RequantResult
+    needs {std.sys.Fs} fails {std.sys.IoError,RequantError,MergeError,altra.cpu.CpuError}{
+    if profile.layers==0{fail RequantError.Selection}
+    let selectors=altra.importance_quant.rules(profile)
+    requantize_with_profile(input,output,expected,MIXED,selectors,profile)?
+}
+priv fn requantize_with_profile(input:str,output:str,expected:str,target:u32,selectors:[str],profile:altra.importance_quant.Profile)->RequantResult
+    needs {std.sys.Fs} fails {std.sys.IoError,RequantError,MergeError,altra.cpu.CpuError}{
     if !altra.local_artifact.valid_sha(expected)||!requant_plain_ancestors(input)||!requant_plain_ancestors(output)||input==output{fail RequantError.Selection}
     let parent=output_parent(output)?
     let identity=std.sys.Fs.lstat(parent)?
@@ -309,7 +345,7 @@ pub fn requantize(input:str,output:str,expected:str,target:u32,selectors:[str])-
     if st.kind!=.File||st.len==0||st.len>REQUANT_CAP{fail RequantError.SourceLimit}
     ensure_same(input,src,st)?
     let source=read_source(src,st.len)?
-    let p=requant_plan(source,target,expected,selectors)?
+    let p=requant_plan(source,target,expected,selectors,profile)?
     let input_hash=digest_fd(src,st.len)?
     if input_hash!=expected{fail RequantError.SourceHash}
     ensure_same(input,src,st)?
@@ -319,10 +355,10 @@ pub fn requantize(input:str,output:str,expected:str,target:u32,selectors:[str])-
     defer{std.sys.Fs.close_quiet(move fd)}
     let sha=std.crypto.Sha256.new()
     write_digest(fd,mut sha,p.header)?
-    stream_payload(src,fd,source.h,p,mut sha)?
+    stream_payload(src,fd,source.h,p,profile,mut sha)?
     std.sys.Fs.sync(fd,.Stable)?
     let hash=std.enc.hex_str(sha.finish())
-    verify_requant(src,source.h,p,tp,hash)?
+    verify_requant(src,source.h,p,profile,tp,hash)?
     ensure_same(input,src,st)?
     // Rehash source after every payload comparison; same FD exact digest.
     if digest_fd(src,st.len)?!=input_hash{fail RequantError.Changed}
@@ -368,7 +404,8 @@ priv fn plan_file(input:str,sha:str,target:u32,selectors:[str])->str needs {std.
     if st.kind!=.File||st.len==0||st.len>REQUANT_CAP{fail RequantError.SourceLimit}
     ensure_same(input,fd,st)?
     let source=read_source(fd,st.len)?
-    let p=requant_plan(source,target,sha,selectors)?
+    let profile=altra.importance_quant.empty()
+    let p=requant_plan(source,target,sha,selectors,profile)?
     if digest_fd(fd,st.len)?!=sha{fail RequantError.SourceHash}
     ensure_same(input,fd,st)?
     let out="{\"schema\":1,\"input_sha256\":\"$sha\",\"input_bytes\":${st.len},\"estimated_output_bytes\":${p.header.len()+p.payload},\"changed_tensors\":${p.changed},\"requantized_tensors\":${p.requantized},\"target_code\":${if target==MIXED{"null"}else{"$target"}},\"recipe_sha256\":${if p.recipe_sha256==""{"null"}else{std.json.encode(p.recipe_sha256)}},\"dry_run\":true,\"payload_written\":false,\"tensor_plan\":["

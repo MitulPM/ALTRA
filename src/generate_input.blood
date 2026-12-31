@@ -133,6 +133,7 @@ priv fn run_prompt(base:[str],text:str,format:altra.generation_output.Format)->u
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
     if text.len()==0||text.len()>MAX_INPUT{return 2}
     let .Some(probe)=with_ids(base,["1"]) else{return 2}
+    if probe.rope!=.Original{std.sys.Stdio.eprintln("Explicit linear RoPE currently admits raw token IDs only.");return 2}
     if !pin(mut probe){return 2}
     let .Some(ids)=altra.unified.prompt_ids(probe.model,text) else{std.sys.Stdio.eprintln("Text tokenizer unavailable or invalid for this exact model. Use --ids.");return 2}
     if ids.len()==0||ids.len()>altra.feature_flags.CONTEXT_MAX{return 2}

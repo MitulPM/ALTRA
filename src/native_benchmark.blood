@@ -1,0 +1,146 @@
+namespace altra.native_benchmark
+
+// The ordinary reference graphs are measured directly, not benchmarked via
+// an external executable and not represented by a synthetic microkernel.
+priv struct Config{kind:str,path:str,sha:str,context:u64,steps:u64,repeats:u64,clients:u64,format:str,mode:str,ids:Vec<u64>}
+priv fn parse(xs:[str])->Option<Config>{
+    if xs.len()<10||xs.len()>73{return .None}
+    let kind=xs[0];if kind!="tiny"&&kind!="qwen2"{return .None}
+    if xs[1].len()==0||xs[1].len()>4096||xs[1].starts_with("-")||!altra.local_artifact.valid_sha(xs[2]){return .None}
+    let context=std.num.parse_u64(xs[3])??0;let steps=std.num.parse_u64(xs[4])??0
+    let repeats=std.num.parse_u64(xs[5])??0;let clients=std.num.parse_u64(xs[6])??0
+    let input_count=xs.len()-9
+    if context==0||context>128||steps==0||steps>16||repeats==0||repeats>5||clients==0||clients>2||input_count>64||input_count+steps>context{return .None}
+    if xs[7]!="json"&&xs[7]!="csv"{return .None}
+    if kind=="tiny"{
+        if context!=128||!(xs[8]=="scalar"||xs[8]=="fast")||xs[2]!="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"{return .None}
+    }else if xs[8]!="q8zen4"||xs[2]!=altra.llama_dense.qwen_official_sha(){return .None}
+    let ids=Vec.new<u64>();let vocab=if kind=="tiny"{32000u64}else{151936u64}
+    for raw in xs[9..xs.len()]{let n=std.num.parse_u64(raw)??std.u64.MAX;if n>=vocab{return .None};ids.push(n)}
+    .Some(Config{kind:kind.clone(),path:xs[1].clone(),sha:xs[2].clone(),context:context,steps:steps,repeats:repeats,clients:clients,format:xs[7].clone(),mode:xs[8].clone(),ids:move ids})
+}
+priv struct Sample{repeat:u64,phase:str,client:u64,model_setup:u64,queue_wait:u64,state_setup:u64,prefill:u64,first:u64,decode:u64,total:u64,intervals:Vec<u64>,output:Vec<u64>,finish:str}
+priv fn sample_valid(s:Sample,steps:u64,eos:bool)->bool{
+    if s.output.len()==0||s.output.len()>steps||(!eos&&s.output.len()!=steps)||s.intervals.len()+1!=s.output.len(){return false}
+    let sum:u64=0;for interval in s.intervals{if interval==0{return false};sum+=interval}
+    s.first>0&&s.prefill>0&&s.state_setup<=s.first&&s.prefill<=s.first-s.state_setup&&s.decode==sum&&s.total>=s.first+s.decode
+}
+// Two concurrent task submissions are real independent producer tasks; the
+// consumer services both FIFO, one graph at a time, after admission. No claim
+// of parallel graph execution or a concurrent-network arrival benchmark.
+priv struct Arrival{client:u64,at:u64}
+priv fn arrivals(clients:u64)->Vec<Arrival> needs {std.tasks.Tasks,std.sys.Clock}{
+    if clients==1{return [Arrival{client:0,at:std.perf.now_ns()}]}
+    let out=scope {
+        let task=fork{Arrival{client:1,at:std.perf.now_ns()}}
+        let first=Arrival{client:0,at:std.perf.now_ns()}
+        let second=std.tasks.Task.join_ok(move task)
+        if first.at<=second.at{[first,second]}else{[second,first]}
+    }
+    out
+}
+priv fn tiny_turn(c:Config,map:altra.session.MappedModel,h:altra.gguf.ModelHeader,repeat:u64,phase:str,client:u64,submitted:u64)->Sample
+    needs {std.sys.Fs,std.sys.Clock} fails {altra.reference.ReferenceError,altra.cpu.CpuError}{
+    let start=std.perf.now_ns();let state=altra.reference.state_new();let setup=std.perf.now_ns()
+    let bytes=altra.session.view_of(map);let logits=Vec.new<f32>()
+    for id in c.ids{logits=altra.reference.step(bytes,h,mut state,id,c.mode=="fast")?;if !altra.session.unchanged(map){fail altra.reference.ReferenceError.BadTensor}}
+    let pref=std.perf.now_ns();let outputs=Vec.new<u64>();let intervals=Vec.new<u64>()
+    let first:u64=0;let previous:u64=0
+    for i in 0..c.steps{
+        let id=altra.reference.greedy(logits)?
+        if !altra.session.unchanged(map){fail altra.reference.ReferenceError.BadTensor}
+        outputs.push(id);let now=std.perf.now_ns()
+        if i==0{first=now-start}else{intervals.push(now-previous)};previous=now
+        if id==2||i+1==c.steps{break}
+        logits=altra.reference.step(bytes,h,mut state,id,c.mode=="fast")?
+    }
+    let eos=outputs[outputs.len()-1]==2
+    Sample{repeat:repeat,phase:phase.clone(),client:client,model_setup:if phase=="cold"{start-submitted}else{0},queue_wait:if phase=="cold"{0}else{start-submitted},state_setup:setup-start,prefill:pref-setup,first:first,decode:previous-start-first,total:std.perf.now_ns()-start,intervals:move intervals,output:move outputs,finish:if eos{"eos"}else{"length"}}
+}
+priv fn tiny_repeat(c:Config,repeat:u64,mut samples:Vec<Sample>)->bool
+    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    let start=std.perf.now_ns();let map=altra.session.open(c.path,64*1024*1024,16*1024*1024)?
+    defer{let _:Option<()>=try altra.session.close(move map)}
+    let .Some(digest)=altra.session.digest(map) else{return false}
+    if std.enc.hex_str(digest)!=c.sha{return false}
+    let bytes=altra.session.view_of(map);let .Ok(h)=altra.gguf.inspect(bytes) else{return false}
+    altra.reference.validate_model(bytes,h)?
+    let cold=tiny_turn(c,map,h,repeat,"cold",0,start)?
+    if !sample_valid(cold,c.steps,cold.finish=="eos"){return false};samples.push(move cold)
+    for a in arrivals(c.clients){let warm=tiny_turn(c,map,h,repeat,"warm",a.client,a.at)?;if !sample_valid(warm,c.steps,warm.finish=="eos"){return false};samples.push(move warm)}
+    altra.session.unchanged(map)
+}
+priv fn qwen_turn(c:Config,p:altra.llama_dense.Program,repeat:u64,phase:str,client:u64,submitted:u64)->Sample
+    needs {std.sys.Fs,std.sys.Clock} fails {altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError}{
+    let start=std.perf.now_ns();let cursor=altra.llama_dense.qwen_stream_open(p,c.ids.len(),c.steps)?;let setup=std.perf.now_ns()
+    let deadline=start+120000000000
+    for id in c.ids{altra.llama_dense.qwen_stream_prefill(p,mut cursor,id,deadline)?}
+    let pref=std.perf.now_ns();let outputs=Vec.new<u64>();let intervals=Vec.new<u64>()
+    let first:u64=0;let previous:u64=0
+    for i in 0..c.steps{
+        let id=altra.llama_dense.qwen_stream_next(p,mut cursor,deadline)?
+        outputs.push(id);let now=std.perf.now_ns()
+        if i==0{first=now-start}else{intervals.push(now-previous)};previous=now
+        if altra.llama_dense.qwen_end(id){break}
+    }
+    if !altra.llama_dense.qwen_program_unchanged(p){fail .StaleModel}
+    let eos=altra.llama_dense.qwen_end(outputs[outputs.len()-1])
+    Sample{repeat:repeat,phase:phase.clone(),client:client,model_setup:if phase=="cold"{start-submitted}else{0},queue_wait:if phase=="cold"{0}else{start-submitted},state_setup:setup-start,prefill:pref-setup,first:first,decode:previous-start-first,total:std.perf.now_ns()-start,intervals:move intervals,output:move outputs,finish:if eos{"eos"}else{"length"}}
+}
+priv fn qwen_repeat(c:Config,repeat:u64,mut samples:Vec<Sample>)->bool
+    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError}{
+    let start=std.perf.now_ns();let fit=altra.llama_dense.preflight(c.path,c.context)?
+    let raw=altra.session.open(c.path,675710816,fit.workspace_bytes)?
+    let p=altra.llama_dense.compile(move raw,c.context)?
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=c.sha||!altra.llama_dense.qwen_program_unchanged(p){return false}
+    let cold=qwen_turn(c,p,repeat,"cold",0,start)?
+    if !sample_valid(cold,c.steps,cold.finish=="eos"){return false};samples.push(move cold)
+    for a in arrivals(c.clients){let warm=qwen_turn(c,p,repeat,"warm",a.client,a.at)?;if !sample_valid(warm,c.steps,warm.finish=="eos"){return false};samples.push(move warm)}
+    altra.llama_dense.qwen_program_unchanged(p)
+}
+priv fn numbers(xs:[u64],separator:str)->str{let out="";for i in 0..xs.len(){if i>0{out.push(separator)};out.push("${xs[i]}")};out}
+priv fn identity_model(c:Config)->str{if c.kind=="tiny"{"stories15m-q8"}else{"qwen25-05b-q8"}}
+priv fn arch_name()->str{match std.os.host_cpu(){.X86_64=>"x86_64",.Aarch64=>"aarch64"}}
+priv fn os_name()->str{match std.os.target(){.Linux=>"linux",.MacOs=>"macos",.Windows=>"windows",.Wasm=>"wasm"}}
+priv fn effective(c:Config)->str{if c.kind=="qwen2"{"q8zen4"}else if c.mode=="scalar"{"f32-scalar"}else{"f32-simd"}}
+priv fn json(c:Config,build:altra.local_artifact.Fingerprint,scope:str,rows:[Sample],ok:bool)->str{
+    let out="{\"schema\":1,\"status\":${std.json.encode(if ok{"completed"}else{"refused-or-inconsistent"})},\"model\":${std.json.encode(identity_model(c))},\"model_sha256\":${std.json.encode(c.sha)},\"binary_sha256\":${std.json.encode(build.sha256)},\"binary_bytes\":${build.bytes},\"build_identity_scope\":${std.json.encode(scope)},\"os\":${std.json.encode(os_name())},\"cpu_arch\":${std.json.encode(arch_name())},\"backend\":\"cpu\",\"arithmetic\":${std.json.encode(effective(c))},\"requested_mode\":${std.json.encode(c.mode)},\"context\":${c.context},\"max_output\":${c.steps},\"prompt_ids\":[${numbers(c.ids,",")}],\"prompt_count\":${c.ids.len()},\"sampler\":\"greedy\",\"seed\":null,\"seed_used\":false,\"repeats\":${c.repeats},\"warm_offered_concurrency\":${c.clients},\"max_active_graphs\":1,\"producer_overlap_measured\":false,\"warm_fresh_kv\":true,\"cold_os_page_cache_controlled\":false,\"queue_kind\":\"bounded-in-process-fifo-independent-producers\",\"graph_workers\":1,\"external_comparison\":false,\"samples\":["
+    for i in 0..rows.len(){let s=rows[i];if i>0{out.push(",")}
+        out.push("{\"repeat\":${s.repeat},\"phase\":${std.json.encode(s.phase)},\"client\":${s.client},\"model_setup_ns\":${s.model_setup},\"queue_wait_ns\":${s.queue_wait},\"state_setup_ns\":${s.state_setup},\"prefill_ns\":${s.prefill},\"first_token_ready_ns\":${s.first},\"first_token_from_submission_ns\":${s.first+s.queue_wait+s.model_setup},\"decode_ns\":${s.decode},\"request_elapsed_ns\":${s.total},\"end_to_end_ns\":${s.total+s.queue_wait+s.model_setup},\"decode_intervals_ns\":[${numbers(s.intervals,",")}],\"output_ids\":[${numbers(s.output,",")}],\"generated_count\":${s.output.len()},\"finish_reason\":${std.json.encode(s.finish)}}")
+    }
+    out.push("]}\n");out
+}
+priv fn csv(c:Config,build:altra.local_artifact.Fingerprint,scope:str,rows:[Sample],ok:bool)->str{
+    let out="status,model,model_sha256,binary_sha256,binary_bytes,build_identity_scope,os,cpu_arch,backend,arithmetic,requested_mode,context,max_output,prompt_ids,prompt_count,sampler,seed,seed_used,repeats,warm_offered_concurrency,max_active_graphs,producer_overlap_measured,graph_workers,warm_fresh_kv,cold_os_page_cache_controlled,queue_kind,external_comparison,repeat,phase,client,model_setup_ns,queue_wait_ns,state_setup_ns,prefill_ns,first_token_ready_ns,first_token_from_submission_ns,decode_ns,request_elapsed_ns,end_to_end_ns,decode_intervals_ns,output_ids,generated_count,finish_reason\n"
+    for s in rows{
+        out.push("${if ok{"completed"}else{"refused-or-inconsistent"}},${identity_model(c)},${c.sha},${build.sha256},${build.bytes},$scope,${os_name()},${arch_name()},cpu,${effective(c)},${c.mode},${c.context},${c.steps},${numbers(c.ids,";")},${c.ids.len()},greedy,,false,${c.repeats},${c.clients},1,false,1,true,false,bounded-in-process-fifo-independent-producers,false,${s.repeat},${s.phase},${s.client},${s.model_setup},${s.queue_wait},${s.state_setup},${s.prefill},${s.first},${s.first+s.queue_wait+s.model_setup},${s.decode},${s.total},${s.total+s.queue_wait+s.model_setup},${numbers(s.intervals,";")},${numbers(s.output,";")},${s.output.len()},${s.finish}\n")
+    }
+    out
+}
+pub fn run(args:[str])->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.host.MemoryIo} fails {std.sys.IoError}{
+    let .Some(c)=parse(args) else{std.sys.Stdio.eprintln("bench-native <tiny|qwen2> <model> <sha256> <context> <max-output> <repeats 1..5> <warm-clients 1..2> <json|csv> <scalar|fast|q8zen4> <IDs...>");return 2}
+    if c.clients>std.tasks.Tasks.width(){return 2}
+    let (identity,scope)=altra.doctor_json.benchmark_identity();let .Some(build)=identity else{return 2}
+    let rows=Vec.new<Sample>();let ok=true
+    for repeat in 0..c.repeats{
+        let result:Option<bool>=if c.kind=="tiny"{try tiny_repeat(c,repeat,mut rows)}else{try qwen_repeat(c,repeat,mut rows)}
+        if result!=.Some(true){ok=false;break}
+    }
+    if rows.len()!=c.repeats*(1+c.clients){ok=false}
+    for i in 1..rows.len(){if rows[i].output!=rows[0].output{ok=false}}
+    if c.format=="json"{std.sys.Stdio.write_out(json(c,build,scope,rows,ok))?}else{std.sys.Stdio.write_out(csv(c,build,scope,rows,ok))?}
+    if ok{0}else{2}
+}
+test "native benchmark bounded exact artifact/configuration and decode timing accounting"{
+    let sha="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+    assert parse(["tiny","file",sha.clone(),"128","4","2","2","json","scalar","1"]).is_some()
+    assert parse(["tiny","file",sha.clone(),"129","4","2","2","json","scalar","1"]).is_none()
+    assert parse(["tiny","file",sha.clone(),"128","4","2","3","json","scalar","1"]).is_none()
+    assert parse(["tiny","file",sha.clone(),"128","4","2","2","json","q8zen4","1"]).is_none()
+    assert parse(["tiny","file",sha.clone(),"128","4","2","2","json","scalar","32000"]).is_none()
+    let sample=Sample{repeat:0,phase:"warm",client:1,model_setup:0,queue_wait:30,state_setup:2,prefill:10,first:15,decode:18,total:33,intervals:[8u64,10],output:[1u64,2,3],finish:"length"}
+    assert sample_valid(sample,3,false)&&!sample_valid(sample,4,false)
+}

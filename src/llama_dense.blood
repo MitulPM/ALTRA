@@ -191,7 +191,7 @@ priv fn allowed_matrix(code:u32,name:str)->bool {
         0|1|2|3|6|7|8|10|11|12|13|14|30=>true,
         // Scoped lower-bit reference path: exact validated FFN-down matrix
         // roles only. No embedding/output, norm, attention or GPU claim.
-        34|35|39|40|41|42|43|143=>name.starts_with("blk.")&&name.ends_with(".ffn_down.weight"),
+        16|17|18|19|20|21|22|23|29|34|35|39|40|41|42|43|143=>name.starts_with("blk.")&&name.ends_with(".ffn_down.weight"),
         _=>false
     }
 }
@@ -643,9 +643,10 @@ priv fn norm_heads(data:[u8],weights:Option<Span>,mut values:[f32],head:u64,epsi
         for j in 0..head{values[h*head+j]=normalized[j]}
     }
 }
-priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)->Vec<f32>
+priv fn graph_step_collect(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64])->Vec<f32>
     fails {Error,altra.cpu.CpuError,altra.kv.Error} {
     if !state.valid || state.identity!=identity||state.rope_factor!=g.rope_factor{fail Error.StateIdentity}
+    if moments.len()!=0&&moments.len()!=g.layers.len()*g.dims.feed_forward{fail Error.Shape}
     let pos=state.position
     if pos>=state.capacity{fail Error.ContextFull}
     if token>=g.dims.vocab{fail Error.TokenOutOfRange}
@@ -676,6 +677,14 @@ priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)
         let up=multiply(data,g.layers[i].up,zz,state.mode)?
         // Match the original frozen scalar order for the historical witness.
         for j in 0..gate.len(){gate[j]=gate[j]/(1.0+std.f32.exp(-gate[j]))*up[j]}
+        if moments.len()!=0{
+            for j in 0..gate.len(){
+                let v=gate[j].to_f64()
+                let at=i*g.dims.feed_forward+j
+                moments[at]+=v*v
+                if !std.f64.is_finite(moments[at]){fail Error.NonFinite}
+            }
+        }
         let down=multiply(data,g.layers[i].down,gate,state.mode)?
         for j in 0..x.len(){x[j]+=down[j]}
     }
@@ -686,6 +695,26 @@ priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)
     // layer slot and never read a future position. Prior committed slots stay.
     state.position+=1
     logits
+}
+priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)->Vec<f32> fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    let empty=Vec.new<f64>()
+    graph_step_collect(data,g,identity,mut state,token,mut empty)?
+}
+pub fn measure_ffn_importance(p:Program,tokens:[u64])->Vec<f64> needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    let g=p.graph
+    // Strict bounded ordinary Llama reference path only. Source identity is
+    // independently pinned by the caller, no other architecture/role claim.
+    if g.qwen2||g.qwen3||g.rope_factor!=1||g.dims.layers<2||g.dims.layers>32||g.dims.feed_forward>8192||tokens.len()==0||tokens.len()>128||tokens.len()>p.capacity{fail Error.Budget}
+    if !altra.session.unchanged(p.model){fail Error.StaleModel}
+    let state=state_for(g,p.identity,p.capacity,.Scalar)?
+    let moments=Vec.filled<f64>(g.dims.layers*g.dims.feed_forward,0.0)
+    for token in tokens{
+        if std.tasks.scope_cancelled(){fail Error.Budget}
+        let _=graph_step_collect(altra.session.view_of(p.model),g,p.identity,mut state,token,mut moments)?
+        if !altra.session.unchanged(p.model){fail Error.StaleModel}
+    }
+    for i in 0..moments.len(){moments[i]/=tokens.len().to_f64()}
+    moments
 }
 pub fn step(mut r:Runtime,token:u64)->Vec<f32>
     needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error} {
@@ -869,6 +898,53 @@ priv fn kv_step_checked(p:Program,mut state:State,id:u64)->Vec<f32>
     let out=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut state,id)?
     if !altra.session.unchanged(p.model){state.valid=false;fail .StaleModel}
     out
+}
+// Ordinary generation with actual independent typed cache storage or explicit
+// scaled Llama metadata. Reuses the exact graph and state validators; no
+// precision or scaling fallback and no stronger numerical-quality claim.
+pub fn ordinary_policy_generate(p:Program,c:altra.unified.Config,format:altra.generation_output.Format)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals}
+ fails {std.sys.IoError,Error,altra.cpu.CpuError,altra.kv.Error}{
+    if !altra.unified.policy_shape(c)||!altra.unified.alternate_policy(c){return 2}
+    let .Some(expected)=c.expected_sha else{return 2}
+    if std.enc.hex_32(p.identity)!=expected||p.capacity!=c.context||p.graph.rope_factor!=rope_factor(c.rope){return 2}
+    let mode:Mode=if c.rope==.Original{
+        if expected!=altra.openai_subset.official_sha()||p.graph.qwen2||p.graph.qwen3{return 2}
+        let .Some(m)=kv_precision_mode(p) else{return 2}
+        if !kv_run_valid(p,c.ids,c.steps){return 2}
+        m
+    }else{
+        if p.graph.qwen2||p.graph.qwen3||p.graph.rope_factor<=1{return 2}
+        .Scalar
+    }
+    for id in c.ids{if id>=p.graph.dims.vocab{return 2}}
+    let state=state_for_precision(p.graph,p.identity,p.capacity,mode,c.k_precision,c.v_precision)?
+    let w=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move w)}
+    let started=std.sys.Clock.now()
+    let logits=Vec.new<f32>()
+    for id in c.ids{
+        if altra.cancel.inspect(w,started,0)? is .Some(stop){return altra.cancel.cancelled(stop,"prefill",0)}
+        logits=kv_step_checked(p,mut state,id)?
+    }
+    let emitted=Vec.new<u64>()
+    let ended=false
+    for i in 0..c.steps{
+        if altra.cancel.inspect(w,started,0)? is .Some(stop){return altra.cancel.cancelled(stop,"decode",i)}
+        let n=kv_argmax(logits)?
+        if !altra.session.unchanged(p.model){return 2}
+        altra.generation_output.emit(mut emitted,n,format)?
+        if n==p.graph.dims.eos{ended=true;break}
+        if i+1==c.steps{break}
+        logits=kv_step_checked(p,mut state,n)?
+    }
+    if !altra.session.unchanged(p.model){return 2}
+    let allocated=altra.kv.allocated_payload_bytes(state.kv)
+    if allocated!=altra.kv.resident_bytes(state.kv){fail .StateIdentity}
+    let status=altra.generation_output.finish(c.model,c.expected_sha,emitted,format,ended)?
+    if status!=0{return status}
+    std.sys.Stdio.eprintln("ALTRA policy-storage {\"schema\":1,\"model_sha256\":${std.json.encode(expected)},\"K_precision\":${std.json.encode(altra.kv.precision_name(c.k_precision))},\"V_precision\":${std.json.encode(altra.kv.precision_name(c.v_precision))},\"rope_factor\":${state.rope_factor},\"committed_positions\":${state.position},\"reserved_kv_payload_bytes\":${altra.kv.reserved_bytes(state.kv)},\"allocated_kv_payload_bytes\":$allocated,\"f32_workspace_reservation\":true,\"prefill_batch\":1,\"decode_batch\":1,\"no_truncation\":true,\"no_context_reset\":true,\"quality_scope\":\"bounded explicit qualified graph path\"}")
+    0
 }
 pub fn kv_precision_generate(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precision,prompt:[u64],steps:u64)->str
  needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{

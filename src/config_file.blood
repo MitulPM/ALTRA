@@ -8,6 +8,9 @@ pub struct Profile {
     pub threads:Option<u64>
     pub steps:Option<u64>
     pub mode:Option<str>
+    pub k_precision:Option<str>
+    pub v_precision:Option<str>
+    pub rope:Option<str>
     pub scope_model:Option<str>
     pub scope_hardware:Option<str>
     pub scope_usage:Option<str>
@@ -27,7 +30,7 @@ pub fn same_scope(a:Profile,b:Profile)->bool{
 }
 pub fn parse(text:str)->Option<Profile> {
     if text.len()>8192{return .None}
-    let p=Profile{context:.None,threads:.None,steps:.None,mode:.None,scope_model:.None,scope_hardware:.None,scope_usage:.None}
+    let p=Profile{context:.None,threads:.None,steps:.None,mode:.None,k_precision:.None,v_precision:.None,rope:.None,scope_model:.None,scope_hardware:.None,scope_usage:.None}
     let lines=text.lines()
     if lines.len()==0||lines[0].trim()!="ALTRA_PROFILE_V1"{return .None}
     for i in 1..lines.len(){
@@ -39,6 +42,12 @@ pub fn parse(text:str)->Option<Profile> {
         if k=="mode"&&p.mode.is_none() {
             if !altra.feature_flags.valid_mode(v){return .None}
             p.mode=.Some(v.clone())
+        }else if k=="k-precision"&&p.k_precision.is_none(){
+            if altra.kv.precision(v).is_none(){return .None};p.k_precision=.Some(v.clone())
+        }else if k=="v-precision"&&p.v_precision.is_none(){
+            if altra.kv.precision(v).is_none(){return .None};p.v_precision=.Some(v.clone())
+        }else if k=="rope"&&p.rope.is_none(){
+            if altra.llama_dense.rope_policy(v).is_none(){return .None};p.rope=.Some(v.clone())
         }else if k=="model-sha256"&&p.scope_model.is_none(){
             if !altra.local_artifact.valid_sha(v){return .None};p.scope_model=.Some(v.clone())
         }else if k=="hardware-sha256"&&p.scope_hardware.is_none(){
@@ -69,7 +78,7 @@ pub fn read(path:str)->Option<Profile> needs {std.sys.Fs}{
 }
 pub fn merge(p:Profile,args:[str])->Vec<str>{
     let out=Vec.new<str>()
-    let has_context=false;let has_threads=false;let has_steps=false;let has_mode=false
+    let has_context=false;let has_threads=false;let has_steps=false;let has_mode=false;let has_k=false;let has_v=false;let has_rope=false
     let i:u64=0
     // Traverse only option keys, not opaque model/prompt values.
     while i<args.len(){
@@ -79,12 +88,18 @@ pub fn merge(p:Profile,args:[str])->Vec<str>{
         if k=="--threads"{has_threads=true}
         if k=="--max-tokens"{has_steps=true}
         if k=="--mode"{has_mode=true}
+        if k=="--k-precision"{has_k=true}
+        if k=="--v-precision"{has_v=true}
+        if k=="--rope"{has_rope=true}
         i+=2
     }
     if !has_context{if p.context is .Some(n){out.push("--context");out.push("${n}")}}
     if !has_threads{if p.threads is .Some(n){out.push("--threads");out.push("${n}")}}
     if !has_steps{if p.steps is .Some(n){out.push("--max-tokens");out.push("${n}")}}
     if !has_mode{if p.mode is .Some(n){out.push("--mode");out.push(n.clone())}}
+    if !has_k{if p.k_precision is .Some(n){out.push("--k-precision");out.push(n.clone())}}
+    if !has_v{if p.v_precision is .Some(n){out.push("--v-precision");out.push(n.clone())}}
+    if !has_rope{if p.rope is .Some(n){out.push("--rope");out.push(n.clone())}}
     for arg in args{out.push(arg.clone())}
     out
 }

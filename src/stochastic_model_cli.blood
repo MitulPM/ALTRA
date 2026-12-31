@@ -1,0 +1,18 @@
+namespace altra.stochastic_model_cli
+pub fn run(path:str,expected:str,capacity:u64,steps:u64,seed:u64,mode:str,output:str,raw:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if expected!=altra.openai_subset.official_sha()||capacity==0||capacity>128||steps==0||steps>8||raw.len()==0||raw.len()>capacity||steps>capacity-raw.len()||seed==0||seed>=2147483647{return 2}
+    if mode!="greedy"&&mode!="normal"&&mode!="speculative"{return 2}
+    if output!="summary"&&output!="trace"{return 2}
+    let ids=Vec.new<u64>()
+    for t in raw{let .Some(n):Option<u64>=try std.num.parse_u64(t) else{return 2};if n>=32000{return 2};ids.push(n)}
+    let f=altra.llama_dense.preflight(path,capacity)?
+    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes+4*f.state_bytes+32*1024*1024)?
+    let p=altra.llama_dense.compile(move map,capacity)?
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=expected{return 2}
+    let .Some(out):Option<str>=try altra.llama_dense.stochastic_execute(p,ids,steps,seed,mode,output=="trace") else{return 2}
+    std.sys.Stdio.write_out("$out\n")?
+    0
+}

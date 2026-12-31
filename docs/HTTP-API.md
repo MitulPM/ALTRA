@@ -71,7 +71,7 @@ One prompt: raw 1..64 IDs or text up to 1024 **UTF-8 bytes** tokenizing to 1..64
 
 JSON native errors contain a string `error`; /v1 wire errors contain an object with message, type, param and code. 400 invalid, 401 unauthorized (WWW-Authenticate: Bearer), 403 forbidden origin, 404 unsupported/unserved, 408 read deadline, 411 missing length, 413 body/request too large, 415 media type, 431 header too large, 500 failed generation, 503 unavailable/stale model, 504 inference deadline. All ordinary JSON replies close the connection. Check status rather than parsing an error as inference.
 
-**Not implemented:** NDJSON, Ollama/Kobold aliases, OpenAI Chat/Responses, Anthropic Messages, tool execution, generic tokenization or arbitrary templates, arbitrary OpenAI parameters, TLS, proxy or vendor-specific administrative APIs. Optional protocols are absent rather than falsely advertised. No automatic external network use. Runtime compatibility and broader acceptance are tracked independently.
+**Not implemented:** NDJSON, Ollama/Kobold aliases, OpenAI Chat/Responses, Anthropic Messages, tool execution, generic tokenization or arbitrary templates, arbitrary OpenAI parameters, native TLS or a general proxy, or vendor-specific administrative APIs. The optional authenticated, loopback-only [TLS relay](LOCAL-TLS.md) terminates TLS separately without modifying native authentication. Optional protocols are absent rather than falsely advertised. No automatic external network use. Runtime compatibility and broader acceptance are tracked independently.
 
 ## Verification
 

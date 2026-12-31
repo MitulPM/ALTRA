@@ -80,3 +80,35 @@ pub fn run_formatted(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score
     }
     altra.generation_output.finish(path,expected,emitted,format,ended)?
 }
+
+// Actual native source-bound calibration; no user-supplied or saved weights.
+priv fn measure_profile(path:str,sha:str,raw:[str])->Option<altra.importance_quant.Profile>
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    if raw.len()==0||raw.len()>128||!altra.local_artifact.valid_sha(sha)||!altra.model_catalog.plain_ancestors(path){return .None}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>512*1024*1024{return .None}
+    let tokens=Vec.new<u64>()
+    for x in raw{let .Some(i):Option<u64>=try std.num.parse_u64(x) else{return .None};tokens.push(i)}
+    let .Some(p):Option<altra.llama_dense.Program>=try admit(path,tokens.len()) else{return .None}
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha||altra.llama_dense.architecture(p)!="llama-dense-reference"{return .None}
+    let d=altra.llama_dense.shape(p)
+    let .Some(m):Option<Vec<f64>>=try altra.llama_dense.measure_ffn_importance(p,tokens) else{return .None}
+    altra.importance_quant.measured(sha,tokens,d.layers,d.feed_forward,m)
+}
+pub fn importance_measure(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if args.len()<3{return 2}
+    let .Some(p)=measure_profile(args[0],args[1],args[2..args.len()]) else{return 2}
+    std.sys.Stdio.write_out(altra.importance_quant.report(p))?
+    0
+}
+pub fn importance_convert(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if args.len()<5||args[3]!="allow-lossy"||args[0]==args[1]{return 2}
+    // Refuse pre-existing output before expensive activation measurement.
+    if !altra.model_catalog.plain_ancestors(args[1]){return 2}
+    match (try std.sys.Fs.lstat(args[1])){.Ok(_)=>return 2,.Err(e)=>{if e.kind!=.NotFound{return 2}}}
+    let .Some(p)=measure_profile(args[0],args[2],args[4..args.len()]) else{return 2}
+    let .Some(r):Option<altra.gguf_merge.RequantResult>=try altra.gguf_merge.requantize_importance(args[0],args[1],args[2],p) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"recipe\":\"ALTRA-Q4K-IMATRIX-v1\",\"input_sha256\":${std.json.encode(r.input_sha256)},\"output_sha256\":${std.json.encode(r.sha256)},\"output_bytes\":${r.output_bytes},\"importance_sha256\":${std.json.encode(p.sha256)},\"calibration_ids_sha256\":${std.json.encode(p.prompt_sha256)},\"recipe_sha256\":${std.json.encode(r.recipe_sha256)},\"samples\":${p.samples},\"weighted_q4_layers\":${p.layers-p.strong.len()},\"strong_q6_layers\":${p.strong.len()},\"changed_tensors\":${r.changed_tensors},\"preserved_tensors\":${r.preserved_tensors},\"durable\":${r.durable},\"temp_clean\":${r.temp_clean},\"output_verified\":true,\"quality_validated\":false}\n")?
+    0
+}

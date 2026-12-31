@@ -183,7 +183,7 @@ class LocalEngine:
         return payload
 
     def generate_ids(self,model,ids,*,max_tokens=None,sha256=None,mode=None,context=None,
-                     threads=None,profile=None,use_environment=False):
+                     threads=None,profile=None,use_environment=False,k_precision=None,v_precision=None,rope=None):
         """Explicit native CLI wrapper. Environment is ignored unless opted in.
 
         Legacy no-profile/no-environment defaults remain 16 tokens and scalar.
@@ -214,6 +214,14 @@ class LocalEngine:
             args.extend(["--context",str(_integer(context,1,8192,"context"))])
         if threads is not None:
             args.extend(["--threads",str(_integer(threads,1,64,"threads"))])
+        for name,value,choices in (
+            ("--k-precision",k_precision,{"f32","f16","bf16"}),
+            ("--v-precision",v_precision,{"f32","f16","bf16"}),
+            ("--rope",rope,{"original","none","linear:2","linear:4"}),
+        ):
+            if value is not None:
+                if value not in choices: raise ValueError("Unsupported native generation policy")
+                args.extend([name,value])
         args.extend(["--ids",*map(str,ids)])
         return [int(v) for v in self._call(args).splitlines()]
 

@@ -172,6 +172,7 @@ priv fn dry_refuse(reason:str,remedy:str)->u8 needs {std.sys.Stdio} fails {std.s
 pub fn dry_run(c:altra.unified.Config)->u8
     needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo}
     fails {std.sys.IoError}{
+    if altra.unified.alternate_policy(c){return dry_refuse("alternate-policy-not-covered","Use context-budget or explicit typed graph diagnostics; ordinary dry-run cannot certify alternate K/V or RoPE policy.")?}
     let .Some(sha)=c.expected_sha else{return dry_refuse("trusted-model-digest-required","Supply --sha256 from the official artifact or trusted local manifest.")?}
     let mode=altra.feature_flags.mode_name(c.mode)
     let .Some(r)=request(["${c.context}","${c.workers}",mode,"${c.steps}","${c.ids.len()}"]) else{return dry_refuse("invalid-request","Check explicit tokens, context, threads and mode.")?}

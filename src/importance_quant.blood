@@ -1,0 +1,71 @@
+namespace altra.importance_quant
+// Immutable in-process measurement profile. Never loads an untrusted
+// external importance file, and no prompt text or raw IDs persisted in output.
+pub struct Profile{pub source_sha256:str,pub prompt_sha256:str,pub sha256:str,pub layers:u64,pub cols:u64,pub samples:u64,pub weights:Vec<f32>,pub strong:Vec<u64>}
+pub fn empty()->Profile{Profile{source_sha256:"",prompt_sha256:"",sha256:"",layers:0,cols:0,samples:0,weights:Vec.new<f32>(),strong:Vec.new<u64>()}}
+pub fn measured(source:str,tokens:[u64],layers:u64,cols:u64,moments:[f64])->Option<Profile>{
+    if !altra.local_artifact.valid_sha(source)||layers<2||layers>32||cols==0||cols>8192||cols%256!=0||moments.len()!=layers*cols||tokens.len()==0||tokens.len()>128{return .None}
+    let weights=Vec.filled<f32>(moments.len(),0.0)
+    let means=Vec.filled<f64>(layers,0.0)
+    let wire=std.bytes.Bytes.with_capacity(moments.len()*4)
+    for l in 0..layers{
+        let total:f64=0.0
+        for j in 0..cols{let v=moments[l*cols+j];if !std.f64.is_finite(v)||v<0.0{return .None};total+=v}
+        let mean=total/cols.to_f64()
+        if !std.f64.is_finite(mean)||mean<=0.0{return .None}
+        means[l]=mean
+        for j in 0..cols{
+            let w=(std.num.max(moments[l*cols+j],mean*0.000001)/mean).to_f32()
+            if !std.f32.is_finite(w)||w<=0.0||w>8192.0{return .None}
+            weights[l*cols+j]=w;wire.push_u32_le(std.f32.to_bits(w))
+        }
+    }
+    // Strongest ceil(layers/3) layers by measured mean activation energy,
+    // stable lowest-index tie break. Preserve stronger Q6_K storage while
+    // remaining layers use weighted Q4_K, not an official Q4_K_M label.
+    let strong=Vec.new<u64>()
+    for _ in 0..(layers+2)/3{
+        let best:Option<u64>=.None
+        for i in 0..layers{
+            if strong.contains(i){continue}
+            if best.is_none()||means[i]>means[best??0]{best=.Some(i)}
+        }
+        let .Some(i)=best else{return .None};strong.push(i)
+    }
+    let ids=std.bytes.Bytes.with_capacity(tokens.len()*4)
+    for id in tokens{if id>std.u32.MAX.to_u64(){return .None};ids.push_u32_le(id.to_u32())}
+    .Some(Profile{source_sha256:source.clone(),prompt_sha256:std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(ids))),sha256:std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(wire))),layers:layers,cols:cols,samples:tokens.len(),weights:move weights,strong:move strong})
+}
+pub fn rules(p:Profile)->Vec<str>{
+    let out=Vec.new<str>()
+    for i in 0..p.layers{let code:u32=if p.strong.contains(i){14}else{12};out.push("$code:^blk\\.$i\\.ffn_down\\.weight$")}
+    out
+}
+pub fn for_tensor(p:Profile,name:str,code:u32)->[f32] from {p}{
+    if p.layers==0||code!=12{return p.weights[0..0]}
+    for i in 0..p.layers{
+        if name=="blk.$i.ffn_down.weight"&&!p.strong.contains(i){return p.weights[i*p.cols..(i+1)*p.cols]}
+    }
+    p.weights[0..0]
+}
+pub fn expected_code(p:Profile,name:str)->Option<u32>{
+    for i in 0..p.layers{if name=="blk.$i.ffn_down.weight"{return .Some(if p.strong.contains(i){14}else{12})}}
+    .None
+}
+pub fn report(p:Profile)->str{
+    let out="{\"schema\":1,\"recipe\":\"ALTRA-Q4K-IMATRIX-v1\",\"source_sha256\":${std.json.encode(p.source_sha256)},\"calibration_ids_sha256\":${std.json.encode(p.prompt_sha256)},\"importance_sha256\":${std.json.encode(p.sha256)},\"samples\":${p.samples},\"layers\":${p.layers},\"columns\":${p.cols},\"strong_q6_layers\":["
+    for i in 0..p.strong.len(){if i>0{out.push(",")};out.push("${p.strong[i]}")}
+    out.push("],\"weight_f32_bits\":[")
+    for i in 0..p.weights.len(){if i>0{out.push(",")};out.push("${std.f32.to_bits(p.weights[i])}")}
+    out.push("]}\n");out
+}
+
+test "importance recipe emits actual exact bounded regex rules"{
+    let moments=Vec.filled<f64>(512,1.0)
+    let .Some(p)=measured("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",[1,2],2,256,moments) else{assert false;return}
+    let r=rules(p)
+    assert r.len()==2
+    assert r[0]=="14:^blk\\.0\\.ffn_down\\.weight$"
+    let .Some(a)=altra.tensor_regex.compile(r[0][3..r[0].len()]) else{assert false;return}
+    assert altra.tensor_regex.matches(a,"blk.0.ffn_down.weight")
+}

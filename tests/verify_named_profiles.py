@@ -79,7 +79,7 @@ def verify(binary, model):
             opt=["--model",model,"--max-tokens","1","--ids","1"]
             cfg=run("profiles-effective",reg,"tiny_exact",latest,*opt)
             assert cfg["max_tokens"]==1 and cfg["context"]==8 and cfg["threads_requested"]==1
-            assert cfg["source"]=={"context":"named-profile","threads":"named-profile","max_tokens":"explicit-cli","mode":"named-profile"}
+            assert cfg["source"]=={"context":"named-profile","threads":"named-profile","max_tokens":"explicit-cli","mode":"named-profile","k_precision":"ordinary-default","v_precision":"ordinary-default","rope":"ordinary-default"}
             assert str(model) not in json.dumps(cfg) and "prompt" not in cfg
             assert raw("generate","--named-profile",reg,"tiny_exact",latest,*opt)==b"9038\n"
             raw("generate","--named-profile",reg,"tiny_exact",rev,*opt,ok=False)
