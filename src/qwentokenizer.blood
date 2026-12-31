@@ -21,11 +21,11 @@ priv fn qwen_known_key(k:str)->bool {
     }
 }
 // Exact Qwen vocabulary admits all 256 byte symbols and preserves GGUF types.
-priv fn validate_qwen_vocab(tok:LfmTokenizer) fails {TokError}{
+priv fn validate_qwen_vocab_version(tok:LfmTokenizer,qwen3:bool) fails {TokError}{
     if tok.tokens.len()!=151936 || tok.tokens[151643]!="<|endoftext|>" ||
         tok.tokens[151644]!="<|im_start|>" || tok.tokens[151645]!="<|im_end|>"{fail .InvalidMetadata}
     for i in 0..tok.tokens.len(){
-        let expected=if i<151643{1}else if i>=151665{5}else if i==151657||i==151658{4}else{3}
+        let expected=if i<151643{1}else if i>=if qwen3{151669}else{151665}{5}else if i==151657||i==151658||(qwen3&&i>=151665&&i<=151668){4}else{3}
         if tok.token_types[i]!=expected{fail .InvalidMetadata}
         if i<151643{
             let text=tok.tokens[i]
@@ -51,7 +51,7 @@ priv fn validate_qwen_vocab(tok:LfmTokenizer) fails {TokError}{
     }
 }
 
-priv fn qwen_load(data:[u8],h:altra.gguf.ModelHeader)->QwenTokenizer fails {TokError}{
+priv fn qwen_load_version(data:[u8],h:altra.gguf.ModelHeader,qwen3:bool)->QwenTokenizer fails {TokError}{
     let .Ok(kind)=altra.gguf.metadata_string(data,h,"tokenizer.ggml.model") else{fail .MissingMetadata}
     let .Ok(pre)=altra.gguf.metadata_string(data,h,"tokenizer.ggml.pre") else{fail .MissingMetadata}
     if kind!="gpt2" || pre!="qwen2" || h.big_endian{fail .UnsupportedTokenizer}
@@ -67,18 +67,19 @@ priv fn qwen_load(data:[u8],h:altra.gguf.ModelHeader)->QwenTokenizer fails {TokE
     if altra.gguf.metadata_uint(data,h,"tokenizer.ggml.bos_token_id")!=.Ok(151643) ||
         altra.gguf.metadata_uint(data,h,"tokenizer.ggml.eos_token_id")!=.Ok(151645) ||
         altra.gguf.metadata_uint(data,h,"tokenizer.ggml.padding_token_id")!=.Ok(151643){fail .UnsupportedTokenizer}
-    if !exact_metadata_sha(data,h,"tokenizer.ggml.tokens",QWEN_TOKENS_SHA) ||
+    if !exact_metadata_sha(data,h,"tokenizer.ggml.tokens",if qwen3{"ad8fb600ea723b3dddbe0d0de44e150f184fc1b15afc0e81d1a6d04a083d0fa9"}else{QWEN_TOKENS_SHA}) ||
         !exact_metadata_sha(data,h,"tokenizer.ggml.merges",QWEN_MERGES_SHA) ||
-        !exact_metadata_sha(data,h,"tokenizer.ggml.token_type",QWEN_TYPES_SHA){fail .UnsupportedTokenizer}
+        !exact_metadata_sha(data,h,"tokenizer.ggml.token_type",if qwen3{"6176db1be25d3fc335f6950cdd4c71c3e118af1fda35214f9e2f96165b7657a2"}else{QWEN_TYPES_SHA}){fail .UnsupportedTokenizer}
     let .Ok(tokens)=altra.gguf.metadata_strings(data,h,"tokenizer.ggml.tokens") else{fail .InvalidMetadata}
     let .Ok(merges)=altra.gguf.metadata_strings(data,h,"tokenizer.ggml.merges") else{fail .InvalidMetadata}
     let .Ok(types)=altra.gguf.metadata_i32s(data,h,"tokenizer.ggml.token_type") else{fail .InvalidMetadata}
     if tokens.len()!=151936 || merges.len()!=151387 || types.len()!=151936 {fail .InvalidMetadata}
     // Qwen2 explicitly shares BOS/PAD. Preserve LFM-specific admission unchanged.
     let inner=build(move tokens,merges,move types,151643,151645,.Some(151643),false)?
-    validate_qwen_vocab(inner)?
+    validate_qwen_vocab_version(inner,qwen3)?
     QwenTokenizer{inner:move inner}
 }
+priv fn qwen_load(data:[u8],h:altra.gguf.ModelHeader)->QwenTokenizer fails {TokError}{qwen_load_version(data,h,false)?}
 pub fn load_qwen(data:[u8],h:altra.gguf.ModelHeader)->Result<QwenTokenizer,TokError>{
     try qwen_load(data,h)
 }

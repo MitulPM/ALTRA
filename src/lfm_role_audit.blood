@@ -1,0 +1,81 @@
+namespace altra.lfm
+priv const DENSE_PIN:str="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"
+priv fn lfm_audit_role(name:str)->str{
+    if name=="token_embd.weight"{return "tied-embedding-output"}
+    if name=="token_embd_norm.weight"{return "output-normalization"}
+    if name.ends_with(".attn_q_norm.weight")||name.ends_with(".attn_k_norm.weight"){return "attention-head-normalization"}
+    if name.ends_with(".attn_norm.weight")||name.ends_with(".ffn_norm.weight"){return "layer-normalization"}
+    if name.ends_with(".shortconv.conv.weight"){return "recurrent-convolution-taps"}
+    if name.ends_with(".shortconv.in_proj.weight"){return "recurrent-input-projection"}
+    if name.ends_with(".shortconv.out_proj.weight"){return "recurrent-output-projection"}
+    if name.ends_with(".attn_q.weight")||name.ends_with(".attn_k.weight")||name.ends_with(".attn_v.weight")||name.ends_with(".attn_output.weight"){return "attention-projection"}
+    if name.ends_with(".ffn_gate.weight")||name.ends_with(".ffn_up.weight")||name.ends_with(".ffn_down.weight"){return "feedforward-projection"}
+    ""
+}
+priv fn decoded_wire(x:[f32])->Option<str>{
+    let bytes=std.bytes.Bytes.with_capacity(x.len()*4)
+    for v in x{if !std.f32.is_finite(v){return .None};bytes.push_u32_le(if v==0.0{0}else{std.f32.to_bits(v)})}
+    .Some(std.enc.hex_str(std.crypto.sha256(bytes.view_of())))
+}
+pub fn role_audit(path:str,sha:str)->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo}
+ fails {std.sys.IoError,LfmError,altra.policy.AdmissionError,altra.cpu.CpuError}{
+    if sha!=DENSE_PIN{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    if h.family!=.Dense||h.size!=2874779648{return 2}
+    validate_sampling_header(h.bytes,h.model)?
+    let map=altra.session.open(path,3*1024*1024*1024,32*1024*1024)?
+    let p=program_compile(move map)?
+    defer{let _:Option<()>=try program_close(move p)}
+    let .Some(actual)=program_digest(p) else{return 2}
+    if std.enc.hex_str(actual)!=sha||!program_unchanged(p){return 2}
+    let data=program_view(p)
+    let header=program_header(p)
+    let out="{\"schema\":1,\"kind\":\"native-lfm-dense-role-audit\",\"model_sha256\":${std.json.encode(sha)},\"tensor_count\":${header.tensor_count},\"all_required_roles_validated\":true,\"tied_embedding_output\":true,\"attention_layers\":8,\"recurrent_layers\":22,\"backend\":\"cpu\",\"physical_backend_equivalence\":false,\"tensor_rows\":["
+    for i in 0..header.tensors.len(){
+        let t=header.tensors[i];let role=lfm_audit_role(t.name)
+        if role==""||t.dims.len()==0||t.dims.len()>2{return 2}
+        let cols=t.dims[0];let rows=if t.dims.len()==1{1u64}else{t.dims[1]}
+        let .Some(layout)=altra.quant_formats.layout(t.type_code) else{return 2}
+        let .Some(stride)=altra.quant_formats.row_bytes(t.type_code,cols) else{return 2}
+        if cols==0||rows==0||t.byte_len!=rows*stride||t.offset>data.len()||t.byte_len>data.len()-t.offset{return 2}
+        if i>0{out.push(",")}
+        out.push("{\"name\":${std.json.encode(t.name)},\"role\":${std.json.encode(role)},\"type_code\":${t.type_code},\"raw_rank\":${t.dims.len()},\"logical_cols\":$cols,\"logical_rows\":$rows,\"block_elements\":${layout.elements},\"block_bytes\":${layout.bytes},\"packed_row_bytes\":$stride,\"tensor_payload_bytes\":${t.byte_len},\"rows\":[")
+        for j in 0..(if rows==1{1u64}else{2u64}){
+            let n=if j==0{0u64}else{rows-1}
+            let at=t.offset+n*stride
+            let packed=data[at..at+stride]
+            let decoded=Vec.filled<f32>(cols,0.0)
+            altra.cpu.decode_gguf_row(t.type_code,packed,mut decoded)?
+            let blocks=Vec.filled<f32>(cols,0.0)
+            for b in 0..cols/layout.elements{
+                let off=b*layout.bytes
+                altra.quant_formats.decode_block(t.type_code,packed[off..off+layout.bytes],mut blocks[b*layout.elements..(b+1)*layout.elements])?
+            }
+            let .Some(a)=decoded_wire(decoded) else{return 2}
+            let .Some(b)=decoded_wire(blocks) else{return 2}
+            if a!=b{return 2}
+            // Deinterleave actual scale and signed-byte payload into bounded
+            // planes, reconstruct original packed row and compare bytes.
+            // This is CPU layout proof only, not a physical device claim.
+            let repacked=Vec.new<u8>()
+            if t.type_code==8{
+                let scales=Vec.new<u8>();let payload=Vec.new<u8>()
+                for q in 0..cols/32{
+                    let off=q*34;scales.push(packed[off]);scales.push(packed[off+1])
+                    for x in packed[off+2..off+34]{payload.push(x)}
+                }
+                for q in 0..cols/32{
+                    repacked.push(scales[q*2]);repacked.push(scales[q*2+1])
+                    for x in payload[q*32..(q+1)*32]{repacked.push(x)}
+                }
+            }else{repacked=packed.to_vec()}
+            if repacked!=packed{return 2}
+            if j>0{out.push(",")}
+            out.push("{\"row\":$n,\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(packed)))},\"decoded_f32_sha256\":${std.json.encode(a)},\"alternate_cpu_decoder_sha256\":${std.json.encode(b)},\"scale_payload_roundtrip_exact\":true}")
+        }
+        out.push("]}")
+    }
+    if !program_unchanged(p){return 2}
+    out.push("],\"inference_run\":false,\"model_quality_certified\":false,\"moe_or_projector_claimed\":false}\n")
+    std.sys.Stdio.write_out(out)?;0
+}

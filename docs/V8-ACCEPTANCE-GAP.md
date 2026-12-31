@@ -1,22 +1,22 @@
 # Frozen v8 independent acceptance gap audit
 
-Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. This is not a fresh target-laptop or all-criteria rerun.
+Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. This is not a fresh target-laptop or all-criteria rerun.
 
 A = documentary evidence supports the criterion as written within the frozen selected-model scope; P = partial or missing complete proof; X = actual hardware/target witness required (may also involve unfinished source); Q = explicit failed/held quality gate. A is a provisional audit determination, not a rerun on this commit, target laptop certification, or addition to the separate 180 ledger.
 
 | Status | Count |
 |---|---:|
-| A: Documentary qualified scoped criterion | 50 |
-| P: Partial / combined evidence missing | 27 |
+| A: Documentary qualified scoped criterion | 51 |
+| P: Partial / combined evidence missing | 26 |
 | X: External target-hardware qualification required | 30 |
 | Q: Numerical/quality gate held | 5 |
 
-**50/112 documentary scoped criteria, 62 held; no claim that the v8 product is 100% accepted.**
+**51/112 documentary scoped criteria, 61 held; no claim that the v8 product is 100% accepted.**
 
 | Spec | A | P | X | Q |
 |---|---:|---:|---:|---:|
 | 01 | 5 | 0 | 1 | 0 |
-| 02 | 0 | 3 | 3 | 0 |
+| 02 | 1 | 2 | 3 | 0 |
 | 03 | 5 | 1 | 0 | 0 |
 | 04 | 4 | 0 | 0 | 2 |
 | 05 | 2 | 1 | 3 | 0 |
@@ -47,7 +47,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S01-AC05 | A | QUALIFICATION-MATRIX; sprint-06-tiny-quality.json; sprint-06-dense-quality.json | Quality and incomparable timing tracks explicitly separate; failures retained. |
 | S01-AC06 | A | QUALIFICATION-MATRIX; qualify_model_matrix.py | Manifest command and deterministic summaries; actual repeated raw receipts. |
 | S02-AC01 | X | PORTABILITY; CPU-TOPOLOGY; DESKTOP-OPENCL | Actual CPU host; no independent physical dGPU and UMA classification. |
-| S02-AC02 | P | CPU-TOPOLOGY; CPU-RESOURCE-REFUSAL; IMMUTABLE-PLAN-RECEIPT | CPU calibration/profiles exist; durable raw repeated per-ISA/shape/workers/quant/phase evidence needs consolidated qualification. |
+| S02-AC02 | A | evidence/sprint-43-cpu-calibration-matrix.json; cpu-calibration-matrix | Nine actual durable exact-key records, 90 timed CPU kernels across native ISA/shape/worker/quant/phase, actual Tiny/Qwen Q8 and Tiny-derived Q4_K; numeric agreement, exact checked readbacks, 24 refusals. No physical GPU or scheduler-consumption claim. |
 | S02-AC03 | X | DESKTOP-OPENCL; evidence/sprint-05.md | No actual physical GPU concurrent transfer/kernel timeline and driver identity. |
 | S02-AC04 | P | CPU-RESOURCE-REFUSAL; SAMPLER-PREFLIGHT; evidence/sprint-05.md | CPU pressure/absence/refusal proven; stale sensor/profile and real attached GPU calibration failures need combined runtime witness. |
 | S02-AC05 | P | IMMUTABLE-PLAN-RECEIPT; READ-ONLY-MONITOR; MEMORY-TUNE | Actual immutable plan and measured CPU calibration; full reused raw profile/cost provenance and confidence across backend absent. |

@@ -12,6 +12,12 @@ on:
       - src/hf_import.blood
       - src/safetensors.blood
       - tests/verify_hf_import.py
+      - tests/verify_hf_qwen_metadata.py
+      - src/hf_qwen_metadata.blood
+      - tests/verify_cpu_calibration_matrix.py
+      - src/calibration_matrix.blood
+      - tests/verify_qwen3_reasoning.py
+      - src/qwen3_reasoning.blood
       - src/llama_dense*.blood
       - src/generate_input.blood
       - src/generation_output.blood
@@ -208,6 +214,8 @@ jobs:
           curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer_config.json' -o "$RUNNER_TEMP/hf-metadata/tokenizer_config.json"
           echo "5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583  $RUNNER_TEMP/hf-metadata/tokenizer_config.json" | sha256sum -c -
           python3 tests/verify_hf_import.py --altra "$bin" --qwen "$model" --hf-metadata-dir "$RUNNER_TEMP/hf-metadata"
+          python3 tests/verify_hf_qwen_metadata.py --altra "$bin" --qwen "$model" --hf-metadata "$RUNNER_TEMP/hf-metadata" --output "$RUNNER_TEMP/hf-qwen-metadata.json"
+          python3 tests/verify_cpu_calibration_matrix.py "$bin" "$tiny" "$model"
           qwen3="$RUNNER_TEMP/Qwen3-0.6B-Q8_0.gguf"
           qwen3sha=9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
           curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
@@ -215,6 +223,7 @@ jobs:
           test "$(stat -c %s "$qwen3")" = 639446688
           echo "$qwen3sha  $qwen3" | sha256sum -c -
           "$bin" verify-model "$qwen3" "$qwen3sha"
+          python3 tests/verify_qwen3_reasoning.py "$bin" "$server" "$qwen3"
           for repeat in 1 2; do
             "$bin" llama-run-ids "$qwen3" 128 3 q8zen4 9707 > "$RUNNER_TEMP/qwen3-hello"
             printf '%s\n' 1479 198 40 | cmp - "$RUNNER_TEMP/qwen3-hello"

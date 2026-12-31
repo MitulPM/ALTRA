@@ -1,0 +1,163 @@
+namespace altra.lfmtokenizer
+
+// Exact official Qwen3-0.6B Q8_0 artifact, no-tools branch. Existing Qwen2
+// tokenizer admission unchanged. Distinct native thinking controls verified
+// from the pinned GGUF; no arbitrary delimiter splitting.
+priv const QWEN3_TEMPLATE:str="57f1fd00f0013a2be96aa79b857391f27e23df5b5f847072b524c897e24d0361"
+priv const QWEN3_THINK:u64=151667
+priv const QWEN3_END_THINK:u64=151668
+priv struct Qwen3Message{role:ChatRole,content:str,reasoning:Option<str>}
+priv struct Qwen3Request{messages:Vec<Qwen3Message>,thinking:bool,generation:bool}
+priv fn qwen3_tokenizer(data:[u8],h:altra.gguf.ModelHeader)->QwenTokenizer fails {TokError}{
+    let .Ok(tpl)=altra.gguf.metadata_string(data,h,"tokenizer.chat_template") else{fail .UnsupportedTemplate}
+    if tpl.len()!=4100||std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(tpl)))!=QWEN3_TEMPLATE{fail .UnsupportedTemplate}
+    let t=qwen_load_version(data,h,true)?
+    if t.inner.tokens[QWEN3_THINK]!="<think>"||t.inner.tokens[QWEN3_END_THINK]!="</think>"||t.inner.token_types[QWEN3_THINK]!=4||t.inner.token_types[QWEN3_END_THINK]!=4{fail .UnsupportedTemplate}
+    t
+}
+priv fn qwen3_request(raw:[u8])->Option<Qwen3Request>{
+    let cursor=std.json.Cursor.new(raw);let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None))||!wire_keys(doc,["messages","enable_thinking","add_generation_prompt"]){return .None}
+    let .Some(s)=wire_field(doc,"enable_thinking") else{return .None};let .Ok(thinking)=try s.as_bool() else{return .None}
+    let .Some(s)=wire_field(doc,"add_generation_prompt") else{return .None};let .Ok(generation)=try s.as_bool() else{return .None}
+    let .Some(arr)=wire_field(doc,"messages") else{return .None}
+    if (try std.json.Cursor.kind(arr))!=.Ok(.Array){return .None}
+    let messages=Vec.new<Qwen3Message>()
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_elem(mut arr) else{return .None};let .Some(m)=next else{break}
+        if messages.len()>=16||!wire_keys(m,["role","content","reasoning_content"]){return .None}
+        let .Some(role)=finite_text(m,"role") else{return .None};let .Some(content)=finite_text(m,"content") else{return .None}
+        let r:ChatRole=match role{"system"=>.System,"user"=>.User,"assistant"=>.Assistant,_=>return .None}
+        let reason:Option<str>=.None
+        if wire_field(m,"reasoning_content") is .Some(f){let .Ok(text)=try f.as_str() else{return .None};if r!=.Assistant{return .None};reason=.Some(text)}
+        messages.push(Qwen3Message{role:r,content:content,reasoning:reason})
+    }
+    if messages.len()==0{return .None}
+    .Some(Qwen3Request{messages:messages,thinking:thinking,generation:generation})
+}
+priv fn strip_left_newlines(s:str)->str{let i:u64=0;while i<s.len()&&s.byte(i)==10{i+=1};s[i..s.len()].clone()}
+priv fn strip_newlines(s:str)->str{let left=strip_left_newlines(s);let end=left.len();while end>0&&left.byte(end-1)==10{end-=1};left[0..end].clone()}
+priv fn qwen3_safe(t:QwenTokenizer,s:str)->bool{
+    if (try reject_special_literal(t.inner,s)).is_err(){return false}
+    !s.contains("<tool_response>")&&!s.contains("</tool_response>")&&!s.contains("<tools>")&&!s.contains("</tools>")&&!s.contains("<think>")&&!s.contains("</think>")
+}
+priv fn qwen3_render(t:QwenTokenizer,r:Qwen3Request)->Option<str>{
+    let first:u64=if r.messages[0].role==.System{1}else{0}
+    if r.messages.len()<=first{return .None}
+    let expected:ChatRole=.User;let last_user:u64=first
+    for i in 0..r.messages.len(){
+        let m=r.messages[i]
+        if !qwen3_safe(t,m.content)||!qwen3_safe(t,m.reasoning??""){return .None}
+        if i<first{continue}
+        if m.role!=expected{return .None}
+        if m.role==.User{last_user=i}
+        expected=if expected==.User{.Assistant}else{.User}
+    }
+    if r.generation&&r.messages[r.messages.len()-1].role!=.User{return .None}
+    let out=""
+    for i in 0..r.messages.len(){
+        let m=r.messages[i]
+        out.push("<|im_start|>");out.push(role_name(m.role));out.push("\n")
+        if m.role==.Assistant&&i>last_user&&(i+1==r.messages.len()||(m.reasoning??"")!=""){
+            out.push("<think>\n");out.push(strip_newlines(m.reasoning??""));out.push("\n</think>\n\n");out.push(strip_left_newlines(m.content))
+        }else{out.push(m.content)}
+        out.push("<|im_end|>\n")
+        if out.len()>MAX_TEXT{return .None}
+    }
+    if r.generation{
+        out.push("<|im_start|>assistant\n")
+        if !r.thinking{out.push("<think>\n\n</think>\n\n")}
+    }
+    if out.len()>MAX_TEXT{return .None};.Some(out)
+}
+priv fn qwen3_render_ids(t:QwenTokenizer,text:str)->Vec<u64> fails {TokError}{
+    let ids=Vec.new<u64>();let plain:u64=0;let pos:u64=0
+    while pos<text.len(){
+        let token:Option<u64>=.None;let width:u64=0
+        for m in ["<|im_start|>","<|im_end|>","<think>","</think>"]{
+            if text[pos..text.len()].starts_with(m){
+                token=.Some(if m=="<|im_start|>"{151644}else if m=="<|im_end|>"{151645}else if m=="<think>"{QWEN3_THINK}else{QWEN3_END_THINK});width=m.len();break
+            }
+        }
+        if token is .Some(id){
+            if pos>plain{qwen_plain_segment(t,mut ids,text[plain..pos])?}
+            ids.push(id);pos+=width;plain=pos
+        }else{pos+=std.text.decode_char(text,pos).len}
+    }
+    if plain<text.len(){qwen_plain_segment(t,mut ids,text[plain..text.len()])?}
+    ids
+}
+priv struct Qwen3Channels{reasoning:Vec<u64>,text:Vec<u64>,state:str}
+priv fn qwen3_channels(t:QwenTokenizer,ids:[u64],thinking:bool)->Option<Qwen3Channels>{
+    let reasoning=Vec.new<u64>();let text=Vec.new<u64>()
+    let state=if thinking{"absent"}else{"disabled"}
+    for i in 0..ids.len(){
+        let id=ids[i]
+        if id==QWEN3_THINK{
+            if !thinking||i!=0||state!="absent"{return .None};state="open"
+        }else if id==QWEN3_END_THINK{
+            if !thinking||state!="open"{return .None};state="closed"
+        }else if id==151645||id==151643{
+            if i+1!=ids.len(){return .None}
+        }else{
+            if id>=t.inner.tokens.len()||t.inner.token_types[id]!=1{return .None}
+            if state=="open"{reasoning.push(id)}else{text.push(id)}
+        }
+    }
+    .Some(Qwen3Channels{reasoning:reasoning,text:text,state:state})
+}
+pub fn qwen3_template_command(path:str,sha:str,request:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if sha!=altra.llama_dense.qwen3_official_sha(){return 2}
+    let .Ok(source)=try std.sys.Fs.lstat(path) else{return 2}
+    let .Some(f)=altra.local_artifact.fingerprint(path) else{return 2}
+    if f.sha256!=sha||(try std.sys.Fs.lstat(path))!=.Ok(source){return 2}
+    let .Some(raw)=finite_file(request,8192) else{return 2};let .Some(r)=qwen3_request(raw) else{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2};if h.family!=.Qwen3Experimental{return 2}
+    let .Some(t):Option<QwenTokenizer>=try qwen3_tokenizer(h.bytes,h.model) else{return 2}
+    let .Some(render)=qwen3_render(t,r) else{return 2};let .Some(ids):Option<Vec<u64>>=try qwen3_render_ids(t,render) else{return 2}
+    if (try std.sys.Fs.lstat(path))!=.Ok(source){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":\"$sha\",\"template_sha256\":\"$QWEN3_TEMPLATE\",\"enable_thinking\":${r.thinking},\"add_generation_prompt\":${r.generation},\"rendered\":${std.json.encode(render)},\"token_ids\":${finite_ids(ids)},\"model_mapped\":false,\"inference_run\":false}\n")?
+    0
+}
+pub fn qwen3_reasoning_command(path:str,sha:str,request:str,context:u64,steps:u64)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if sha!=altra.llama_dense.qwen3_official_sha()||context==0||context>1024||steps==0||steps>256||steps>=context{return 2}
+    let .Some(raw)=finite_file(request,8192) else{return 2};let .Some(r)=qwen3_request(raw) else{return 2}
+    if !r.generation{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2};if h.family!=.Qwen3Experimental{return 2}
+    let .Some(t):Option<QwenTokenizer>=try qwen3_tokenizer(h.bytes,h.model) else{return 2}
+    let .Some(render)=qwen3_render(t,r) else{return 2};let .Some(ids):Option<Vec<u64>>=try qwen3_render_ids(t,render) else{return 2}
+    if ids.len()==0||ids.len()+steps>context{return 2}
+    let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)};let start=std.sys.Clock.now()
+    let f=altra.llama_dense.preflight(path,context)?
+    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes+256*1024*1024)?
+    let p=altra.llama_dense.compile(move map,context)?
+    let .Some(t2):Option<QwenTokenizer>=try qwen3_tokenizer(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p)) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha||qwen3_render(t2,r)!=.Some(render.clone()){let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let .Some(ids2):Option<Vec<u64>>=try qwen3_render_ids(t2,render) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    if ids2!=ids{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let runtime=altra.llama_dense.start(move p,.Q8Zen4)?;defer{let _:Option<()>=try altra.llama_dense.runtime_close(move runtime)}
+    let logits=Vec.new<f32>()
+    for id in ids{
+        if altra.cancel.inspect(watch,start,180000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"reasoning-prefill",0)}
+        logits=altra.llama_dense.step(mut runtime,id)?
+    }
+    let out=Vec.new<u64>()
+    for i in 0..steps{
+        if altra.cancel.inspect(watch,start,180000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"reasoning-decode",0)}
+        let .Ok(id)=altra.model.greedy_argmax(logits) else{return 2}
+        out.push(id)
+        if altra.llama_dense.qwen_end(id)||i+1==steps{break}
+        logits=altra.llama_dense.step(mut runtime,id)?
+    }
+    if altra.cancel.inspect(watch,start,180000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"reasoning-decode",0)}
+    let .Some(channels)=qwen3_channels(t2,out,r.thinking) else{return 2}
+    let .Ok(reason)=decode_qwen(t2,channels.reasoning,false) else{return 2}
+    let .Ok(text)=decode_qwen(t2,channels.text,false) else{return 2}
+    let .Ok(reason_text)=try std.text.from_utf8_slice(reason) else{return 2}
+    let .Ok(final_text)=try std.text.from_utf8_slice(text) else{return 2}
+    let eos=altra.llama_dense.qwen_end(out[out.len()-1])
+    std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":\"$sha\",\"template_sha256\":\"$QWEN3_TEMPLATE\",\"enable_thinking\":${r.thinking},\"reasoning_state\":${std.json.encode(channels.state)},\"reasoning_content\":${std.json.encode(reason_text)},\"text\":${std.json.encode(final_text)},\"prompt_ids\":${finite_ids(ids)},\"token_ids\":${finite_ids(out)},\"reasoning_token_ids\":${finite_ids(channels.reasoning)},\"text_token_ids\":${finite_ids(channels.text)},\"finish_reason\":\"${if eos{"eos"}else{"length"}}\",\"final_answer_complete\":${eos&&channels.state!="open"},\"tool_execution_supported\":false}\n")?
+    0
+}

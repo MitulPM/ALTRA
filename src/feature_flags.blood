@@ -30,14 +30,14 @@ priv fn kind_name(k:ValueKind)->str{
 priv fn member(xs:[str],f:str)->bool{for x in xs{if x==f{return true}};false}
 priv fn kind(c:Control)->ValueKind{
     let f=c.flag
-    if member(["--ctx-size","--batch-size","--ubatch-size","--draft-depth","--draft-confidence-bp","--deadline","--thermal-limit","--ram-limit","--vram-limit","--expert-cache","--expert-cpu-share","--prefetch","--max-tokens","--context","--threads","--seed","--top-k","--repeat-last-n","--top-logprobs","--deadline-ms","--dry-allowed-length","--dry-last-n","prefill-threads","context","prompt-count","max-output","steps","port","max-connections","idle-ttl-ms","queue-capacity","queue-wait-ms","rate-window-ms","admin-limit","inference-limit","target-type","max_tokens","max_output_tokens","n"],f){return .Integer}
+    if member(["--threads-batch","--gpu-layers","--ctx-size","--batch-size","--ubatch-size","--draft-depth","--draft-confidence-bp","--deadline","--thermal-limit","--ram-limit","--vram-limit","--expert-cache","--expert-cpu-share","--prefetch","--max-tokens","--context","--threads","--seed","--top-k","--repeat-last-n","--top-logprobs","--deadline-ms","--dry-allowed-length","--dry-last-n","prefill-threads","context","prompt-count","max-output","steps","port","max-connections","idle-ttl-ms","queue-capacity","queue-wait-ms","rate-window-ms","admin-limit","inference-limit","target-type","max_tokens","max_output_tokens","n"],f){return .Integer}
     if member(["--temperature","--top-p","--min-p","--typical-p","--top-n-sigma","--repeat-penalty","--presence-penalty","--frequency-penalty","--dry-multiplier","--dry-base","--dynatemp-range","--dynatemp-exponent","--xtc-probability","--xtc-threshold","--mirostat-tau","--mirostat-eta","temperature","top_p","presence_penalty","frequency_penalty"],f){return .Decimal}
-    if member(["--kv-offload","--flash-attn","--context-shift","--strict","--trace","--no-cache","--fit","--overlap","--env","--no-logprobs","--stdin","--ids-stdin","--interactive","--ignore-eos","--fast","--preflight","stream","echo","store","background"],f){return .Boolean}
-    if member(["--kv-type-k","--kv-type-v","--activation-type","--rope-scaling","--spec-type","--draft-device","--draft-kv","--power-profile","--load-mode","--placement","--fallback","--mode","--output","--rope","--k-precision","--v-precision","mode","rope","numa","priority","backend","device","k-precision","v-precision","preset","fallback","load-policy","route","lossy-opt-in"],f){return .EnumValue}
+    if member(["--cpu-only","--kv-offload","--flash-attn","--context-shift","--strict","--trace","--no-cache","--fit","--overlap","--env","--no-logprobs","--stdin","--ids-stdin","--interactive","--ignore-eos","--fast","--preflight","stream","echo","store","background"],f){return .Boolean}
+    if member(["--backend","--device","--numa","--split-mode","--tensor-split","--main-gpu","--tensor-override","--kv-type-k","--kv-type-v","--activation-type","--rope-scaling","--spec-type","--draft-device","--draft-kv","--power-profile","--load-mode","--placement","--fallback","--mode","--output","--rope","--k-precision","--v-precision","mode","rope","numa","priority","backend","device","k-precision","v-precision","preset","fallback","load-policy","route","lossy-opt-in"],f){return .EnumValue}
     if member(["--draft-model","--model","--prompt-file","--ids-file","--config","input","output","model","registry"],f){return .Path}
     if member(["--draft-sha256","--sha256","expected-sha","revision-sha"],f){return .Digest}
     if f=="--ids"{return .IdList}
-    if member(["--prompt","affinity-list","usage","alias","--stop-hex"],f){return .Text}
+    if member(["--cpu-affinity","--prompt","affinity-list","usage","alias","--stop-hex"],f){return .Text}
     if member(["--profile","--sampler-order","--bias","--ban-token","--log","--named-profile","tensor-selection","mixed-rules","stream_options"],f){return .Structured}
     .RouteSpecific
 }
@@ -46,7 +46,7 @@ priv fn units(c:Control)->str{
     if member(["--ram-limit","--vram-limit","--expert-cache"],f){return "bytes"}
     if member(["--deadline","--deadline-ms","idle-ttl-ms","queue-wait-ms","rate-window-ms"],f){return "milliseconds"}
     if member(["--ctx-size","--batch-size","--ubatch-size","--draft-depth","--context","--max-tokens","--repeat-last-n","--dry-allowed-length","--dry-last-n","context","prompt-count","max-output","steps","max_tokens","max_output_tokens"],f){return "tokens"}
-    if member(["--threads","prefill-threads","workers","worker-cap"],f){return "workers"}
+    if member(["--threads-batch","--threads","prefill-threads","workers","worker-cap"],f){return "workers"}
     if member(["--ids","--ban-token","--bias"],f){return "token-ids"}
     if member(["--top-k","--top-logprobs"],f){return "candidate-count"}
     if member(["--top-p","--min-p","--typical-p","--xtc-probability","--xtc-threshold","top_p"],f){return "probability"}
@@ -89,6 +89,7 @@ priv fn enum_values(c:Control)->str{
         out.push("]");return out
     }
     let values:Vec<str>=match c.flag{
+        "--backend"|"--device"=>["cpu"],"--numa"=>["inherit"],"--split-mode"|"--tensor-split"|"--main-gpu"|"--tensor-override"=>["none"],
         "--spec-type"=>["off","lookup","separate"],"--draft-device"=>["cpu"],"--draft-kv"=>["f32"],"--activation-type"=>["f32"],"--power-profile"=>["inherit"],"--kv-type-k"|"--kv-type-v"=>["f32","f16","bf16"],"--rope-scaling"=>["none","original"],
         "--load-mode"=>["mmap","read"],"--placement"=>["fixed","auto"],"--fallback"=>["refuse","cpu"],
         "--mode"=>modes(),
@@ -172,6 +173,17 @@ priv fn generate_controls()->Vec<Control>{
        Control{command:"generate",flag:"--profile",values:"registry/name/current revision",default_value:"none",constraints:"exact pinned Tiny raw IDs; first only; alias named-profile with exact revision",effect:"immutable profile lookup",tier:"scoped-native-optimization-control",active_report:"ALTRA optimization-state; native precision or explicit trace receipt"},
        Control{command:"generate",flag:"--trace",values:"true|false",default_value:"false",constraints:"exact pinned Tiny raw IDs; off/lookup/separate native JSONL only; true reveals token IDs",effect:"explicit trace instead of plain IDs",tier:"scoped-native-optimization-control",active_report:"ALTRA optimization-state; native precision or explicit trace receipt"},
        Control{command:"generate",flag:"--no-cache",values:"true",default_value:"true",constraints:"exact pinned Tiny raw IDs; false refused",effect:"ephemeral state, no persistent cache",tier:"scoped-native-optimization-control",active_report:"ALTRA optimization-state; native precision or explicit trace receipt"},
+       Control{command:"generate",flag:"--backend",values:"cpu",default_value:"cpu",constraints:"Linux exact Tiny raw IDs; non-CPU refused",effect:"CPU backend only",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--device",values:"cpu",default_value:"cpu",constraints:"Linux exact Tiny raw IDs; non-CPU refused",effect:"CPU device only",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--threads-batch",values:"1",default_value:"1",constraints:"Linux exact Tiny raw IDs; only one synchronous worker",effect:"prefill one worker",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--cpu-affinity",values:"inherit or explicit ordered CPU list",default_value:"inherit",constraints:"Linux exact Tiny raw IDs; Linux calling-thread only; subset of inherited mask; kernel readback required",effect:"actual process-local affinity narrowing and restore",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--numa",values:"inherit",default_value:"inherit",constraints:"Linux exact Tiny raw IDs; other scopes refused",effect:"no NUMA mutation",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--cpu-only",values:"true",default_value:"true",constraints:"Linux exact Tiny raw IDs; false refused",effect:"no accelerator",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--gpu-layers",values:"0",default_value:"0",constraints:"Linux exact Tiny raw IDs; nonzero refused",effect:"no device layers",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--split-mode",values:"none",default_value:"none",constraints:"Linux exact Tiny raw IDs; other values refused",effect:"no split",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--tensor-split",values:"none",default_value:"none",constraints:"Linux exact Tiny raw IDs; other values refused",effect:"no tensor split",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--main-gpu",values:"none",default_value:"none",constraints:"Linux exact Tiny raw IDs; other values refused",effect:"no GPU selection",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
+       Control{command:"generate",flag:"--tensor-override",values:"none",default_value:"none",constraints:"Linux exact Tiny raw IDs; other values refused",effect:"no tensor override",tier:"scoped-native-cpu-constraints",active_report:"ALTRA cpu-constraints kernel readback; downstream native receipt"},
        Control{command:"generate",flag:"--named-profile",values:"private registry directory/name/current revision SHA",default_value:"none",constraints:"first after optional --env; current exact revision; explicit CLI > opted-in environment > profile",effect:"resolve immutable profile settings",tier:"scoped-real-native",active_report:"profiles-effective (preflight only); effective unified generation receipt"}
     ]
 }

@@ -1,0 +1,81 @@
+namespace altra.cpu_constraints
+// Explicit Linux calling-thread affinity; never changes host-wide settings,
+// never broadens the inherited mask; only single-thread synchronous Tiny route.
+pub extern service Affinity{
+    @target(os:"linux")
+    fn get(pid:i32,size:std.ffi.CSize,@ptr mut mask:[u64])->i32="sched_getaffinity"
+    @target(os:"linux")
+    fn set(pid:i32,size:std.ffi.CSize,@ptr mask:[u64])->i32="sched_setaffinity"
+}
+priv fn key(k:str)->bool{
+    let keys:Vec<str>=["--backend","--device","--threads-batch","--cpu-affinity","--numa","--cpu-only","--gpu-layers","--split-mode","--tensor-split","--main-gpu","--tensor-override"];keys.contains(k)
+}
+pub fn requested(raw:[str])->bool{
+    let i:u64=0
+    if raw.len()>0&&raw[0]=="--env"{i=1}
+    if i<raw.len()&&raw[i]=="--config"{i+=2}
+    else if i<raw.len()&&(raw[i]=="--named-profile"||raw[i]=="--profile"){i+=4}
+    while i<raw.len(){let k=raw[i];if k=="--ids"{return false};if key(k){return true};if k=="--stdin"||k=="--ids-stdin"||k=="--interactive"{i+=1}else{i+=2}};false
+}
+priv fn reject(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("CPU constraints refused: $reason; no backend fallback.");2}
+priv fn mask_ids(mask:[u64])->Vec<u64>{
+    let ids=Vec.new<u64>();for i in 0..mask.len()*64{if (mask[i/64]>>(i%64))&1!=0{ids.push(i)}};ids
+}
+priv fn get_mask()->Option<Vec<u64>> needs {Affinity}{
+    if !std.os.linux(){return .None};let mask=Vec.filled<u64>(64,0)
+    if Affinity.get(0,std.ffi.CSize.from_u64(512),mut mask)!=0{return .None};if mask_ids(mask).len()==0{return .None};.Some(mask)
+}
+priv fn set_mask(mask:[u64])->bool needs {Affinity}{
+    std.os.linux()&&mask.len()==64&&Affinity.set(0,std.ffi.CSize.from_u64(512),mask)==0
+}
+priv fn list_json(ids:[u64])->str{
+    let s="[";for i in 0..ids.len(){if i>0{s.push(",")};s.push("${ids[i]}")};s.push("]");s
+}
+pub fn run(raw:[str])->u8
+ needs {Affinity,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo,altra.session.Seals,std.os.Libc}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if !std.os.linux(){return reject("calling-thread-affinity-linux-only")}
+    let rest=Vec.new<str>();let seen=Vec.new<str>();let affinity="inherit";let batch:u64=1;let i:u64=0
+    if raw.len()>=4&&(raw[0]=="--named-profile"||raw[0]=="--profile"){for j in 0..4{rest.push(raw[j].clone())};i=4}
+    else if raw.len()>=2&&raw[0]=="--config"{rest.push(raw[0].clone());rest.push(raw[1].clone());i=2}
+    while i<raw.len(){
+        let k=raw[i];if k=="--ids"{for j in i..raw.len(){rest.push(raw[j].clone())};break}
+        if i+1>=raw.len(){return reject("missing-value")};let v=raw[i+1];i+=2
+        if !key(k){rest.push(k.clone());rest.push(v.clone());continue}
+        if seen.contains(k){return reject("duplicate-control")};seen.push(k.clone())
+        if k=="--backend"||k=="--device"{if v!="cpu"{return reject("non-CPU-backend-or-device")}}
+        else if k=="--threads-batch"{batch=std.num.parse_u64(v)??0;if batch!=1{return reject("only-single-worker-prefill")}}
+        else if k=="--cpu-affinity"{affinity=v.clone()}
+        else if k=="--numa"{if v!="inherit"{return reject("NUMA-mode-unqualified")}}
+        else if k=="--cpu-only"{if v!="true"{return reject("CPU-only-required")}}
+        else if k=="--gpu-layers"{if v!="0"{return reject("GPU-layer-placement-unqualified")}}
+        else if k=="--split-mode"||k=="--tensor-split"||k=="--main-gpu"||k=="--tensor-override"{if v!="none"{return reject("accelerator-or-tensor-placement-unqualified")}}
+    }
+    let .Some(before)=get_mask() else{return reject("kernel-affinity-unavailable")}
+    let old_ids=mask_ids(before)
+    let request=if affinity=="inherit"{old_ids.clone()}else{let .Some(ids)=altra.cpu_topology.cpu_ids(affinity) else{return reject("invalid-cpu-list")};ids}
+    if request.len()==0{return reject("empty-cpu-list")}
+    for id in request{if !old_ids.contains(id){return reject("outside-inherited-affinity")}}
+    let selected=Vec.filled<u64>(64,0);for id in request{selected[id/64]|=1u64<<(id%64)}
+    // Validate all no-op constraints before any model I/O. Delegate only
+    // already scoped manual-memory/optimization routes or exact Tiny scalar.
+    if !altra.manual_memory.requested(rest)&&!altra.optimization_flags.requested(rest){
+        if altra.generate_input.requested(rest)||!altra.cli_help.generate_shape(rest){return reject("raw-id-scope")}
+        let .Some(expanded)=altra.profile_registry.expand(rest) else{return reject("profile")}
+        let .Some(c)=altra.unified.parse(expanded) else{return reject("generation")}
+        if c.expected_sha!=.Some(altra.openai_subset.official_sha())||c.workers!=1||c.mode!=.Scalar||altra.unified.alternate_policy(c){return reject("exact-Tiny-scalar-single-worker-only")}
+    }
+    if selected!=before&&!set_mask(selected){return reject("kernel-affinity-set-refused")}
+    // Restore exact original calling-thread mask even on inference failure.
+    defer{if selected!=before{if !set_mask(before){std.sys.Stdio.eprintln("CPU affinity restore failed; process exits without broader mutation.")}}}
+    let .Some(observed)=get_mask() else{return reject("kernel-affinity-readback")}
+    if observed!=selected||mask_ids(observed)!=request{return reject("kernel-affinity-readback-mismatch")}
+    std.sys.Stdio.eprintln("ALTRA cpu-constraints {\"schema\":1,\"backend\":\"cpu\",\"device\":\"cpu\",\"requested_affinity\":${std.json.encode(affinity)},\"inherited_cpus\":${list_json(old_ids)},\"effective_calling_thread_cpus\":${list_json(request)},\"affinity_changed\":${selected!=before},\"prefill_workers\":$batch,\"decode_workers\":1,\"numa\":\"inherit\",\"cpu_only\":true,\"gpu_layers\":0,\"split_mode\":\"none\",\"tensor_split\":null,\"main_gpu\":null,\"tensor_override\":null,\"host_settings_changed\":false,\"fallback\":false}")
+    if altra.manual_memory.requested(rest)&&altra.optimization_flags.requested(rest){return reject("mixed-memory-and-optimization-paths")}
+    if altra.manual_memory.requested(rest){return altra.manual_memory.run(rest)?}
+    if altra.optimization_flags.requested(rest){return altra.optimization_flags.run(rest)?}
+    let .Some(expanded)=altra.profile_registry.expand(rest) else{return 2}
+    let .Some(c)=altra.unified.parse(expanded) else{return 2}
+    if c.expected_sha!=.Some(altra.openai_subset.official_sha())||c.workers!=1||c.mode!=.Scalar||altra.unified.alternate_policy(c){return 2}
+    altra.unified.generate(c)?
+}

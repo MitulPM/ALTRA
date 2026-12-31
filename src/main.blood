@@ -177,6 +177,8 @@ Usage:
   altra qwen-tool-template-replay <model> <SHA> <request> <receipt> <receipt-SHA> <results>
   altra qwen-tool-batch-result <model> <sha> <request> <receipt> <receipt-sha> <results> <context> <mode> <continue|retry:call_id> <steps>
   altra qwen-tool-batch-retry-result <model> <sha> <request> <receipt> <receipt-sha> <results> <context> <mode> <retry:call_id> <steps> <retry-receipt> <retry-sha> <retry-results>
+  altra qwen3-template <official Qwen3 Q8_0.gguf> <sha256> <request.json>
+  altra qwen3-reasoning <official Qwen3 Q8_0.gguf> <sha256> <request.json> <context> <max-tokens>
   altra qwen-tool-constrained <model.gguf> <sha256> <finite-request.json> <context> <scalar|fast|q8a|q8zen4>
   altra qwen-tool-result <model.gguf> <sha256> <finite-request.json> <call-receipt.json> <receipt-sha256> <client-result.json> <context> <scalar|fast|q8a|q8zen4> <steps>
   altra smol-chat-tokenize <model.gguf> <generate|complete> <role> <text>...
@@ -246,6 +248,8 @@ Usage:
   altra debug-profile <exact Tiny model> <SHA> <steps 1..8> <scalar|fast> <IDs 1..32>
   altra power-profile
   altra calibrate
+  altra calibrate-cpu-matrix <model> <trusted SHA> <tensor> <rows> <workers> <decode-matvec|prefill-batch4> <scalar|simd|parallel|tiled|tiled-simd> <new .altra-cpu-calibration.json>
+  altra check-cpu-matrix <receipt> <model> <tensor> <rows> <workers> <phase> <mode> <width>
   altra calibrate-certificate <model> <expected SHA> <new absolute .altra-calibration.json>
   altra tune-memory-cache-select <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
   altra tune-memory-cache-requalify <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
@@ -279,6 +283,7 @@ Usage:
   altra verify-split <first shard.gguf>
   altra inspect-safetensors <model.safetensors>
   altra inspect-hf-import <absolute local bundle directory> <absolute manifest JSON> <expected manifest SHA> <max total bytes>
+  altra convert-qwen-hf-metadata <bundle-dir> <manifest> <manifest-sha> <new gguf> <input-byte-budget> <output-byte-budget>
   altra convert-indexed-template <bundle> <manifest> <manifest SHA> <GGUF template> <template SHA> <new GGUF> <max input bytes> <max output bytes>
   altra merge-gguf <any shard> <new output.gguf>
   altra convert-gguf-endian <absolute v3 BE input.gguf> <absolute new LE output.gguf> <expected source SHA> <max output bytes>
@@ -288,6 +293,7 @@ Usage:
   altra split-gguf <input.gguf> <new private dir> <max-tensors>
   altra requantize-gguf <absolute input> <new absolute output> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
   altra llama-help
+  altra lfm-role-audit <official-model.gguf> <trusted SHA>
   altra llama-role-audit <model.gguf> <trusted SHA> <context>
   altra numerical-generate <exact-Tiny> <sha> <context> <steps> <strict|bounded> <scalar|fast|q8a> <K:f32|f16|bf16> <V:f32|f16|bf16> <off|manual|auto> <logit-error-micro> <KV-error-micro> <IDs...>
   altra generate --spec-type off|lookup|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32 --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
@@ -1022,6 +1028,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="qwen-tool-template-replay"&&args.len()==7{return altra.lfmtokenizer.qwen_template_replay(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="qwen-tool-batch-result"&&args.len()==11{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,"","","")?}
         if args[0]=="qwen-tool-batch-retry-result"&&args.len()==14{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,args[11],args[12],args[13])?}
+        if args[0]=="qwen3-template"&&args.len()==4{return altra.lfmtokenizer.qwen3_template_command(args[1],args[2],args[3])?}
+        if args[0]=="qwen3-reasoning"&&args.len()==6{return altra.lfmtokenizer.qwen3_reasoning_command(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0)?}
         if args[0]=="qwen-tool-constrained"&&args.len()==6{return altra.lfmtokenizer.qwen_tool_constrained(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5])?}
         if args[0]=="qwen-tool-result"&&args.len()==10{return altra.lfmtokenizer.qwen_tool_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],std.num.parse_u64(args[9])??0)?}
         if args[0]=="qwen-tool-validate"&&args.len()>=4{return altra.lfmtokenizer.tool_validate(args[1],args[2],args[3..args.len()])?}
@@ -1102,6 +1110,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="generation-config-schema"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.schema())?;return 0}
         if args[0]=="generation-config-man"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.man())?;return 0}
+        if args[0]=="generate"&&altra.cpu_constraints.requested(args[1..args.len()]){
+            provide {altra.cpu_constraints.Affinity,altra.session.Seals,std.os.Libc}{return altra.cpu_constraints.run(args[1..args.len()])?}
+        }
         if args[0]=="generate"&&altra.optimization_flags.requested(args[1..args.len()]){return altra.optimization_flags.run(args[1..args.len()])?}
         if args[0]=="generate"&&altra.manual_memory.requested(args[1..args.len()]){
             provide {altra.session.Seals,std.os.Libc}{return altra.manual_memory.run(args[1..args.len()])?}
@@ -1201,6 +1212,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="tune-memory-cache-select"||args[0]=="tune-memory-cache-requalify"{return altra.tune.memory_cache_run(args[0],args[1..args.len()])?}
         if args[0]=="tune-memory-plan"||args[0]=="tune-memory-run"||args[0]=="tune-memory-compare"||args[0]=="tune-memory-apply"||args[0]=="tune-memory-rollback"{return altra.tune.memory_run(args[0],args[1..args.len()])?}
         if args[0]=="tune-plan"||args[0]=="tune-run"||args[0]=="tune-compare"||args[0]=="tune-apply"||args[0]=="tune-rollback"{return altra.tune.run(args[0],args[1..args.len()])?}
+        if args[0]=="calibrate-cpu-matrix"{return altra.calibration_matrix.create(args[1..args.len()])?}
+        if args[0]=="check-cpu-matrix"{return altra.calibration_matrix.check(args[1..args.len()])?}
         if args[0]=="calibrate-certificate"&&args.len()==4{return altra.calibration_certificate.create(args[1],args[2],args[3])?}
         if args[0]=="check-calibration"&&args.len()==3{return altra.calibration_certificate.check(args[1],args[2])?}
         if args[0] == "calibrate" && args.len() == 1 {
@@ -1288,12 +1301,14 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="merge-gguf" && args.len()==3{return altra.gguf_merge.run(args[1],args[2])?}
         if args[0]=="split-gguf" && args.len()==4{return altra.gguf_merge.run_split(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}
+        if args[0]=="lfm-role-audit"&&args.len()==3{return altra.lfm.role_audit(args[1],args[2])?}
         if args[0]=="llama-role-audit"&&args.len()==4{return altra.llama_dense_cli.role_audit(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="numerical-generate"{return altra.llama_dense.numerical_policy(args[1..args.len()])?}
         if args[0]=="tiny-draft-verify"{return altra.separate_draft.run(args[1..args.len()])?}
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
         if args[0]=="llama-model-probe" && args.len()==3{return altra.llama_dense_cli.probe(args[1],std.num.parse_u64(args[2])??0)?}
+        if args[0]=="convert-qwen-hf-metadata"{return altra.hf_import.convert_qwen_metadata(args[1..args.len()])?}
         if args[0]=="convert-indexed-template"&&args.len()==9{return altra.hf_import.convert_template(args[1..args.len()])?}
         if args[0]=="inspect-hf-import"&&args.len()==5{return altra.hf_import.run(args[1],args[2],args[3],std.num.parse_u64(args[4])??0)?}
         if args[0]=="inspect-safetensors" && args.len()==2{return altra.safetensors.run(args[1])?}

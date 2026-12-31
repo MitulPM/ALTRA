@@ -1,0 +1,12 @@
+# Exact official Qwen HF tokenizer/config conversion
+
+`convert-qwen-hf-metadata BUNDLE MANIFEST MANIFEST_SHA NEW_GGUF MAX_INPUT_BYTES MAX_OUTPUT_BYTES` creates a standards-format partial GGUF from an exact indexed local safetensors bundle and publisher tokenizer/config **without copying a GGUF template**. Only selected known F32 norm roles are permitted; the output is explicitly partial and never admits generation. It uses the existing complete source manifest/index/hash verification, bounded no-replace writer, per-tensor byte recheck and directory durability. No source files are modified.
+
+Official source [Qwen/Qwen2.5-0.5B-Instruct revision 7ae557604adf67be50417f59c2c2f167def9a775](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775). Exact metadata SHA-256:
+- config.json: 18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45
+- tokenizer.json: c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539
+- tokenizer_config.json: 5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583
+
+Translate declared geometry and FP32 epsilon/RoPE, 151643 actual base pieces + 22 added fields, 151387 ordered merges, reserved unused [PAD{id}] rows (declared vocabulary 151936), type codes, EOS/BOS/PAD handling, and original publisher template verbatim. The native pinned Qwen GGUF tokenizer loader verifies the exact known token/merge/type metadata byte hashes before any publication. This establishes exact GGUF tokenizer array conversion, not complete Hugging Face tokenizer semantics: the source declares NFC normalization, while native pinned GGUF raw tokenizer semantics are distinct. The HF template differs from publisher GGUF's tool-branch escaping by two braces; preserve original HF template rather than silently adapting it. Native pinned chat template execution must refuse this different identity.
+
+Only the bounded selected F32 norm roles are written with explicit source/role and metadata lineage. No missing tensors synthesized; original publisher full GGUF used only as independent test comparator, not a production conversion input. Selected norm bytes in the test are derived from exact publisher GGUF and stored in disposable indexed safetensors, not a claim to have downloaded or reproduced the official full HF checkpoint. Generic HF execution, quantized formats, tokenizer normalization equivalence and complete family conversion remain separate.

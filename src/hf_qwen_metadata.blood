@@ -1,0 +1,130 @@
+namespace altra.hf_import
+// Exact publisher HF metadata translation for audited Qwen2 tokenizer/config,
+// with explicitly partial F32 norm roles only. No GGUF template or full-model
+// execution claim; original HF template retained verbatim.
+priv const HF_CONFIG:str="18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45"
+priv const HF_TOKENIZER:str="c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+priv const HF_TOKENIZER_CONFIG:str="5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583"
+priv fn uint_wire(mut b:std.bytes.Bytes,key:str,value:u64){string_wire(mut b,key);b.push_u32_le(4);b.push_u32_le(value.to_u32())}
+priv fn float_wire(mut b:std.bytes.Bytes,key:str,value:f32){string_wire(mut b,key);b.push_u32_le(6);b.push_u32_le(std.f32.to_bits(value))}
+priv fn qwen_selected_role(t:BoundTensor,c:Config)->Option<str>{
+    if t.tensor.dtype!="F32"||t.tensor.shape!=[c.hidden]{return .None}
+    if t.tensor.name=="model.norm.weight"{return .Some("output_norm.weight")}
+    let p=t.tensor.name.split(".")
+    if p.len()!=5||p[0]!="model"||p[1]!="layers"||p[4]!="weight"{return .None}
+    let .Some(l):Option<u64>=try std.num.parse_u64(p[2]) else{return .None}
+    if l>=c.layers||"$l"!=p[2]{return .None}
+    let role=match p[3]{"input_layernorm"=>"attn_norm","post_attention_layernorm"=>"ffn_norm",_=>return .None}
+    .Some("blk.$l.$role.weight")
+}
+priv fn qwen_metadata(b:CheckedBundle,dir:str,msha:str,map_sha:str)->Vec<u8> needs {std.sys.Fs} fails {Error}{
+    let c=b.config
+    if c.family!="qwen2"||c.hidden!=896||c.intermediate!=4864||c.layers!=24||c.heads!=14||c.kv_heads!=2||c.vocab!=151936||c.context!=32768||c.head_dim!=64{fail .Architecture}
+    let .Some(a)=find(b.snapshots,"config.json") else{fail .Manifest}
+    let .Some(t)=find(b.snapshots,"tokenizer.json") else{fail .Manifest}
+    let .Some(tc)=find(b.snapshots,"tokenizer_config.json") else{fail .Manifest}
+    if a.entry.sha!=HF_CONFIG||t.entry.sha!=HF_TOKENIZER||tc.entry.sha!=HF_TOKENIZER_CONFIG{fail .Identity}
+    let cfg=get_json(dir,b.snapshots,"config.json")?;let tok=get_json(dir,b.snapshots,"tokenizer.json")?;let cfg_tok=get_json(dir,b.snapshots,"tokenizer_config.json")?
+    let .Some(cd)=json_doc(cfg) else{fail .Json};let cr=cd.root()
+    let .Some(theta)=cr.get("rope_theta") else{fail .Architecture};let .Some(eps)=cr.get("rms_norm_eps") else{fail .Architecture}
+    if theta.as_f64()!=.Some(1000000.0)||eps.as_f64()!=.Some(0.000001)||field(cr,"hidden_act")!=.Some("silu"){fail .Architecture}
+    let .Some(td)=json_doc(tok) else{fail .Tokenizer};let tr=td.root()
+    let .Some(model)=tr.get("model") else{fail .Tokenizer};let .Some(v)=model.get("vocab") else{fail .Tokenizer}
+    let .Some(merges)=model.get("merges") else{fail .Tokenizer};let .Some(added)=tr.get("added_tokens") else{fail .Tokenizer}
+    if field(model,"type")!=.Some("BPE")||v.len()!=151643||merges.len()!=151387||added.len()!=22{fail .Tokenizer}
+    let pieces=Vec.filled<str>(c.vocab,"");let it=v.fields()
+    while it.next(v) is .Some(f){
+        let .Some(id)=f.value.as_u64() else{fail .Tokenizer}
+        if id>=151643||pieces[id]!=""||f.key_str()==""{fail .Tokenizer};pieces[id]=f.key_str()
+    }
+    let ai=added.elems()
+    while ai.next(added) is .Some(row){
+        let .Some(i)=number(row,"id") else{fail .Tokenizer};let .Some(txt)=field(row,"content") else{fail .Tokenizer}
+        if i<151643||i>=151665||pieces[i]!=""||txt==""{fail .Tokenizer};pieces[i]=txt
+    }
+    for i in 0..151665{if pieces[i]==""{fail .Tokenizer}}
+    // Reserved vocabulary slots mandated by the declared model width: the
+    // pinned GGUF converter uses [PAD{id}] and UNUSED type; not added tokens.
+    for i in 151665..c.vocab{pieces[i]="[PAD$i]"}
+    let .Some(tcd)=json_doc(cfg_tok) else{fail .Tokenizer};let tcr=tcd.root()
+    let .Some(template)=field(tcr,"chat_template") else{fail .Tokenizer}
+    let .Some(add_bos)=tcr.get("add_bos_token") else{fail .Tokenizer}
+    if add_bos.as_bool()!=.Some(false)||field(tcr,"eos_token")!=.Some("<|im_end|>")||field(tcr,"pad_token")!=.Some("<|endoftext|>"){fail .Tokenizer}
+    let out=std.bytes.Bytes.new()
+    lineage(mut out,"general.architecture","qwen2");lineage(mut out,"general.name","Qwen2.5-0.5B-Instruct partial HF norm/tokenizer conversion");uint_wire(mut out,"general.alignment",32)
+    uint_wire(mut out,"qwen2.block_count",c.layers);uint_wire(mut out,"qwen2.context_length",c.context);uint_wire(mut out,"qwen2.embedding_length",c.hidden);uint_wire(mut out,"qwen2.feed_forward_length",c.intermediate)
+    uint_wire(mut out,"qwen2.attention.head_count",c.heads);uint_wire(mut out,"qwen2.attention.head_count_kv",c.kv_heads)
+    float_wire(mut out,"qwen2.rope.freq_base",1000000.0);float_wire(mut out,"qwen2.attention.layer_norm_rms_epsilon",0.000001)
+    lineage(mut out,"tokenizer.ggml.model","gpt2");lineage(mut out,"tokenizer.ggml.pre","qwen2")
+    string_wire(mut out,"tokenizer.ggml.tokens");out.push_u32_le(9);out.push_u32_le(8);out.push_u64_le(c.vocab)
+    for piece in pieces{string_wire(mut out,piece)}
+    string_wire(mut out,"tokenizer.ggml.merges");out.push_u32_le(9);out.push_u32_le(8);out.push_u64_le(merges.len())
+    let mi=merges.elems();while mi.next(merges) is .Some(x){let .Some(merge)=x.as_str() else{fail .Tokenizer};string_wire(mut out,merge)}
+    string_wire(mut out,"tokenizer.ggml.token_type");out.push_u32_le(9);out.push_u32_le(5);out.push_u64_le(c.vocab)
+    for i in 0..c.vocab{out.push_u32_le(if i<151643{1}else if i>=151665{5}else if i==151657||i==151658{4}else{3})}
+    uint_wire(mut out,"tokenizer.ggml.eos_token_id",151645);uint_wire(mut out,"tokenizer.ggml.bos_token_id",151643);uint_wire(mut out,"tokenizer.ggml.padding_token_id",151643)
+    string_wire(mut out,"tokenizer.ggml.add_bos_token");out.push_u32_le(7);out.push_byte(0)
+    lineage(mut out,"tokenizer.chat_template",template)
+    lineage(mut out,"altra.import.manifest_sha256",msha);lineage(mut out,"altra.import.config_sha256",HF_CONFIG);lineage(mut out,"altra.import.tokenizer_sha256",HF_TOKENIZER);lineage(mut out,"altra.import.tokenizer_config_sha256",HF_TOKENIZER_CONFIG)
+    lineage(mut out,"altra.import.role_map_sha256",map_sha);lineage(mut out,"altra.import.scope","partial-selected-norms-no-generation");lineage(mut out,"altra.import.hf_normalization","NFC-present-native-GGUF-tokenizer-does-not-claim-HF-normalization-parity")
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn qwen_plan(b:CheckedBundle,dir:str,msha:str,budget:u64)->Conversion needs {std.sys.Fs} fails {Error}{
+    if b.bound.len()==0||b.bound.len()>49{fail .Architecture}
+    let plans=Vec.new<Placement>();let payload:u64=0;let roles=Vec.new<str>();let transcript="ALTRA-QWEN-HF-SELECTED-NORM-MAP-v1\n"
+    for source in b.bound{
+        let .Some(name)=qwen_selected_role(source,b.config) else{fail .Architecture}
+        if roles.contains(name){fail .Index};roles.push(name.clone())
+        let n=source.tensor.end-source.tensor.begin
+        payload=aligned(payload,32)?
+        plans.push(Placement{source:source.clone(),gguf:name.clone(),dims:[b.config.hidden],code:0,relative:payload,bytes:n})
+        payload=add(payload,n)?;transcript.push("${source.tensor.name}:$name:F32:$n\n")
+    }
+    let map=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(transcript)))
+    let meta=qwen_metadata(b,dir,msha,map)?
+    let out=std.bytes.Bytes.new()
+    out.push_str("GGUF");out.push_u32_le(3);out.push_u64_le(plans.len());out.push_u64_le(28);out.push_bytes(meta)
+    for p in plans{string_wire(mut out,p.gguf);out.push_u32_le(p.dims.len().to_u32());for d in p.dims{out.push_u64_le(d)};out.push_u32_le(p.code);out.push_u64_le(p.relative)}
+    while out.len()%32!=0{out.push_byte(0)}
+    payload=aligned(payload,32)?
+    if out.len()>HEAD_CAP||add(out.len(),payload)?>budget{fail .Budget}
+    let header=std.bytes.Bytes.into_vec(move out)
+    let .Ok(h)=altra.gguf.inspect_header(header,header.len()+payload) else{fail .Architecture}
+    if h.tensor_count!=plans.len()||h.metadata_count!=28||h.data_offset!=header.len(){fail .Architecture}
+    // Native pinned Qwen loader checks exact expected token, merge and type
+    // payload hashes and actual vocabulary rules. Full graph never admitted.
+    if altra.lfmtokenizer.load_qwen(header,h).is_err(){fail .Tokenizer}
+    Conversion{header:header,placements:plans,payload:payload,map_sha:map}
+}
+priv fn qwen_convert(dir:str,manifest:str,msha:str,output:str,input_budget:u64,output_budget:u64)->Converted
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,Error}{
+    if output_budget==0||output_budget>64*1024*1024||!altra.model_catalog.plain_ancestors(output)||!output.ends_with(".gguf")||altra.split_inspect.split_name(output).is_some()||output.starts_with("$dir/"){fail Error.Path}
+    match (try std.sys.Fs.lstat(output)){.Ok(_)=>fail Error.Path,.Err(e)=>{if e.kind!=.NotFound{fail e}}}
+    let .Some(parent)=std.path.parent_view(output) else{fail Error.Path};let parent_stat=std.sys.Fs.lstat(parent)?
+    if parent_stat.kind!=.Dir||parent_stat.mode&18!=0{fail Error.Path}
+    let b=verify_bundle(dir,manifest,msha,input_budget,.None)?
+    let p=qwen_plan(b,dir,msha,output_budget)?;let size=p.header.len()+p.payload
+    if (altra.model_fetch.disk_available(parent)??0)<size+64*1024*1024{fail Error.Budget}
+    let temp=std.sys.AtomicFile.create(output,384)?;let (tp,fd)=std.sys.AtomicFile.into_parts(move temp)
+    errdefer{let _:Option<()>=try std.sys.Fs.remove_os(tp)};defer{std.sys.Fs.close_quiet(move fd)}
+    let h=std.crypto.Sha256.new();write_bytes(fd,mut h,p.header)?;let at:u64=0
+    for r in p.placements{zero_pad(fd,mut h,r.relative-at)?;copy_role(dir,b,r,fd,mut h)?;at=r.relative+r.bytes}
+    zero_pad(fd,mut h,p.payload-at)?;std.sys.Fs.sync(fd,.Stable)?;let sha=std.enc.hex_str(h.finish())
+    verify_output(dir,b,p,tp,sha)?
+    for s in b.snapshots{if !recheck(std.path.join(dir,s.entry.file),s.stat,s.entry.sha){fail Error.Changed}}
+    if !recheck(manifest,b.manifest_stat,msha)||!same_path(dir,b.anchor)||!altra.model_catalog.plain_ancestors(output){fail Error.Changed}
+    let now=std.sys.Fs.lstat(parent)?;let written=std.sys.Fs.stat_fd(fd)?
+    if now.kind!=.Dir||now.dev!=parent_stat.dev||now.inode!=parent_stat.inode||now.inode_hi!=parent_stat.inode_hi||now.mode&18!=0||written.kind!=.File||written.mode&63!=0||written.len!=size||std.sys.Fs.stat_os(tp)?!=written{fail Error.Changed}
+    std.sys.Fs.link_os(tp,std.path.OsPath.from_str(output))?
+    let clean:Option<()>=try std.sys.Fs.remove_os(tp);let durable:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+    Converted{sha:sha,bytes:size,tensors:p.placements.len(),roles_sha:p.map_sha,clean:clean.is_some(),durable:durable.is_some()}
+}
+pub fn convert_qwen_metadata(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    if args.len()!=6{return 2}
+    let r=try {qwen_convert(args[0],args[1],args[2],args[3],std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0)?} catch{
+        std.sys.IoError{..}=>{std.sys.Stdio.eprintln("Qwen HF selected norm conversion refused: local filesystem operation failed.");return 2}
+        e=>{std.sys.Stdio.eprintln("Qwen HF selected norm conversion refused: ${reason(e)}. No output published.");return 2}
+    }
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":${std.json.encode(if r.clean&&r.durable{"published"}else{"published-with-warning"})},\"sha256\":${std.json.encode(r.sha)},\"bytes\":${r.bytes},\"tensor_count\":${r.tensors},\"role_map_sha256\":${std.json.encode(r.roles_sha)},\"exact_publisher_metadata_revision\":\"7ae557604adf67be50417f59c2c2f167def9a775\",\"gguf_template_used\":false,\"selected_f32_norm_weights_preserved\":true,\"native_pinned_gguf_tokenizer_arrays_verified\":true,\"hf_template_verbatim\":true,\"hf_normalization_equivalence\":false,\"generation_admitted\":false,\"directory_synced\":${r.durable},\"temp_clean\":${r.clean}}\n")?
+    if r.clean&&r.durable{0}else{3}
+}

@@ -3,6 +3,8 @@ on:
   push:
     branches: [develop]
     paths:
+      - src/lfm_role_audit.blood
+      - tests/verify_lfm_role_audit.py
       - .github/workflows/dense-lifecycle-qualification.yml
       - src/context*.blood
       - src/plan_receipt.blood
@@ -107,6 +109,9 @@ jobs:
           tar -xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/comparator"
           tokenize=$(find "$RUNNER_TEMP/comparator" -type f -name llama-tokenize -print -quit)
           test -x "$tokenize"
+          base=$(find "$RUNNER_TEMP/comparator" -type f -name "libggml-base.so*" -print -quit)
+          test -f "$base"
+          python3 tests/verify_lfm_role_audit.py "$bin" "$model" "$base"
           python3 tests/verify_special_policy.py "$bin" "$tokenize" lfm="$model" smol="$smol"
           python3 tests/verify_unicode_profiles.py "$bin" "$tokenize" lfm="$model" smol="$smol"
           python3 tests/verify_prompt_mode.py "$bin" lfm="$model" smol="$smol"
