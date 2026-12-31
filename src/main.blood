@@ -42,6 +42,10 @@ Usage:
   altra quantize-mixed-plan <input> <expected SHA> allow-lossy <code:anchored-regex|keep:anchored-regex...>
   altra quantize-mixed <input> <new output> <expected SHA> allow-lossy <code:anchored-regex|keep:anchored-regex...>
   altra quantize-mixed <pinned Tiny source> <new output> <expected SHA> allow-lossy llama.cpp-b13368-Q4_K_M-tiny
+  altra importance-save <absolute model> <trusted SHA> <new .altra-imatrix> <raw calibration IDs...>
+  altra importance-merge <new .altra-imatrix> <matrix A> <SHA A> <matrix B> <SHA B>
+  altra importance-show <matrix> <trusted matrix SHA>
+  altra quantize-importance-matrix <absolute input> <new output> <trusted model SHA> allow-lossy <matrix> <trusted matrix SHA>
   altra importance-measure <absolute model> <trusted SHA> <raw calibration IDs...>
   altra quantize-importance <absolute input> <new output> <trusted SHA> allow-lossy <raw calibration IDs...>
   altra quantize-plan <input> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
@@ -57,6 +61,7 @@ Usage:
   altra serve-local-prefix <catalog-dir> <alias> <tiny-sha> <port> <max-connections>
   altra serve-local-queue <catalog-dir> <alias> <sha> <port> <max-connections> <queue-capacity> <queue-wait-ms>
   altra serve-local-multi-queue <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <queue-capacity-a> <queue-capacity-b> <queue-wait-ms>
+  altra serve-local-durable-queue <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <queue-capacity-a> <queue-capacity-b> <queue-wait-ms> <private-history-dir>
   altra serve-local-router-scoped <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms> <rate-window-ms> <admin-limit> <inference-limit>
   altra serve-local-router <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms>
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
@@ -107,6 +112,8 @@ Usage:
   altra artifact-roles <absolute manifest.json>  # read-only separate artifact identity, no execution
   altra verify-model <local file> <trusted lowercase SHA-256>
   altra doctor [--json [--model <path>]]
+  altra sandbox-generate --model <absolute path> --sha256 <digest> --max-tokens <N> --threads 1 --ids <IDs>
+  altra sandbox-probe <absolute disposable readable file>
   altra cpu-topology
   altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit> <backend:cpu> <device:cpu> <generate raw-ID options...>
   altra host-memory-probe
@@ -224,7 +231,7 @@ Usage:
   altra calibrate-certificate <model> <expected SHA> <new absolute .altra-calibration.json>
   altra tune-memory-cache-select <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
   altra tune-memory-cache-requalify <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
-  altra generate [profile] --load-mode mmap|read --ram-limit <bytes> --fit true --placement fixed|auto --fallback refuse|cpu ... --ids <IDs...>  # exact Tiny scalar only; unsupported controls fail closed
+  altra generate [profile] --load-mode mmap|read --ram-limit <bytes> --fit true [--vram-limit <bytes>] [--expert-cache 0] [--expert-cpu-share 0] [--prefetch 0] [--placement fixed|auto] [--overlap false] [--fallback refuse|cpu] ... --ids <IDs...>  # exact Tiny scalar only; unsupported controls fail closed
   altra tune-memory-plan <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3
   altra tune-memory-run <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3 <new.altra-memory-tune.json>
   altra tune-memory-compare <certificate> <certificate-sha> <Qwen model>
@@ -263,6 +270,8 @@ Usage:
   altra split-gguf <input.gguf> <new private dir> <max-tensors>
   altra requantize-gguf <absolute input> <new absolute output> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
   altra llama-help
+  altra llama-role-audit <model.gguf> <trusted SHA> <context>
+  altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1 f32 q8-header-exact <ram-bytes> refuse <IDs...>
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
   altra llama-score-ids <model.gguf> <context> <mode> <IDs...>
@@ -276,6 +285,7 @@ Usage:
   altra tokenize <TinyStories Q8_0.gguf> <prompt>
   altra run-ids-cancellable <model> <steps> <scalar|fast> <deadline-ms> <IDs...>
   altra lfm-run-ids-cancellable <model> <steps> <scalar|fast> <deadline-ms> <IDs...>
+  altra sealed-qwen-run <exact Qwen2 model> <trusted SHA> <context> <steps> <IDs...>  # explicit Linux 1 GiB cap
   altra sealed-run <TinyStories model> <trusted SHA> <steps> <IDs...>  # Linux explicit <=64 MiB anonymous immutable snapshot
   altra run-ids <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra run <TinyStories Q8_0.gguf> <steps> <prompt>
@@ -878,6 +888,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local-q8a" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_mode(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,.X86Q8Activation)?}}
         if args[0]=="serve-local-tokenizer"&&args.len()==5{return altra.http_cli.run_metadata(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
         if args[0]=="serve-local-prefix"&&args.len()==6{return altra.http_cli.run_prefix_server(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0)?}
+        if args[0]=="serve-local-durable-queue"&&args.len()==12{return altra.http_cli.run_durable_queue(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,args[11])?}
         if args[0]=="serve-local-multi-queue"&&args.len()==11{return altra.http_cli.run_multi_queue(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0)?}
         if args[0]=="serve-local-queue"&&args.len()==8{return altra.http_cli.run_job_queue(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0)?}
         if args[0]=="serve-local-router-scoped"&&args.len()==12{return altra.http_cli.run_scoped_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,std.num.parse_u64(args[11])??0)?}
@@ -922,6 +933,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="catalog-official"||args[0]=="catalog-init"||args[0]=="catalog-add-reference"||args[0]=="catalog-list"||args[0]=="catalog-show"{return altra.model_catalog.run(args[0],args[1..args.len()])?}
         if args[0]=="artifact-roles"&&args.len()==2{return altra.artifact_roles.run(args[1])?}
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
+        if args[0]=="sandbox-generate"&&args.len()>1{provide {altra.process_sandbox.Filter}{return altra.process_sandbox.generate(args[1..args.len()])?}}
+        if args[0]=="sandbox-probe"&&args.len()==2{provide {altra.process_sandbox.Filter,std.os.Libc}{return altra.process_sandbox.probe(args[1])?}}
         if args[0]=="cpu-topology"&&args.len()==1{return altra.cpu_topology.run_observe()?}
         if args[0]=="cpu-policy-run"&&args.len()>=8{return altra.cpu_topology.run_policy(args[1..args.len()])?}
         if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
@@ -1215,6 +1228,10 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="inspect-split" && args.len()==2{return altra.split_inspect.run(args[1],false)?}
         if args[0]=="quantize-mixed"{return altra.gguf_merge.run_mixed(args[1..args.len()])?}
         if args[0]=="quantize-mixed-plan"{return altra.gguf_merge.mixed_plan(args[1..args.len()])?}
+        if args[0]=="importance-save"{return altra.llama_dense_cli.importance_save(args[1..args.len()])?}
+        if args[0]=="importance-merge"{return altra.importance_store.run_merge(args[1..args.len()])?}
+        if args[0]=="importance-show"{return altra.llama_dense_cli.importance_show(args[1..args.len()])?}
+        if args[0]=="quantize-importance-matrix"{return altra.llama_dense_cli.importance_reuse(args[1..args.len()])?}
         if args[0]=="importance-measure"{return altra.llama_dense_cli.importance_measure(args[1..args.len()])?}
         if args[0]=="quantize-importance"{return altra.llama_dense_cli.importance_convert(args[1..args.len()])?}
         if args[0]=="quantize-plan"{return altra.gguf_merge.quantize_plan(args[1..args.len()])?}
@@ -1226,6 +1243,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="merge-gguf" && args.len()==3{return altra.gguf_merge.run(args[1],args[2])?}
         if args[0]=="split-gguf" && args.len()==4{return altra.gguf_merge.run_split(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}
+        if args[0]=="llama-role-audit"&&args.len()==4{return altra.llama_dense_cli.role_audit(args[1],args[2],std.num.parse_u64(args[3])??0)?}
+        if args[0]=="tiny-draft-verify"{return altra.separate_draft.run(args[1..args.len()])?}
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
         if args[0]=="llama-model-probe" && args.len()==3{return altra.llama_dense_cli.probe(args[1],std.num.parse_u64(args[2])??0)?}
@@ -1236,6 +1255,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0] == "inspect" && args.len() == 2 {
             return inspect_model(args[1])?
         }
+        if args[0]=="sealed-qwen-run"&&args.len()>=6{return provide {altra.session.Seals,std.os.Libc}{altra.llama_dense_cli.sealed_qwen(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()])?}}
         if args[0]=="sealed-run"&&args.len()>=5{
             return provide {altra.session.Seals,std.os.Libc}{sealed_reference_run(args[1],args[2],std.num.parse_u64(args[3])??0,args[4..args.len()])?}
         }

@@ -1,0 +1,131 @@
+namespace altra.importance_store
+// Owner-pinned bounded F64 aggregate moments. Sequence digest/count manifest
+// prevents duplicate-sequence reuse; exact source and role/arithmetic version
+// identity are mandatory. A digest is identity, not attestation of origin.
+priv const MAGIC:str="ALTRA_IMATRIX_V1:llama-scalar-ffn-down-squared-sum"
+priv const MAX_BYTES:u64=5*1024*1024
+pub struct Member{pub sha:str,pub count:u64}
+pub struct Matrix{pub source:str,pub layers:u64,pub cols:u64,pub members:Vec<Member>,pub sums:Vec<f64>}
+pub fn samples(m:Matrix)->u64{let n:u64=0;for x in m.members{n+=x.count};n}
+priv fn valid(m:Matrix)->bool{
+    if !altra.local_artifact.valid_sha(m.source)||m.layers<2||m.layers>32||m.cols==0||m.cols>8192||m.cols%256!=0||m.sums.len()!=m.layers*m.cols||m.members.len()==0||m.members.len()>64{return false}
+    let seen=Vec.new<str>();let n:u64=0
+    for x in m.members{if !altra.local_artifact.valid_sha(x.sha)||x.count==0||x.count>128||seen.contains(x.sha){return false};seen.push(x.sha.clone());n+=x.count}
+    if n==0||n>8192{return false}
+    for l in 0..m.layers{
+        let total:f64=0.0
+        for j in 0..m.cols{let v=m.sums[l*m.cols+j];if !std.f64.is_finite(v)||v<0.0{return false};total+=v}
+        if !std.f64.is_finite(total)||total<=0.0{return false}
+    }
+    true
+}
+pub fn canonical(m:Matrix)->Option<str>{
+    if !valid(m){return .None}
+    let out="$MAGIC\n${m.source}\n${m.layers}\n${m.cols}\n${m.members.len()}\n"
+    for x in m.members{out.push("${x.sha}:${x.count}\n")}
+    let bytes=std.bytes.Bytes.with_capacity(m.sums.len()*8)
+    for v in m.sums{bytes.push_u64_le(std.f64.to_bits(v))}
+    out.push(std.enc.hex_str(bytes.view_of()));out.push("\n")
+    if out.len()>MAX_BYTES{return .None}
+    .Some(out)
+}
+pub fn parse(text:str)->Option<Matrix>{
+    if text.len()>MAX_BYTES{return .None}
+    let lines=text.split("\n")
+    if lines.len()<8||lines[0]!=MAGIC||!altra.local_artifact.valid_sha(lines[1]){return .None}
+    let .Some(l):Option<u64>=try std.num.parse_u64(lines[2]) else{return .None}
+    let .Some(c):Option<u64>=try std.num.parse_u64(lines[3]) else{return .None}
+    let .Some(n):Option<u64>=try std.num.parse_u64(lines[4]) else{return .None}
+    if l<2||l>32||c==0||c>8192||c%256!=0||n==0||n>64||lines.len()!=7+n||lines[6+n]!=""||lines[5+n].len()!=l*c*16{return .None}
+    let members=Vec.new<Member>()
+    for i in 0..n{
+        let f=lines[5+i].split(":")
+        if f.len()!=2||!altra.local_artifact.valid_sha(f[0]){return .None}
+        let .Some(k):Option<u64>=try std.num.parse_u64(f[1]) else{return .None}
+        members.push(Member{sha:f[0].clone(),count:k})
+    }
+    let .Ok(raw)=try std.enc.hex_decode_vec(lines[5+n]) else{return .None}
+    let sums=Vec.new<f64>()
+    for i in 0..l*c{
+        let bits:u64=0
+        for j in 0..8{bits|=raw[i*8+j].to_u64()<<(j*8).to_u32()}
+        sums.push(std.f64.from_bits(bits))
+    }
+    let m=Matrix{source:lines[1].clone(),layers:l,cols:c,members:move members,sums:move sums}
+    let .Some(stable)=canonical(m) else{return .None}
+    if stable!=text{return .None}
+    .Some(move m)
+}
+pub fn read(path:str,expected:str)->Option<Matrix> needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(expected)||!altra.model_catalog.plain_ancestors(path){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.mode&63!=0||st.len==0||st.len>MAX_BYTES||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=expected||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
+    parse(text)
+}
+pub fn merge(a:Matrix,b:Matrix)->Option<Matrix>{
+    if !valid(a)||!valid(b)||a.source!=b.source||a.layers!=b.layers||a.cols!=b.cols||a.members.len()+b.members.len()>64{return .None}
+    let members=a.members.clone()
+    for v in b.members{members.push(v.clone())}
+    let sums=a.sums.clone()
+    for i in 0..sums.len(){sums[i]+=b.sums[i]}
+    let m=Matrix{source:a.source.clone(),layers:a.layers,cols:a.cols,members:move members,sums:move sums}
+    if !valid(m){return .None}
+    .Some(move m)
+}
+pub fn profile(m:Matrix,sha:str)->Option<altra.importance_quant.Profile>{
+    let .Some(txt)=canonical(m) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(txt)))!=sha{return .None}
+    let n=samples(m)
+    let means=Vec.new<f64>()
+    for v in m.sums{means.push(v/n.to_f64())}
+    altra.importance_quant.normalized(m.source,sha,n,m.layers,m.cols,means,true)
+}
+@derive(Copy,Eq)
+pub enum Error{Invalid,Exists,PrivateParent,Changed}
+pub fn save(path:str,m:Matrix)->altra.profile_store.Receipt needs {std.sys.Fs} fails {std.sys.IoError,Error}{
+    if !path.ends_with(".altra-imatrix")||!altra.model_catalog.plain_ancestors(path){fail .Invalid}
+    let parent=std.path.parent_view(path)??"."
+    let identity=std.sys.Fs.lstat(parent)?
+    if identity.kind!=.Dir||identity.mode&63!=0{fail .PrivateParent}
+    match (try std.sys.Fs.lstat(path)){.Ok(_)=>fail .Exists,.Err(e)=>{if e.kind!=.NotFound{fail .Invalid}}}
+    let .Some(text)=canonical(m) else{fail .Invalid}
+    let temp=std.sys.AtomicFile.create(path,384)?
+    let (name,fd)=std.sys.AtomicFile.into_parts(move temp)
+    errdefer{let _:Option<()>=try std.sys.Fs.remove_os(name)}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    std.sys.Fs.write_all(fd,std.bytes.of_str(text))?
+    std.sys.Fs.sync(fd,.Stable)?
+    let written=std.sys.Fs.stat_fd(fd)?
+    let current=std.sys.Fs.lstat(parent)?
+    if current.kind!=.Dir||current.dev!=identity.dev||current.inode!=identity.inode||current.inode_hi!=identity.inode_hi||current.mode&63!=0||written.kind!=.File||std.sys.Fs.stat_os(name)?!=written{fail .Changed}
+    std.sys.Fs.link_os(name,std.path.OsPath.from_str(path))?
+    let cleaned:Option<()>=try std.sys.Fs.remove_os(name)
+    let synced:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+    altra.profile_store.Receipt{sha256:std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))),durable:synced.is_some(),temporary_clean:cleaned.is_some()}
+}
+pub fn publish(path:str,m:Matrix)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(r):Option<altra.profile_store.Receipt>=try save(path,m) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"source_sha256\":${std.json.encode(m.source)},\"matrix_sha256\":${std.json.encode(r.sha256)},\"samples\":${samples(m)},\"sequences\":${m.members.len()},\"layers\":${m.layers},\"columns\":${m.cols},\"durable\":${r.durable},\"temp_clean\":${r.temporary_clean},\"raw_prompt_persisted\":false,\"origin_attestation\":false}\n")?
+    if r.durable&&r.temporary_clean{0}else{2}
+}
+pub fn run_merge(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=5{return 2}
+    let .Some(a)=read(args[1],args[2]) else{return 2}
+    let .Some(b)=read(args[3],args[4]) else{return 2}
+    let .Some(m)=merge(a,b) else{return 2}
+    publish(args[0],m)?
+}
+test "matrix format preserves exact sums, bounds and duplicate sequence refusal"{
+    let s="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let m=Matrix{source:s.clone(),layers:2,cols:256,members:[Member{sha:s,count:2}],sums:Vec.filled<f64>(512,1.0)}
+    let .Some(t)=canonical(m) else{assert false;return}
+    let .Some(p)=parse(t) else{assert false;return}
+    assert p.sums==m.sums&&samples(p)==2
+    assert merge(p,m).is_none()
+    assert parse("${t}\n").is_none()
+}

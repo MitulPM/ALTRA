@@ -78,6 +78,7 @@ def inventory(root):
     return {"schema":1,"scope":"repository-declared dependencies, source attribution and direct CI qualification inputs",
             "runtime":{"engine":"BLOOD 0.0.28","native_external_packages":[],
                        "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
+                       "optional_linux_process_filter":"system libseccomp.so.2 (LGPL-2.1); dynamically loaded only for explicit offline sandbox; not bundled or required for ordinary inference",
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
             "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],

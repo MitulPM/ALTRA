@@ -17,6 +17,56 @@ priv fn admit(path:str,capacity:u64)->altra.llama_dense.Program
     let map=altra.session.open(path,3*1024*1024*1024,fit.workspace_bytes)?
     altra.llama_dense.compile(move map,capacity)?
 }
+// Explicit nested Linux sealed snapshot for exact pinned Qwen2 only.
+// No change to default mapped generation or small Tiny sealed contract.
+pub fn sealed_qwen(path:str,expected:str,capacity:u64,steps:u64,raw:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo,altra.session.Seals,std.os.Libc}
+ fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.cpu.CpuError,altra.kv.Error}{
+    if std.os.target()!=.Linux||expected!=altra.llama_dense.qwen_official_sha()||capacity==0||capacity>128||steps==0||steps>16||raw.len()==0||raw.len()>capacity||steps>capacity-raw.len(){return 2}
+    let ids=Vec.new<u64>()
+    for v in raw{let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return 2};if n>=151936{return 2};ids.push(n)}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
+    if st.kind!=.File||st.len!=675710816{return 2}
+    let .Some(fit):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,capacity) else{return 2}
+    let w=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move w)}
+    let start=std.sys.Clock.now()
+    let model=altra.session.open_sealed_limit(path,expected,fit.workspace_bytes,1024*1024*1024)?
+    if !altra.session.is_sealed(model)||!altra.session.sealed_current(model){let _:Option<()>=try altra.session.close(move model);return 2}
+    let p=altra.llama_dense.compile(move model,capacity)?
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=expected||altra.llama_dense.architecture(p)!="qwen2-pinned-reference"{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let eos=altra.llama_dense.shape(p).eos
+    let runtime=altra.llama_dense.start(move p,.Q8Zen4)?
+    defer{let _:Option<()>=try altra.llama_dense.runtime_close(move runtime)}
+    std.sys.Stdio.eprintln("ALTRA sealed Qwen snapshot ready; exact SHA, write/shrink/grow refused by kernel.")
+    let logits=Vec.new<f32>()
+    for id in ids{
+        if altra.cancel.inspect(w,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"prefill",0)}
+        logits=altra.llama_dense.step(mut runtime,id)?
+    }
+    let emitted:u64=0
+    for j in 0..steps{
+        if altra.cancel.inspect(w,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"decode",j)}
+        let .Ok(id)=altra.model.greedy_argmax(logits) else{return 2}
+        std.sys.Stdio.write_out("$id\n")?
+        emitted+=1
+        if id==eos||j+1==steps{break}
+        logits=altra.llama_dense.step(mut runtime,id)?
+    }
+    if altra.llama_dense.runtime_precision_receipt(runtime,"q8zen4") is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}else{return 2}
+    std.sys.Stdio.eprintln("ALTRA sealed-large {\"schema\":1,\"model_sha256\":${std.json.encode(expected)},\"model_bytes\":675710816,\"copy_chunk_bytes\":1048576,\"all_four_kernel_seals_verified\":true,\"emitted_tokens\":$emitted,\"fallback\":false}")
+    0
+}
+pub fn role_audit(path:str,expected:str,capacity:u64)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
+ fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.cpu.CpuError}{
+    if !altra.local_artifact.valid_sha(expected)||capacity==0||capacity>8192{return 2}
+    let p=admit(path,capacity)?
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    let report=altra.llama_dense.role_audit(p,expected)?
+    std.sys.Stdio.write_out(report)?
+    0
+}
 pub fn probe(path:str,capacity:u64)->u8
     needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError} {
     let p=admit(path,capacity)?
@@ -112,5 +162,45 @@ pub fn importance_convert(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sy
     let .Some(p)=measure_profile(args[0],args[2],args[4..args.len()]) else{return 2}
     let .Some(r):Option<altra.gguf_merge.RequantResult>=try altra.gguf_merge.requantize_importance(args[0],args[1],args[2],p) else{return 2}
     std.sys.Stdio.write_out("{\"schema\":1,\"recipe\":\"ALTRA-Q4K-IMATRIX-v1\",\"input_sha256\":${std.json.encode(r.input_sha256)},\"output_sha256\":${std.json.encode(r.sha256)},\"output_bytes\":${r.output_bytes},\"importance_sha256\":${std.json.encode(p.sha256)},\"calibration_ids_sha256\":${std.json.encode(p.prompt_sha256)},\"recipe_sha256\":${std.json.encode(r.recipe_sha256)},\"samples\":${p.samples},\"weighted_q4_layers\":${p.layers-p.strong.len()},\"strong_q6_layers\":${p.strong.len()},\"changed_tensors\":${r.changed_tensors},\"preserved_tensors\":${r.preserved_tensors},\"durable\":${r.durable},\"temp_clean\":${r.temp_clean},\"output_verified\":true,\"quality_validated\":false}\n")?
+    0
+}
+
+pub fn importance_save(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if args.len()<4||args.len()>131||!altra.local_artifact.valid_sha(args[1])||!altra.model_catalog.plain_ancestors(args[0])||!altra.model_catalog.plain_ancestors(args[2]){return 2}
+    match (try std.sys.Fs.lstat(args[2])){.Ok(_)=>return 2,.Err(e)=>{if e.kind!=.NotFound{return 2}}}
+    let .Ok(st)=try std.sys.Fs.lstat(args[0]) else{return 2}
+    if st.kind!=.File||st.len==0||st.len>512*1024*1024{return 2}
+    let tokens=Vec.new<u64>()
+    let wire=std.bytes.Bytes.with_capacity((args.len()-3)*4)
+    for x in args[3..args.len()]{
+        let .Some(i):Option<u64>=try std.num.parse_u64(x) else{return 2}
+        if i>std.u32.MAX.to_u64(){return 2}
+        tokens.push(i);wire.push_u32_le(i.to_u32())
+    }
+    let .Some(p):Option<altra.llama_dense.Program>=try admit(args[0],tokens.len()) else{return 2}
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=args[1]||altra.llama_dense.architecture(p)!="llama-dense-reference"{return 2}
+    let d=altra.llama_dense.shape(p)
+    let .Some(m):Option<Vec<f64>>=try altra.llama_dense.measure_ffn_moments(p,tokens) else{return 2}
+    let .Some(end)=altra.local_artifact.fingerprint(args[0]) else{return 2}
+    if end.sha256!=args[1]{return 2}
+    let sha=std.enc.hex_str(std.crypto.sha256(wire.view_of()))
+    let matrix=altra.importance_store.Matrix{source:args[1].clone(),layers:d.layers,cols:d.feed_forward,members:[altra.importance_store.Member{sha:sha,count:tokens.len()}],sums:move m}
+    altra.importance_store.publish(args[2],matrix)?
+}
+pub fn importance_show(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=2{return 2}
+    let .Some(m)=altra.importance_store.read(args[0],args[1]) else{return 2}
+    let .Some(p)=altra.importance_store.profile(m,args[1]) else{return 2}
+    std.sys.Stdio.write_out(altra.importance_quant.report(p))?
+    0
+}
+pub fn importance_reuse(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=6||args[3]!="allow-lossy"||args[0]==args[1]||!altra.local_artifact.valid_sha(args[2]){return 2}
+    let .Some(m)=altra.importance_store.read(args[4],args[5]) else{return 2}
+    if m.source!=args[2]{return 2}
+    let .Some(p)=altra.importance_store.profile(m,args[5]) else{return 2}
+    let .Some(r):Option<altra.gguf_merge.RequantResult>=try altra.gguf_merge.requantize_importance(args[0],args[1],args[2],p) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"recipe\":\"ALTRA-Q4K-IMATRIX-v1\",\"input_sha256\":${std.json.encode(r.input_sha256)},\"output_sha256\":${std.json.encode(r.sha256)},\"output_bytes\":${r.output_bytes},\"importance_sha256\":${std.json.encode(p.sha256)},\"calibration_matrix_sha256\":${std.json.encode(args[5])},\"recipe_sha256\":${std.json.encode(r.recipe_sha256)},\"samples\":${p.samples},\"changed_tensors\":${r.changed_tensors},\"preserved_tensors\":${r.preserved_tensors},\"durable\":${r.durable},\"temp_clean\":${r.temp_clean},\"output_verified\":true,\"quality_validated\":false,\"origin_attestation\":false}\n")?
     0
 }

@@ -1,0 +1,133 @@
+namespace altra.process_sandbox
+
+// Explicit Linux CPU-only offline process restriction. libseccomp builds the
+// native architecture filter; an unavailable library/kernel/TSYNC refuses.
+// No filesystem path confidentiality is claimed: read-only file access is
+// retained for model mapping and kernel memory admission. No persistence.
+@repr(transparent) @derive(Copy)
+priv struct Handle{priv raw:u64}
+pub extern service Filter {
+    @target(os:"linux")
+    fn open(path:std.ffi.CStr,flags:i32)->Option<Handle>="dlopen"
+    @target(os:"linux")
+    fn symbol(handle:Handle,name:std.ffi.CStr)->Option<Handle>="dlsym"
+    @target(os:"linux")
+    fn close(handle:Handle)->i32="dlclose"
+    @indirect fn init(fp:u64,action:u32)->u64
+    @indirect fn attr(fp:u64,context:u64,key:u32,value:u32)->i32
+    @indirect fn resolve(fp:u64,name:std.ffi.CStr)->i32
+    @indirect fn rule(fp:u64,context:u64,action:u32,call:i32,count:u32,@ptr conditions:[u64])->i32
+    @indirect fn load(fp:u64,context:u64)->i32
+    @indirect fn release(fp:u64,context:u64)
+    @target(os:"linux")
+    fn try_exec(path:std.ffi.CStr,argv:Option<std.ffi.Ptr<u64>>,env:Option<std.ffi.Ptr<u64>>)->i32 fails {std.os.Errno}="execve"
+}
+priv fn sym(h:Handle,n:std.ffi.CStr)->u64 needs {Filter}{
+    if std.os.target() is .Linux{let .Some(p)=Filter.symbol(h,n) else{return 0};return p.raw}
+    0
+}
+priv const ALLOW:u32=0x7fff0000
+priv const DENY:u32=0x00050001 // SCMP_ACT_ERRNO(EPERM)
+priv fn add(resolve:u64,rule:u64,ctx:u64,name:std.ffi.CStr,required:bool,conditions:[u64])->bool needs {Filter}{
+    let call=Filter.resolve(resolve,name)
+    // libseccomp may report unavailable syscall as -1. Native optional
+    // syscall names are skipped, never converted to another syscall.
+    if call<0{return !required}
+    if conditions.len()%3!=0{return false}
+    Filter.rule(rule,ctx,ALLOW,call,(conditions.len()/3).to_u32(),conditions)==0
+}
+// scmp_arg_cmp ABI: unsigned arg + enum op, two uint64 datum fields.
+// Packed u64 first word is little-endian arg | op << 32 on supported
+// 64-bit Linux x86/ARM. SCMP_CMP_EQ=4, MASKED_EQ=7.
+priv fn eq(index:u64,value:u64)->[u64;3]{[index+(4u64<<32),value,0]}
+priv fn mask(index:u64,bits:u64,value:u64)->[u64;3]{[index+(7u64<<32),bits,value]}
+priv fn install()->bool needs {Filter}{
+    if !(std.os.target() is .Linux){return false}
+    let .Some(h)=Filter.open(c"libseccomp.so.2",2) else{return false}
+    defer{let _=Filter.close(h)}
+    let init=sym(h,c"seccomp_init");let release=sym(h,c"seccomp_release")
+    let attr=sym(h,c"seccomp_attr_set");let resolve=sym(h,c"seccomp_syscall_resolve_name")
+    let rule=sym(h,c"seccomp_rule_add_array");let load=sym(h,c"seccomp_load")
+    if init==0||release==0||attr==0||resolve==0||rule==0||load==0{return false}
+    let ctx=Filter.init(init,DENY)
+    if ctx==0{return false}
+    defer{Filter.release(release,ctx)}
+    // No new privileges and synchronization across all actual threads.
+    if Filter.attr(attr,ctx,3,1)!=0||Filter.attr(attr,ctx,4,1)!=0{return false}
+    for n in [c"read",c"readv",c"pread64",c"preadv",c"preadv2",c"close",c"close_range",c"lseek",c"fstat",c"stat",c"lstat",c"newfstatat",c"statx",c"getdents64",c"readlink",c"readlinkat",c"getcwd",c"access",c"faccessat",c"faccessat2",c"brk",c"munmap",c"mremap",c"madvise",c"clock_gettime",c"clock_gettime64",c"gettimeofday",c"time",c"nanosleep",c"clock_nanosleep",c"clock_nanosleep_time64",c"getpid",c"gettid",c"getppid",c"getuid",c"geteuid",c"getgid",c"getegid",c"getrandom",c"uname",c"sysinfo",c"sched_getaffinity",c"sched_yield",c"getcpu",c"futex",c"futex_time64",c"futex_waitv",c"rseq",c"set_robust_list",c"rt_sigaction",c"rt_sigprocmask",c"rt_sigreturn",c"sigaltstack",c"restart_syscall",c"poll",c"ppoll",c"select",c"pselect6",c"getrlimit",c"exit",c"exit_group"]{
+        if !add(resolve,rule,ctx,n,false,[]){return false}
+    }
+    // Open read-only; O_CREAT/O_EXCL/O_TRUNC/O_APPEND/O_TMPFILE forbidden.
+    let deny_write_flags:u64=3|64|128|512|1024|4194304
+    if !add(resolve,rule,ctx,c"open",false,mask(1,deny_write_flags,0))||!add(resolve,rule,ctx,c"openat",true,mask(2,deny_write_flags,0)){return false}
+    // Only inherited stdout/stderr are writable via write/writev. No
+    // pwrite, file mutation, network socket, exec, clone or io_uring.
+    for n in [c"write",c"writev"]{for fd in [1u64,2]{if !add(resolve,rule,ctx,n,true,eq(0,fd)){return false}}}
+    // Never create executable pages. Shared writable file mappings denied;
+    // ordinary read-only model mappings and private anonymous memory work.
+    let private_nonexec=[2u64+(7u64<<32),4,0,3u64+(7u64<<32),1,0]
+    if !add(resolve,rule,ctx,c"mmap",true,private_nonexec)||!add(resolve,rule,ctx,c"mmap",true,mask(2,6,0))||!add(resolve,rule,ctx,c"mprotect",true,mask(2,4,0)){return false}
+    for command in [1u64,3,1034]{if !add(resolve,rule,ctx,c"fcntl",true,eq(1,command)){return false}}
+    // Read-only process resource limits; cannot set a new limit.
+    if !add(resolve,rule,ctx,c"prlimit64",false,eq(2,0)){return false}
+    Filter.load(load,ctx)==0
+}
+priv fn safe_model(path:str)->bool needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(path){return false}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return false}
+    st.kind==.File&&st.len>0
+}
+pub fn generate(raw:[str])->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo,Filter}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    let .Some(c)=altra.unified.parse(raw) else{return 2}
+    // One worker only and exact SHA mandatory. Explicit CPU scalar/fast
+    // execution; no model tools, server, external device or persistent cache.
+    if c.workers!=1||c.expected_sha.is_none()||!safe_model(c.model)||altra.unified.alternate_policy(c)||!(c.mode==.Scalar||c.mode==.Fast){return 2}
+    if !install(){std.sys.Stdio.eprintln("Offline process sandbox unavailable; inference not started.");return 2}
+    std.sys.Stdio.eprintln("ALTRA sandbox=linux-seccomp-default-deny; TSYNC; read-only filesystem opens; no new sockets/exec; inherited stdout/stderr only; filesystem read confidentiality not claimed.")
+    altra.unified.generate(c)?
+}
+priv fn status_field(raw:str,name:str)->Option<u64>{
+    for line in raw.lines(){
+        if line.starts_with(name){
+            let val=line[name.len()..line.len()].trim()
+            return try std.num.parse_u64(val)
+        }
+    }
+    .None
+}
+pub fn probe(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio,Filter,std.os.Libc} fails {std.sys.IoError}{
+    if std.os.target() is .Linux{
+        if !safe_model(path){return 2}
+        let initial:Option<str>=try std.sys.Fs.read_text("/proc/self/status")
+        let before=status_field(initial??"","Seccomp_filters:")
+        if !install(){return 2}
+        let final_status:Option<str>=try std.sys.Fs.read_text("/proc/self/status")
+        let after=status_field(final_status??"","Seccomp_filters:")
+        if status_field(final_status??"","NoNewPrivs:")!=.Some(1)||status_field(final_status??"","Seccomp:")!=.Some(2){return 2}
+        if before.is_some()&&(after.is_none()||(before??0)==std.u64.MAX||(after??0)!=(before??0)+1){return 2}
+        let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return 2}
+        defer{std.sys.Fs.close_quiet(move fd)}
+        let wr=try std.os.Libc.open(path,1,0u32)
+        if wr is .Ok(write_fd){let fd=std.os.from_raw(write_fd);std.sys.Fs.close_quiet(move fd);return 2}
+        let .Err(write_error)=wr else{return 2}
+        if write_error.code!=1{return 2}
+        let sock=try std.os.Libc.socket(2,1,0)
+        if sock is .Ok(s){std.sys.Fs.close_quiet(move std.os.from_raw(s));return 2}
+        let .Err(socket_error)=sock else{return 2}
+        if socket_error.code!=1{return 2}
+        let result=try Filter.try_exec(c"/dev/null",.None,.None)
+        let .Err(exec_error)=result else{return 2}
+        if exec_error.code!=1{return 2}
+        let before_json=if before is .Some(n){"$n"}else{"null"}
+        let after_json=if after is .Some(n){"$n"}else{"null"}
+        std.sys.Stdio.write_out("{\"schema\":1,\"sandbox\":\"linux-seccomp-default-deny\",\"tsync\":true,\"no_new_privileges\":true,\"kernel_seccomp_filter_mode\":2,\"filter_count_before\":$before_json,\"filter_count_after\":$after_json,\"readonly_open\":true,\"write_open_refused\":true,\"write_open_errno\":1,\"socket_errno\":1,\"exec_errno\":1,\"filesystem_read_confidentiality\":false}\n")?
+        return 0
+    }
+    2
+}
+test "seccomp argument filter wire encoding is exact" {
+    assert eq(2,0)==[17179869186u64,0,0]
+    assert mask(1,3,0)==[30064771073u64,3,0]
+}

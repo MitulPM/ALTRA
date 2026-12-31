@@ -53,6 +53,9 @@ pub extern service Seals {
     fn create(name:std.ffi.CStr,flags:u32)->i32 = "memfd_create"
 }
 priv const SEALED_CAP:u64=64*1024*1024
+// Wider only through an explicit caller-supplied cap. Existing default
+// sealed-run stays 64 MiB. Reserve source+copy+workspace before any copy.
+priv const SEALED_MAX_EXPLICIT:u64=1024*1024*1024
 priv const COPY_CHUNK:u64=1024*1024
 priv const ALL_SEALS:i32=15 // SEAL, SHRINK, GROW, WRITE; Linux UAPI
 priv fn create_sealed()->Option<std.os.Fd> needs {Seals}{
@@ -101,7 +104,7 @@ pub fn open_sealed_limit(path:str,expected:str,workspace:u64,limit:u64)->MappedM
     let source=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
     defer{std.sys.Fs.close_quiet(move source)}
     let st=std.sys.Fs.stat_fd(source)?
-    if st.kind!=.File||st.len==0||st.len>SEALED_CAP||st.len>limit{fail .NoCapacity}
+    if st.kind!=.File||st.len==0||st.len>SEALED_MAX_EXPLICIT||st.len>limit{fail .NoCapacity}
     if (try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
     let available=altra.host.discover().available_ram_upper_bound_bytes??0
     let budget=altra.policy.Budget{

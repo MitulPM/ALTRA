@@ -281,3 +281,22 @@ test "conversation transfer canonical manifest binds destination and full source
     assert parse_transfer(data.replace("1,2,3","1,2,4")).is_none()
     assert parse_transfer(data.replace("ALTRA-PRIVATE-CONVERSATION-1","ALTRA-PRIVATE-CONVERSATION-2")).is_none()
 }
+
+// The explicit durable queue shares the same private/no-follow/atomic
+// filesystem authority rules as offline owner token history.
+pub fn queue_owner_directory(dir:str)->Option<str> needs {std.sys.Fs}{
+    let .Some(st)=directory(dir) else{return .None}
+    .Some(owner(st))
+}
+pub fn queue_history_read(dir:str,identity:str,name:str)->Option<str> needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(name){return .None}
+    read("$dir/$name.altra-session",dir,identity)
+}
+pub fn queue_history_exists(dir:str,identity:str,name:str)->bool needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(name)||queue_owner_directory(dir)!=.Some(identity.clone()){return true}
+    match (try std.sys.Fs.lstat("$dir/$name.altra-session")){.Ok(_)=>true,.Err(e)=>e.kind!=.NotFound}
+}
+pub fn queue_history_publish(dir:str,identity:str,name:str,text:str)->bool needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(name){return false}
+    publish(dir,identity,"$dir/$name.altra-session",text)
+}

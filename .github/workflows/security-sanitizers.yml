@@ -1,0 +1,71 @@
+name: Native sanitizer qualification
+on:
+  push:
+    branches: [develop]
+    paths: [.github/workflows/security-sanitizers.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parser-sanitizers-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+      BLOOD_TEST_CC: clang
+      BLOOD_NO_VERDICT_CACHE: '1'
+      BLOOD_JOBS: '2'
+      ASAN_OPTIONS: 'halt_on_error=1:abort_on_error=1:detect_leaks=1'
+      UBSAN_OPTIONS: 'halt_on_error=1:print_stacktrace=1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Exact native compiler and compiler-rt availability
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 libclang-rt-19-dev
+          dpkg-query -W -f='${Package} ${Version}\n' clang-19 libclang-rt-19-dev
+          "$BLOOD_CC" --version
+          for runtime in libclang_rt.asan_static.a libclang_rt.asan.a libclang_rt.ubsan_standalone.a; do
+            resolved="$("$BLOOD_CC" -print-file-name="$runtime")"
+            if ! test -s "$resolved"; then
+              legacy="${runtime%.a}-x86_64.a"
+              resolved="$("$BLOOD_CC" -print-file-name="$legacy")"
+            fi
+            test -s "$resolved"
+            sha256sum "$resolved"
+          done
+          export TOOLCHAIN="$RUNNER_TEMP/altra-blood-sanitizers"
+          mkdir "$TOOLCHAIN"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' \
+            --output "$RUNNER_TEMP/blood-sanitizers.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood-sanitizers.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood-sanitizers.tar.gz" -C "$TOOLCHAIN"
+          echo "$TOOLCHAIN" >> "$GITHUB_PATH"
+          "$TOOLCHAIN/blood" --version
+      - name: Native ASan malformed-input tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood test --engine native --asan -k "qualification fuzz" --timeout 90 --show-output
+      - name: Native UBSan malformed-input tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood test --engine native --ubsan -k "qualification fuzz" --timeout 90 --show-output
+# Deliberately independent of ordinary PR gates, physical GPU, models,
+# releases, signatures and advisory-feed access. Missing compiler-rt is a
+# failed qualification, never a reported sanitizer pass.

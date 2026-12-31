@@ -1,10 +1,16 @@
 namespace altra.importance_quant
 // Immutable in-process measurement profile. Never loads an untrusted
 // external importance file, and no prompt text or raw IDs persisted in output.
-pub struct Profile{pub source_sha256:str,pub prompt_sha256:str,pub sha256:str,pub layers:u64,pub cols:u64,pub samples:u64,pub weights:Vec<f32>,pub strong:Vec<u64>}
-pub fn empty()->Profile{Profile{source_sha256:"",prompt_sha256:"",sha256:"",layers:0,cols:0,samples:0,weights:Vec.new<f32>(),strong:Vec.new<u64>()}}
+pub struct Profile{pub source_sha256:str,pub prompt_sha256:str,pub sha256:str,pub layers:u64,pub cols:u64,pub samples:u64,pub weights:Vec<f32>,pub strong:Vec<u64>,pub matrix:bool}
+pub fn empty()->Profile{Profile{source_sha256:"",prompt_sha256:"",sha256:"",layers:0,cols:0,samples:0,weights:Vec.new<f32>(),strong:Vec.new<u64>(),matrix:false}}
 pub fn measured(source:str,tokens:[u64],layers:u64,cols:u64,moments:[f64])->Option<Profile>{
-    if !altra.local_artifact.valid_sha(source)||layers<2||layers>32||cols==0||cols>8192||cols%256!=0||moments.len()!=layers*cols||tokens.len()==0||tokens.len()>128{return .None}
+    if tokens.len()==0||tokens.len()>128{return .None}
+    let ids=std.bytes.Bytes.with_capacity(tokens.len()*4)
+    for id in tokens{if id>std.u32.MAX.to_u64(){return .None};ids.push_u32_le(id.to_u32())}
+    normalized(source,std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(ids))),tokens.len(),layers,cols,moments,false)
+}
+pub fn normalized(source:str,provenance:str,samples:u64,layers:u64,cols:u64,moments:[f64],matrix:bool)->Option<Profile>{
+    if !altra.local_artifact.valid_sha(source)||!altra.local_artifact.valid_sha(provenance)||layers<2||layers>32||cols==0||cols>8192||cols%256!=0||moments.len()!=layers*cols||samples==0||samples>8192{return .None}
     let weights=Vec.filled<f32>(moments.len(),0.0)
     let means=Vec.filled<f64>(layers,0.0)
     let wire=std.bytes.Bytes.with_capacity(moments.len()*4)
@@ -32,9 +38,7 @@ pub fn measured(source:str,tokens:[u64],layers:u64,cols:u64,moments:[f64])->Opti
         }
         let .Some(i)=best else{return .None};strong.push(i)
     }
-    let ids=std.bytes.Bytes.with_capacity(tokens.len()*4)
-    for id in tokens{if id>std.u32.MAX.to_u64(){return .None};ids.push_u32_le(id.to_u32())}
-    .Some(Profile{source_sha256:source.clone(),prompt_sha256:std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(ids))),sha256:std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(wire))),layers:layers,cols:cols,samples:tokens.len(),weights:move weights,strong:move strong})
+    .Some(Profile{source_sha256:source.clone(),prompt_sha256:provenance.clone(),sha256:std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(wire))),layers:layers,cols:cols,samples:samples,weights:move weights,strong:move strong,matrix:matrix})
 }
 pub fn rules(p:Profile)->Vec<str>{
     let out=Vec.new<str>()
@@ -53,7 +57,8 @@ pub fn expected_code(p:Profile,name:str)->Option<u32>{
     .None
 }
 pub fn report(p:Profile)->str{
-    let out="{\"schema\":1,\"recipe\":\"ALTRA-Q4K-IMATRIX-v1\",\"source_sha256\":${std.json.encode(p.source_sha256)},\"calibration_ids_sha256\":${std.json.encode(p.prompt_sha256)},\"importance_sha256\":${std.json.encode(p.sha256)},\"samples\":${p.samples},\"layers\":${p.layers},\"columns\":${p.cols},\"strong_q6_layers\":["
+    let key=if p.matrix{"calibration_matrix_sha256"}else{"calibration_ids_sha256"}
+    let out="{\"schema\":1,\"recipe\":\"ALTRA-Q4K-IMATRIX-v1\",\"source_sha256\":${std.json.encode(p.source_sha256)},\"${key}\":${std.json.encode(p.prompt_sha256)},\"importance_sha256\":${std.json.encode(p.sha256)},\"samples\":${p.samples},\"layers\":${p.layers},\"columns\":${p.cols},\"strong_q6_layers\":["
     for i in 0..p.strong.len(){if i>0{out.push(",")};out.push("${p.strong[i]}")}
     out.push("],\"weight_f32_bits\":[")
     for i in 0..p.weights.len(){if i>0{out.push(",")};out.push("${std.f32.to_bits(p.weights[i])}")}

@@ -388,6 +388,46 @@ pub fn start(move p:Program,mode:Mode)->Runtime needs {std.sys.Fs} fails {Error,
     let state=state_for(p.graph,p.identity,p.capacity,mode)?
     Runtime{program:move p,state:move state}
 }
+// Complete role inventory from an already admitted generic decoder graph;
+// bounded first/last packed row witness for every actual tensor. No auxiliary,
+// expert, projector or scale roles silently disappear: compile_graph checks
+// all required names and exact tensor count before this call.
+pub fn role_audit(p:Program,expected:str)->str needs {std.sys.Fs} fails {Error,altra.cpu.CpuError}{
+    if !altra.local_artifact.valid_sha(expected)||std.enc.hex_32(p.identity)!=expected||!altra.session.unchanged(p.model){fail .StaleModel}
+    let data=altra.session.view_of(p.model)
+    let out="{\"schema\":1,\"kind\":\"native-decoder-role-audit\",\"model_sha256\":${std.json.encode(expected)},\"architecture\":${std.json.encode(architecture(p))},\"tensor_count\":${p.header.tensor_count},\"all_required_roles_validated\":true,\"backend\":\"cpu\",\"physical_device_equivalence\":false,\"row_scope\":\"first and last packed row per admitted tensor\",\"tensors\":["
+    for i in 0..p.header.tensors.len(){
+        let t=p.header.tensors[i]
+        let cols=t.dims[0]
+        let .Some(layout)=altra.quant_formats.layout(t.type_code) else{fail .UnsupportedEncoding}
+        let .Some(stride)=altra.quant_formats.row_bytes(t.type_code,cols) else{fail .BadTensor}
+        if stride==0||t.byte_len%stride!=0||t.offset>data.len()||t.byte_len>data.len()-t.offset{fail .BadTensor}
+        let rows=t.byte_len/stride
+        if rows==0{fail Error.Shape}
+        if i>0{out.push(",")}
+        let role=if t.name=="token_embd.weight"{"embedding"}else if t.name=="output.weight"{"output"}else if t.name.ends_with("_norm.weight"){"norm"}else if t.name.ends_with(".bias"){"attention-bias"}else if t.name.contains(".attn_"){"attention-projection"}else if t.name.contains(".ffn_"){"feedforward-projection"}else{fail .UnexpectedTensor}
+        out.push("{\"name\":${std.json.encode(t.name)},\"role\":${std.json.encode(role)},\"type_code\":${t.type_code},\"raw_rank\":${t.dims.len()},\"logical_cols\":$cols,\"logical_rows\":$rows,\"block_elements\":${layout.elements},\"block_bytes\":${layout.bytes},\"packed_row_bytes\":$stride,\"tensor_payload_bytes\":${t.byte_len},\"rows\":[")
+        let count:u64=if rows==1{1}else{2}
+        for j in 0..count{
+            let row=if j==0{0}else{rows-1}
+            let at=t.offset+row*stride
+            let packed=data[at..at+stride]
+            let scratch=Vec.filled<f32>(layout.elements,0.0)
+            let wire=std.bytes.Bytes.with_capacity(cols*4)
+            for block in 0..cols/layout.elements{
+                let off=block*layout.bytes
+                altra.quant_formats.decode_block(t.type_code,packed[off..off+layout.bytes],mut scratch)?
+                for v in scratch{if !std.f32.is_finite(v){fail .NonFinite};wire.push_u32_le(if v==0.0{0}else{std.f32.to_bits(v)})}
+            }
+            if j>0{out.push(",")}
+            out.push("{\"row\":$row,\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(packed)))},\"decoded_f32_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(wire))))}}")
+        }
+        out.push("]}")
+    }
+    if !altra.session.unchanged(p.model){fail .StaleModel}
+    out.push("],\"unsupported_graph_roles_excluded\":true,\"inference_run\":false,\"model_quality_certified\":false}\n")
+    out
+}
 pub fn runtime_precision_receipt(r:Runtime,mode:str)->Option<str> needs {std.sys.Fs}{
     if !altra.session.unchanged(r.program.model){return .None}
     let graph=if r.program.graph.qwen2{"qwen2-decoder"}else if r.program.graph.qwen3{"qwen3-decoder"}else{"llama-decoder"}
@@ -729,6 +769,11 @@ priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)
     graph_step_collect(data,g,identity,mut state,token,mut empty)?
 }
 pub fn measure_ffn_importance(p:Program,tokens:[u64])->Vec<f64> needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    let moments=measure_ffn_moments(p,tokens)?
+    for i in 0..moments.len(){moments[i]/=tokens.len().to_f64()}
+    moments
+}
+pub fn measure_ffn_moments(p:Program,tokens:[u64])->Vec<f64> needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
     let g=p.graph
     // Strict bounded ordinary Llama reference path only. Source identity is
     // independently pinned by the caller, no other architecture/role claim.
@@ -741,7 +786,6 @@ pub fn measure_ffn_importance(p:Program,tokens:[u64])->Vec<f64> needs {std.sys.F
         let _=graph_step_collect(altra.session.view_of(p.model),g,p.identity,mut state,token,mut moments)?
         if !altra.session.unchanged(p.model){fail Error.StaleModel}
     }
-    for i in 0..moments.len(){moments[i]/=tokens.len().to_f64()}
     moments
 }
 pub fn step(mut r:Runtime,token:u64)->Vec<f32>

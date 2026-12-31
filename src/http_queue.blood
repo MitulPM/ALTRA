@@ -120,7 +120,7 @@ priv struct Work{slot:u64,index:u64,ids:Vec<u64>,steps:u64}
 priv struct JobState{
     rows:Vec<JobRecord>,next_owner:u64,dispatches:u64,connections:u64,accepted:u64,
     rejected:u64,expired:u64,cancelled:u64,stop:bool,
-    rate_start:Vec<u64>,rate_used:Vec<u64>,faulted:bool,started_at:u64,loaded_at:u64,listener_at:u64,mapped:u64,workspace_bytes:u64,slot_workspaces:Vec<u64>
+    rate_start:Vec<u64>,rate_used:Vec<u64>,faulted:bool,started_at:u64,loaded_at:u64,listener_at:u64,mapped:u64,workspace_bytes:u64,slot_workspaces:Vec<u64>,journal:Option<QueueJournal>,draining:bool,drain_due:u64,signal_code:u8
 }
 priv fn pending(s:JobState)->u64{
     let n:u64=0
@@ -201,8 +201,8 @@ priv fn queue_metrics(s:JobState,owner:u64,now:u64)->str{
 }
 priv fn queue_status(s:JobState,p:Pinned,capacity:u64,wait:u64,owner:u64,now:u64)->altra.local_http.Reply{
     let live=active(s)
-    let health=if s.faulted{"faulted"}else if s.stop{"stopping"}else{"ready"}
-    let service="{\"health\":${std.json.encode(health)},\"started_at_ns\":0,\"loaded_at_ns\":${s.loaded_at-s.started_at},\"listener_at_ns\":${s.listener_at-s.started_at},\"uptime_ns\":${now-s.started_at},\"active_slots\":${if live{1u64}else{0u64}},\"available_slots\":${if live||s.faulted||s.stop{0u64}else{1u64}},\"admission_open\":${!s.faulted&&!s.stop},\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"resident_rss_bytes\":null,\"working_set_bytes\":null,\"gpu_transfer_bytes\":0,\"host_storage_read_bytes\":null,\"persistent_kv\":false,\"cache_hits\":null,\"cache_evictions\":null,\"memory_pressure\":null,\"battery_percent\":null,\"temperature_celsius\":null}"
+    let health=if s.faulted{"faulted"}else if s.stop||s.draining{"stopping"}else{"ready"}
+    let service="{\"health\":${std.json.encode(health)},\"started_at_ns\":0,\"loaded_at_ns\":${s.loaded_at-s.started_at},\"listener_at_ns\":${s.listener_at-s.started_at},\"uptime_ns\":${now-s.started_at},\"active_slots\":${if live{1u64}else{0u64}},\"available_slots\":${if live||s.faulted||s.stop||s.draining{0u64}else{1u64}},\"admission_open\":${!s.faulted&&!s.stop&&!s.draining},\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"resident_rss_bytes\":null,\"working_set_bytes\":null,\"gpu_transfer_bytes\":0,\"host_storage_read_bytes\":null,\"persistent_kv\":false,\"cache_hits\":null,\"cache_evictions\":null,\"memory_pressure\":null,\"battery_percent\":null,\"temperature_celsius\":null}"
     altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"queued\":${pending(s)},\"active\":${live},\"queue_capacity\":$capacity,\"queue_wait_ms\":$wait,\"dispatches\":${s.dispatches},\"accepted\":${s.accepted},\"backpressure_refusals\":${s.rejected},\"expired\":${s.expired},\"cancelled\":${s.cancelled},\"resident_models\":1,\"concurrent_inference\":1,\"continuous_batching\":false,\"serial_fallback\":true,\"record_limit\":64,\"per_key_requests_per_second\":64,\"service\":$service,\"metrics\":${queue_metrics(s,owner,now)}}"}
 }
 priv fn queue_error(code:u64,msg:str)->altra.local_http.Reply{altra.local_http.Reply{status:code,json:"{\"error\":${std.json.encode(msg)}}"}}
@@ -217,7 +217,7 @@ priv fn job_model(input:JobInput,models:[Pinned])->Option<u64>{
 priv fn queue_status_models(s:JobState,models:[Pinned],capacities:[u64],wait:u64,owner:u64,now:u64)->altra.local_http.Reply needs {std.sys.Fs}{
     if models.len()==1{return queue_status(s,models[0],capacities[0],wait,owner,now)}
     let live=active(s)
-    let health=if s.faulted{"faulted"}else if s.stop{"stopping"}else{"ready"}
+    let health=if s.faulted{"faulted"}else if s.stop||s.draining{"stopping"}else{"ready"}
     let sample=owner==2&&std.os.linux()
     let smaps=if sample{memory_read("/proc/self/smaps")}else{""}
     let process=if sample{process_memory_json(memory_read("/proc/self/status"),memory_read("/proc/self/smaps_rollup"),memory_read("/proc/self/io"),altra.telemetry.parse_pressure(memory_read("/proc/pressure/memory")),battery_percent(),thermal_peak())}else{"null"}
@@ -237,7 +237,7 @@ priv fn queue_status_models(s:JobState,models:[Pinned],capacities:[u64],wait:u64
         entries.push("{\"profile\":${route_model(p)},\"queued\":${pending_slot(s,i)},\"queue_capacity\":${capacities[i]},\"queue_wait_ms\":$wait,\"workspace_reserved_bytes\":${s.slot_workspaces[i]},\"mapped_rss_bytes\":${elapsed_json(observed.rss)},\"mapped_working_set_referenced_bytes\":${elapsed_json(observed.referenced)},\"active_context_position\":${elapsed_json(position)},\"active_stage\":$phase}")
     }
     entries.push("]")
-    altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"status\":${std.json.encode(health)},\"models\":$entries,\"resident_models\":2,\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"concurrent_inference\":1,\"continuous_batching\":false,\"serial_fallback\":true,\"queue_capacity_total\":${capacities[0]+capacities[1]},\"active\":$live,\"queued\":${pending(s)},\"dispatches\":${s.dispatches},\"accepted\":${s.accepted},\"backpressure_refusals\":${s.rejected},\"expired\":${s.expired},\"cancelled\":${s.cancelled},\"admission_open\":${!s.faulted&&!s.stop},\"silent_substitution\":false,\"network_fallback\":false,\"process_memory\":$process,\"record_limit\":64,\"per_key_requests_per_second\":64,\"metrics\":${queue_metrics(s,owner,now)}}"}
+    altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"status\":${std.json.encode(health)},\"models\":$entries,\"resident_models\":2,\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"concurrent_inference\":1,\"continuous_batching\":false,\"serial_fallback\":true,\"queue_capacity_total\":${capacities[0]+capacities[1]},\"active\":$live,\"queued\":${pending(s)},\"dispatches\":${s.dispatches},\"accepted\":${s.accepted},\"backpressure_refusals\":${s.rejected},\"expired\":${s.expired},\"cancelled\":${s.cancelled},\"admission_open\":${!s.faulted&&!s.stop&&!s.draining},\"silent_substitution\":false,\"network_fallback\":false,\"process_memory\":$process,\"record_limit\":64,\"per_key_requests_per_second\":64,\"metrics\":${queue_metrics(s,owner,now)}}"}
 }
 priv fn handle_job(mut s:JobState,models:[Pinned],capacities:[u64],wait:u64,op:JobOp,r:Received,owner:u64,cancel:std.sync.WaitFlag)->JobReply
  needs {std.sys.Clock,std.sys.Fs}{
@@ -250,6 +250,10 @@ priv fn handle_job(mut s:JobState,models:[Pinned],capacities:[u64],wait:u64,op:J
     if op==.Stop{
         if owner!=2{return JobReply{reply:queue_error(403,"forbidden_scope"),submitted:.None}}
         if !body_empty(r){return JobReply{reply:altra.local_http.error(400),submitted:.None}}
+        if s.journal.is_some(){
+            begin_drain(mut s,now,0)
+            return JobReply{reply:queue_status_models(s,models,capacities,wait,owner,now),submitted:.None}
+        }
         if active(s)||pending(s)>0{return JobReply{reply:queue_error(503,"jobs_pending"),submitted:.None}}
         s.stop=true;return JobReply{reply:queue_status_models(s,models,capacities,wait,owner,now),submitted:.None}
     }
@@ -258,6 +262,8 @@ priv fn handle_job(mut s:JobState,models:[Pinned],capacities:[u64],wait:u64,op:J
     let .Some(input)=job_input(r,op==.Submit) else{return JobReply{reply:altra.local_http.error(400),submitted:.None}}
     let found=index(s,owner,input.id)
     if op==.Submit{
+        if s.draining{return JobReply{reply:altra.local_http.error(503),submitted:.None}}
+        if s.journal is .Some(j){if journal_exists(j,owner,input.id){return JobReply{reply:altra.local_http.error(400),submitted:.None}}}
         if found.is_some(){return JobReply{reply:altra.local_http.error(400),submitted:.None}}
         let .Some(slot)=job_model(input,models) else{return JobReply{reply:altra.local_http.error(400),submitted:.None}}
         let p=models[slot]
@@ -270,7 +276,10 @@ priv fn handle_job(mut s:JobState,models:[Pinned],capacities:[u64],wait:u64,op:J
         s.rows.push(row);s.accepted+=1
         return JobReply{reply:reply,submitted:.Some(i)}
     }
-    let .Some(i)=found else{return JobReply{reply:altra.local_http.error(404),submitted:.None}}
+    let .Some(i)=found else{
+        if op==.Result{if s.journal is .Some(j){if journal_recover(j,owner,input.id,models) is .Some(raw){return JobReply{reply:altra.local_http.Reply{status:200,json:raw},submitted:.None}}}}
+        return JobReply{reply:altra.local_http.error(404),submitted:.None}
+    }
     if op==.Cancel{
         if s.rows[i].state=="queued"{s.rows[i].state="cancelled";s.rows[i].ids=[];s.rows[i].timing.finished=.Some(now);s.rows[i].finish_reason=.Some("owner-cancelled");s.cancelled+=1}
         else if s.rows[i].state=="active"{s.rows[i].state="cancel-requested";std.sync.WaitFlag.notify_all(cancel)}
@@ -321,7 +330,18 @@ priv fn job_intake(listener:std.os.Fd,port:u64,auth:JobAuth,models:[Pinned],sour
         let _=serve_job(listener,port,auth,models,sources,capacities,wait,maximum,state,cancel,std.perf.now_ns()+25000000)
     }
 }
-priv fn job_boundary(r:Resident,p:Pinned,cancel:std.sync.WaitFlag,deadline:u64,mut obs:JobObservation)->bool needs {std.sys.Fs,std.sys.Clock}{
+priv fn begin_drain(mut s:JobState,now:u64,code:u8){
+    if !s.draining{s.draining=true;s.drain_due=now+30000000000}
+    if code!=0{s.signal_code=code}
+}
+priv fn queue_signal(watch:std.sys.SignalWatcher,state:std.sync.Mutex<JobState>)->bool needs {std.sys.Signals,std.sys.Clock}{
+    if (try altra.cancel.inspect(watch,0,0)) is .Ok(.Some(stop)){
+        state.with {mut s=>begin_drain(mut s,std.perf.now_ns(),altra.cancel.stop_code(stop))}
+    }
+    state.with {mut s=>s.draining&&std.perf.now_ns()>=s.drain_due}
+}
+priv fn job_boundary(r:Resident,p:Pinned,cancel:std.sync.WaitFlag,deadline:u64,mut obs:JobObservation,watch:std.sys.SignalWatcher,ledger:std.sync.Mutex<JobState>)->bool needs {std.sys.Fs,std.sys.Clock,std.sys.Signals}{
+    if queue_signal(watch,ledger){obs.reason="drain-deadline";return false}
     if std.sync.WaitFlag.is_set(cancel){obs.reason="owner-cancelled";return false}
     if std.perf.now_ns()>=deadline{obs.reason="inference-deadline";return false}
     if !valid_resident(r,p){obs.reason="stale-model";return false}
@@ -330,17 +350,17 @@ priv fn job_boundary(r:Resident,p:Pinned,cancel:std.sync.WaitFlag,deadline:u64,m
 priv fn context_advance(state:std.sync.Mutex<JobState>,work:Work){
     state.with {mut s=>s.rows[work.index].context_position+=1}
 }
-priv fn job_generate(r:Resident,p:Pinned,work:Work,cancel:std.sync.WaitFlag,mut obs:JobObservation,ledger:std.sync.Mutex<JobState>)->Option<Vec<u64>>
- needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+priv fn job_generate(r:Resident,p:Pinned,work:Work,cancel:std.sync.WaitFlag,mut obs:JobObservation,ledger:std.sync.Mutex<JobState>,watch:std.sys.SignalWatcher)->Option<Vec<u64>>
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}{
     let deadline=std.perf.now_ns()+INFER_NS
-    if !job_boundary(r,p,cancel,deadline,mut obs){return .None}
+    if !job_boundary(r,p,cancel,deadline,mut obs,watch,ledger){return .None}
     match r{
         .Tiny{model,header}=>{
             let bytes=altra.session.view_of(model)
             let state=altra.reference.state_new()
             let logits=Vec.new<f32>()
             for id in work.ids{
-                if !job_boundary(r,p,cancel,deadline,mut obs){return .None}
+                if !job_boundary(r,p,cancel,deadline,mut obs,watch,ledger){return .None}
                 let .Some(x):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar) else{return .None}
                 logits=x
                 context_advance(ledger,work)
@@ -348,7 +368,7 @@ priv fn job_generate(r:Resident,p:Pinned,work:Work,cancel:std.sync.WaitFlag,mut 
             obs.prefill=.Some(std.perf.now_ns())
             let out=Vec.new<u64>()
             for i in 0..work.steps{
-                if !job_boundary(r,p,cancel,deadline,mut obs){return .None}
+                if !job_boundary(r,p,cancel,deadline,mut obs,watch,ledger){return .None}
                 let .Some(n):Option<u64>=try altra.reference.greedy(logits) else{return .None}
                 if i==0{obs.first=.Some(std.perf.now_ns())}
                 out.push(n)
@@ -357,7 +377,7 @@ priv fn job_generate(r:Resident,p:Pinned,work:Work,cancel:std.sync.WaitFlag,mut 
                 logits=x
                 context_advance(ledger,work)
             }
-            if !job_boundary(r,p,cancel,deadline,mut obs){return .None}
+            if !job_boundary(r,p,cancel,deadline,mut obs,watch,ledger){return .None}
             obs.reason=if out[out.len()-1]==2{"eos"}else{"length"}
             .Some(out)
         },
@@ -365,31 +385,31 @@ priv fn job_generate(r:Resident,p:Pinned,work:Work,cancel:std.sync.WaitFlag,mut 
             if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(program).workspace_bytes{obs.reason="memory-admission";return .None}
             let .Some(cursor):Option<altra.llama_dense.QwenStream>=try altra.llama_dense.qwen_stream_open(program,work.ids.len(),work.steps) else{return .None}
             for id in work.ids{
-                if !job_boundary(r,p,cancel,deadline,mut obs){return .None}
+                if !job_boundary(r,p,cancel,deadline,mut obs,watch,ledger){return .None}
                 let prepared:Option<()>=try altra.llama_dense.qwen_stream_prefill(program,mut cursor,id,deadline)
                 if prepared.is_none(){
-                    let _=job_boundary(r,p,cancel,deadline,mut obs);return .None
+                    let _=job_boundary(r,p,cancel,deadline,mut obs,watch,ledger);return .None
                 }
                 context_advance(ledger,work)
             }
             obs.prefill=.Some(std.perf.now_ns())
             let out=Vec.new<u64>()
             for i in 0..work.steps{
-                if !job_boundary(r,p,cancel,deadline,mut obs){return .None}
-                let .Some(n):Option<u64>=try altra.llama_dense.qwen_stream_next(program,mut cursor,deadline) else{let _=job_boundary(r,p,cancel,deadline,mut obs);return .None}
+                if !job_boundary(r,p,cancel,deadline,mut obs,watch,ledger){return .None}
+                let .Some(n):Option<u64>=try altra.llama_dense.qwen_stream_next(program,mut cursor,deadline) else{let _=job_boundary(r,p,cancel,deadline,mut obs,watch,ledger);return .None}
                 if i>0{context_advance(ledger,work)}
                 if i==0{obs.first=.Some(std.perf.now_ns())}
                 out.push(n)
                 if altra.llama_dense.qwen_end(n){break}
             }
-            if !job_boundary(r,p,cancel,deadline,mut obs){return .None}
+            if !job_boundary(r,p,cancel,deadline,mut obs,watch,ledger){return .None}
             obs.reason=if altra.llama_dense.qwen_end(out[out.len()-1]){"eos"}else{"length"}
             .Some(out)
         }
     }
 }
-priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other_sha:Option<str>,port_arg:u64,maximum:u64,capacity:u64,other_capacity:u64,wait:u64)->u8
- needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo}
+priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other_sha:Option<str>,port_arg:u64,maximum:u64,capacity:u64,other_capacity:u64,wait:u64,journal_dir:Option<str>)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Signals,std.tasks.Tasks,altra.host.MemoryIo}
  fails {std.sys.IoError}{
     let started=std.perf.now_ns()
     if port_arg>65535||maximum==0||maximum>1024||capacity==0||capacity>8||wait<100||wait>30000||std.tasks.Tasks.width()<2{return 2}
@@ -398,6 +418,14 @@ priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other
     let .Some(b)=std.sys.Env.var("ALTRA_QUEUE_USER_B_TOKEN") else{return 2}
     if !altra.local_http.valid_token(admin)||!altra.local_http.valid_token(a)||!altra.local_http.valid_token(b)||a==b||a==admin||b==admin{return 2}
     let auth=JobAuth{admin:admin,a:a,b:b}
+    let journal:Option<QueueJournal>=.None
+    if journal_dir is .Some(dirpath){
+        if other_alias.is_none(){return 2}
+        let .Some(j)=journal_open(dirpath,auth) else{return 2}
+        journal=.Some(j)
+    }
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watch)}
     let .Some(p)=pin(dir,alias) else{return 2}
     if p.sha!=sha||!router_target_current(p){return 2}
     let model_list=Vec.new<Pinned>();model_list.push(p.clone())
@@ -439,13 +467,15 @@ priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other
     let port=std.sys.Net.local_port(listener)?.to_u64()
     std.sys.Stdio.eprintln("ALTRA job queue listening at http://127.0.0.1:$port; bearer required; serial native fallback.")
     let now=std.perf.now_ns()
-    let state=std.sync.Mutex.new(JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[now,now,now],rate_used:[0u64,0,0],faulted:false,started_at:started,loaded_at:loaded,listener_at:now,mapped:mapped,workspace_bytes:reserved,slot_workspaces:slot_workspaces})
+    let state=std.sync.Mutex.new(JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[now,now,now],rate_used:[0u64,0,0],faulted:false,started_at:started,loaded_at:loaded,listener_at:now,mapped:mapped,workspace_bytes:reserved,slot_workspaces:slot_workspaces,journal:journal,draining:false,drain_due:0,signal_code:0})
     defer{let _=std.sync.Mutex.into_inner(move state)}
+    let last=std.perf.now_ns()
     while true{
+        let drain_expired=queue_signal(watch,state)
         let stale=!valid_resident(r,p)
         if second is .Some(other){if !valid_resident(other,models[1]){stale=true}}
         if (state.with {mut s=>s.faulted})||stale{std.sys.Stdio.eprintln("ALTRA job queue status=faulted reason=stale-model");return 2}
-        if (state.with {mut s=>s.stop||(s.connections>=maximum&&pending(s)==0)}){break}
+        if (state.with {mut s=>s.stop||(s.draining&&(pending(s)==0||drain_expired))||(s.connections>=maximum&&pending(s)==0)}){break}
         let work=state.with {mut s=>choose(mut s,std.perf.now_ns())}
         let cancel=std.sync.WaitFlag.new()
         if work is .Some(w){
@@ -453,7 +483,7 @@ priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other
             let obs=JobObservation{prefill:.None,first:.None,reason:"inference-failed"}
             let result=scope {
                 let task=fork{job_intake(listener,port,auth,models,sources,capacities,wait,maximum,state,cancel,done)}
-                let out:Option<Vec<u64>>=if w.slot==0{job_generate(r,p,w,cancel,mut obs,state)}else if second is .Some(other){job_generate(other,models[1],w,cancel,mut obs,state)}else{.None}
+                let out:Option<Vec<u64>>=if w.slot==0{job_generate(r,p,w,cancel,mut obs,state,watch)}else if second is .Some(other){job_generate(other,models[1],w,cancel,mut obs,state,watch)}else{.None}
                 let computed=std.perf.now_ns()
                 std.sync.WaitFlag.notify_all(done)
                 std.tasks.Task.join_ok(move task)
@@ -468,28 +498,40 @@ priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other
                 s.rows[w.index].timing.finished=.Some(std.perf.now_ns())
                 if s.rows[w.index].state=="cancel-requested"||std.sync.WaitFlag.is_set(cancel){
                     s.rows[w.index].state="cancelled";s.rows[w.index].finish_reason=.Some("owner-cancelled");s.cancelled+=1
-                }else if out is .Some(ids){s.rows[w.index].state="complete";s.rows[w.index].result=ids.clone();s.rows[w.index].finish_reason=.Some(obs.reason.clone())}
+                }else if out is .Some(ids){
+                    s.rows[w.index].state="complete";s.rows[w.index].result=ids.clone();s.rows[w.index].finish_reason=.Some(obs.reason.clone())
+                    if s.journal is .Some(j){if !journal_commit(j,s.rows[w.index],models[w.slot],w.ids,s.started_at){
+                        s.rows[w.index].state="failed";s.rows[w.index].result=[];s.rows[w.index].finish_reason=.Some("journal-commit-failed")
+                    }}
+                }
                 else{s.rows[w.index].state="failed";s.rows[w.index].finish_reason=.Some(obs.reason.clone())}
             }
             std.sync.WaitFlag.close(move cancel)
         }else{
-            let got=serve_job(listener,port,auth,models,sources,capacities,wait,maximum,state,cancel,std.perf.now_ns()+IDLE_NS)
+            let got=serve_job(listener,port,auth,models,sources,capacities,wait,maximum,state,cancel,std.perf.now_ns()+25000000)
             std.sync.WaitFlag.close(move cancel)
-            if !got{break}
+            if got{last=std.perf.now_ns()}else if std.perf.now_ns()-last>=IDLE_NS{break}
         }
     }
-    0
+    let code=state.with {mut s=>s.signal_code}
+    let pending_count=state.with {mut s=>pending(s)}
+    std.sys.Stdio.eprintln("ALTRA job queue shutdown=${if pending_count==0{"drained"}else{"deadline"}} code=$code uncommitted_jobs=$pending_count")
+    code
 }
 
 pub fn run_job_queue(dir:str,alias:str,sha:str,port_arg:u64,maximum:u64,capacity:u64,wait:u64)->u8
- needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo}
- fails {std.sys.IoError}{run_queue_models(dir,alias,sha,.None,.None,port_arg,maximum,capacity,0,wait)?}
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Signals,std.tasks.Tasks,altra.host.MemoryIo}
+ fails {std.sys.IoError}{run_queue_models(dir,alias,sha,.None,.None,port_arg,maximum,capacity,0,wait,.None)?}
 pub fn run_multi_queue(dir:str,a:str,asha:str,b:str,bsha:str,port_arg:u64,maximum:u64,capacity:u64,other_capacity:u64,wait:u64)->u8
- needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo}
- fails {std.sys.IoError}{run_queue_models(dir,a,asha,.Some(b.clone()),.Some(bsha.clone()),port_arg,maximum,capacity,other_capacity,wait)?}
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Signals,std.tasks.Tasks,altra.host.MemoryIo}
+ fails {std.sys.IoError}{run_queue_models(dir,a,asha,.Some(b.clone()),.Some(bsha.clone()),port_arg,maximum,capacity,other_capacity,wait,.None)?}
+
+pub fn run_durable_queue(dir:str,a:str,asha:str,b:str,bsha:str,port_arg:u64,maximum:u64,capacity:u64,other_capacity:u64,wait:u64,history:str)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Signals,std.tasks.Tasks,altra.host.MemoryIo}
+ fails {std.sys.IoError}{run_queue_models(dir,a,asha,.Some(b.clone()),.Some(bsha.clone()),port_arg,maximum,capacity,other_capacity,wait,.Some(history.clone()))?}
 
 test "queued round robin owners FIFO and deadline avoid dispatch"{
-    let s=JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[0u64,0,0],rate_used:[0u64,0,0],faulted:false,started_at:0,loaded_at:0,listener_at:0,mapped:0,workspace_bytes:0,slot_workspaces:[]}
+    let s=JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[0u64,0,0],rate_used:[0u64,0,0],faulted:false,started_at:0,loaded_at:0,listener_at:0,mapped:0,workspace_bytes:0,slot_workspaces:[],journal:.None,draining:false,drain_due:0,signal_code:0}
     s.rows.push(JobRecord{context_position:0,slot:0,owner:0,id:"a1",ids:[1u64],steps:1,deadline:100,state:"queued",dispatch:0,result:[],prompt_tokens:1,timing:job_timing(0),finish_reason:.None})
     s.rows.push(JobRecord{context_position:0,slot:0,owner:0,id:"a2",ids:[1u64],steps:1,deadline:100,state:"queued",dispatch:0,result:[],prompt_tokens:1,timing:job_timing(0),finish_reason:.None})
     s.rows.push(JobRecord{context_position:0,slot:0,owner:1,id:"b1",ids:[1u64],steps:1,deadline:100,state:"queued",dispatch:0,result:[],prompt_tokens:1,timing:job_timing(0),finish_reason:.None})

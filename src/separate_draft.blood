@@ -1,0 +1,78 @@
+namespace altra.separate_draft
+// Separate exact-header Tiny draft, sequential target verifier; no speed claim.
+// Canonical raw-ID output is target greedy regardless of draft correctness.
+priv fn refuse(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Separate draft refused: $reason; no fallback.");2}
+priv fn ids_json(ids:[u64])->str{let out="[";for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")};out.push("]");out}
+priv fn compatible(t:altra.unified.Header,d:altra.unified.Header)->bool{
+    t.family==.Tiny&&d.family==.Tiny&&t.size==d.size&&t.model.data_offset==d.model.data_offset&&t.model.data_offset>0&&t.model.data_offset<=t.bytes.len()&&d.model.data_offset<=d.bytes.len()&&t.bytes[0..t.model.data_offset]==d.bytes[0..d.model.data_offset]&&(try altra.reference.validate_sampling_header(t.bytes,t.model)).is_ok()&&(try altra.reference.validate_sampling_header(d.bytes,d.model)).is_ok()
+}
+priv fn confidence(logits:[f32],id:u64)->Option<f64>{
+    if id>=logits.len(){return .None};let high=logits[id].to_f64();let total=0.0
+    for x in logits{if !std.f32.is_finite(x){return .None};total+=std.f64.exp(x.to_f64()-high)}
+    if !std.f64.is_finite(total)||total<1.0{return .None};.Some(1.0/total)
+}
+pub fn run(args:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    // TARGET SHA DRAFT SHA CONTEXT STEPS DEPTH CONFIDENCE-BP DEVICE THREADS CACHE QUANT RAM Fallback IDS...
+    if args.len()<15{return refuse("shape")}
+    let target=args[0];let tsha=args[1];let draft=args[2];let dsha=args[3]
+    let context=std.num.parse_u64(args[4])??0;let steps=std.num.parse_u64(args[5])??0;let depth=std.num.parse_u64(args[6])??99;let conf=std.num.parse_u64(args[7])??10001;let ram=std.num.parse_u64(args[12])??0
+    if tsha!=altra.openai_subset.official_sha()||!altra.local_artifact.valid_sha(dsha)||dsha==tsha||draft==target||context==0||context>128||steps==0||steps>32||depth>4||conf>10000||args[8]!="cpu"||args[9]!="1"||args[10]!="f32"||args[11]!="q8-header-exact"||ram<=256*1024*1024||args[13]!="refuse"{return refuse("manual-draft-constraints")}
+    let prompt=Vec.new<u64>();for a in args[14..args.len()]{let id=std.num.parse_u64(a)??32000;if id>=32000{return refuse("token-id")};prompt.push(id)}
+    if prompt.len()+steps>context{return refuse("context")}
+    let .Some(th)=altra.unified.read_header(target) else{return refuse("target-header")}
+    let .Some(dh)=altra.unified.read_header(draft) else{return refuse("draft-header")}
+    if !compatible(th,dh){return refuse("draft-shape-or-tokenizer-before-model-map")}
+    let .Some(f)=altra.unified.fit(.Tiny,th.size,context) else{return refuse("fit")}
+    let workspace=f.state_bytes+f.workspace_bytes;let draft_workspace=workspace+f.state_bytes;let total=2*th.size+workspace+draft_workspace+f.headroom_bytes
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return refuse("joint-memory-admission")}
+    let tm=altra.session.open(target,th.size,workspace)?;defer{let _:Option<()>=try altra.session.close(move tm)}
+    let dm=altra.session.open(draft,dh.size,draft_workspace)?;defer{let _:Option<()>=try altra.session.close(move dm)}
+    let .Some(td)=altra.session.digest(tm) else{return 2};let .Some(dd)=altra.session.digest(dm) else{return 2}
+    if std.enc.hex_str(td)!=tsha||std.enc.hex_str(dd)!=dsha{return refuse("artifact-digest")}
+    let tb=altra.session.view_of(tm);let db=altra.session.view_of(dm)
+    let .Ok(t)=altra.gguf.inspect(tb) else{return 2};let .Ok(d)=altra.gguf.inspect(db) else{return 2}
+    if tb[0..t.data_offset]!=db[0..d.data_offset]||t.data_offset!=th.model.data_offset||tb[0..t.data_offset]!=th.bytes[0..th.model.data_offset]{return refuse("mapped-header-changed")}
+    altra.reference.validate_model(tb,t)?;altra.reference.validate_model(db,d)?
+    let ta=altra.session.accounting(tm)?;let da=altra.session.accounting(dm)?
+    if ta.ledger.ready.host+da.ledger.ready.host+f.headroom_bytes!=total{return 2}
+    let signal=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move signal)};let start=std.sys.Clock.now();let time:u64=120000000000
+    let ts=altra.reference.state_new();let ds=altra.reference.state_new();let tl=Vec.new<f32>();let dl=Vec.new<f32>()
+    for id in prompt{if altra.cancel.inspect(signal,start,time)? is .Some(stop){return altra.cancel.cancelled(stop,"separate-prefill",0)};tl=altra.reference.step_mode(tb,t,mut ts,id,.F32Scalar)?;dl=altra.reference.step_mode(db,d,mut ds,id,.F32Scalar)?}
+    std.sys.Stdio.write_out("{\"type\":\"draft_config\",\"schema\":1,\"target_sha256\":${std.json.encode(tsha)},\"draft_sha256\":${std.json.encode(dsha)},\"exact_header_tokenizer_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(tb[0..t.data_offset])))},\"context\":$context,\"max_tokens\":$steps,\"depth\":$depth,\"minimum_confidence_bp\":$conf,\"device\":\"cpu\",\"threads\":1,\"draft_kv\":\"f32\",\"draft_quant\":\"exact-header\",\"joint_admitted_bytes\":$total,\"fallback\":\"refuse\",\"speed_claimed\":false}\n")?
+    let committed=Vec.new<u64>();let proposed:u64=0;let accepted:u64=0;let mismatch:u64=0;let declined:u64=0
+    while committed.len()<steps{
+        if !altra.session.unchanged(tm)||!altra.session.unchanged(dm){return 2}
+        if altra.cancel.inspect(signal,start,time)? is .Some(stop){return altra.cancel.cancelled(stop,"separate-decode",committed.len())}
+        let trial=altra.reference.State{position:ds.position,keys:ds.keys.clone(),values:ds.values.clone()}
+        let draft_logits=dl.clone();let proposals=Vec.new<u64>();let confidence_scores=Vec.new<f64>()
+        for i in 0..std.num.min(depth,steps-committed.len()){
+            if altra.cancel.inspect(signal,start,time)? is .Some(stop){return altra.cancel.cancelled(stop,"draft-proposal",committed.len())}
+            let id=altra.reference.greedy(draft_logits)?;let .Some(p)=confidence(draft_logits,id) else{return 2}
+            if p*10000.0<conf.to_f64(){declined+=1;break}
+            proposals.push(id);confidence_scores.push(p);if id==2||i+1==std.num.min(depth,steps-committed.len()){break}
+            draft_logits=altra.reference.step_mode(db,d,mut trial,id,.F32Scalar)?
+        }
+        proposed+=proposals.len()
+        let result=Vec.new<u64>();let n:u64=0;let different=false
+        // The target verifier commits only its own exact greedy decision.
+        let count=std.num.max(1,proposals.len())
+        for i in 0..count{
+            if altra.cancel.inspect(signal,start,time)? is .Some(stop){return altra.cancel.cancelled(stop,"target-verifier",committed.len())}
+            let next=altra.reference.greedy(tl)?
+            if i<proposals.len(){if next==proposals[i]{n+=1}else{different=true;mismatch+=1}}
+            result.push(next);committed.push(next)
+            if next==2||committed.len()==steps{break}
+            tl=altra.reference.step_mode(tb,t,mut ts,next,.F32Scalar)?
+            dl=altra.reference.step_mode(db,d,mut ds,next,.F32Scalar)?
+            if different{break}
+        }
+        accepted+=n
+        let scores="[";for j in 0..confidence_scores.len(){if j>0{scores.push(",")};scores.push("${confidence_scores[j]}")};scores.push("]")
+        std.sys.Stdio.write_out("{\"type\":\"draft_window\",\"proposed_ids\":${ids_json(proposals)},\"proposal_confidence\":$scores,\"accepted_prefix\":$n,\"committed_ids\":${ids_json(result)},\"mismatch\":$different}\n")?
+        if committed[committed.len()-1]==2{break}
+    }
+    if !altra.session.unchanged(tm)||!altra.session.unchanged(dm){return 2}
+    std.sys.Stdio.write_out("{\"type\":\"draft_finish\",\"proposed_tokens\":$proposed,\"accepted_tokens\":$accepted,\"committed_tokens\":${committed.len()},\"mismatch_windows\":$mismatch,\"confidence_declines\":$declined,\"token_ids\":${ids_json(committed)},\"finish_reason\":${std.json.encode(if committed[committed.len()-1]==2{"eos"}else{"length"})},\"speed_claimed\":false,\"fallback_occurred\":false}\n")?;0
+}

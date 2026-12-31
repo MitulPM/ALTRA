@@ -215,7 +215,7 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
     let header_bytes:u64=24+12+"altra.requant.source_sha256".len()+8+expected.len()+if mixed{12+"altra.requant.recipe_sha256".len()+8+recipe.len()}else{12+"altra.requant.target_type".len()+4}
     if calibrated{
         count+=2
-        header_bytes=checked_add(header_bytes,12+"altra.requant.importance_sha256".len()+8+profile.sha256.len()+12+"altra.requant.calibration_ids_sha256".len()+8+profile.prompt_sha256.len())?
+        header_bytes=checked_add(header_bytes,12+"altra.requant.importance_sha256".len()+8+profile.sha256.len()+12+(if profile.matrix{"altra.requant.calibration_matrix_sha256"}else{"altra.requant.calibration_ids_sha256"}).len()+8+profile.prompt_sha256.len())?
     }
     if qversion_missing{header_bytes=checked_add(header_bytes,12+"general.quantization_version".len()+4)?}
     for m in h.metadata{
@@ -240,7 +240,7 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
     if mixed{write_string(mut b,"altra.requant.recipe_sha256");b.push_u32_le(8);write_string(mut b,recipe)}else{write_string(mut b,"altra.requant.target_type");b.push_u32_le(4);b.push_u32_le(target)}
     if calibrated{
         write_string(mut b,"altra.requant.importance_sha256");b.push_u32_le(8);write_string(mut b,profile.sha256)
-        write_string(mut b,"altra.requant.calibration_ids_sha256");b.push_u32_le(8);write_string(mut b,profile.prompt_sha256)
+        write_string(mut b,if profile.matrix{"altra.requant.calibration_matrix_sha256"}else{"altra.requant.calibration_ids_sha256"});b.push_u32_le(8);write_string(mut b,profile.prompt_sha256)
     }
     for i in 0..h.tensors.len(){
         let t=h.tensors[i];let p=plans[i]
