@@ -1,21 +1,21 @@
 # Frozen v8 independent acceptance gap audit
 
-Exact committed develop: `2bb18e6717b3102f0c365881e50a10296c724c00`; worktree changes excluded. Original spec hashes independently matched the trace, not modified. Read-only audit of actual retained evidence and source trace; **no new native build or hardware experiment**.
+Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. This is not a fresh target-laptop or all-criteria rerun.
 
 A = documentary evidence supports the criterion as written within the frozen selected-model scope; P = partial or missing complete proof; X = actual hardware/target witness required (may also involve unfinished source); Q = explicit failed/held quality gate. A is a provisional audit determination, not a rerun on this commit, target laptop certification, or addition to the separate 180 ledger.
 
 | Status | Count |
 |---|---:|
-| A: Documentary qualified scoped criterion | 46 |
-| P: Partial / combined evidence missing | 31 |
+| A: Documentary qualified scoped criterion | 48 |
+| P: Partial / combined evidence missing | 29 |
 | X: External target-hardware qualification required | 30 |
 | Q: Numerical/quality gate held | 5 |
 
-**46/112 documentary scoped criteria, 66 held; no claim that the v8 product is 100% accepted.**
+**48/112 documentary scoped criteria, 64 held; no claim that the v8 product is 100% accepted.**
 
 | Spec | A | P | X | Q |
 |---|---:|---:|---:|---:|
-| 01 | 4 | 1 | 1 | 0 |
+| 01 | 5 | 0 | 1 | 0 |
 | 02 | 0 | 3 | 3 | 0 |
 | 03 | 5 | 1 | 0 | 0 |
 | 04 | 4 | 0 | 0 | 2 |
@@ -32,7 +32,7 @@ A = documentary evidence supports the criterion as written within the frozen sel
 | 15 | 3 | 2 | 1 | 0 |
 | 16 | 3 | 2 | 2 | 0 |
 | 17 | 5 | 2 | 1 | 0 |
-| 18 | 3 | 4 | 1 | 0 |
+| 18 | 4 | 3 | 1 | 0 |
 
 ## Criterion-level disposition
 
@@ -43,7 +43,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S01-AC01 | A | QUALIFICATION-MATRIX; frozen benchmark_profiles.json | Versioned strict/best track, hashes, flags and pinned comparator recorded. |
 | S01-AC02 | A | QUALIFICATION-MATRIX; independent benchmark parser tests | Outcome taxonomy and explicit unknown units tested; no novel platform claim. |
 | S01-AC03 | X | QUALIFICATION-MATRIX; sprint-13-moe-five-pair.json | Actual controlled CPU reference exists; target laptop and all supported competitor baselines not qualified. |
-| S01-AC04 | P | evidence/sprint-05.md; qualify_sustained.py | Short actual pressure smoke, raw repeats; sustained >=600s actual condition not retained. |
+| S01-AC04 | A | evidence/sprint-38-sustained-cpu.json; evidence/sprint-05.md | Actual 600s each normal/pressure, 3,435 paired repeats/6,870 measured samples, all correct; alternating order, raw repeat records retained, OS cache uncontrolled and thermal unknown explicitly. Other EOS witnesses retained. No target-laptop performance claim. |
 | S01-AC05 | A | QUALIFICATION-MATRIX; sprint-06-tiny-quality.json; sprint-06-dense-quality.json | Quality and incomparable timing tracks explicitly separate; failures retained. |
 | S01-AC06 | A | QUALIFICATION-MATRIX; qualify_model_matrix.py | Manifest command and deterministic summaries; actual repeated raw receipts. |
 | S02-AC01 | X | PORTABILITY; CPU-TOPOLOGY; DESKTOP-OPENCL | Actual CPU host; no independent physical dGPU and UMA classification. |
@@ -148,7 +148,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S18-AC02 | A | sprint-36-portable-install.json; sprint-06-cancel.json; CHECKPOINTS | Actual installed CPU generation and clean recovery; no laptop claim. |
 | S18-AC03 | X | DESKTOP-OPENCL; QUALIFICATION-MATRIX | Physical laptop cooperative GPU full-model gate missing. |
 | S18-AC04 | P | QUALIFICATION-MATRIX; sprint-13-moe-five-pair.json; sprint-17-moe-simd-five-pair.json | Frozen narrow matched IDs and all raw samples, but timing boundaries differ and all competitor comparisons not executed. |
-| S18-AC05 | P | evidence/sprint-05.md; sprint-13-moe-five-pair.json; qualify_sustained.py | Actual five-pair short repeats and pressure smoke; sustained run >=600s plus diverse context absent. |
+| S18-AC05 | A | evidence/sprint-38-sustained-cpu.json; sprint-13-moe-five-pair.json; CHECKPOINTS; actual cancel/restart evidence | Actual 1,887 normal and 1,548 pressure paired repeats each >=600s, three frozen prompts, zero failures, combined prior actual short diverse model and cancellation/restart evidence. Scoped CPU run only, not physical laptop qualification. |
 | S18-AC06 | P | QUALIFICATION-MATRIX; Q8-SIMD-WITNESS; PREFILL-OPT-WITNESS | Some actual cloud ablations, no integrated full end-to-end backend/planner/speculation/thermal matrix. |
 | S18-AC07 | A | QUALIFICATION-MATRIX; SUPPORT-MATRIX; sprint-36-portable-install.json | Exact build/artifact/hardware evidence and reproduction instructions with missing hardware explicit. |
 | S18-AC08 | P | NEGATIVE-RESULTS; QUALIFICATION-MATRIX | Explicit held quality/non-comparability and no false claims; comparative final recommendation by workload requires matched competitor runs. |

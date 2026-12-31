@@ -1,0 +1,118 @@
+namespace altra.unigram
+// Actual publisher T5 tokenizer JSON scores; explicit conservative
+// normalizer subset rather than interpreting unsupported charsmap bytes.
+priv const PIN:str="d2acde0d8d71dd30a711834b07781b9c89feaac33fd332f60507699282740066"
+priv struct Piece{id:u64,score:f64}
+priv struct Vocab{index:Map<str,Piece>,min_score:f64,max_bytes:u64}
+priv fn read_pin(path:str,sha:str)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if sha!=PIN{return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>2*1024*1024{return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=sha||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(move raw)
+}
+priv fn load(raw:[u8])->Option<Vocab>{
+    let .Ok(doc)=try std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions{max_depth:16,surrogates:.Reject}) else{return .None}
+    let root=doc.root()
+    let .Some(model)=root.get("model") else{return .None}
+    let .Some(unk)=model.get("unk_id") else{return .None}
+    if unk.as_u64()!=.Some(2){return .None}
+    let .Some(v)=model.get("vocab") else{return .None}
+    if !v.is_array()||v.len()!=32100{return .None}
+    let index=Map.new<str,Piece>();let floor=0.0f64;let max_len:u64=0;let id:u64=0
+    let it=v.elems()
+    while it.next(v) is .Some(row){
+        if !row.is_array()||row.len()!=2{return .None}
+        let .Some(a)=row.at(0) else{return .None};let .Some(b)=row.at(1) else{return .None}
+        let .Some(text)=a.as_str() else{return .None};let .Some(score)=b.as_f64() else{return .None}
+        if text.len()==0||text.len()>256||!score.is_finite(){return .None}
+        if id>=3&&id<32000{
+            if index.contains(text){return .None}
+            index.insert(text.clone(),Piece{id:id,score:score})
+            floor=std.num.min(floor,score);max_len=std.num.max(max_len,text.len())
+        }
+        id+=1
+    }
+    if id!=32100{return .None}
+    .Some(Vocab{index:move index,min_score:floor,max_bytes:max_len})
+}
+priv fn scalar_text(cp:u64)->Option<str>{
+    let buf=Vec.filled<u8>(4,0)
+    let .Ok(n)=try std.bytes.encode_utf8_at(mut buf,0,cp.to_u32()) else{return .None}
+    let .Ok(s)=try std.text.from_utf8_slice(buf[0..n]) else{return .None}
+    .Some(s)
+}
+priv fn word_spans(text:str)->Option<Vec<str>>{
+    if text.len()>4096||text.contains("<pad>")||text.contains("</s>")||text.contains("<unk>")||text.contains("<extra_id_"){return .None}
+    let out=Vec.new<str>();let word="";let i:u64=0
+    while i<text.len(){
+        let r=std.text.decode_char(text,i);let cp=r.c.to_u64();i+=r.len
+        if cp==32||cp==9||cp==10||cp==13||cp==0xa0||cp==0x3000{
+            if word!=""{out.push("▁${word}");word=""};continue
+        }
+        // Exact admitted identity maps: printable ASCII, Latin-1 letters,
+        // common CJK ideographs, single emoji scalars, fullwidth ASCII.
+        // No claimed arbitrary NFKC/precompiled charsmap implementation.
+        let n=if cp>=0xff01&&cp<=0xff5e{cp-0xfee0}else{cp}
+        if !((n>=33&&n<=126)||(n>=0xc0&&n<=0xff)||(n>=0x4e00&&n<=0x9fff)||(n>=0x1f300&&n<=0x1faff)){return .None}
+        let .Some(s)=scalar_text(n) else{return .None};word.push(s)
+    }
+    if word!=""{out.push("▁${word}")}
+    .Some(move out)
+}
+priv fn solve(v:Vocab,text:str)->Option<Vec<u64>>{
+    let bounds=Vec.new<u64>();bounds.push(0);let p:u64=0
+    while p<text.len(){let r=std.text.decode_char(text,p);p+=r.len;bounds.push(p)}
+    let count=bounds.len()
+    let scores=Vec.filled<f64>(count,-1.0e100);scores[0]=0.0
+    let prev=Vec.filled<u64>(count,std.u64.MAX);let ids=Vec.filled<u64>(count,2)
+    for i in 0..count-1{
+        if scores[i]<-1.0e90{continue}
+        let char_found=false
+        for j in i+1..count{
+            if bounds[j]-bounds[i]>v.max_bytes{break}
+            if v.index.lookup(text[bounds[i]..bounds[j]]) is .Some(piece){
+                if j==i+1{char_found=true}
+                let score=scores[i]+piece.score
+                // Strict greater-than: earlier predecessor retained on tie.
+                if score>scores[j]{scores[j]=score;prev[j]=i;ids[j]=piece.id}
+            }
+        }
+        if !char_found{
+            let j=i+1;let score=scores[i]+v.min_score-10.0
+            if score>scores[j]{scores[j]=score;prev[j]=i;ids[j]=2}
+        }
+    }
+    let reverse=Vec.new<u64>();let j=count-1
+    while j>0{
+        if prev[j]>=j{return .None}
+        reverse.push(ids[j]);j=prev[j]
+    }
+    let out=Vec.new<u64>()
+    for i in 0..reverse.len(){let id=reverse[reverse.len()-1-i];if id!=2||out.len()==0||out[out.len()-1]!=2{out.push(id)}}
+    .Some(move out)
+}
+pub fn run(path:str,sha:str,policy:str,text:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if policy!="plain"&&policy!="single"{return 2}
+    let .Some(words)=word_spans(text) else{return 2}
+    let .Some(raw)=read_pin(path,sha) else{return 2}
+    let .Some(v)=load(raw) else{return 2}
+    let ids=Vec.new<u64>();let unknown:u64=0
+    for word in words{let .Some(row)=solve(v,word) else{return 2};for id in row{if id==2{unknown+=1};ids.push(id)}}
+    if policy=="single"{ids.push(1)}
+    if ids.len()>8192{return 2}
+    let s="["
+    for i in 0..ids.len(){if i>0{s.push(",")};s.push("${ids[i]}")};s.push("]")
+    std.sys.Stdio.write_out("{\"schema\":1,\"tokenizer\":\"t5-small-unigram-pinned\",\"tokenizer_json_sha256\":\"$PIN\",\"policy\":${std.json.encode(policy)},\"token_ids\":$s,\"unknown_count\":$unknown,\"byte_fallback\":false,\"normalization_scope\":\"explicit-stable-subset-metaspace-whitespace-split\",\"model_weights_loaded\":false,\"encoder_inference\":false,\"truncated\":false}\n")?
+    0
+}
+test "unigram Viterbi chooses globally higher score and predecessor tie stable"{
+    let index=Map.new<str,Piece>()
+    index.insert("a",Piece{id:3,score:-1.0});index.insert("b",Piece{id:4,score:-1.0});index.insert("ab",Piece{id:5,score:-2.0})
+    let v=Vocab{index:index,min_score:-2.0,max_bytes:2}
+    assert solve(v,"ab")==.Some([5u64])
+    assert solve(v,"xx")==.Some([2u64])
+}

@@ -1,0 +1,40 @@
+"""Deterministic scanner tests; no actual network or security-feed claims."""
+import importlib.util, json, pathlib, unittest
+p=pathlib.Path(__file__).resolve().parents[1]/'tools/advisory_check.py'
+spec=importlib.util.spec_from_file_location('advisory_check',p);a=importlib.util.module_from_spec(spec);spec.loader.exec_module(a)
+class Response:
+    status=200
+    def __init__(self,obj,url=a.URL):self.raw=json.dumps(obj).encode();self.url=url
+    def geturl(self):return self.url
+    def read(self,n):return self.raw[:n]
+    def __enter__(self):return self
+    def __exit__(self,*args):pass
+class Opener:
+    def __init__(self,*results):self.results=list(results);self.requests=[]
+    def open(self,request,timeout):self.requests.append(json.loads(request.data));return self.results.pop(0)
+T={'name':'wheel','version':'0.45.1','scope':'build','query':{'package':{'ecosystem':'PyPI','name':'wheel'},'version':'0.45.1'}}
+V={'id':'TEST-ONLY','modified':'2026-01-01','affected':[{'package':{'ecosystem':'PyPI','name':'wheel'},'ranges':[{'type':'ECOSYSTEM','events':[{'introduced':'0.40.0'},{'fixed':'0.46.2'}]}]}]}
+class AdvisoryCheck(unittest.TestCase):
+    def test_range_numeric_exact(self):
+        self.assertTrue(a.range_match('0.45.1',[{'introduced':'0.40.0'},{'fixed':'0.46.2'}]))
+        self.assertFalse(a.range_match('0.46.2',[{'introduced':'0.40.0'},{'fixed':'0.46.2'}]))
+        self.assertIsNone(a.range_match('1.0rc1',[{'introduced':'0'}]))
+        self.assertIsNone(a.range_match('2.0.0',[{'introduced':'1.0rc1'}]))
+    def test_exact_query_and_pagination(self):
+        o=Opener(Response({'vulns':[V],'next_page_token':'p2'}),Response({}))
+        r=a.query(o,T);self.assertEqual(r['status'],'advisory-matches');self.assertEqual(r['records'][0]['range_recheck'],'affected')
+        self.assertEqual(len(r['pages']),2);self.assertEqual(o.requests[1]['page_token'],'p2');self.assertFalse(r['coverage_guaranteed'])
+    def test_no_matches_not_clean(self):
+        r=a.query(Opener(Response({})),T)
+        self.assertEqual(r['status'],'no-active-matches-returned');self.assertFalse(r['coverage_guaranteed'])
+    def test_malformed_duplicate_redirect_refused(self):
+        for o in (Opener(Response({'unexpected':True})),Opener(Response({'vulns':[V,V]})),Opener(Response({},'https://other.invalid'))):
+            with self.assertRaises(ValueError):a.query(o,T)
+    def test_withdrawn_distinct(self):
+        r=a.query(Opener(Response({'vulns':[{**V,'withdrawn':'2026-01-02'}]})),T)
+        self.assertEqual(r['status'],'no-active-matches-returned');self.assertTrue(r['records'][0]['withdrawn'])
+    def test_declared_coordinate_only(self):
+        o,u=a.targets({'build':{'test':[{'requirement':'numpy==2.3.5'}]},'actions':[{'pin':'actions/checkout@'+'a'*40}],'artifacts':[{'scope':'compiler','sha256':'0'*64,'url':'official'}]})
+        self.assertEqual(o[0]['query']['version'],'2.3.5');self.assertEqual(o[1]['query'],{'commit':'a'*40});self.assertEqual(u[0]['status'],'no-reviewed-exact-advisory-coordinate')
+        with self.assertRaises(ValueError):a.targets({'build':{'test':[{'requirement':'numpy>=2'}]},'actions':[],'artifacts':[]})
+if __name__=='__main__':unittest.main()

@@ -68,6 +68,11 @@ Usage:
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
+  altra extension-adapter-register <absolute manifest> <trusted SHA>
+  altra extension-adapter-run <manifest> <trusted SHA> <model> <trusted model SHA> <timeout-ms>
+  altra extension-adapter-worker <manifest> <SHA> <model> <model SHA>  # internal declarative worker
+  altra extension-adapter-probe <death|timeout|invalid>  # developer diagnostic
+  altra extension-adapter-probe-worker <death|timeout|invalid>  # internal diagnostic
   altra operator-contract  # machine-readable scoped graph/CPU/kernel registry
   altra operator-check <major=1> <graph> <backend> <mode> <operator> <type-code> <extension|->
   altra architecture-registry  # versioned candidate/validator declarations
@@ -80,6 +85,7 @@ Usage:
   altra catalog-official-fit <context>
   altra catalog-discover <absolute model-or-folder> <context> [expected SHA-256 for file]
   altra catalog-cache <absolute HF hub cache> <repo> <revision> <file.gguf> <sha256> <context>
+  altra catalog-transport-status
   altra catalog-fetch-gated <owner/repo> <40-hex revision> <GGUF filename> <bytes> <SHA256> <new absolute output.gguf> allow-gated-network
   altra catalog-fetch-gated-loopback-test <port> <redirect-port> <bytes> <SHA256> <new absolute output.gguf> allow-loopback-auth-test
   altra catalog-fetch <official-id> <new absolute output.gguf> allow-network
@@ -132,6 +138,7 @@ Usage:
   altra plan-receipt <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-check <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
+  altra unigram-tokenize <tokenizer.json> <SHA> <plain|single> <text>
   altra wordpiece-tokenize <vocab> <vocab-SHA> <tokenizer.json> <config-SHA> <plain|single> <text>
   altra tokenizer-special-policy <model.gguf> <tokenizer-revision> <describe|encode|decode> [policy data...]
   altra tokenizer-info <model.gguf>
@@ -279,6 +286,7 @@ Usage:
   altra llama-help
   altra llama-role-audit <model.gguf> <trusted SHA> <context>
   altra numerical-generate <exact-Tiny> <sha> <context> <steps> <strict|bounded> <scalar|fast|q8a> <K:f32|f16|bf16> <V:f32|f16|bf16> <off|manual|auto> <logit-error-micro> <KV-error-micro> <IDs...>
+  altra generate --spec-type off|lookup|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32 --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
   altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1 f32 q8-header-exact|q8-tokenizer-exact <ram-bytes> refuse <IDs...>
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
@@ -914,6 +922,11 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return 0
         }
         if args[0]=="feature-flags" && args.len()==1 {std.sys.Stdio.write_out(altra.feature_flags.json())?;return 0}
+        if args[0]=="extension-adapter-register"{return altra.extension_adapter.register(args[1..args.len()])?}
+        if args[0]=="extension-adapter-run"{return altra.extension_adapter.run(args[1..args.len()])?}
+        if args[0]=="extension-adapter-worker"{return altra.extension_adapter.worker(args[1..args.len()])?}
+        if args[0]=="extension-adapter-probe"&&args.len()==2{return altra.extension_adapter.probe(args[1])?}
+        if args[0]=="extension-adapter-probe-worker"&&args.len()==2{provide {altra.extension_adapter.ProbeSignal}{return altra.extension_adapter.probe_worker(args[1])?}}
         if args[0]=="operator-contract"&&args.len()==1{std.sys.Stdio.write_out(altra.operator_contract.json())?;return 0}
         if args[0]=="operator-check"{return altra.operator_contract.check(args[1..args.len()])?}
         if args[0]=="architecture-registry"&&args.len()==1{std.sys.Stdio.write_out(altra.architecture_registry.json())?;return 0}
@@ -935,6 +948,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="candidate-init"||args[0]=="candidate-stage"||args[0]=="candidate-promote"||args[0]=="candidate-rollback"||args[0]=="candidate-status"{return altra.candidate_store.run(args[0],args[1..args.len()])?}
         if args[0]=="catalog-managed-init"||args[0]=="catalog-import"||args[0]=="catalog-copy"||args[0]=="catalog-export"||args[0]=="catalog-remove"||args[0]=="catalog-release-history"||args[0]=="catalog-reclaim"||args[0]=="catalog-history"||args[0]=="catalog-rollback"{return altra.managed_catalog.run(args[0],args[1..args.len()])?}
         if (args[0]=="catalog-list"||args[0]=="catalog-show")&&args.len()>=2&&altra.managed_catalog.selected(args[1]){return altra.managed_catalog.run(args[0],args[1..args.len()])?}
+        if args[0]=="catalog-transport-status"&&args.len()==1{return altra.curl_transport.run()?}
         if args[0]=="catalog-fetch-gated"&&args.len()==8{return provide {std.os.Libc}{altra.model_fetch.gated(args[1],args[2],args[3],args[4],args[5],args[6],args[7])?}}
         if args[0]=="catalog-fetch-gated-loopback-test"&&args.len()==7{return provide {std.os.Libc}{altra.model_fetch.gated_loopback(args[1],args[2],args[3],args[4],args[5],args[6])?}}
         if args[0]=="catalog-fetch"&&args.len()==4{return provide {std.os.Libc}{altra.model_fetch.official(args[1],args[2],args[3])?}}
@@ -1016,6 +1030,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="tokenizer-info" && args.len()==2{return altra.token_api.describe(args[1])?}
         if args[0]=="token-count-model" && args.len()==3{return altra.token_api.count(args[1],args[2])?}
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
+        if args[0]=="unigram-tokenize"&&args.len()==5{return altra.unigram.run(args[1],args[2],args[3],args[4])?}
         if args[0]=="wordpiece-tokenize"&&args.len()==7{return altra.wordpiece.run(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="tokenizer-special-policy"&&args.len()>=4{return altra.token_api.special_policy(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="tokenize-model" && args.len()==3{return altra.unified.tokenize(args[1],args[2])?}
@@ -1075,6 +1090,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="generation-config-schema"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.schema())?;return 0}
         if args[0]=="generation-config-man"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.man())?;return 0}
+        if args[0]=="generate"&&altra.optimization_flags.requested(args[1..args.len()]){return altra.optimization_flags.run(args[1..args.len()])?}
         if args[0]=="generate"&&altra.manual_memory.requested(args[1..args.len()]){
             provide {altra.session.Seals,std.os.Libc}{return altra.manual_memory.run(args[1..args.len()])?}
         }

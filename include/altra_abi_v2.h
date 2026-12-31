@@ -73,6 +73,7 @@ extern uint32_t altra_sampler_reset_v2(uint64_t h);
 extern uint32_t altra_sequence_cancel_v2(uint64_t h);
 extern uint32_t altra_sequence_close_v2(uint64_t h);
 extern uint32_t altra_sequence_config_v2(uint64_t h, altra_c_abi_v2_ContextConfig *c);
+extern uint32_t altra_sequence_generate_callback_v2(uint64_t h, uint64_t sampler, const uint64_t *prompt_ptr, size_t prompt_len, uint32_t n, uint64_t callback, uint64_t user, uint64_t *output_ptr, size_t output_len, uint64_t *count);
 extern uint32_t altra_sequence_generate_v2(uint64_t h, uint64_t sampler, const uint64_t *prompt_ptr, size_t prompt_len, uint32_t n, uint64_t *output_ptr, size_t output_len, uint64_t *count);
 extern uint32_t altra_sequence_open_v2(uint64_t model, const altra_c_abi_v2_ContextConfig *c, uint64_t *out);
 extern uint32_t altra_sequence_position_v2(uint64_t h, uint64_t *out);

@@ -1,0 +1,172 @@
+namespace altra.extension_adapter
+// Explicit declarative extension module: not an executable plugin. Worker is
+// the same Linux kernel-resolved ALTRA executable, not a manifest command.
+priv const ABI:u64=1
+priv const MAGIC:str="ALTRA_ADAPTER_V1:gguf-scalar-metadata-projection"
+priv const CAP:u64=65536
+priv struct Field{alias:str,key:str}
+priv struct Manifest{id:str,fields:Vec<Field>}
+priv fn label(s:str,limit:u64)->bool{
+    if s.len()==0||s.len()>limit{return false}
+    let b=std.bytes.of_str(s)
+    if b[0]<97||b[0]>122{return false}
+    for c in b{if !((c>=97&&c<=122)||(c>=48&&c<=57)||c==95){return false}}
+    true
+}
+priv fn metadata_key(s:str)->bool{
+    if s.len()==0||s.len()>128{return false}
+    if !s.starts_with("general.")&&!s.starts_with("llama.")&&!s.starts_with("lfm2.")&&!s.starts_with("lfm2moe.")&&!s.starts_with("qwen2.")&&!s.starts_with("qwen3.")&&!s.starts_with("tokenizer.ggml."){return false}
+    for c in std.bytes.of_str(s){if !((c>=97&&c<=122)||(c>=48&&c<=57)||c==95||c==46){return false}}
+    true
+}
+priv fn parse(text:str)->Option<Manifest>{
+    let lines=text.split("\n")
+    if lines.len()<4||lines.len()>11||lines[0]!=MAGIC||!lines[1].starts_with("id=")||lines[lines.len()-1]!=""{return .None}
+    let id=lines[1][3..lines[1].len()].clone()
+    if !label(id,32){return .None}
+    let fields=Vec.new<Field>();let aliases=Vec.new<str>()
+    for i in 2..lines.len()-1{
+        if !lines[i].starts_with("field="){return .None}
+        let field=lines[i][6..lines[i].len()].clone();let parts=field.split(":")
+        if parts.len()!=2||!label(parts[0],32)||!metadata_key(parts[1])||aliases.contains(parts[0]){return .None}
+        aliases.push(parts[0].clone());fields.push(Field{alias:parts[0].clone(),key:parts[1].clone()})
+    }
+    if fields.len()==0||fields.len()>8{return .None}
+    .Some(Manifest{id:id,fields:move fields})
+}
+priv fn manifest(path:str,sha:str)->Option<Manifest> needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(path)||!altra.local_artifact.valid_sha(sha){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>4096||st.mode&18!=0||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=sha||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
+    parse(text)
+}
+priv fn projection(m:Manifest,model:str,sha:str,extension_sha:str)->Option<str> needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(model)||!altra.local_artifact.valid_sha(sha){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(model,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>3*1024*1024*1024||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+    let n=std.num.min(st.len,16*1024*1024)
+    let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,n) else{return .None}
+    let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{return .None}
+    let .Some(digest)=altra.local_artifact.digest_fd(fd,st) else{return .None}
+    if std.enc.hex_str(digest)!=sha{return .None}
+    let .Ok(last)=try std.sys.Fs.read_exact_at(fd,0,n) else{return .None}
+    if last!=prefix||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+    let out="{\"schema\":1,\"adapter_abi\":$ABI,\"adapter_id\":${std.json.encode(m.id)},\"adapter_sha256\":${std.json.encode(extension_sha)},\"model_sha256\":${std.json.encode(sha)},\"metadata_only\":true,\"runtime_admission\":false,\"fields\":{"
+    for i in 0..m.fields.len(){
+        let f=m.fields[i]
+        let .Some(at)=altra.gguf.metadata_index(h,f.key) else{return .None}
+        // Scalar only: no token arrays, unbounded object or private prompt.
+        if h.metadata[at].type_code==9||h.metadata[at].value_len>8192{return .None}
+        let .Some(value):Option<str>=try altra.gguf.query_typed(prefix,h,f.key,0,1) else{return .None}
+        if i>0{out.push(",")}
+        out.push("${std.json.encode(f.alias)}:${value.trim()}")
+        if out.len()>CAP-4{return .None}
+    }
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+    out.push("}}\n");.Some(out)
+}
+pub fn register(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=2{return 2}
+    let .Some(m)=manifest(args[0],args[1]) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"adapter_abi\":$ABI,\"id\":${std.json.encode(m.id)},\"sha256\":${std.json.encode(args[1])},\"fields\":${m.fields.len()},\"kind\":\"declarative-gguf-scalar-metadata-projection\",\"executable_extension\":false,\"automatic_discovery\":false,\"persistent_registration\":false,\"trust_origin_attested\":false}\n")?
+    0
+}
+pub fn worker(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=4{return 2}
+    let .Some(m)=manifest(args[0],args[1]) else{return 2}
+    let .Some(out)=projection(m,args[2],args[3],args[1]) else{return 2}
+    std.sys.Stdio.write_out(out)?
+    0
+}
+priv fn strfield(j:std.json.Value,key:str)->Option<str>{
+    let .Ok(v)=try j.get(key) else{return .None};v.as_str()
+}
+priv fn valid_response(raw:[u8],m:Manifest,extension:str,model:str)->bool{
+    let .Ok(j)=try std.json.Value.parse_bytes(raw) else{return false}
+    if !j.is_object()||j.len()!=8||strfield(j,"adapter_id")!=.Some(m.id.clone())||strfield(j,"adapter_sha256")!=.Some(extension.clone())||strfield(j,"model_sha256")!=.Some(model.clone()){return false}
+    let .Ok(a)=try j.get("adapter_abi") else{return false}
+    let .Ok(s)=try j.get("schema") else{return false}
+    let .Ok(meta)=try j.get("metadata_only") else{return false}
+    let .Ok(admit)=try j.get("runtime_admission") else{return false}
+    if a.as_u64()!=.Some(ABI)||s.as_u64()!=.Some(1)||meta.as_bool()!=.Some(true)||admit.as_bool()!=.Some(false){return false}
+    let .Ok(fields)=try j.get("fields") else{return false}
+    if !fields.is_object()||fields.len()!=m.fields.len(){return false}
+    for f in m.fields{
+        let .Ok(row)=try fields.get(f.alias) else{return false}
+        if !row.is_object()||strfield(row,"key")!=.Some(f.key.clone())||strfield(row,"status")!=.Some("metadata-inspection-only"){return false}
+        let .Ok(v)=try row.get("runtime_verified") else{return false}
+        if v.as_bool()!=.Some(false)||(try row.get("typed")).is_err(){return false}
+    }
+    true
+}
+pub fn run(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    if args.len()!=5||!(std.os.target() is .Linux){return 2}
+    let .Some(m)=manifest(args[0],args[1]) else{return 2}
+    if !altra.model_catalog.plain_ancestors(args[2])||!altra.local_artifact.valid_sha(args[3]){return 2}
+    let .Some(ms):Option<u64>=try std.num.parse_u64(args[4]) else{return 2}
+    if ms<1||ms>30000{return 2}
+    let cmd=std.sys.command("/proc/self/exe")
+    cmd.env=.Some(["LC_ALL=C","PATH="])
+    std.sys.arg(mut cmd,"extension-adapter-worker")
+    for arg in args[0..4]{std.sys.arg(mut cmd,arg)}
+    std.sys.timeout(mut cmd,ms*1000000)
+    let .Ok(r)=try std.sys.run_bytes(cmd,CAP) else{return 2}
+    if r.timed_out||r.truncated||r.spawn.is_some()||r.status!=(.Code{code:0})||!valid_response(r.stdout,m,args[1],args[3]){
+        std.sys.Stdio.eprintln("Adapter worker refused, exited, timed out or returned invalid protocol. No fallback.")
+        return 2
+    }
+    if manifest(args[0],args[1]).is_none(){return 2}
+    std.sys.Stdio.write_out(r.stdout)?
+    0
+}
+pub extern service ProbeSignal{
+    @target(os:"linux")
+    fn raise(signal:i32)->i32="raise"
+}
+pub fn probe_worker(mode:str)->u8 needs {std.sys.Stdio,ProbeSignal} fails {std.sys.IoError}{
+    if !(std.os.target() is .Linux){return 2}
+    if mode=="death"{std.sys.Stdio.write_out("probe-started\n")?;let _=ProbeSignal.raise(9);return 2}
+    if mode=="timeout"{std.sys.Stdio.write_out("probe-started\n")?;let start=std.perf.now_ns();while std.perf.now_ns()-start<2000000000{};return 2}
+    if mode=="invalid"{std.sys.Stdio.write_out("{\"schema\":99}\n")?;return 0}
+    2
+}
+pub fn probe(mode:str)->u8 needs {std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+    if !(std.os.target() is .Linux)||(mode!="death"&&mode!="timeout"&&mode!="invalid"){return 2}
+    let cmd=std.sys.command("/proc/self/exe")
+    cmd.env=.Some(["LC_ALL=C","PATH="])
+    std.sys.arg(mut cmd,"extension-adapter-probe-worker");std.sys.arg(mut cmd,mode)
+    std.sys.timeout(mut cmd,if mode=="timeout"{200000000}else{1000000000})
+    let result=try std.sys.run_bytes(cmd,CAP)
+    // BLOOD v0.0.28 reports timeout as IoError.TimedOut on this host,
+    // rather than returning an output receipt. Do not conflate other I/O
+    // failures with timeouts or claim captured data from an absent receipt.
+    if result is .Err(e){
+        if mode!="timeout"||e.kind!=.TimedOut{return 2}
+        std.sys.Stdio.write_out("{\"schema\":1,\"controlled_probe\":\"timeout\",\"child_terminated\":false,\"child_timed_out\":true,\"invalid_protocol\":false,\"child_status\":\"io-timeout\",\"start_marker_retained\":false,\"parent_alive\":true,\"fallback\":false,\"arbitrary_plugin_executed\":false}\n")?
+        return 0
+    }
+    let .Ok(r)=result else{return 2}
+    let signaled=match r.status{.Code{code:_}=>false,_=>true}
+    let crash=mode=="death"&&!r.timed_out&&!r.truncated&&r.spawn.is_none()&&signaled&&r.stdout==std.bytes.of_str("probe-started\n")
+    // BLOOD run_bytes discards captured prefix on a timed-out child. Its
+    // explicit timed_out result is authoritative; direct probe observes start.
+    let timeout=mode=="timeout"&&r.timed_out&&r.spawn.is_none()
+    let sample=Manifest{id:"probe",fields:[Field{alias:"name",key:"general.name"}]}
+    let invalid=mode=="invalid"&&r.status==(.Code{code:0})&&!valid_response(r.stdout,sample,"","")
+    if !crash&&!timeout&&!invalid{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"controlled_probe\":${std.json.encode(mode)},\"child_terminated\":$crash,\"child_timed_out\":$timeout,\"invalid_protocol\":$invalid,\"child_status\":${std.json.encode("${r.status}")},\"start_marker_retained\":${r.stdout==std.bytes.of_str("probe-started\n")},\"parent_alive\":true,\"fallback\":false,\"arbitrary_plugin_executed\":false}\n")?
+    0
+}
+test "declarative adapter refuses unknown ABI, commands, duplicate aliases and path injection"{
+    assert parse("$MAGIC\nid=meta\nfield=title:general.name\n").is_some()
+    assert parse("$MAGIC\nid=meta\ncommand=/bin/sh\n").is_none()
+    assert parse("$MAGIC\nid=meta\nfield=a:general.name\nfield=a:general.architecture\n").is_none()
+    assert parse("$MAGIC\nid=meta\nfield=a:../../secret\n").is_none()
+}

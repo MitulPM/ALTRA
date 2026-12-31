@@ -15,7 +15,7 @@ class InventoryTests(unittest.TestCase):
     def test_mutations(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td)
-            for file in [*dep.LICENSES,"package.blood","sdk/python/pyproject.toml","sdk/python/build-requirements.lock","tests/reference-oracle-requirements.lock"]:
+            for file in [*dep.LICENSES,"package.blood","sdk/python/pyproject.toml","sdk/python/build-requirements.lock","tests/reference-oracle-requirements.lock","tests/unigram-reference-requirements.lock"]:
                 f=p/file;f.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/file,f)
             shutil.copytree(ROOT/".github/workflows",p/".github/workflows")
             f=p/".github/workflows/native-ci.yml"
@@ -27,13 +27,19 @@ class InventoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):dep.inventory(p)
             f.write_text(old)
             lock=p/"sdk/python/build-requirements.lock";original=lock.read_text()
-            lock.write_text(original.replace("80.9.0","80.9.1"))
+            mutated=original.replace("84.1.0","84.1.1")
+            self.assertNotEqual(mutated,original)
+            lock.write_text(mutated)
             with self.assertRaises(ValueError):dep.inventory(p)
             lock.write_text(original)
             oracle=p/"tests/reference-oracle-requirements.lock"; oracle_original=oracle.read_text()
             oracle.write_text(oracle_original.replace("2.3.5","2.3.6"))
             with self.assertRaises(ValueError):dep.inventory(p)
             oracle.write_text(oracle_original)
+            unigram=p/"tests/unigram-reference-requirements.lock"; unigram_original=unigram.read_text()
+            unigram.write_text(unigram_original.replace("0.2.1","0.2.2"))
+            with self.assertRaises(ValueError):dep.inventory(p)
+            unigram.write_text(unigram_original)
             f=p/"sdk/python/pyproject.toml";f.write_text(f.read_text().replace("dependencies = []",'dependencies = ["torch"]'))
             with self.assertRaises(ValueError):dep.inventory(p)
     def test_metadata(self):

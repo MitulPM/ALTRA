@@ -189,6 +189,13 @@ pub fn generate(h:u64,prompt:[u64],n:u32,mut output:[u64],mut count:u64)->u32 {
 // remain unchanged. Independent sequences retain their own history; sampler
 // RNG state advances only in a successful transaction.
 priv const CANCELLED:u32=10
+priv const CALLBACK_ERROR:u32=11
+
+// Pinned compiler supports explicit no-retention C function addresses.
+// All arguments are scalars by value, never borrowed engine memory.
+extern service TokenCallback {
+    @indirect fn notify(fp:u64,token:u64,index:u64,user:u64)->u32
+}
 
 @repr(C)
 pub struct SamplerConfig {
@@ -216,6 +223,12 @@ priv struct SampledPending {
     pending:Pending
     history:Vec<u64>
     rng:altra.sampling.Random
+    cancelled:bool
+}
+
+priv struct SampledResult {
+    tokens:Vec<u64>
+    cancelled:bool
 }
 
 priv fn sampler_options(c:SamplerConfig)->altra.sampling.Config{
@@ -236,9 +249,10 @@ priv fn context_config(c:Context)->ContextConfig{
 }
 
 @export("altra_capabilities_v2")
-pub fn capabilities()->u64{31}
+pub fn capabilities()->u64{63}
 // Bit 0 core model/context; bit 1 tokenize/decode; bit 2 sequence/sampler;
-// bit 3 pull stream with synchronous cancel; bit 4 config introspection.
+// bit 3 pull stream with synchronous cancel; bit 4 config introspection;
+// bit 5 synchronous bounded foreign callback with transactional prefix.
 
 @export("altra_sampler_open_v2")
 pub fn sampler_open(c:SamplerConfig,mut out:u64)->u32{
@@ -305,7 +319,7 @@ pub fn sequence_config(h:u64,mut c:ContextConfig)->u32{
     let .Some(v)=std.hot.try_with_box<Sequence,ContextConfig>(h,|s|->ContextConfig{context_config(s.core)}) else{return STALE}
     c=v;OK
 }
-priv fn stage_sampled(m:Model,c:Context,history:[u64],s:Sampler,prompt:[u64],n:u64)->Option<SampledPending>{
+priv fn stage_sampled(m:Model,c:Context,history:[u64],s:Sampler,prompt:[u64],n:u64,notify:(u64,u64)->u32 from {notify})->Result<SampledPending,u32>{
     let state=altra.reference.State{position:c.state.position,keys:c.state.keys.clone(),values:c.state.values.clone()}
     let logits=c.logits.clone()
     let h=Vec.with_capacity<u64>(history.len()+prompt.len()+n)
@@ -313,31 +327,33 @@ priv fn stage_sampled(m:Model,c:Context,history:[u64],s:Sampler,prompt:[u64],n:u
     let rng=altra.sampling.snapshot_random(s.rng)
     let o=sampler_options(s.config)
     for t in prompt{
-        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(m.bytes,m.header,mut state,t,c.arithmetic) else{return .None}
+        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(m.bytes,m.header,mut state,t,c.arithmetic) else{return .Err(COMPUTE)}
         logits=move next;h.push(t)
     }
     let tokens=Vec.with_capacity<u64>(n)
+    let cancelled=false
     for i in 0..n{
-        let .Ok(candidate)=try altra.sampling.sample(mut rng,logits,h,o,[],[]) else{return .None}
+        let .Ok(candidate)=try altra.sampling.sample(mut rng,logits,h,o,[],[]) else{return .Err(COMPUTE)}
         let t=candidate.token
-        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(m.bytes,m.header,mut state,t,c.arithmetic) else{return .None}
+        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(m.bytes,m.header,mut state,t,c.arithmetic) else{return .Err(COMPUTE)}
         logits=move next;tokens.push(t);h.push(t)
+        let control=notify(t,i)
+        if control==1{cancelled=true;break}
+        if control!=0{return .Err(CALLBACK_ERROR)}
         if t==2{break}
     }
-    .Some(SampledPending{pending:Pending{state:move state,logits:move logits,tokens:move tokens},history:move h,rng:move rng})
+    .Ok(SampledPending{pending:Pending{state:move state,logits:move logits,tokens:move tokens},history:move h,rng:move rng,cancelled:cancelled})
 }
 
-// n=1 is the native pull-stream boundary. Returning to the caller before
-// requesting another token makes stop deterministic with no future compute.
-// A cancel between calls marks sequence terminal until reset. No asynchronous
-// callback or cancellation is claimed; handles remain thread pinned.
-@export("altra_sequence_generate_v2")
-pub fn sequence_generate(h:u64,sampler:u64,prompt:[u64],n:u32,mut output:[u64],mut count:u64)->u32{
+// All output and state updates occur only after the staged call succeeds or
+// an explicit callback stop commits its prefix. Active hot leases refuse
+// reentry on the in-flight sequence, sampler and model while notifying.
+priv fn sequence_transaction(h:u64,sampler:u64,prompt:[u64],n:u32,mut output:[u64],mut count:u64,notify:(u64,u64)->u32 from {notify})->u32{
     if prompt.len()>128||n>128||output.len()>128{return LIMIT}
     if n==0{return SHAPE}
     if output.len()<n.to_u64(){return BUFFER}
     for t in prompt{if t>=32000{return INVALID}}
-    let .Some(result)=std.hot.try_with_box_mut<Sequence,Result<Vec<u64>,u32>>(h,|mut c|->Result<Vec<u64>,u32>{
+    let .Some(result)=std.hot.try_with_box_mut<Sequence,Result<SampledResult,u32>>(h,|mut c|->Result<SampledResult,u32>{
         if c.cancelled{return .Err(CANCELLED)}
         if c.core.state.position==0&&prompt.len()==0{return .Err(SHAPE)}
         if prompt.len()+n.to_u64()>c.core.limit-c.core.state.position{return .Err(LIMIT)}
@@ -346,20 +362,43 @@ pub fn sequence_generate(h:u64,sampler:u64,prompt:[u64],n:u32,mut output:[u64],m
         let hist=c.history.clone()
         let .Some(v)=std.hot.try_with_box_mut<Sampler,Result<SampledPending,u32>>(sampler,|mut s|->Result<SampledPending,u32>{
             let sampler_snapshot=Sampler{config:s.config.clone(),rng:altra.sampling.snapshot_random(s.rng)}
-            let .Some(p)=std.hot.try_with_box<Model,Option<SampledPending>>(snapshot.model,|m|->Option<SampledPending>{
-                stage_sampled(m,snapshot,hist,sampler_snapshot,prompt,n.to_u64())
+            let .Some(p)=std.hot.try_with_box<Model,Result<SampledPending,u32>>(snapshot.model,|m|->Result<SampledPending,u32>{
+                stage_sampled(m,snapshot,hist,sampler_snapshot,prompt,n.to_u64(),notify)
             }) else{return .Err(STALE)}
-            let .Some(pending)=p else{return .Err(COMPUTE)}
+            if p is .Err(e){return .Err(e)}
+            let .Ok(pending)=p else{return .Err(COMPUTE)}
             s.rng=altra.sampling.snapshot_random(pending.rng)
             .Ok(move pending)
         }) else{return .Err(STALE)}
         if v is .Err(e){return .Err(e)}
         let .Ok(p)=v else{return .Err(COMPUTE)}
         c.core.state=move p.pending.state;c.core.logits=move p.pending.logits;c.history=move p.history
-        .Ok(move p.pending.tokens)
+        c.cancelled=p.cancelled
+        .Ok(SampledResult{tokens:move p.pending.tokens,cancelled:p.cancelled})
     }) else{return STALE}
     if result is .Err(e){return e}
-    let .Ok(tokens)=result else{return COMPUTE}
-    for i in 0..tokens.len(){output[i]=tokens[i]}
-    count=tokens.len();OK
+    let .Ok(v)=result else{return COMPUTE}
+    for i in 0..v.tokens.len(){output[i]=v.tokens[i]}
+    count=v.tokens.len()
+    if v.cancelled{CANCELLED}else{OK}
+}
+
+// n=1 remains the native pull stream boundary; errors and cancellation
+// between calls leave output/count untouched exactly as before.
+@export("altra_sequence_generate_v2")
+pub fn sequence_generate(h:u64,sampler:u64,prompt:[u64],n:u32,mut output:[u64],mut count:u64)->u32{
+    sequence_transaction(h,sampler,prompt,n,mut output,mut count,|_t,_i|->u32{0})
+}
+
+// Callbacks receive the freshly staged token and zero-based index. Return
+// 0 to continue, 1 to commit through this token and stop, any other value
+// to reject the entire transaction. No address or callback state is retained.
+@export("altra_sequence_generate_callback_v2")
+pub fn sequence_generate_callback(h:u64,sampler:u64,prompt:[u64],n:u32,callback:u64,user:u64,mut output:[u64],mut count:u64)->u32{
+    if callback==0{return INVALID}
+    provide {std.Unsafe,TokenCallback} {
+        sequence_transaction(h,sampler,prompt,n,mut output,mut count,|token,index|->u32{
+            TokenCallback.notify(callback,token,index,user)
+        })
+    }
 }

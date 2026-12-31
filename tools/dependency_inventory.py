@@ -13,6 +13,8 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/google-t5/t5-small/resolve/3479082dc36f8a4730936ef1c9b88cd8b0835c53/tokenizer.json": ("d2acde0d8d71dd30a711834b07781b9c89feaac33fd332f60507699282740066","Apache-2.0","qualification metadata only"),
+    "https://huggingface.co/google-t5/t5-small/resolve/3479082dc36f8a4730936ef1c9b88cd8b0835c53/spiece.model": ("d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86","Apache-2.0","qualification metadata only"),
     "https://huggingface.co/google-bert/bert-base-uncased/resolve/5546055f03398095e385d7dc625e636cc8910bf2/vocab.txt": ("07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3","Apache-2.0","qualification metadata only"),
     "https://huggingface.co/google-bert/bert-base-uncased/resolve/5546055f03398095e385d7dc625e636cc8910bf2/tokenizer.json": ("ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98","Apache-2.0","qualification metadata only"),
     "https://raw.githubusercontent.com/google-research/bert/d66a146741588fb208450bde15aa7db143baaa69/tokenization.py": ("576f8e709eaa59c999a8aed3f32c581487d59ab47079fe64b3d3fa457bc7fb34","Apache-2.0","reference test only"),
@@ -49,11 +51,10 @@ def inventory(root):
     sdk = tomllib.loads((root/"sdk/python/pyproject.toml").read_text())
     if sdk["project"]["dependencies"] != []:
         raise ValueError("Review new SDK runtime dependency")
-    if sdk["build-system"]["requires"] != ["setuptools>=77","wheel"]:
+    if sdk["build-system"]["requires"] != ["setuptools>=84.1.0"]:
         raise ValueError("Review changed SDK build dependencies")
     expected_build_pins = [
-        {"requirement":"setuptools==80.9.0","sha256":"062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922","license":"MIT"},
-        {"requirement":"wheel==0.45.1","sha256":"708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248","license":"MIT"},
+        {"requirement":"setuptools==84.1.0","sha256":"5231689c6ac8156cd155cfb98c3fd6fb252c3e7e9bd3d78b64d3c55f132624c9","license":"MIT"},
     ]
     pins = [line.strip() for line in (root/"sdk/python/build-requirements.lock").read_text().splitlines() if line.strip() and not line.startswith("#")]
     if pins != [f"{p['requirement']} --hash=sha256:{p['sha256']}" for p in expected_build_pins]:
@@ -62,6 +63,10 @@ def inventory(root):
     oracle_lines=[line.strip() for line in (root/"tests/reference-oracle-requirements.lock").read_text().splitlines() if line.strip() and not line.startswith("#")]
     if oracle_lines != [f"{oracle_pin['requirement']} --hash=sha256:{oracle_pin['sha256']}"]:
         raise ValueError("Review changed reference numeric oracle pin")
+    unigram_pin={"requirement":"sentencepiece==0.2.1","sha256":"0cdfecef430d985f1c2bcbfff3defd1d95dae876fbd0173376012d2d7d24044b","license":"Apache-2.0","scope":"independent tokenizer reference test only; CPython 3.12 Linux x86-64"}
+    unigram_lines=[line.strip() for line in (root/"tests/unigram-reference-requirements.lock").read_text().splitlines() if line.strip() and not line.startswith("#")]
+    if unigram_lines != [f"{unigram_pin['requirement']} --hash=sha256:{unigram_pin['sha256']}"]:
+        raise ValueError("Review changed reference Unigram pin")
     licenses = {p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in LICENSES}
     actions, artifacts = {}, {}
     for path in sorted((root/".github/workflows").glob("*.y*ml")):
@@ -84,7 +89,7 @@ def inventory(root):
                        "optional_linux_process_filter":"system libseccomp.so.2 (LGPL-2.1); dynamically loaded only for explicit offline sandbox; not bundled or required for ordinary inference",
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
-            "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],
+            "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],"unigram_reference_test_only":[unigram_pin],
                      "optional_local_signing":"system OpenSSL Ed25519 signature creation only when explicitly provided a private local key; native BLOOD verifies detached signature; no key bundled, no release publishing",
                      "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},
             "licenses":licenses,

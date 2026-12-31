@@ -52,7 +52,7 @@ assert dispatch==set(records)|aliases,(dispatch-set(records)-aliases,set(records
 assert records["lfm-graph"]["stability"]=="developer-experimental"
 stable={k for k,v in records.items() if v["stability"]=="stable-v1"}
 expected={"help","version","status","completion","cli-contract","operator-contract","operator-check","capabilities","support-matrix",
-          "feature-flags","catalog-official","model-info","inspect-gguf","verify-model","plan",
+          "feature-flags","catalog-transport-status","catalog-official","model-info","inspect-gguf","verify-model","plan",
           "tokenizer-info","token-count-model","tokenize-model","detokenize","qwen-fim-inspect","qwen-fim","qwen-fim-score",
           "detokenize-stream","prompt-inspect","generate","generation-config-schema","generation-config-man","serve-local","doctor",
           "run","tokenize","chat","serve","check","list","pull","import","show","remove","ps","load","unload","pause","resume","drain","stop","cache-clear","restart-plan","convert","quantize","quantize-plan","quantize-mixed","quantize-mixed-plan","quant-tensor-proof","importance-measure","quantize-importance","monitor","auto-plan","catalog-fetch-gated","candidate-init","candidate-stage","candidate-promote","candidate-rollback","candidate-status"}

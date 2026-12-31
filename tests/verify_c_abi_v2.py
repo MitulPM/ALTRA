@@ -18,7 +18,7 @@ def verify(libpath,model,cli):
            "context_reset","token_count","tokenize","detokenize","generate","capabilities",
            "sampler_open","sampler_close","sampler_reset","sampler_config",
            "sequence_open","sequence_close","sequence_reset","sequence_cancel",
-           "sequence_position","sequence_config","sequence_generate"}
+           "sequence_position","sequence_config","sequence_generate","sequence_generate_callback"}
     export={line.split()[-1] for line in subprocess.check_output(["nm","-D","--defined-only",str(libpath)],text=True).splitlines() if len(line.split())==3}
     assert export=={"altra_"+s+"_v2" for s in names}|{"altra_v2_"+s for s in
         ("thread_enter","thread_leave","last_trap_code","last_trap_msg","cdylib_last_trap")}
@@ -36,6 +36,8 @@ def verify(libpath,model,cli):
     so=bind("sampler_open",[C.POINTER(SamplerConfig),p64]);sc=bind("sampler_close",[U64]);sr=bind("sampler_reset",[U64]);sf=bind("sampler_config",[U64,C.POINTER(SamplerConfig)])
     qo=bind("sequence_open",[U64,C.POINTER(Config),p64]);qc=bind("sequence_close",[U64]);qr=bind("sequence_reset",[U64]);qx=bind("sequence_cancel",[U64]);qp=bind("sequence_position",[U64,p64]);qf=bind("sequence_config",[U64,C.POINTER(Config)])
     qg=bind("sequence_generate",[U64,U64,p64,SZ,U32,p64,SZ,p64])
+    qcb=bind("sequence_generate_callback",[U64,U64,p64,SZ,U32,U64,U64,p64,SZ,p64])
+    Callback=C.CFUNCTYPE(U32,U64,U64,U64)
     enter=lib.altra_v2_thread_enter;enter.argtypes=[];enter.restype=C.c_int32
     leave=lib.altra_v2_thread_leave;leave.argtypes=[];leave.restype=None
     trap=lib.altra_v2_last_trap_code;trap.argtypes=[];trap.restype=C.c_int32
@@ -104,7 +106,7 @@ def verify(libpath,model,cli):
         assert co(m,B(cfg),B(h))==1 and h.value!=stale
         assert cp(stale,B(n))==6
         # Additive independent sequence/sampler lifecycle and pull streaming.
-        assert cap()==31 and C.sizeof(SamplerConfig)==64
+        assert cap()==63 and C.sizeof(SamplerConfig)==64
         sequence=U64(987);sequence2=U64(987);sampler=U64(987);sampler2=U64(987)
         gcfg=SamplerConfig(64,0x20000,42,0,0.,1.,0.,1.,64,0)
         bad=SamplerConfig(64,0x20000,42,0,float("nan"),1.,0.,1.,64,0)
@@ -160,6 +162,53 @@ def verify(libpath,model,cli):
             finally:leave()
         t=threading.Thread(target=worker2);t.start();t.join()
         assert foreign2==[(6,987,6,0)]
+        # The callback receives scalar staged tokens, not caller or engine buffers.
+        # It runs on this thread; live hot leases forbid active mutation/reentry.
+        owner_thread=threading.get_ident(); delivered=[]; active_refusals=[]; user_tag=0x1234abcddcba4321
+        mode="cancel"; callback_faults=[]
+        @Callback
+        def callback(token,index,user):
+            try:
+                assert threading.get_ident()==owner_thread and user==user_tag
+                assert index==len(delivered)
+                delivered.append(token)
+                if index==0:
+                    scratch=U64(987)
+                    active_refusals.append((qp(sequence,B(scratch)),scratch.value,qr(sequence),qx(sequence),qc(sequence),sr(sampler),sc(sampler),mc(m),trap()))
+                if mode=="cancel" and index==1:return 1
+                if mode=="error" and index==1:return 99
+                return 0
+            except BaseException as e:
+                callback_faults.append(repr(e));return 99
+        addr=C.cast(callback,C.c_void_p).value
+        def cbcall(pointer=addr,prompt=[1,9038],steps=3,size=6):
+            x=output(size);n=U64(987);status=qcb(sequence,sampler,ids(prompt) if prompt else None,len(prompt),steps,pointer,user_tag,x,size,B(n))
+            return status,n.value,list(x)
+        def restart():
+            assert qr(sequence)==1 and sr(sampler)==1
+            delivered.clear()
+        restart()
+        assert cbcall(pointer=0)==(4,987,[999999]*6)
+        assert cbcall(size=2)==(8,987,[999999]*2)
+        assert cbcall(prompt=[1,32000])==(4,987,[999999]*6)
+        assert qpos(sequence)==0 and not delivered
+        foreign_callback=[]
+        def worker3():
+            assert enter()==0
+            try:foreign_callback.append(cbcall())
+            finally:leave()
+        t=threading.Thread(target=worker3);t.start();t.join()
+        assert foreign_callback==[(6,987,[999999]*6)] and not delivered
+        st,nn,xx=cbcall();assert (st,nn,xx[:2],xx[2:])==(10,2,sampled[:2],[999999]*4)
+        assert delivered==sampled[:2] and qpos(sequence)==4
+        assert cbcall(prompt=[],steps=1)==(10,987,[999999]*6) and delivered==sampled[:2]
+        restart();mode="error"
+        assert cbcall()==(11,987,[999999]*6) and delivered==sampled[:2] and qpos(sequence)==0
+        # Error must not advance RNG: an immediate retry is identical to the CLI.
+        delivered.clear();mode="continue"
+        st,nn,xx=cbcall();assert (st,nn,xx[:nn],xx[nn:])==(1,len(sampled),sampled,[999999]*(6-len(sampled)))
+        assert delivered==sampled and qpos(sequence)==len(sampled)+2
+        assert not callback_faults and active_refusals==[(6,987,6,6,6,6,6,6,0)]*3, (callback_faults,active_refusals)
         assert qc(sequence)==1 and qc(sequence)==6 and qc(sampler)==6
         assert sc(sampler)==1 and sc(sampler2)==1
         assert mc(m)==1 and mc(m)==6
@@ -176,7 +225,10 @@ def verify(libpath,model,cli):
             "thread_pinned_refusal":True,"wrong_type_and_stale_handle_refusal":True,"independent_contexts":True,
             "close_invalidates_dependent_context":True,"exact_token_count_decode":True,"native_trap_recovery":True,"sequence_sampler_lifecycle":True,
             "seeded_sampling_cli_parity":sampled,"pull_stream_cancel_reset":True,
-            "sampled_pull_matches_batch":True,"sampler_and_sequence_transaction_refusal":True,"config_introspection_capabilities":True}
+            "sampled_pull_matches_batch":True,"sampler_and_sequence_transaction_refusal":True,"config_introspection_capabilities":True,
+            "synchronous_foreign_callback_cli_parity":delivered,"callback_cancel_committed_prefix":sampled[:2],
+            "callback_error_rollback_rng_kv_output":True,"callback_active_handle_reentry_refusals":active_refusals,
+            "callback_foreign_thread_refusal":True,"callback_pointer_validation":True}
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("library",type=Path);p.add_argument("model",type=Path);p.add_argument("cli",type=Path)
     a=p.parse_args();print(json.dumps(verify(a.library,a.model,a.cli),sort_keys=True))

@@ -4,6 +4,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+typedef struct {
+    uint64_t model, seq, sampler, seen[3];
+    unsigned count, mode;
+} CallbackState;
+static uint32_t notify(uint64_t token, uint64_t index, uint64_t user) {
+    CallbackState *state=(CallbackState *)(uintptr_t)user;
+    assert(index==state->count && index<3);
+    state->seen[state->count++]=token;
+    if (index==0) {
+        uint64_t pos=999;
+        assert(altra_sequence_position_v2(state->seq,&pos)==6 && pos==999);
+        assert(altra_sequence_close_v2(state->seq)==6);
+        assert(altra_sampler_reset_v2(state->sampler)==6);
+        assert(altra_model_close_v2(state->model)==6);
+    }
+    if(index==1) return state->mode;
+    return 0;
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
     assert(altra_v2_thread_enter() == 0);
@@ -35,7 +53,7 @@ int main(int argc, char **argv) {
     assert(altra_context_reset_v2(context)==1);
     assert(altra_context_position_v2(context,&pos)==1 && pos==0);
     assert(altra_context_close_v2(context)==1 && altra_context_close_v2(context)==6);
-    assert(altra_capabilities_v2()==31);
+    assert(altra_capabilities_v2()==63);
     uint64_t seq=0,seq2=0,sampler=0,sampler2=0;
     altra_c_abi_v2_SamplerConfig sample_cfg={sizeof(sample_cfg),0x20000u,42,40,2.5,.98,.01,1.1,64,0};
     assert(altra_sequence_open_v2(model,&cfg,&seq)==1);
@@ -59,6 +77,25 @@ int main(int argc, char **argv) {
     assert(altra_sequence_reset_v2(seq2)==1 && altra_sampler_reset_v2(sampler2)==1);
     assert(altra_sequence_generate_v2(seq2,sampler2,prompt,2,3,out,4,&count)==1 && count==3);
     assert(out[0]==727 && out[1]==471 && out[2]==263);
+    CallbackState cb={.model=model,.seq=seq,.sampler=sampler,.mode=1};
+    assert(altra_sequence_reset_v2(seq)==1 && altra_sampler_reset_v2(sampler)==1);
+    for(unsigned i=0;i<4;i++) out[i]=999;
+    count=999;
+    assert(altra_sequence_generate_callback_v2(seq,sampler,prompt,2,3,0,(uint64_t)(uintptr_t)&cb,out,4,&count)==4);
+    assert(count==999 && out[0]==999 && cb.count==0);
+    const uint64_t callback=(uint64_t)(uintptr_t)notify;
+    assert(altra_sequence_generate_callback_v2(seq,sampler,prompt,2,3,callback,(uint64_t)(uintptr_t)&cb,out,4,&count)==10);
+    assert(count==2 && out[0]==727 && out[1]==471 && out[2]==999 && cb.count==2 && cb.seen[0]==727 && cb.seen[1]==471);
+    assert(altra_sequence_position_v2(seq,&pos)==1 && pos==4);
+    assert(altra_sequence_reset_v2(seq)==1 && altra_sampler_reset_v2(sampler)==1);
+    cb.count=0;cb.mode=99;count=999;
+    for(unsigned i=0;i<4;i++) out[i]=999;
+    assert(altra_sequence_generate_callback_v2(seq,sampler,prompt,2,3,callback,(uint64_t)(uintptr_t)&cb,out,4,&count)==11);
+    assert(count==999 && out[0]==999 && cb.count==2);
+    assert(altra_sequence_position_v2(seq,&pos)==1 && pos==0);
+    cb.count=0;cb.mode=0;
+    assert(altra_sequence_generate_callback_v2(seq,sampler,prompt,2,3,callback,(uint64_t)(uintptr_t)&cb,out,4,&count)==1);
+    assert(count==3 && out[0]==727 && out[1]==471 && out[2]==263 && out[3]==999 && cb.count==3);
     assert(altra_sequence_close_v2(seq)==1 && altra_sequence_close_v2(seq)==6);
     assert(altra_sampler_close_v2(sampler)==1 && altra_sampler_close_v2(sampler)==6);
     assert(altra_sampler_close_v2(sampler2)==1);
@@ -66,6 +103,6 @@ int main(int argc, char **argv) {
     assert(altra_sequence_reset_v2(seq2)==6 && altra_sequence_close_v2(seq2)==1);
     assert(altra_v2_last_trap_code()==0);
     altra_v2_thread_leave();
-    puts("C11 native model/context/token/generation and sequence/sampler/pull cancel lifecycle PASS");
+    puts("C11 native model/context/token/generation and sequence/sampler/pull cancel/callback lifecycle PASS");
     return 0;
 }

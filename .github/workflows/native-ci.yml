@@ -172,6 +172,9 @@ jobs:
           python3 tests/verify_separate_draft.py "$bin" "$model"
           python3 tests/verify_context_shrink.py "$bin" "$model"
           python3 tests/verify_numerical_policy.py "$bin" "$model"
+          python3 tests/verify_optimization_flags.py "$bin" "$model"
+          python3 tests/verify_extension_adapter.py --altra "$bin" --tiny "$model" --output "$RUNNER_TEMP/adapter.json"
+          python3 tests/verify_curl_transport_policy.py --binary "$bin"
           python3 tests/verify_metadata_edit.py --binary "$bin" --tiny "$model"
           python3 tests/verify_operator_contract.py --altra "$bin" --tiny "$model" --output "$RUNNER_TEMP/operator-tiny.json"
           wp="$RUNNER_TEMP/wordpiece"
@@ -183,6 +186,15 @@ jobs:
           echo "ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98  $wp/tokenizer.json" | sha256sum -c -
           echo "576f8e709eaa59c999a8aed3f32c581487d59ab47079fe64b3d3fa457bc7fb34  $wp/google-tokenization.py" | sha256sum -c -
           python3 tests/verify_wordpiece.py "$bin" "$wp/vocab.txt" "$wp/tokenizer.json" "$wp/google-tokenization.py"
+          uni="$RUNNER_TEMP/unigram"
+          mkdir "$uni"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/google-t5/t5-small/resolve/3479082dc36f8a4730936ef1c9b88cd8b0835c53/tokenizer.json -o "$uni/tokenizer.json"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/google-t5/t5-small/resolve/3479082dc36f8a4730936ef1c9b88cd8b0835c53/spiece.model -o "$uni/spiece.model"
+          echo "d2acde0d8d71dd30a711834b07781b9c89feaac33fd332f60507699282740066  $uni/tokenizer.json" | sha256sum -c -
+          echo "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86  $uni/spiece.model" | sha256sum -c -
+          python3.12 -m venv "$uni/reference"
+          "$uni/reference/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/unigram-reference-requirements.lock
+          "$uni/reference/bin/python" tests/verify_unigram.py "$bin" "$uni/tokenizer.json" "$uni/spiece.model"
           python3 tests/verify_laptop_runtime_independence.py --binary "$bin" --tiny "$model"
           for kind in shared static; do
             bash scripts/build-c-abi-linux.sh "$RUNNER_TEMP/altra-abi-$kind" "$kind"

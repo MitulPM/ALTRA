@@ -58,13 +58,9 @@ pub fn disk_available(path:str)->Option<u64> needs {std.sys.Process}{
     if ls.len()!=2||ls[0].trim()!="Avail"{return .None}
     try std.num.parse_u64(ls[1].trim())
 }
-priv fn curl_env()->Vec<str> needs {std.sys.Env}{
-    let out:Vec<str>=["LC_ALL=C","PATH=/usr/bin:/bin"]
-    for key in ["HTTPS_PROXY","https_proxy","HTTP_PROXY","http_proxy","ALL_PROXY","all_proxy","NO_PROXY","no_proxy","SSL_CERT_FILE","SSL_CERT_DIR","CURL_CA_BUNDLE"]{
-        if std.sys.Env.var(key) is .Some(value){if value.len()>0&&value.len()<=8192{out.push("$key=$value")}}
-    }
-    out
-}
+// Official public and authenticated paths never inherit proxy credentials,
+// netrc, custom CA paths or curl configuration. System trust only.
+priv fn curl_env()->Vec<str>{["LC_ALL=C","PATH=/usr/bin:/bin"]}
 // Byte-range response trailer is separate from exact body bytes. No
 // response headers/logs/signed CDN redirects ever enter user diagnostics.
 priv fn fetch_chunk(x:Input,pos:u64,count:u64)->Option<Vec<u8>>
@@ -78,7 +74,7 @@ priv fn fetch_chunk(x:Input,pos:u64,count:u64)->Option<Vec<u8>>
     if x.loopback{
         for a in ["--proto","=http","--noproxy","*"]{std.sys.arg(mut cmd,a)}
     }else{
-        for a in ["--proto","=https","--proto-redir","=https","--tlsv1.2","--location","--max-redirs","4"]{std.sys.arg(mut cmd,a)}
+        for a in ["--proto","=https","--proto-redir","=https","--tlsv1.2","--http1.1","--noproxy","*","--location","--max-redirs","4"]{std.sys.arg(mut cmd,a)}
     }
     std.sys.arg(mut cmd,"--")
     std.sys.arg(mut cmd,x.source)
@@ -145,7 +141,7 @@ priv fn gated_request(x:Input,url:str,token:str,pos:u64,count:u64)->Option<Vec<u
     cmd.env=.Some(["LC_ALL=C","PATH=/usr/bin:/bin"])
     for a in ["--disable","--silent","--fail","--globoff","--connect-timeout","10","--max-time","30","--max-filesize","$count","--range","$pos-${pos+count-1}","--header","Accept-Encoding: identity","--noproxy","*","--write-out","\nALTRA_GATE_V1\n%{http_code}\n%header{content-range}\n%{redirect_url}\n","--config","-"]{std.sys.arg(mut cmd,a)}
     if x.loopback{for a in ["--proto","=http"]{std.sys.arg(mut cmd,a)}}
-    else{for a in ["--proto","=https","--tlsv1.2"]{std.sys.arg(mut cmd,a)}}
+    else{for a in ["--proto","=https","--tlsv1.2","--http1.1"]{std.sys.arg(mut cmd,a)}}
     std.sys.timeout(mut cmd,35*1000000000)
     let opts=std.sys.SpawnOptions{stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
     let .Ok(child)=try std.sys.spawn_io(cmd,opts) else{return .None}
@@ -218,6 +214,18 @@ priv fn run(x:Input,out:str)->u8
     needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.os.Libc}
     fails {std.sys.IoError}{
     if !std.os.linux()||offline()||!normal_output(out)||!altra.local_artifact.valid_sha(x.sha)||x.size==0||x.size>MAX_SIZE{return 2}
+    // Fail closed before reading any bearer, staging bytes or starting a
+    // real authenticated transfer on an old/unidentifiable system curl.
+    if !x.loopback {
+        let suitable=altra.curl_transport.authenticated_allowed()
+        if x.gated&&!suitable{
+            std.sys.Stdio.eprintln("Authenticated acquisition refused: system curl and libcurl must satisfy the reviewed 8.24.0 version floor; distribution backport status is unverified. No credentials read or transfer started.")
+            return 2
+        }
+        if !x.gated&&!suitable{
+            std.sys.Stdio.eprintln("Public pinned artifact only: system curl advisory version floor is not verified; use a maintained system transport. Exact artifact digest does not establish transport safety.")
+        }
+    }
     if x.gated&&bearer().is_none(){std.sys.Stdio.eprintln("Gated acquisition refused: explicit valid token environment required.");return 2}
     let .Some(parent)=std.path.parent_view(out) else{return 2}
     let stage="$out.altra-download"
@@ -329,7 +337,7 @@ pub fn loopback(port:str,size:str,sha:str,path:str,authority:str)->u8
 }
 pub fn gated(repo:str,rev:str,file:str,raw_size:str,sha:str,path:str,authority:str)->u8
     needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.os.Libc} fails {std.sys.IoError}{
-    if authority!="allow-gated-network"||!repo_ok(repo)||!revision(rev)||!file_ok(file)||!altra.local_artifact.valid_sha(sha)||bearer().is_none(){return 2}
+    if authority!="allow-gated-network"||!repo_ok(repo)||!revision(rev)||!file_ok(file)||!altra.local_artifact.valid_sha(sha){return 2}
     let .Some(n):Option<u64>=try std.num.parse_u64(raw_size) else{return 2}
     run(Input{source:"https://huggingface.co/$repo/resolve/$rev/$file",sha:sha.clone(),size:n,loopback:false,gated:true,redirect_origin:""},path)?
 }

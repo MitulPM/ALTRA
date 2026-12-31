@@ -24,12 +24,12 @@ toolchain's own unaudited TLS package (the latter explicitly warns against
 production use). System GNU /usr/bin/df checks available bytes. These tools
 are optional acquisition-only host tools, not shipped dependencies or
 required for offline inference. No shell, user curl config, .netrc,
-credential forwarding or alternative transport fallback is used. The
-system proxy and CA environment, if present, are part of the host trust
-boundary. Curl is restricted to HTTPS including redirects from pinned HF
+credential forwarding or alternative transport fallback is used. No
+ambient proxy or custom CA environment is forwarded; direct system-trust
+HTTP/1.1 over HTTPS only. Curl is restricted to HTTPS including redirects from pinned HF
 origins, with at most four redirects, bounded connect/transfer deadlines,
 and exact single-range response/status/body-size checks. Signed redirect
-URLs and transport stderr are never exposed in normal logs.
+URLs and transport stderr are never exposed in normal logs. Public external acquisition warns when the reviewed curl version floor is unknown or unmet; exact artifact hashes do not establish transport-process safety. See [dependency advisory qualification](../DEPENDENCY-ADVISORY-QUALIFICATION.md). Use a maintained host transport; direct connections may be unavailable in proxy-only environments.
 
 The chosen output parent must prevent group/other modification. A private
 adjacent <output>.altra-download directory holds canonical progress bound to
