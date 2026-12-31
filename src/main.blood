@@ -29,15 +29,20 @@ Usage:
   altra catalog-generate <dir> <alias> <generate options...> --ids <IDs...>
   altra model-info <model.gguf>
   altra inspect-gguf <model.gguf> [--hash]
+  altra metadata-get <model.gguf> <key> [offset count]
   altra quant-formats
   altra quant-estimate <type-code> <rows> <columns>
   altra quantize-row <type-code> <values...>
+  altra aux-row <model.gguf> <tensor-name> <row-index>  # integer/F64 inspection only
   altra quant-row <model.gguf> <tensor-name> <row-index>
   altra verify-model <local file> <trusted lowercase SHA-256>
   altra doctor [--json [--model <path>]]
   altra host-memory-probe
   altra host-session-proof
   altra plan <model.gguf> <context>
+  altra plan-receipt <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
+  altra plan-check <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
+  altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
   altra tokenizer-info <model.gguf>
   altra token-count-model <model.gguf> <prompt>
   altra detokenize-stream <model.gguf> <token IDs...>  # JSONL UTF-8 & exact bytes
@@ -713,12 +718,20 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="doctor"&&args.len()==2&&args[1]=="--json"{return altra.doctor_json.run(.None)?}
         if args[0]=="doctor"&&args.len()==4&&args[1]=="--json"&&args[2]=="--model"{return altra.doctor_json.run(.Some(args[3].clone()))?}
         if args[0]=="doctor" && args.len()==1{std.sys.Stdio.write_out(altra.host.format_profile(altra.host.discover()))?;altra.gpu_probe.run_probe()?;return 0}
+        if args[0]=="metadata-get" && (args.len()==3||args.len()==5){return altra.gguf.run_metadata_query(args[1],args[2],if args.len()==5{std.num.parse_u64(args[3])??std.u64.MAX}else{0},if args.len()==5{std.num.parse_u64(args[4])??0}else{64})?}
         if args[0]=="inspect-gguf" && (args.len()==2||(args.len()==3&&args[2]=="--hash")){return altra.gguf_portable.run(args[1],args.len()==3)?}
         if args[0]=="quant-estimate" && args.len()==4{return altra.quant_encode.estimate_cli(args[1],args[2],args[3])?}
         if args[0]=="quantize-row" && args.len()>=3{return altra.quant_encode.encode_cli(args[1],args[2..args.len()])?}
         if args[0]=="quant-formats" && args.len()==1{std.sys.Stdio.write_out(altra.quant_cli.formats())?;return 0}
+        if args[0]=="aux-row" && args.len()==4{return altra.aux_row.run(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
         if args[0]=="quant-row" && args.len()==4{return altra.quant_cli.row_probe(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
         if args[0]=="model-info" && args.len()==2{return altra.unified.info(args[1])?}
+        if args[0]=="plan-receipt"&&args.len()==8{return altra.plan_receipt.create(args[1],args[2],args[3..8])?}
+        if args[0]=="plan-check"&&args.len()==10{return altra.plan_receipt.check(args[1],args[2],args[3],args[4],args[5..10])?}
+        if args[0]=="plan-run"&&args.len()>=11{
+            let .Some(cfg)=altra.plan_receipt.config(args[1],args[2],args[3],args[4],args[5..10],args[10..args.len()]) else{return 2}
+            return altra.unified.generate(cfg)?
+        }
         if args[0]=="plan" && args.len()==3{return altra.unified.plan(args[1],std.num.parse_u64(args[2])??0)?}
         if args[0]=="smol-chat-help" && args.len()==1{std.sys.Stdio.write_out(altra.smolchat_cli.usage())?;return 0}
         if (args[0]=="smol-chat-render" || args[0]=="smol-chat-tokenize") && args.len()>=5{return altra.smolchat_cli.format(args[1],args[2],args[3..args.len()],args[0]=="smol-chat-tokenize")?}

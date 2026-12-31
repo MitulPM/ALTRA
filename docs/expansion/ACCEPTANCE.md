@@ -5,12 +5,12 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | ID | Status | Current evidence and gap |
 |---|---|---|
 | C01-R1 | PARTIAL | gguf.blood + gguf_portable.blood: v2/v3 LE and v3 BE structural inspection; BE execution refused, v1 migration absent. |
-| C01-R2 | PARTIAL | gguf.blood: bounded metadata/64-bit; nested and full schema breadth remain. |
+| C01-R2 | ACCEPTED | Typed metadata-get native query for all 13 wire types, exact 64-bit integers/offsets and IEEE bits, bounded nested arrays and pagination, unknown well-formed keys and declared provenance/license/tokenizer/template/architecture fields. Actual 72 typed queries across v2/v3 LE and v3 BE, 30 malformed/budget refusals and 21 official Tiny/Qwen metadata fields independently checked. Provenance not trusted from header. |
 | C01-R3 | PARTIAL | gguf.blood, unified.blood: retained metadata and family candidate checks; not generic runtime. |
 | C01-R4 | PARTIAL | Actual four-shard inspect plus native LE split/merge roundtrip identical TinyStories file; split inference/automatic recovery and >4GiB actual witness remain open. |
 | C01-R5 | PARTIAL | gguf.blood, gguf_tests.blood, split_inspect_tests.blood: defensive structure, spans and snapshot; BE and unknown format cells remain. |
 | C01-R6 | ACCEPTED | One native inspect-gguf [--hash] for single and conventional split set, typed JSON errors/range availability/family candidate, per-tensor dtype/offset/size/codec and histogram warnings; actual official Tiny 57 tensors, 4 real split members and 5 exact full payload hashes; synthetic BE inspection-only, missing/truncation/bad-magic refused. No runtime admission inferred. |
-| C02-R1 | PARTIAL | quant_formats.blood row oracle: F32/F16/BF16; integer/F64 execution remains refused. |
+| C02-R1 | ACCEPTED | Native F32/F16/BF16 row arithmetic, exact I8/I16/I32/I64 auxiliary inspection (decimal strings), explicit F64 inspection-only IEEE bits/value and nonfinite null, LE/BE synthetic real file proof: 8 integer extrema checks, 4 exact F64 bit cases, 3 float row oracles, 11 refusal cases; integer/F64 row inference never silently narrowed. Whole-model and GPU qualification separate. |
 | C02-R2 | PARTIAL | 32 pinned scalar storage codes, golden row/matvec tests; whole-model selected mixed encodings not qualified. |
 | C02-R3 | PARTIAL | IQ1/2/3/4 row oracle; actual importance recipes/mixed model and GPU remain. |
 | C02-R4 | PARTIAL | TQ/Q1/Q2/MX/NVFP4/F8/PTQ row oracle from pinned b13368; fork namespace and actual models remain. |
@@ -78,15 +78,15 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C12-R6 | PARTIAL | config-example exact/fast/quiet and strict override; full tuning presets absent. |
 | C13-R1 | PARTIAL | CPU weights/state/scratch/headroom fit estimate, actual observed memory upper bound; GPU estimates/SSD not included. |
 | C13-R2 | PARTIAL | unified CPU admission, existing explicit context and generator limits; multi-request/placement not integrated. |
-| C13-R3 | PARTIAL | plan JSON with estimates/actual available, no immutable model/device plan identity yet. |
+| C13-R3 | ACCEPTED | Native immutable CPU plan receipt binds exact model, executable, hardware class/affinity, driver-none and requested/effective config, conservative allocation and reasons, rechecks live memory; exact copied Tiny receipt/ordinary generation parity and 12 identity/config/refusal checks. Unsupported GPU/MoE placement explicitly refuses, not physical-device qualification. |
 | C13-R4 | PARTIAL | existing calibration routes, graph/worker mode selection; portable saved tuning incomplete. |
 | C13-R5 | PARTIAL | existing fail-closed CPU/pressure and ownership boundaries; broad runtime telemetry not complete. |
 | C13-R6 | PARTIAL | existing phase/thermal/power commands; real laptop energy and policies not qualified. |
 | C14-R1 | PARTIAL | unified generate, model-info, tokenize-model, detokenize, doctor, score, plan, quant commands; many user verbs remain. |
 | C14-R2 | PARTIAL | argv/raw IDs and JSONL scores/samples/plan; interactive/stdin/file input not complete. |
-| C14-R3 | ACCEPTED | Native help, -h/-V/--completion aliases, 155 commands with equivalent per-command help forms; explicit defaults/typed errors/early lexical rejection, 16 negative cases, actual default/explicit exact token parity; Bash generated real completion, Zsh registration and callback validated (UI compadd observed via stub). Stable public contract; developer probes retain experimental status. |
+| C14-R3 | ACCEPTED | Native help, -h/-V/--completion aliases, 160 commands with equivalent per-command help forms; explicit defaults/typed errors/early lexical rejection, 16 negative cases, actual default/explicit exact token parity; Bash generated real completion, Zsh registration and callback validated (UI compadd observed via stub). Stable public contract; developer probes retain experimental status. |
 | C14-R4 | PARTIAL | actual sampled token output, explicit deadline; native interactive terminal UX not complete. |
-| C14-R5 | ACCEPTED | Native CLI contract v1.0 with 155 unique native verbs, 156 syntax forms, 20 stable workflows; exact help/alias/dispatch parity, 19 direct stable commands and real serve-local via installed SDK; 6 malformed refusals. TUI optional and absent; no runtime UI dependency. |
+| C14-R5 | ACCEPTED | Native CLI contract v1.0 with 160 unique native verbs, 161 syntax forms, 20 stable workflows; exact help/alias/dispatch parity, 19 direct stable commands and real serve-local via installed SDK; 6 malformed refusals. TUI optional and absent; no runtime UI dependency. |
 | C14-R6 | PARTIAL | model-info, plan, verify-model and doctor; full exact backend resource checks open. |
 | C15-R1 | PARTIAL | Authenticated native raw health/models/capabilities and fixed exact Tiny /v1/models; no dynamic model selection or full readiness contract. |
 | C15-R2 | PARTIAL | Actual raw-token OpenAI completion wire subset with genuine incremental SSE, disconnect cancellation and valid finish semantics for pinned Tiny only. Chat, general text and broad API/SDK support absent. |
@@ -142,7 +142,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C23-R4 | PARTIAL | Existing strict refusal/cancellation/recovery and native hash; physical device loss/restart gates open. |
 | C23-R5 | PARTIAL | Read-only nofollow source, owner-scoped local checkpoints; no full platform sandboxing. |
 | C23-R6 | PARTIAL | existing local privacy and limits; full cross-platform/security qualification incomplete. |
-| C24-R1 | PARTIAL | Native redacted doctor version/build/model digest/driver; actual Tiny/Qwen active service configuration agrees with models/health. Full active build/driver/device identity incomplete. |
+| C24-R1 | PARTIAL | Actual authenticated Tiny scalar/Q8A and Qwen diagnostics report exact process-executable digest, model, active config, runtime/CPU class IDs and CPU driver-none, no host/path/credential leakage; updated OpenAPI six-route contract real 32 requests. Await hosted full MoE active diagnostics before closure; broader GPU execution separate. |
 | C24-R2 | PARTIAL | existing phase timing and host counters; physical GPU sensors unavailable. |
 | C24-R3 | PARTIAL | Native health/ready and capability endpoints with serial request bounds; no IDs, queue latency/Prometheus or broad metrics. |
 | C24-R4 | PARTIAL | existing explicit unknown and driver enumeration; broad error codes/diagnostics incomplete. |

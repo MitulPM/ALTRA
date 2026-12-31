@@ -1075,6 +1075,9 @@
           },
           "loopback_only": {
             "const": true
+          },
+          "diagnostics": {
+            "$ref": "#/components/schemas/ActiveDiagnostics"
           }
         },
         "required": [
@@ -1558,6 +1561,332 @@
         "required": [
           "input_ids",
           "max_tokens"
+        ],
+        "additionalProperties": false
+      },
+      "ActiveDiagnostics": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "status": {
+            "enum": [
+              "observed",
+              "build-identity-unavailable"
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "version": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "build": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "bytes": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "sha256",
+                  "bytes"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "build_identity_scope": {
+            "enum": [
+              "process-executable-descriptor",
+              "startup-self-path",
+              "unavailable"
+            ]
+          },
+          "runtime": {
+            "type": "object",
+            "properties": {
+              "implementation": {
+                "const": "native-blood"
+              },
+              "toolchain": {
+                "const": "BLOOD-0.0.28"
+              },
+              "target_os": {
+                "enum": [
+                  "linux",
+                  "macos",
+                  "windows",
+                  "wasm"
+                ]
+              },
+              "kernel": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "implementation",
+              "toolchain",
+              "target_os",
+              "kernel"
+            ],
+            "additionalProperties": false
+          },
+          "cpu": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "const": "observed-cpu-class-not-unique-host-id"
+              },
+              "arch": {
+                "enum": [
+                  "x86_64",
+                  "aarch64"
+                ]
+              },
+              "model_label": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "vendor_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "family": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "stepping": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "arm_implementer": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "arm_part": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "arm_variant": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "arm_revision": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "logical_cpus_observed": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "isa": {
+                "type": "object",
+                "properties": {
+                  "avx": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "avx2": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "avx512f": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "fma": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "neon_asimd": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "avx",
+                  "avx2",
+                  "avx512f",
+                  "fma",
+                  "neon_asimd"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "scope",
+              "arch",
+              "model_label",
+              "vendor_id",
+              "family",
+              "model",
+              "stepping",
+              "arm_implementer",
+              "arm_part",
+              "arm_variant",
+              "arm_revision",
+              "logical_cpus_observed",
+              "isa"
+            ],
+            "additionalProperties": false
+          },
+          "accelerator": {
+            "type": "object",
+            "properties": {
+              "driver": {
+                "const": "none-cpu-only"
+              },
+              "device_id": {
+                "const": null
+              },
+              "execution_active": {
+                "const": false
+              }
+            },
+            "required": [
+              "driver",
+              "device_id",
+              "execution_active"
+            ],
+            "additionalProperties": false
+          },
+          "serving": {
+            "type": "object",
+            "properties": {
+              "max_connections": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1024
+              },
+              "read_deadline_ms": {
+                "const": 5000
+              },
+              "write_deadline_ms": {
+                "const": 5000
+              },
+              "idle_deadline_ms": {
+                "const": 60000
+              },
+              "inference_boundary_deadline_ms": {
+                "const": 30000
+              }
+            },
+            "required": [
+              "max_connections",
+              "read_deadline_ms",
+              "write_deadline_ms",
+              "idle_deadline_ms",
+              "inference_boundary_deadline_ms"
+            ],
+            "additionalProperties": false
+          },
+          "redaction": {
+            "type": "object",
+            "properties": {
+              "paths": {
+                "const": true
+              },
+              "environment": {
+                "const": true
+              },
+              "prompts_tokens": {
+                "const": true
+              },
+              "raw_proc_cgroup": {
+                "const": true
+              },
+              "serials": {
+                "const": true
+              },
+              "personal_host_ids": {
+                "const": true
+              }
+            },
+            "required": [
+              "paths",
+              "environment",
+              "prompts_tokens",
+              "raw_proc_cgroup",
+              "serials",
+              "personal_host_ids"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "schema",
+          "status",
+          "summary",
+          "version",
+          "build",
+          "build_identity_scope",
+          "runtime",
+          "cpu",
+          "accelerator",
+          "serving",
+          "redaction"
         ],
         "additionalProperties": false
       }

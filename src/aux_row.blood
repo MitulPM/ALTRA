@@ -1,0 +1,81 @@
+namespace altra.aux_row
+
+// Exact auxiliary integer and F64 inspection. This does not feed these
+// encodings into a floating-point inference graph or silently narrow them.
+priv fn read_bits(data:[u8],off:u64,width:u64,big:bool)->u64 {
+    let bits:u64=0
+    for i in 0..width {
+        let shift=if big{(width-i-1)*8}else{i*8}
+        bits|=data[off+i].to_u64()<<shift
+    }
+    bits
+}
+priv fn signed_value(bits:u64,width:u64)->i64 {
+    let mask=if width==8{std.u64.MAX}else{(1u64<<(width*8))-1}
+    let sign=1u64<<(width*8-1)
+    if (bits&sign)==0{bits.to_i64()}else{-1-(mask-bits).to_i64()}
+}
+priv fn width(code:u32)->u64 {
+    match code{24=>1,25=>2,26=>4,27|28=>8,_=>0}
+}
+priv fn dtype(code:u32)->str{
+    match code{24=>"i8",25=>"i16",26=>"i32",27=>"i64",28=>"f64",_=>"unavailable"}
+}
+pub fn render(data:[u8],code:u32,big:bool)->Option<str> {
+    let w=width(code)
+    if w==0||data.len()==0||data.len()%w!=0||data.len()/w>4096{return .None}
+    let result="["
+    for i in 0..data.len()/w{
+        if i!=0{result.push(",")}
+        let q=read_bits(data,i*w,w,big)
+        if code==28{
+            // Decimal bit pattern is exact, even for NaN payload and signed zero.
+            // JSON numbers cannot represent infinities/NaN; no lossy alias.
+            let v=std.f64.from_bits(q)
+            let val=if std.f64.is_finite(v){"$v"}else{"null"}
+            result.push("{\"bits_u64_decimal\":${std.json.encode("$q")},\"finite\":${std.f64.is_finite(v)},\"value\":$val}")
+        }else{
+            result.push(std.json.encode("${signed_value(q,w)}"))
+        }
+    }
+    result.push("]")
+    .Some(result)
+}
+pub fn run(path:str,name:str,row:u64)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return 2}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.len==0||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    let cap=std.num.min(st.len,64*1024*1024)
+    let n=std.num.min(cap,65536)
+    while true{
+        let prefix=std.sys.Fs.read_exact_at(fd,0,n)?
+        let parsed=altra.gguf.inspect_portable_header(prefix,st.len)
+        if parsed is .Err(.Truncated)&&n<cap{n=std.num.min(n*2,cap);continue}
+        let .Ok(h)=parsed else{return 2}
+        for t in h.tensors{
+            if t.name!=name{continue}
+            let w=width(t.type_code)
+            if w==0||t.dims.len()==0||t.dims.len()>2||t.dims[0]==0||t.dims[0]>4096{return 2}
+            let rows=if t.dims.len()==2{t.dims[1]}else{1}
+            let b=t.dims[0]*w
+            if row>=rows||row>std.u64.MAX/b||b>t.byte_len||row*b>t.byte_len-b{return 2}
+            let off=t.offset+row*b
+            if off>st.len||b>st.len-off{return 2}
+            let bytes=std.sys.Fs.read_exact_at(fd,off,b)?
+            let .Some(values)=render(bytes,t.type_code,h.big_endian) else{return 2}
+            if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+            std.sys.Stdio.write_out("{\"schema\":1,\"dtype\":${std.json.encode(dtype(t.type_code))},\"type_code\":${t.type_code},\"row\":$row,\"columns\":${t.dims[0]},\"big_endian\":${h.big_endian},\"encoding\":${std.json.encode(if t.type_code==28{"ieee754-bits-and-finite-value"}else{"exact-signed-decimal-string"})},\"inference_supported\":false,\"values\":$values}\n")?
+            return 0
+        }
+        return 2
+    }
+    2
+}
+test "exact i64 extrema and BE integer preserve bits without f32 narrowing"{
+    let a=[0u8,0,0,0,0,0,0,128,255,255,255,255,255,255,255,127]
+    assert render(a,27,false)==.Some("[\"-9223372036854775808\",\"9223372036854775807\"]")
+    assert render([255u8,254,0,1],25,true)==.Some("[\"-2\",\"1\"]")
+    assert render([0u8],28,false).is_none()
+    assert render([0u8],0,false).is_none()
+}

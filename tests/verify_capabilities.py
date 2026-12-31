@@ -5,6 +5,7 @@ Run --model for a real local service; optionally --qwen and --moe independently
 using the pinned official artifacts. No download, no prompt or credentials saved.
 """
 import argparse
+import hashlib
 import platform
 import json
 import os
@@ -46,7 +47,8 @@ def render(matrix):
 
 def service(binary, path, mode, ident, digest, backend, raw_mode, vocab, completion, prefill):
     token = secrets.token_hex(32)
-    env = {**os.environ, "ALTRA_HTTP_TOKEN": token}
+    private = "private-diagnostics-" + secrets.token_hex(16)
+    env = {**os.environ, "ALTRA_HTTP_TOKEN": token, "ALTRA_TEST_PRIVATE_SENTINEL": private}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with tempfile.TemporaryFile() as log:
         p = subprocess.Popen([str(binary), mode, str(path), "0", "4"], env=env,
@@ -70,6 +72,7 @@ def service(binary, path, mode, ident, digest, backend, raw_mode, vocab, complet
                 with opener.open(req, timeout=30) as r:
                     data = r.read()
                     assert token.encode() not in data and str(path).encode() not in data
+                    assert private.encode() not in data and str(binary).encode() not in data
                     return json.loads(data)
             try:
                 get("/altra/v1/capabilities", False)
@@ -95,10 +98,34 @@ def service(binary, path, mode, ident, digest, backend, raw_mode, vocab, complet
                 "loopback_only": True, "authenticated": True, "network_fallback": False,
             }
             assert cap["active_configuration"] == expected
+            diag = cap["diagnostics"]
+            with binary.open("rb") as f:
+                assert diag["build"]["sha256"] == hashlib.file_digest(f, "sha256").hexdigest()
+            assert diag["build"]["bytes"] == binary.stat().st_size
+            assert diag["status"] == "observed"
+            assert diag["version"] == subprocess.check_output([str(binary), "--version"], text=True).strip()
+            assert diag["runtime"]["implementation"] == "native-blood"
+            assert diag["runtime"]["toolchain"] == "BLOOD-0.0.28"
+            assert diag["accelerator"] == {"driver":"none-cpu-only", "device_id":None, "execution_active":False}
+            assert diag["serving"] == {"max_connections":4,"read_deadline_ms":5000,"write_deadline_ms":5000,
+                                       "idle_deadline_ms":60000,"inference_boundary_deadline_ms":30000}
+            assert diag["cpu"]["scope"] == "observed-cpu-class-not-unique-host-id"
+            assert all(diag["redaction"].values()) and diag["redaction"]["personal_host_ids"]
+            if platform.system() == "Linux":
+                assert diag["build_identity_scope"] == "process-executable-descriptor"
+                stanza = Path("/proc/cpuinfo").read_text().split("\n\n", 1)[0]
+                first = {line.split(":",1)[0].strip(): line.split(":",1)[1].strip()
+                         for line in stanza.splitlines() if ":" in line}
+                for key, field in (("vendor_id","vendor_id"), ("family","cpu family"), ("model","model"),
+                                   ("stepping","stepping"),("arm_implementer","CPU implementer"),
+                                   ("arm_part","CPU part"),("arm_variant","CPU variant"),("arm_revision","CPU revision")):
+                    if field in first:
+                        assert diag["cpu"][key] == first[field]
+            assert diag["summary"]
             assert cap.get("openai_completions_subset", False) is completion
             assert cap["network_fallback"] is False
             assert p.wait(timeout=15) == 0
-            return expected
+            return {**expected, "diagnostics":diag}
         finally:
             if p.poll() is None:
                 p.kill()
@@ -130,6 +157,10 @@ def main():
     assert doctor["effective_configuration"]["operation"] == "doctor-only"
     assert doctor["effective_configuration"]["active_context"] is None
     assert doctor["model"]["loaded"] is False
+    with binary.open("rb") as f:
+        assert doctor["build"]["sha256"] == hashlib.file_digest(f,"sha256").hexdigest()
+    assert doctor["build"]["bytes"] == binary.stat().st_size
+    assert str(binary) not in json.dumps(doctor)
     if a.model:
         assert doctor["model"]["artifact"]["sha256"] == TINY_SHA
         assert str(a.model) not in json.dumps(doctor)

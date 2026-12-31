@@ -25,7 +25,7 @@ priv fn moe_result(r:altra.moerun.Generation,prompt_count:u64,steps:u64)->altra.
     body.push("],\"finish_reason\":\"${if eos{"eos"}else{"length"}}\"}")
     altra.local_http.Reply{status:200,json:body}
 }
-priv fn dispatch_moe(program:altra.moerun.Program,path:str,r:Received)->altra.local_http.Reply
+priv fn dispatch_moe(program:altra.moerun.Program,path:str,r:Received,diagnostics:str)->altra.local_http.Reply
     needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo}{
     let openai=r.head.route==.OpenAIModels||r.head.route==.OpenAICompletions
     if openai{return altra.openai_subset.http_error(404)}
@@ -33,7 +33,7 @@ priv fn dispatch_moe(program:altra.moerun.Program,path:str,r:Received)->altra.lo
     match r.head.route{
         .Health=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"status\":\"ready\",\"model_validated\":true,\"workers\":1}"},
         .Models=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"models\":[{\"id\":\"${MOE_MODEL_ID}\",\"sha256\":\"${altra.moerun.official_sha()}\",\"backend\":\"cpu-moe-compat\",\"vocabulary\":65536,\"context\":${MOE_CONTEXT},\"evidence\":\"pinned-native-artifact\"}]}"},
-        .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"input\":\"raw-token-ids\",\"max_prompt_tokens\":${altra.local_http.PROMPT_LIMIT},\"max_new_tokens\":${altra.local_http.GENERATION_LIMIT},\"streaming\":false,\"openai_compatible\":false,\"persistent_kv\":false,\"concurrent_inference\":1,\"network_fallback\":false,\"loopback_only\":true,\"active_configuration\":${altra.support_contract.active(MOE_MODEL_ID,altra.moerun.official_sha(),"cpu-moe-compat","explicit-compat",MOE_CONTEXT,65536,false,true)}}"},
+        .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"input\":\"raw-token-ids\",\"max_prompt_tokens\":${altra.local_http.PROMPT_LIMIT},\"max_new_tokens\":${altra.local_http.GENERATION_LIMIT},\"streaming\":false,\"openai_compatible\":false,\"persistent_kv\":false,\"concurrent_inference\":1,\"network_fallback\":false,\"loopback_only\":true,\"active_configuration\":${altra.support_contract.active(MOE_MODEL_ID,altra.moerun.official_sha(),"cpu-moe-compat","explicit-compat",MOE_CONTEXT,65536,false,true)},\"diagnostics\":${diagnostics}}"},
         .Generate=>{
             let .Some(request)=altra.local_http.parse_moe_generation(r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len]) else{return altra.local_http.error(400)}
             if request.prompt.len()+request.steps>MOE_CONTEXT{return altra.local_http.error(400)}
@@ -51,13 +51,13 @@ priv fn dispatch_moe(program:altra.moerun.Program,path:str,r:Received)->altra.lo
         _=>altra.local_http.error(404)
     }
 }
-priv fn serve_moe_one(fd:std.os.Fd,port:u64,secret:str,program:altra.moerun.Program,path:str)->bool
+priv fn serve_moe_one(fd:std.os.Fd,port:u64,secret:str,program:altra.moerun.Program,path:str,diagnostics:str)->bool
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.tasks.Tasks,altra.host.MemoryIo} fails {std.sys.IoError}{
     let req=receive(fd,port,secret)?
     match req{
         .Closed=>false,
         .Reject{status,openai}=>respond(fd,if openai{altra.openai_subset.http_error(status)}else{altra.local_http.error(status)})?,
-        .Request{value}=>respond(fd,dispatch_moe(program,path,value))?
+        .Request{value}=>respond(fd,dispatch_moe(program,path,value,diagnostics))?
     }
 }
 
@@ -74,6 +74,7 @@ pub fn run_moe_compat(path:str,requested_port:u64,connections:u64)->u8
     // Full SHA once and a discarded actual startup graph smoke.
     let smoke=altra.moerun.generate_compat_until(program,[1u64],1,MOE_RANGE,MOE_STEP_MAX,0,MOE_STATE_MAX,std.perf.now_ns()+INFER_NS)?
     if smoke.emitted.len()!=1||smoke.committed!=2 || !altra.moerun.program_unchanged(program,path){return 2}
+    let diagnostics=altra.doctor_json.service_identity(connections)
     let options=std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None}
     std.sys.Process.ignore_sigpipe()
     let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(requested_port.to_u16()),options)?
@@ -90,7 +91,7 @@ pub fn run_moe_compat(path:str,requested_port:u64,connections:u64)->u8
         if !until(mut poll,std.perf.now_ns()+IDLE_NS,false)?{break}
         let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{break}
         defer{std.sys.Net.close_quiet(move client)}
-        let _=try serve_moe_one(client,port,secret,program,path)
+        let _=try serve_moe_one(client,port,secret,program,path,diagnostics)
         completed+=1
         if !altra.moerun.program_unchanged(program,path){return 2}
     }

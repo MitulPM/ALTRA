@@ -1,0 +1,143 @@
+namespace altra.plan_receipt
+
+// Immutable, redacted CPU plan identity. Volatile availability belongs to
+// the receipt observation, not the stable allocation identity; check again
+// before every use. No GPU, driver or residency qualification is inferred.
+priv struct Request {
+    context:u64
+    workers:u64
+    mode:str
+    steps:u64
+    prompt:u64
+}
+priv struct Plan {
+    model:str
+    binary:str
+    hardware:str
+    family:str
+    request:Request
+    effective_workers:u64
+    weights:u64
+    fit:altra.unified.Fit
+    available:Option<u64>
+}
+priv fn digest(s:str)->str {std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s)))}
+priv fn request(raw:[str])->Option<Request>{
+    if raw.len()!=5{return .None}
+    let .Some(c):Option<u64>=try std.num.parse_u64(raw[0]) else{return .None}
+    let .Some(w):Option<u64>=try std.num.parse_u64(raw[1]) else{return .None}
+    let mode=raw[2]
+    let .Some(s):Option<u64>=try std.num.parse_u64(raw[3]) else{return .None}
+    let .Some(p):Option<u64>=try std.num.parse_u64(raw[4]) else{return .None}
+    if c==0||c>8192||w==0||w>64||s==0||s>8192||p==0||p>8192||s+p>c{return .None}
+    if mode!="scalar"&&mode!="fast"&&mode!="fused"&&mode!="q8a"&&mode!="compat"&&mode!="q8zen4"{return .None}
+    .Some(Request{context:c,workers:w,mode:mode.clone(),steps:s,prompt:p})
+}
+priv fn supports(f:altra.unified.Family,r:Request)->bool{
+    if f==.Tiny{return r.context<=128&&r.workers==1&&(r.mode=="scalar"||r.mode=="fast"||r.mode=="q8a")}
+    if f==.Dense {
+        return r.mode!="q8a"&&r.mode!="q8zen4"&&(r.mode!="compat"||(r.workers==1&&r.context<=128))
+    }
+    if f==.LlamaExperimental||f==.Qwen2Experimental||f==.Qwen3Experimental{
+        return r.workers==1&&r.mode!="fused"
+    }
+    false
+}
+priv fn core(p:Plan)->str{
+    let r=p.request
+    "{\"model_sha256\":${std.json.encode(p.model)},\"binary_sha256\":${std.json.encode(p.binary)},\"observed_hardware_sha256\":${std.json.encode(p.hardware)},\"toolchain\":\"BLOOD-0.0.28\",\"family_candidate\":${std.json.encode(p.family)},\"backend\":\"cpu\",\"device_scope\":\"observed-linux-cpu-class\",\"driver\":\"none-cpu-only\",\"gpu_driver\":null,\"device_vram_observed_bytes\":null,\"request\":{\"context\":${r.context},\"workers\":${r.workers},\"mode\":${std.json.encode(r.mode)},\"max_tokens\":${r.steps},\"prompt_tokens\":${r.prompt}},\"effective\":{\"context\":${r.context},\"workers\":${p.effective_workers},\"mode\":${std.json.encode(r.mode)},\"max_tokens\":${r.steps}},\"allocation\":{\"weights_bytes\":${p.weights},\"state_bytes\":${p.fit.state_bytes},\"scratch_reserve_bytes\":${p.fit.workspace_bytes},\"headroom_bytes\":${p.fit.headroom_bytes},\"estimated_total_bytes\":${p.fit.total_bytes},\"planned_gpu_bytes\":0},\"reasons\":[\"Explicit CPU execution; accelerator qualification not established\",\"State and scratch reserved for requested context and validated graph family\",\"Workers bounded by explicit request and existing CPU host budget\",\"Headroom reserved; availability rechecked when applying receipt\"],\"estimate\":true,\"runtime_validated\":false,\"actual_resident_bytes\":null,\"admission_is_live\":true}"
+}
+priv fn render(c:str,total:u64,available:Option<u64>)->str{
+    let a=if available is .Some(v){"$v"}else{"null"}
+    let fit=(available??0)>=total
+    "{\"schema\":1,\"kind\":\"altra-cpu-plan-receipt\",\"plan_sha256\":${std.json.encode(digest(c))},\"plan\":$c,\"observed_available_upper_bound_bytes\":$a,\"estimated_fit\":$fit}\n"
+}
+priv fn inspect(model:str,sha:str,r:Request)->Option<Plan>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo}{
+    if !altra.local_artifact.valid_sha(sha){return .None}
+    let .Some(host)=altra.calibration_certificate.current_identity() else{return .None}
+    let .Some(bin)=altra.calibration_certificate.self_digest() else{return .None}
+    let .Ok(before)=try std.sys.Fs.lstat(model) else{return .None}
+    if before.kind!=.File||before.len==0{return .None}
+    let .Some(f)=altra.local_artifact.fingerprint(model) else{return .None}
+    if f.sha256!=sha||f.bytes!=before.len{return .None}
+    let .Some(h)=altra.unified.read_header(model) else{return .None}
+    if h.size!=f.bytes||!supports(h.family,r){return .None}
+    let fit:altra.unified.Fit=if h.family==.LlamaExperimental||h.family==.Qwen2Experimental||h.family==.Qwen3Experimental{
+        let .Some(p):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(model,r.context) else{return .None}
+        altra.unified.Fit{state_bytes:p.state_bytes,workspace_bytes:p.scratch_bytes,headroom_bytes:256*1024*1024,total_bytes:h.size+p.workspace_bytes+256*1024*1024}
+    }else{
+        let .Some(p)=altra.unified.fit(h.family,h.size,r.context) else{return .None}
+        p
+    }
+    if (try std.sys.Fs.lstat(model))!=.Ok(before)||altra.calibration_certificate.current_identity()!=.Some(host.clone()){return .None}
+    let profile=altra.host.discover()
+    let count=altra.unified.effective_workers(r.workers,profile)
+    .Some(Plan{model:sha.clone(),binary:bin,hardware:host,family:altra.unified.family_name(h.family),request:Request{context:r.context,workers:r.workers,mode:r.mode.clone(),steps:r.steps,prompt:r.prompt},effective_workers:count,weights:f.bytes,fit:fit,available:profile.available_ram_upper_bound_bytes})
+}
+pub fn create(model:str,sha:str,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError}{
+    let .Some(r)=request(raw) else{return 2}
+    let .Some(p)=inspect(model,sha,r) else{
+        std.sys.Stdio.eprintln("Plan refused: exact model, observed CPU identity, model-family mode, or context not admitted.")
+        return 2
+    }
+    std.sys.Stdio.write_out(render(core(p),p.fit.total_bytes,p.available))?
+    if (p.available??0)>=p.fit.total_bytes{0}else{2}
+}
+priv fn read(path:str,expected:str)->Option<str> needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(expected){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>8192{return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(s)=try std.bytes.to_str(raw) else{return .None}
+    if digest(s)!=expected{return .None}
+    .Some(move s)
+}
+priv fn checked(path:str,receipt_sha:str,model:str,model_sha:str,r:Request)->Option<Plan>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo}{
+    let .Some(s)=read(path,receipt_sha) else{return .None}
+    let d=std.json.Cursor.new(std.bytes.of_str(s))
+    let .Ok(v)=try d.field("observed_available_upper_bound_bytes") else{return .None}
+    let original:Option<u64>=try v.as_u64()
+    let .Some(p)=inspect(model,model_sha,r) else{return .None}
+    if (p.available??0)<p.fit.total_bytes||(original??0)<p.fit.total_bytes{return .None}
+    // Exact canonical bytes prove every field and plan ID; the prior
+    // availability snapshot is neither reused nor treated as permission.
+    if render(core(p),p.fit.total_bytes,original)!=s{return .None}
+    .Some(move p)
+}
+pub fn check(path:str,receipt_sha:str,model:str,model_sha:str,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError}{
+    let .Some(r)=request(raw) else{return 2}
+    let .Some(p)=checked(path,receipt_sha,model,model_sha,r) else{return 2}
+    std.sys.Stdio.write_out(render(core(p),p.fit.total_bytes,p.available))?
+    0
+}
+pub fn config(path:str,receipt_sha:str,model:str,model_sha:str,raw:[str],ids:[str])->Option<altra.unified.Config>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo}{
+    let .Some(r)=request(raw) else{return .None}
+    if ids.len()!=r.prompt{return .None}
+    let .Some(p)=checked(path,receipt_sha,model,model_sha,r) else{return .None}
+    let args:Vec<str>=["--model",model.clone(),"--sha256",model_sha.clone(),"--context","${p.request.context}","--threads","${p.request.workers}","--mode",p.request.mode.clone(),"--max-tokens","${p.request.steps}","--ids"]
+    for id in ids{args.push(id.clone())}
+    altra.unified.parse(args)
+}
+test "immutable plan request and receipt identity distinguish context workers mode budget and live availability"{
+    let .Some(r)=request(["128","1","scalar","3","1"]) else{assert false;return}
+    assert request(["3","1","scalar","3","1"]).is_none()
+    assert request(["128","0","scalar","3","1"]).is_none()
+    assert request(["128","1","gpu","3","1"]).is_none()
+    assert !supports(.Tiny,request(["128","1","compat","3","1"])??r)
+    let h="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let p=Plan{model:h.clone(),binary:h.clone(),hardware:h.clone(),family:"tiny",request:Request{context:r.context,workers:r.workers,mode:r.mode.clone(),steps:r.steps,prompt:r.prompt},effective_workers:1,weights:123,fit:altra.unified.Fit{state_bytes:200,workspace_bytes:300,headroom_bytes:400,total_bytes:1023},available:.Some(9999)}
+    let c=core(p)
+    assert render(c,1023,.Some(2000))!=render(c,1023,.Some(3000))
+    assert render(c,1023,.None).contains("\"observed_available_upper_bound_bytes\":null")
+    assert render(c,1023,.Some(100)).contains("\"estimated_fit\":false")
+}
