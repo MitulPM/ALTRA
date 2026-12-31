@@ -1,0 +1,78 @@
+namespace altra.llama_dense
+// Bounded per-request native numerical gate. Both graphs follow their own
+// actual selections; only exact token-parity candidates may publish output.
+// Strict compares every initialized decoded KV and logit bit; bounded requires
+// explicit numeric tolerances and same argmax throughout this evaluation.
+priv struct NumericalMeasure{logit_max:f64,kv_max:f64,exact:bool,argmax:bool,positions:u64}
+priv fn numerical_compare(mut m:NumericalMeasure,p:Program,a:State,b:State,al:[f32],bl:[f32]) fails {Error,altra.kv.Error}{
+    if a.position!=b.position||al.len()!=bl.len(){fail .StateIdentity}
+    for i in 0..al.len(){
+        if !std.f32.is_finite(al[i])||!std.f32.is_finite(bl[i]){fail Error.NonFinite}
+        if std.f32.to_bits(al[i])!=std.f32.to_bits(bl[i]){m.exact=false}
+        m.logit_max=std.num.max(m.logit_max,std.f64.abs(al[i].to_f64()-bl[i].to_f64()))
+    }
+    if kv_argmax(al)?!=kv_argmax(bl)?{m.argmax=false}
+    for pos in 0..a.position{for layer in 0..p.graph.dims.layers{
+        let ak=altra.kv.key_decoded(a.kv,layer,pos)?;let bk=altra.kv.key_decoded(b.kv,layer,pos)?
+        let av=altra.kv.value_decoded(a.kv,layer,pos)?;let bv=altra.kv.value_decoded(b.kv,layer,pos)?
+        if ak.len()!=bk.len()||av.len()!=bv.len(){fail .StateIdentity}
+        for i in 0..ak.len(){
+            if !std.f32.is_finite(ak[i])||!std.f32.is_finite(bk[i])||!std.f32.is_finite(av[i])||!std.f32.is_finite(bv[i]){fail Error.NonFinite}
+            if std.f32.to_bits(ak[i])!=std.f32.to_bits(bk[i])||std.f32.to_bits(av[i])!=std.f32.to_bits(bv[i]){m.exact=false}
+            m.kv_max=std.num.max(m.kv_max,std.num.max(std.f64.abs(ak[i].to_f64()-bk[i].to_f64()),std.f64.abs(av[i].to_f64()-bv[i].to_f64())))
+        }
+    }};m.positions+=1
+}
+pub fn numerical_policy(args:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    // model sha context steps strict|bounded scalar|fast|q8a K V
+    // off|manual|auto max-logit-error-micro max-KV-error-micro IDs...
+    if args.len()<12{return 2}
+    let path=args[0];let expected=args[1];let capacity=std.num.parse_u64(args[2])??0;let steps=std.num.parse_u64(args[3])??0;let policy=args[4];let mode=args[5];let calibration=args[8]
+    let le=std.num.parse_u64(args[9])??std.u64.MAX;let ke=std.num.parse_u64(args[10])??std.u64.MAX
+    if expected!=altra.openai_subset.official_sha()||capacity==0||capacity>128||steps==0||steps>8||args.len()-11+steps>capacity||(policy!="strict"&&policy!="bounded")||(calibration!="off"&&calibration!="manual"&&calibration!="auto")||le>1000000||ke>1000000{return 2}
+    let .Some(kt)=altra.kv.precision(args[6]) else{return 2};let .Some(vt)=altra.kv.precision(args[7]) else{return 2}
+    let arithmetic:Mode=match mode{"scalar"=>.Scalar,"fast"=>.Fast,"q8a"=>.Q8Activation,_=>return 2}
+    if policy=="strict"&&(le!=0||ke!=0){return 2}
+    if calibration=="off"&&(policy!="strict"||arithmetic!=.Scalar||kt!=.F32||vt!=.F32){return 2}
+    let prompt=Vec.new<u64>();for s in args[11..args.len()]{let id=std.num.parse_u64(s)??32000;if id>=32000{return 2};prompt.push(id)}
+    let .Some(h)=altra.unified.read_header(path) else{return 2};if h.family!=.Tiny{return 2}
+    let f=preflight(path,capacity)?;let workspace=f.workspace_bytes+if calibration=="off"{0}else{f.state_bytes}
+    let map=altra.session.open(path,h.size,workspace)?;let p=compile(move map,capacity)?;defer{let _:Option<()>=try close(move p)}
+    if std.enc.hex_32(p.identity)!=expected||p.graph.qwen2||p.graph.qwen3{return 2}
+    let w=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move w)};let start=std.sys.Clock.now()
+    let baseline=state_for(p.graph,p.identity,p.capacity,.Scalar)?
+    // Off intentionally allocates no alternate graph. Use optional real state.
+    let alt:Option<State>=if calibration=="off"{.None}else{.Some(state_for_precision(p.graph,p.identity,p.capacity,arithmetic,kt,vt)?)}
+    let al=Vec.new<f32>();let bl=Vec.new<f32>();let measure=NumericalMeasure{logit_max:0.0,kv_max:0.0,exact:true,argmax:true,positions:0}
+    for id in prompt{
+        if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"numerical-prefill",0)}
+        al=kv_step_checked(p,mut baseline,id)?
+        alt=match move alt{.Some(s)=>{let state=move s;bl=kv_step_checked(p,mut state,id)?;numerical_compare(mut measure,p,baseline,state,al,bl)?;.Some(move state)},.None=>.None}
+    }
+    let base_ids=Vec.new<u64>();let candidate_ids=Vec.new<u64>()
+    for i in 0..steps{
+        if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"numerical-decode",i)}
+        let id=kv_argmax(al)?;base_ids.push(id)
+        alt=match move alt{.Some(s)=>{
+            let state=move s;let next=kv_argmax(bl)?;candidate_ids.push(next)
+            if next!=id{measure.argmax=false}
+            // Once trajectories differ, candidate is disqualified; baseline
+            // continues to the actual requested output for explicit auto.
+            if measure.argmax{
+                bl=kv_step_checked(p,mut state,next)?
+                al=kv_step_checked(p,mut baseline,id)?
+                numerical_compare(mut measure,p,baseline,state,al,bl)?;.Some(move state)
+            }else{al=kv_step_checked(p,mut baseline,id)?;.None}
+        },.None=>{al=kv_step_checked(p,mut baseline,id)?;.None}}
+        if id==p.graph.dims.eos{break}
+    }
+    if !altra.session.unchanged(p.model){return 2}
+    let evaluated=calibration!="off"
+    let pass=evaluated&&measure.argmax&&candidate_ids==base_ids&&(if policy=="strict"{measure.exact}else{measure.logit_max<=le.to_f64()/1000000.0&&measure.kv_max<=ke.to_f64()/1000000.0})
+    let selected=pass
+    let refused=evaluated&&!pass&&calibration=="manual"
+    let receipt="{\"schema\":1,\"policy\":${std.json.encode(policy)},\"calibration\":${std.json.encode(calibration)},\"model_sha256\":${std.json.encode(expected)},\"requested_arithmetic\":${std.json.encode(mode)},\"requested_k\":${std.json.encode(args[6])},\"requested_v\":${std.json.encode(args[7])},\"effective_arithmetic\":${if refused{"null"}else{std.json.encode(if selected{mode}else{"scalar"})}},\"effective_k\":${if refused{"null"}else{std.json.encode(if selected{args[6]}else{"f32"})}},\"effective_v\":${if refused{"null"}else{std.json.encode(if selected{args[7]}else{"f32"})}},\"evaluation_performed\":$evaluated,\"evaluated_positions\":${measure.positions},\"exact_state_logits\":${if evaluated{if measure.exact{"true"}else{"false"}}else{"null"}},\"argmax_parity\":${if evaluated{if measure.argmax{"true"}else{"false"}}else{"null"}},\"maximum_logit_error\":${if evaluated{"${measure.logit_max}"}else{"null"}},\"maximum_kv_error\":${if evaluated{"${measure.kv_max}"}else{"null"}},\"logit_error_limit_micro\":$le,\"kv_error_limit_micro\":$ke,\"candidate_qualified\":$selected,\"candidate_rejected\":${evaluated&&!pass},\"auto_selected_strict_base\":${evaluated&&!pass&&calibration=="auto"},\"generation_refused\":$refused,\"auto_quality_relaxation\":false,\"whole_model_quality_certified\":false,\"speed_claimed\":false,\"token_ids\":${if refused{"[]"}else{kv_ids_json(if selected{candidate_ids}else{base_ids})}}}\n"
+    std.sys.Stdio.write_out(receipt)?;if refused{2}else{0}
+}

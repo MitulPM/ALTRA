@@ -1,0 +1,6398 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Explicit native Qwen finite-tool API",
+    "version": "1.0.0",
+    "description": "Pinned CPU Qwen context512 prompt480 output32, one finite closed schema required/named tool; actual resident masked token selection, client result replay only, no external executor/stateful previous response."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "variables": {
+        "port": {
+          "default": "8080",
+          "description": "Explicit configured port or actual ephemeral port printed at startup."
+        }
+      }
+    }
+  ],
+  "security": [
+    {
+      "localBearer": []
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "description": "Readiness for the fixed loaded artifact. Authentication mandatory.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unimplemented route or unserved model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Incomplete request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Header too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Inference failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model unavailable or changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/models": {
+      "get": {
+        "operationId": "nativeModels",
+        "description": "Returns the single fixed model; check vocabulary and exact SHA before use.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeModels"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unimplemented route or unserved model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Incomplete request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Header too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Inference failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model unavailable or changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/generate": {
+      "post": {
+        "operationId": "generate",
+        "description": "Greedy raw IDs only. Active profile vocabulary is stricter than shared request envelope; see profile-specific schema refs. Each request is independent.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unimplemented route or unserved model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Incomplete request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Missing Content-Length",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported media type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Header too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Inference failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model unavailable or changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateRequest"
+              }
+            }
+          }
+        },
+        "x-altra-profile-schemas": {
+          "qwen25-pinned-q8": {
+            "$ref": "#/components/schemas/RawInput_qwen25_pinned_q8"
+          }
+        }
+      }
+    },
+    "/altra/v1/tokenize": {
+      "post": {
+        "operationId": "tokenize",
+        "description": "Pinned Tiny/Qwen2.5 only; no inference, explicit BOS policy; 404 when not served.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenEncodeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unimplemented route or unserved model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Incomplete request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Missing Content-Length",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported media type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Header too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Inference failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model unavailable or changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenEncodeRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/token-count": {
+      "post": {
+        "operationId": "tokenCount",
+        "description": "Pinned Tiny/Qwen2.5 only; no inference, explicit BOS policy.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenCountResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unimplemented route or unserved model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Incomplete request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Missing Content-Length",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported media type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Header too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Inference failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model unavailable or changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenEncodeRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/detokenize": {
+      "post": {
+        "operationId": "detokenize",
+        "description": "Pinned Tiny/Qwen2.5 only; Tiny requires skip special and vocabulary 0..31999. Exact bytes hex; text null for invalid UTF-8.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenDecodeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unimplemented route or unserved model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Incomplete request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Missing Content-Length",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported media type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Header too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Inference failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model unavailable or changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenDecodeRequest"
+              }
+            }
+          }
+        },
+        "x-altra-profile-schemas": {
+          "qwen25-pinned-q8": {
+            "$ref": "#/components/schemas/TokenDecodeRequest"
+          }
+        }
+      }
+    },
+    "/altra/v1/apply-template": {
+      "post": {
+        "operationId": "applyTemplate",
+        "description": "Pinned Qwen2.5 plain no-tools template branch only; no generic Jinja, no inference, 404 otherwise.",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unimplemented route or unserved model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Incomplete request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Missing Content-Length",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported media type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Header too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Inference failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model unavailable or changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TemplateRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "operationId": "qwenChatModels",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatModels"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "operationId": "qwenChatCompletion",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatCompletion"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "Live SSE: role first, complete UTF-8 content deltas, finish reason, optional final usage, [DONE] only success. Structured error and close on post-header failure."
+                },
+                "x-altra-frame-schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ChatChunk"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OpenAIError"
+                    }
+                  ]
+                },
+                "x-altra-terminal": "data: [DONE] only after successful generation"
+              }
+            }
+          },
+          "400": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/capabilities": {
+      "get": {
+        "operationId": "nativeCapabilities",
+        "description": "Exact route capabilities; additive metadata may appear. Native streaming is false.",
+        "responses": {
+          "200": {
+            "description": "Successful local response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WireCapabilities"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Origin forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unimplemented route or unserved model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Incomplete request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Header too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Inference failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model unavailable or changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "operationId": "qwenResponses",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ResponsesRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ResponseToolRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful local response (JSON or live native SSE); individual event data objects conform to the SSE schema and terminal event is protocol-specific.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ResponsesResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ToolResponsesResponse"
+                    }
+                  ]
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponsesEvent"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "operationId": "qwenMessages",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/MessagesRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MessageToolRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful local response (JSON or live native SSE); individual event data objects conform to the SSE schema and terminal event is protocol-specific.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/MessagesResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ToolMessagesResponse"
+                    }
+                  ]
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagesEvent"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "localBearer": []
+          },
+          {
+            "localApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "anthropic-version",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "enum": [
+                "2023-06-01",
+                "2026-10-21"
+              ]
+            },
+            "description": "Only this plain text local subset; no beta or full version-specific API claim."
+          }
+        ]
+      }
+    },
+    "/v1/messages/count_tokens": {
+      "post": {
+        "operationId": "qwenMessagesCount",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/CountRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MessageToolCountRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful local response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CountResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Structured refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "localBearer": []
+          },
+          {
+            "localApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "anthropic-version",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "enum": [
+                "2023-06-01",
+                "2026-10-21"
+              ]
+            },
+            "description": "Only this plain text local subset; no beta or full version-specific API claim."
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "localBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "64 lowercase hexadecimal characters from 32 externally random bytes; transmitted only on loopback."
+      },
+      "localApiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-api-key",
+        "description": "Exact same configured local secret, only on Anthropic Messages/Count routes; mutually exclusive with bearer."
+      }
+    },
+    "schemas": {
+      "NativeError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "enum": [
+              "invalid_request",
+              "unauthorized",
+              "forbidden_origin",
+              "not_found",
+              "request_timeout",
+              "length_required",
+              "request_too_large",
+              "unsupported_media_type",
+              "headers_too_large",
+              "model_unavailable",
+              "inference_deadline",
+              "generation_failed"
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "OpenAIError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "authentication_error",
+                  "server_error",
+                  "invalid_request_error"
+                ]
+              },
+              "param": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "code": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "message",
+              "type",
+              "param",
+              "code"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "status": {
+            "const": "ready"
+          },
+          "model_validated": {
+            "const": true
+          },
+          "workers": {
+            "const": 1
+          }
+        },
+        "required": [
+          "schema",
+          "status",
+          "model_validated",
+          "workers"
+        ],
+        "additionalProperties": false
+      },
+      "NativeModels": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "const": "qwen25-pinned-q8"
+                },
+                "sha256": {
+                  "const": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+                },
+                "backend": {
+                  "enum": [
+                    "cpu-qwen-q8zen4"
+                  ]
+                },
+                "vocabulary": {
+                  "const": 151936
+                },
+                "context": {
+                  "type": "integer",
+                  "minimum": 512,
+                  "maximum": 512
+                },
+                "evidence": {
+                  "const": "pinned-native-artifact"
+                }
+              },
+              "required": [
+                "id",
+                "sha256",
+                "backend",
+                "vocabulary",
+                "context",
+                "evidence"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 1
+          }
+        },
+        "required": [
+          "schema",
+          "models"
+        ],
+        "additionalProperties": false
+      },
+      "GenerateRequest": {
+        "type": "object",
+        "properties": {
+          "input_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 1,
+            "maxItems": 480
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          }
+        },
+        "required": [
+          "input_ids",
+          "max_tokens"
+        ],
+        "additionalProperties": false
+      },
+      "GenerateResponse": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "sha256": {
+            "const": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+          },
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 1,
+            "maxItems": 32
+          },
+          "finish_reason": {
+            "enum": [
+              "eos",
+              "length"
+            ]
+          }
+        },
+        "required": [
+          "schema",
+          "model",
+          "sha256",
+          "token_ids",
+          "finish_reason"
+        ],
+        "additionalProperties": false
+      },
+      "RawInput_qwen25_pinned_q8": {
+        "type": "object",
+        "properties": {
+          "input_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 1,
+            "maxItems": 480
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          }
+        },
+        "required": [
+          "input_ids",
+          "max_tokens"
+        ],
+        "additionalProperties": false
+      },
+      "ActiveDiagnostics": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "status": {
+            "enum": [
+              "observed",
+              "build-identity-unavailable"
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "version": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "build": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "bytes": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "sha256",
+                  "bytes"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "build_identity_scope": {
+            "enum": [
+              "process-executable-descriptor",
+              "startup-self-path",
+              "unavailable"
+            ]
+          },
+          "runtime": {
+            "type": "object",
+            "properties": {
+              "implementation": {
+                "const": "native-blood"
+              },
+              "toolchain": {
+                "const": "BLOOD-0.0.28"
+              },
+              "target_os": {
+                "enum": [
+                  "linux",
+                  "macos",
+                  "windows",
+                  "wasm"
+                ]
+              },
+              "kernel": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "implementation",
+              "toolchain",
+              "target_os",
+              "kernel"
+            ],
+            "additionalProperties": false
+          },
+          "cpu": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "const": "observed-cpu-class-not-unique-host-id"
+              },
+              "arch": {
+                "enum": [
+                  "x86_64",
+                  "aarch64"
+                ]
+              },
+              "model_label": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "vendor_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "family": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "stepping": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "arm_implementer": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "arm_part": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "arm_variant": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "arm_revision": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              },
+              "logical_cpus_observed": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "isa": {
+                "type": "object",
+                "properties": {
+                  "avx": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "avx2": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "avx512f": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "fma": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "neon_asimd": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "avx",
+                  "avx2",
+                  "avx512f",
+                  "fma",
+                  "neon_asimd"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "scope",
+              "arch",
+              "model_label",
+              "vendor_id",
+              "family",
+              "model",
+              "stepping",
+              "arm_implementer",
+              "arm_part",
+              "arm_variant",
+              "arm_revision",
+              "logical_cpus_observed",
+              "isa"
+            ],
+            "additionalProperties": false
+          },
+          "accelerator": {
+            "type": "object",
+            "properties": {
+              "driver": {
+                "const": "none-cpu-only"
+              },
+              "device_id": {
+                "const": null
+              },
+              "execution_active": {
+                "const": false
+              }
+            },
+            "required": [
+              "driver",
+              "device_id",
+              "execution_active"
+            ],
+            "additionalProperties": false
+          },
+          "serving": {
+            "type": "object",
+            "properties": {
+              "max_connections": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1024
+              },
+              "read_deadline_ms": {
+                "const": 5000
+              },
+              "write_deadline_ms": {
+                "const": 5000
+              },
+              "idle_deadline_ms": {
+                "const": 60000
+              },
+              "inference_boundary_deadline_ms": {
+                "const": 30000
+              }
+            },
+            "required": [
+              "max_connections",
+              "read_deadline_ms",
+              "write_deadline_ms",
+              "idle_deadline_ms",
+              "inference_boundary_deadline_ms"
+            ],
+            "additionalProperties": false
+          },
+          "redaction": {
+            "type": "object",
+            "properties": {
+              "paths": {
+                "const": true
+              },
+              "environment": {
+                "const": true
+              },
+              "prompts_tokens": {
+                "const": true
+              },
+              "raw_proc_cgroup": {
+                "const": true
+              },
+              "serials": {
+                "const": true
+              },
+              "personal_host_ids": {
+                "const": true
+              }
+            },
+            "required": [
+              "paths",
+              "environment",
+              "prompts_tokens",
+              "raw_proc_cgroup",
+              "serials",
+              "personal_host_ids"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "schema",
+          "status",
+          "summary",
+          "version",
+          "build",
+          "build_identity_scope",
+          "runtime",
+          "cpu",
+          "accelerator",
+          "serving",
+          "redaction"
+        ],
+        "additionalProperties": false
+      },
+      "TokenEncodeRequest": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "UTF-8 byte bound 1024; NUL refused"
+          },
+          "bos": {
+            "type": "string",
+            "enum": [
+              "model",
+              "bos",
+              "no-bos"
+            ],
+            "default": "model"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "TokenDecodeRequest": {
+        "type": "object",
+        "properties": {
+          "input_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 512,
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            }
+          },
+          "include_special": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "input_ids"
+        ],
+        "additionalProperties": false
+      },
+      "TokenCountResponse": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 512
+          }
+        },
+        "required": [
+          "schema",
+          "count"
+        ],
+        "additionalProperties": false
+      },
+      "TokenEncodeResponse": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 512
+          },
+          "token_ids": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 512,
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            }
+          }
+        },
+        "required": [
+          "schema",
+          "count",
+          "token_ids"
+        ],
+        "additionalProperties": false
+      },
+      "TokenDecodeResponse": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "bytes_hex": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{2})*$",
+            "maxLength": 16384
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schema",
+          "bytes_hex",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "TemplateRequest": {
+        "type": "object",
+        "properties": {
+          "messages": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "system",
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "content": {
+                  "type": "string",
+                  "maxLength": 1024,
+                  "description": "Maximum 1024 UTF-8 bytes per message"
+                }
+              },
+              "required": [
+                "role",
+                "content"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "add_generation_prompt": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "messages",
+          "add_generation_prompt"
+        ],
+        "additionalProperties": false
+      },
+      "TemplateResponse": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 512
+          },
+          "token_ids": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 512,
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            }
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "template_sha256": {
+            "const": "d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4"
+          }
+        },
+        "required": [
+          "schema",
+          "count",
+          "token_ids",
+          "text",
+          "template_sha256"
+        ],
+        "additionalProperties": false
+      },
+      "ChatModels": {
+        "type": "object",
+        "properties": {
+          "object": {
+            "const": "list"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "const": "qwen25-pinned-q8"
+                },
+                "object": {
+                  "const": "model"
+                },
+                "created": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "owned_by": {
+                  "const": "altra"
+                }
+              },
+              "required": [
+                "id",
+                "object",
+                "created",
+                "owned_by"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 1
+          }
+        },
+        "required": [
+          "object",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "ChatRequest": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "messages": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "properties": {
+                "role": {
+                  "enum": [
+                    "system",
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "content": {
+                  "type": "string",
+                  "maxLength": 1024,
+                  "description": "Maximum 1024 UTF-8 bytes; NUL/control literals refused. Alternating roles ending user; exact rendered prompt limited to 64 IDs."
+                }
+              },
+              "required": [
+                "role",
+                "content"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false
+          },
+          "n": {
+            "const": 1
+          },
+          "temperature": {
+            "const": 0,
+            "default": 0
+          },
+          "top_p": {
+            "const": 1
+          },
+          "frequency_penalty": {
+            "const": 0
+          },
+          "presence_penalty": {
+            "const": 0
+          },
+          "stream_options": {
+            "type": "object",
+            "properties": {
+              "include_usage": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "include_usage"
+            ],
+            "additionalProperties": false,
+            "description": "Only with stream=true. Additional empty-choices usage chunk before successful [DONE]."
+          }
+        },
+        "required": [
+          "model",
+          "messages"
+        ],
+        "additionalProperties": false
+      },
+      "ChatCompletion": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^chatcmpl-altra-[0-9a-f]{32}$"
+          },
+          "object": {
+            "const": "chat.completion"
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "choices": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": {
+                  "const": 0
+                },
+                "message": {
+                  "type": "object",
+                  "properties": {
+                    "role": {
+                      "const": "assistant"
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "content"
+                  ],
+                  "additionalProperties": false
+                },
+                "finish_reason": {
+                  "enum": [
+                    "stop",
+                    "length"
+                  ]
+                }
+              },
+              "required": [
+                "index",
+                "message",
+                "finish_reason"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "prompt_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 480
+              },
+              "completion_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32
+              },
+              "total_tokens": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 512
+              }
+            },
+            "required": [
+              "prompt_tokens",
+              "completion_tokens",
+              "total_tokens"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage"
+        ],
+        "additionalProperties": false
+      },
+      "ChatChunk": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^chatcmpl-altra-[0-9a-f]{32}$"
+              },
+              "object": {
+                "const": "chat.completion.chunk"
+              },
+              "created": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "model": {
+                "const": "qwen25-pinned-q8"
+              },
+              "choices": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "index": {
+                      "const": 0
+                    },
+                    "delta": {
+                      "type": "object",
+                      "properties": {
+                        "role": {
+                          "const": "assistant"
+                        }
+                      },
+                      "required": [
+                        "role"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "finish_reason": {
+                      "const": null
+                    },
+                    "logprobs": {
+                      "const": null
+                    }
+                  },
+                  "required": [
+                    "index",
+                    "delta",
+                    "finish_reason",
+                    "logprobs"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 1
+              },
+              "usage": {
+                "const": null
+              }
+            },
+            "required": [
+              "id",
+              "object",
+              "created",
+              "model",
+              "choices"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^chatcmpl-altra-[0-9a-f]{32}$"
+              },
+              "object": {
+                "const": "chat.completion.chunk"
+              },
+              "created": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "model": {
+                "const": "qwen25-pinned-q8"
+              },
+              "choices": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "index": {
+                      "const": 0
+                    },
+                    "delta": {
+                      "type": "object",
+                      "properties": {
+                        "content": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "content"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "finish_reason": {
+                      "const": null
+                    },
+                    "logprobs": {
+                      "const": null
+                    }
+                  },
+                  "required": [
+                    "index",
+                    "delta",
+                    "finish_reason",
+                    "logprobs"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 1
+              },
+              "usage": {
+                "const": null
+              }
+            },
+            "required": [
+              "id",
+              "object",
+              "created",
+              "model",
+              "choices"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^chatcmpl-altra-[0-9a-f]{32}$"
+              },
+              "object": {
+                "const": "chat.completion.chunk"
+              },
+              "created": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "model": {
+                "const": "qwen25-pinned-q8"
+              },
+              "choices": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "index": {
+                      "const": 0
+                    },
+                    "delta": {
+                      "type": "object",
+                      "properties": {},
+                      "required": [],
+                      "additionalProperties": false
+                    },
+                    "finish_reason": {
+                      "enum": [
+                        "stop",
+                        "length"
+                      ]
+                    },
+                    "logprobs": {
+                      "const": null
+                    }
+                  },
+                  "required": [
+                    "index",
+                    "delta",
+                    "finish_reason",
+                    "logprobs"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 1
+              },
+              "usage": {
+                "const": null
+              }
+            },
+            "required": [
+              "id",
+              "object",
+              "created",
+              "model",
+              "choices"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^chatcmpl-altra-[0-9a-f]{32}$"
+              },
+              "object": {
+                "const": "chat.completion.chunk"
+              },
+              "created": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "model": {
+                "const": "qwen25-pinned-q8"
+              },
+              "choices": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 0
+              },
+              "usage": {
+                "type": "object",
+                "properties": {
+                  "prompt_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 480
+                  },
+                  "completion_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  },
+                  "total_tokens": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "maximum": 512
+                  }
+                },
+                "required": [
+                  "prompt_tokens",
+                  "completion_tokens",
+                  "total_tokens"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "id",
+              "object",
+              "created",
+              "model",
+              "choices",
+              "usage"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "AnthropicError": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "error"
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "enum": [
+                  "authentication_error",
+                  "permission_error",
+                  "not_found_error",
+                  "request_too_large",
+                  "api_error",
+                  "invalid_request_error"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          "request_id": {
+            "const": null
+          }
+        },
+        "required": [
+          "type",
+          "error",
+          "request_id"
+        ],
+        "additionalProperties": false
+      },
+      "WireCapabilities": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "protocol": {
+            "const": "altra-native-http-v1"
+          },
+          "input": {
+            "const": "raw-token-ids"
+          },
+          "max_prompt_tokens": {
+            "const": 480
+          },
+          "max_new_tokens": {
+            "const": 32
+          },
+          "streaming": {
+            "const": false
+          },
+          "openai_compatible": {
+            "const": false
+          },
+          "concurrent_inference": {
+            "const": 1
+          },
+          "network_fallback": {
+            "const": false
+          },
+          "loopback_only": {
+            "const": true
+          },
+          "diagnostics": {
+            "$ref": "#/components/schemas/ActiveDiagnostics"
+          },
+          "tokenizer_routes": {
+            "const": true
+          },
+          "tokenizer_special_decode": {
+            "const": true
+          },
+          "apply_template": {
+            "const": true
+          },
+          "openai_models_subset": {
+            "const": true
+          },
+          "openai_chat_completions_subset": {
+            "const": true
+          },
+          "openai_chat_completions_streaming_subset": {
+            "const": true
+          },
+          "openai_chat_default_temperature": {
+            "const": 0
+          },
+          "openai_chat_default_max_tokens": {
+            "const": 32
+          },
+          "persistent_kv": {
+            "const": false
+          },
+          "openai_responses_subset": {
+            "const": true
+          },
+          "anthropic_messages_subset": {
+            "const": true
+          },
+          "anthropic_count_tokens_subset": {
+            "const": true
+          },
+          "responses_streaming": {
+            "const": true
+          },
+          "messages_streaming": {
+            "const": true
+          },
+          "previous_response_id": {
+            "const": false
+          },
+          "tools_supported": {
+            "const": true
+          },
+          "configured_profile": {
+            "$ref": "#/components/schemas/ConfiguredProfile"
+          },
+          "active_configuration": {
+            "$ref": "#/components/schemas/ConfiguredActive"
+          }
+        },
+        "required": [
+          "schema",
+          "protocol",
+          "input",
+          "max_prompt_tokens",
+          "max_new_tokens",
+          "streaming",
+          "openai_compatible",
+          "concurrent_inference",
+          "network_fallback",
+          "loopback_only",
+          "openai_models_subset",
+          "openai_chat_completions_subset",
+          "openai_chat_completions_streaming_subset",
+          "openai_chat_default_temperature",
+          "openai_chat_default_max_tokens",
+          "persistent_kv",
+          "tokenizer_routes",
+          "tokenizer_special_decode",
+          "apply_template",
+          "openai_responses_subset",
+          "anthropic_messages_subset",
+          "anthropic_count_tokens_subset",
+          "responses_streaming",
+          "messages_streaming",
+          "previous_response_id",
+          "tools_supported",
+          "configured_profile",
+          "active_configuration"
+        ],
+        "additionalProperties": true
+      },
+      "ResponsesRequest": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "input": {
+            "oneOf": [
+              {
+                "type": "string",
+                "maxLength": 1024,
+                "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "const": "message"
+                    },
+                    "role": {
+                      "enum": [
+                        "system",
+                        "user",
+                        "assistant"
+                      ]
+                    },
+                    "content": {
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "maxLength": 1024,
+                          "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+                        },
+                        {
+                          "type": "array",
+                          "items": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "const": "input_text"
+                                  },
+                                  "text": {
+                                    "type": "string",
+                                    "maxLength": 1024,
+                                    "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "const": "output_text"
+                                  },
+                                  "text": {
+                                    "type": "string",
+                                    "maxLength": 1024,
+                                    "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+                                  },
+                                  "annotations": {
+                                    "type": "array",
+                                    "items": {},
+                                    "minItems": 0,
+                                    "maxItems": 0
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "additionalProperties": false
+                              }
+                            ]
+                          },
+                          "minItems": 1,
+                          "maxItems": 16
+                        }
+                      ]
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^msg_altra_[0-9a-f]{32}$"
+                    },
+                    "status": {
+                      "enum": [
+                        "completed",
+                        "incomplete"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "content"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 16
+              }
+            ]
+          },
+          "instructions": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false
+          },
+          "store": {
+            "const": false
+          },
+          "background": {
+            "const": false
+          },
+          "temperature": {
+            "const": 0
+          },
+          "top_p": {
+            "const": 1
+          }
+        },
+        "required": [
+          "model",
+          "input"
+        ],
+        "additionalProperties": false
+      },
+      "MessagesRequest": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "role": {
+                  "enum": [
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "content": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 1024,
+                      "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "const": "text"
+                          },
+                          "text": {
+                            "type": "string",
+                            "maxLength": 1024,
+                            "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "text"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "minItems": 1,
+                      "maxItems": 16
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "role",
+                "content"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 16
+          },
+          "system": {
+            "oneOf": [
+              {
+                "type": "string",
+                "maxLength": 1024,
+                "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "const": "text"
+                    },
+                    "text": {
+                      "type": "string",
+                      "maxLength": 1024,
+                      "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "text"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 16
+              }
+            ]
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false
+          },
+          "temperature": {
+            "const": 0
+          },
+          "top_p": {
+            "const": 1
+          }
+        },
+        "required": [
+          "model",
+          "messages",
+          "max_tokens"
+        ],
+        "additionalProperties": false
+      },
+      "CountRequest": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "role": {
+                  "enum": [
+                    "user",
+                    "assistant"
+                  ]
+                },
+                "content": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 1024,
+                      "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "const": "text"
+                          },
+                          "text": {
+                            "type": "string",
+                            "maxLength": 1024,
+                            "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "text"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "minItems": 1,
+                      "maxItems": 16
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "role",
+                "content"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 16
+          },
+          "system": {
+            "oneOf": [
+              {
+                "type": "string",
+                "maxLength": 1024,
+                "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "const": "text"
+                    },
+                    "text": {
+                      "type": "string",
+                      "maxLength": 1024,
+                      "description": "Runtime maximum is 1024 UTF-8 bytes; NUL/control literals refused."
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "text"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 16
+              }
+            ]
+          }
+        },
+        "required": [
+          "model",
+          "messages"
+        ],
+        "additionalProperties": false
+      },
+      "CountResponse": {
+        "type": "object",
+        "properties": {
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 480
+          }
+        },
+        "required": [
+          "input_tokens"
+        ],
+        "additionalProperties": false
+      },
+      "MessagesResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^msg_altra_[0-9a-f]{32}$"
+          },
+          "type": {
+            "const": "message"
+          },
+          "role": {
+            "const": "assistant"
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "content": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "text"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "text"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "stop_reason": {
+            "enum": [
+              "end_turn",
+              "max_tokens"
+            ]
+          },
+          "stop_sequence": {
+            "const": null
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "input_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 480
+              },
+              "output_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32
+              },
+              "cache_creation_input_tokens": {
+                "const": 0
+              },
+              "cache_read_input_tokens": {
+                "const": 0
+              }
+            },
+            "required": [
+              "input_tokens",
+              "output_tokens",
+              "cache_creation_input_tokens",
+              "cache_read_input_tokens"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "role",
+          "model",
+          "content",
+          "stop_reason",
+          "stop_sequence",
+          "usage"
+        ],
+        "additionalProperties": false
+      },
+      "ResponsesResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^resp_altra_[0-9a-f]{32}$"
+          },
+          "object": {
+            "const": "response"
+          },
+          "created_at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "enum": [
+              "completed",
+              "incomplete"
+            ]
+          },
+          "error": {
+            "const": null
+          },
+          "incomplete_details": {
+            "oneOf": [
+              {
+                "const": null
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "const": "max_output_tokens"
+                  }
+                },
+                "required": [
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "output": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^msg_altra_[0-9a-f]{32}$"
+                },
+                "type": {
+                  "const": "message"
+                },
+                "role": {
+                  "const": "assistant"
+                },
+                "status": {
+                  "enum": [
+                    "completed",
+                    "incomplete"
+                  ]
+                },
+                "content": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "const": "output_text"
+                      },
+                      "text": {
+                        "type": "string"
+                      },
+                      "annotations": {
+                        "type": "array",
+                        "items": {},
+                        "minItems": 0,
+                        "maxItems": 0
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "text",
+                      "annotations"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "minItems": 1,
+                  "maxItems": 1
+                }
+              },
+              "required": [
+                "id",
+                "type",
+                "role",
+                "status",
+                "content"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "input_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 480
+              },
+              "input_tokens_details": {
+                "type": "object",
+                "properties": {
+                  "cached_tokens": {
+                    "const": 0
+                  },
+                  "cache_write_tokens": {
+                    "const": 0
+                  }
+                },
+                "required": [
+                  "cached_tokens",
+                  "cache_write_tokens"
+                ],
+                "additionalProperties": false
+              },
+              "output_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32
+              },
+              "output_tokens_details": {
+                "type": "object",
+                "properties": {
+                  "reasoning_tokens": {
+                    "const": 0
+                  }
+                },
+                "required": [
+                  "reasoning_tokens"
+                ],
+                "additionalProperties": false
+              },
+              "total_tokens": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 512
+              }
+            },
+            "required": [
+              "input_tokens",
+              "input_tokens_details",
+              "output_tokens",
+              "output_tokens_details",
+              "total_tokens"
+            ],
+            "additionalProperties": false
+          },
+          "store": {
+            "const": false
+          },
+          "background": {
+            "const": false
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "temperature": {
+            "const": 0
+          },
+          "top_p": {
+            "const": 1
+          },
+          "tools": {
+            "type": "array",
+            "items": {},
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "tool_choice": {
+            "const": "none"
+          },
+          "parallel_tool_calls": {
+            "const": false
+          },
+          "instructions": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          },
+          "previous_response_id": {
+            "const": null
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created_at",
+          "status",
+          "error",
+          "incomplete_details",
+          "model",
+          "output",
+          "usage",
+          "store",
+          "background",
+          "max_output_tokens",
+          "temperature",
+          "top_p",
+          "tools",
+          "tool_choice",
+          "parallel_tool_calls",
+          "instructions",
+          "metadata",
+          "previous_response_id"
+        ],
+        "additionalProperties": false
+      },
+      "ResponsesStart": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^resp_altra_[0-9a-f]{32}$"
+          },
+          "object": {
+            "const": "response"
+          },
+          "created_at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "const": "in_progress"
+          },
+          "error": {
+            "const": null
+          },
+          "incomplete_details": {
+            "const": null
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "output": {
+            "type": "array",
+            "items": {},
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "usage": {
+            "const": null
+          },
+          "store": {
+            "const": false
+          },
+          "background": {
+            "const": false
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "temperature": {
+            "const": 0
+          },
+          "top_p": {
+            "const": 1
+          },
+          "tools": {
+            "type": "array",
+            "items": {},
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "tool_choice": {
+            "const": "none"
+          },
+          "parallel_tool_calls": {
+            "const": false
+          },
+          "instructions": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          },
+          "previous_response_id": {
+            "const": null
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created_at",
+          "status",
+          "error",
+          "incomplete_details",
+          "model",
+          "output",
+          "usage",
+          "store",
+          "background",
+          "max_output_tokens",
+          "temperature",
+          "top_p",
+          "tools",
+          "tool_choice",
+          "parallel_tool_calls",
+          "instructions",
+          "metadata",
+          "previous_response_id"
+        ],
+        "additionalProperties": false
+      },
+      "ResponsesItemDone": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^msg_altra_[0-9a-f]{32}$"
+          },
+          "type": {
+            "const": "message"
+          },
+          "role": {
+            "const": "assistant"
+          },
+          "status": {
+            "enum": [
+              "completed",
+              "incomplete"
+            ]
+          },
+          "content": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "output_text"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "annotations": {
+                  "type": "array",
+                  "items": {},
+                  "minItems": 0,
+                  "maxItems": 0
+                }
+              },
+              "required": [
+                "type",
+                "text",
+                "annotations"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 1
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "role",
+          "status",
+          "content"
+        ],
+        "additionalProperties": false
+      },
+      "ResponsesItemStart": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^msg_altra_[0-9a-f]{32}$"
+          },
+          "type": {
+            "const": "message"
+          },
+          "role": {
+            "const": "assistant"
+          },
+          "status": {
+            "const": "in_progress"
+          },
+          "content": {
+            "type": "array",
+            "items": {},
+            "minItems": 0,
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "role",
+          "status",
+          "content"
+        ],
+        "additionalProperties": false
+      },
+      "ResponsesTextPart": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "output_text"
+          },
+          "text": {
+            "type": "string"
+          },
+          "annotations": {
+            "type": "array",
+            "items": {},
+            "minItems": 0,
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "type",
+          "text",
+          "annotations"
+        ],
+        "additionalProperties": false
+      },
+      "ResponsesTextStart": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "output_text"
+          },
+          "text": {
+            "const": ""
+          },
+          "annotations": {
+            "type": "array",
+            "items": {},
+            "minItems": 0,
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "type",
+          "text",
+          "annotations"
+        ],
+        "additionalProperties": false
+      },
+      "ResponsesEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.created"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "response": {
+                "$ref": "#/components/schemas/ResponsesStart"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "response"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.in_progress"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "response": {
+                "$ref": "#/components/schemas/ResponsesStart"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "response"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.output_item.added"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "output_index": {
+                "const": 0
+              },
+              "item": {
+                "$ref": "#/components/schemas/ResponsesItemStart"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "output_index",
+              "item"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.content_part.added"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "item_id": {
+                "type": "string",
+                "pattern": "^msg_altra_[0-9a-f]{32}$"
+              },
+              "output_index": {
+                "const": 0
+              },
+              "content_index": {
+                "const": 0
+              },
+              "part": {
+                "$ref": "#/components/schemas/ResponsesTextStart"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "item_id",
+              "output_index",
+              "content_index",
+              "part"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.output_text.delta"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "item_id": {
+                "type": "string",
+                "pattern": "^msg_altra_[0-9a-f]{32}$"
+              },
+              "output_index": {
+                "const": 0
+              },
+              "content_index": {
+                "const": 0
+              },
+              "delta": {
+                "type": "string"
+              },
+              "logprobs": {
+                "type": "array",
+                "items": {},
+                "minItems": 0,
+                "maxItems": 0
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "item_id",
+              "output_index",
+              "content_index",
+              "delta",
+              "logprobs"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.output_text.done"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "item_id": {
+                "type": "string",
+                "pattern": "^msg_altra_[0-9a-f]{32}$"
+              },
+              "output_index": {
+                "const": 0
+              },
+              "content_index": {
+                "const": 0
+              },
+              "text": {
+                "type": "string"
+              },
+              "logprobs": {
+                "type": "array",
+                "items": {},
+                "minItems": 0,
+                "maxItems": 0
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "item_id",
+              "output_index",
+              "content_index",
+              "text",
+              "logprobs"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.content_part.done"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "item_id": {
+                "type": "string",
+                "pattern": "^msg_altra_[0-9a-f]{32}$"
+              },
+              "output_index": {
+                "const": 0
+              },
+              "content_index": {
+                "const": 0
+              },
+              "part": {
+                "$ref": "#/components/schemas/ResponsesTextPart"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "item_id",
+              "output_index",
+              "content_index",
+              "part"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.output_item.done"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "output_index": {
+                "const": 0
+              },
+              "item": {
+                "$ref": "#/components/schemas/ResponsesItemDone"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "output_index",
+              "item"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.completed"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "response": {
+                "$ref": "#/components/schemas/ResponsesResponse"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "response"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.incomplete"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "response": {
+                "$ref": "#/components/schemas/ResponsesResponse"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "response"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "error"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "code": {
+                "enum": [
+                  "model_unavailable",
+                  "inference_timeout",
+                  "stream_failure"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "param": {
+                "const": null
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "code",
+              "message",
+              "param"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.created"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "response": {
+                "$ref": "#/components/schemas/ToolResponsesStart"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "response"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.in_progress"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "response": {
+                "$ref": "#/components/schemas/ToolResponsesStart"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "response"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.output_item.added"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "output_index": {
+                "const": 0
+              },
+              "item": {
+                "$ref": "#/components/schemas/ResponseToolItem"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "output_index",
+              "item"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.function_call_arguments.delta"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "item_id": {
+                "type": "string",
+                "pattern": "^fc_altra_[0-9a-f]{32}$"
+              },
+              "output_index": {
+                "const": 0
+              },
+              "delta": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "item_id",
+              "output_index",
+              "delta"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.function_call_arguments.done"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "item_id": {
+                "type": "string",
+                "pattern": "^fc_altra_[0-9a-f]{32}$"
+              },
+              "output_index": {
+                "const": 0
+              },
+              "arguments": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "item_id",
+              "output_index",
+              "arguments",
+              "name"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.output_item.done"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "output_index": {
+                "const": 0
+              },
+              "item": {
+                "$ref": "#/components/schemas/ResponseToolItem"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "output_index",
+              "item"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "response.completed"
+              },
+              "sequence_number": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "response": {
+                "$ref": "#/components/schemas/ToolResponsesResponse"
+              }
+            },
+            "required": [
+              "type",
+              "sequence_number",
+              "response"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "MessagesStart": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^msg_altra_[0-9a-f]{32}$"
+          },
+          "type": {
+            "const": "message"
+          },
+          "role": {
+            "const": "assistant"
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "content": {
+            "type": "array",
+            "items": {},
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "stop_reason": {
+            "const": null
+          },
+          "stop_sequence": {
+            "const": null
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "input_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 480
+              },
+              "output_tokens": {
+                "const": 0
+              },
+              "cache_creation_input_tokens": {
+                "const": 0
+              },
+              "cache_read_input_tokens": {
+                "const": 0
+              }
+            },
+            "required": [
+              "input_tokens",
+              "output_tokens",
+              "cache_creation_input_tokens",
+              "cache_read_input_tokens"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "role",
+          "model",
+          "content",
+          "stop_reason",
+          "stop_sequence",
+          "usage"
+        ],
+        "additionalProperties": false
+      },
+      "MessagesEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "message_start"
+              },
+              "message": {
+                "$ref": "#/components/schemas/MessagesStart"
+              }
+            },
+            "required": [
+              "type",
+              "message"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "content_block_start"
+              },
+              "index": {
+                "const": 0
+              },
+              "content_block": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "text"
+                  },
+                  "text": {
+                    "const": ""
+                  }
+                },
+                "required": [
+                  "type",
+                  "text"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "type",
+              "index",
+              "content_block"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "content_block_delta"
+              },
+              "index": {
+                "const": 0
+              },
+              "delta": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "text_delta"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "text"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "type",
+              "index",
+              "delta"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "content_block_stop"
+              },
+              "index": {
+                "const": 0
+              }
+            },
+            "required": [
+              "type",
+              "index"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "message_delta"
+              },
+              "delta": {
+                "type": "object",
+                "properties": {
+                  "stop_reason": {
+                    "enum": [
+                      "end_turn",
+                      "max_tokens"
+                    ]
+                  },
+                  "stop_sequence": {
+                    "const": null
+                  }
+                },
+                "required": [
+                  "stop_reason",
+                  "stop_sequence"
+                ],
+                "additionalProperties": false
+              },
+              "usage": {
+                "type": "object",
+                "properties": {
+                  "input_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 480
+                  },
+                  "output_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  }
+                },
+                "required": [
+                  "input_tokens",
+                  "output_tokens"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "type",
+              "delta",
+              "usage"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "message_stop"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "error"
+              },
+              "error": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "api_error"
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "type",
+              "error"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "content_block_start"
+              },
+              "index": {
+                "const": 0
+              },
+              "content_block": {
+                "$ref": "#/components/schemas/MessageToolBlock"
+              }
+            },
+            "required": [
+              "type",
+              "index",
+              "content_block"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "content_block_delta"
+              },
+              "index": {
+                "const": 0
+              },
+              "delta": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "input_json_delta"
+                  },
+                  "partial_json": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "partial_json"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "type",
+              "index",
+              "delta"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "message_delta"
+              },
+              "delta": {
+                "type": "object",
+                "properties": {
+                  "stop_reason": {
+                    "const": "tool_use"
+                  },
+                  "stop_sequence": {
+                    "const": null
+                  }
+                },
+                "required": [
+                  "stop_reason",
+                  "stop_sequence"
+                ],
+                "additionalProperties": false
+              },
+              "usage": {
+                "type": "object",
+                "properties": {
+                  "input_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 480
+                  },
+                  "output_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  }
+                },
+                "required": [
+                  "input_tokens",
+                  "output_tokens"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "type",
+              "delta",
+              "usage"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "ConfiguredProfile": {
+        "type": "object",
+        "properties": {
+          "context_tokens": {
+            "const": 512
+          },
+          "max_prompt_tokens": {
+            "const": 480
+          },
+          "max_output_tokens": {
+            "const": 32
+          },
+          "token_id_limit": {
+            "const": 512
+          },
+          "inference_boundary_deadline_ms": {
+            "const": 90000
+          },
+          "placement": {
+            "const": "cpu-only"
+          },
+          "max_concurrent_inference": {
+            "const": 1
+          },
+          "model_bytes": {
+            "const": 675710816
+          },
+          "workspace_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "startup_available_ram_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "startup_required_ram_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "request_required_ram_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "shared_igpu_admitted": {
+            "const": false
+          },
+          "context_shift": {
+            "const": false
+          },
+          "truncation": {
+            "const": false
+          }
+        },
+        "required": [
+          "context_tokens",
+          "max_prompt_tokens",
+          "max_output_tokens",
+          "token_id_limit",
+          "inference_boundary_deadline_ms",
+          "placement",
+          "max_concurrent_inference",
+          "model_bytes",
+          "workspace_bytes",
+          "startup_available_ram_bytes",
+          "startup_required_ram_bytes",
+          "request_required_ram_bytes",
+          "shared_igpu_admitted",
+          "context_shift",
+          "truncation"
+        ],
+        "additionalProperties": false
+      },
+      "ConfiguredActive": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "const": "active-validated-model"
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "artifact_sha256": {
+            "const": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+          },
+          "backend": {
+            "const": "cpu-qwen-q8zen4"
+          },
+          "raw_arithmetic": {
+            "const": "q8zen4"
+          },
+          "openai_completion_arithmetic": {
+            "const": null
+          },
+          "context": {
+            "const": 512
+          },
+          "vocabulary": {
+            "const": 151936
+          },
+          "workers": {
+            "const": 1
+          },
+          "persistent_kv": {
+            "const": false
+          },
+          "prefill_skip_nonterminal_logits": {
+            "const": false
+          },
+          "max_prompt_tokens": {
+            "const": 480
+          },
+          "max_new_tokens": {
+            "const": 32
+          },
+          "inference_boundary_deadline_ms": {
+            "const": 90000
+          },
+          "loopback_only": {
+            "const": true
+          },
+          "authenticated": {
+            "const": true
+          },
+          "network_fallback": {
+            "const": false
+          }
+        },
+        "required": [
+          "scope",
+          "model",
+          "artifact_sha256",
+          "backend",
+          "raw_arithmetic",
+          "openai_completion_arithmetic",
+          "context",
+          "vocabulary",
+          "workers",
+          "persistent_kv",
+          "prefill_skip_nonterminal_logits",
+          "max_prompt_tokens",
+          "max_new_tokens",
+          "inference_boundary_deadline_ms",
+          "loopback_only",
+          "authenticated",
+          "network_fallback"
+        ],
+        "additionalProperties": false
+      },
+      "ResponseToolDeclaration": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "function"
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "parameters": {
+            "type": "object",
+            "description": "Runtime finite canonical compiler: bool/null, bounded enums, exact closed objects, bounded arrays; unsupported constructs refused."
+          },
+          "strict": {
+            "const": true
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "description",
+          "parameters"
+        ],
+        "additionalProperties": false
+      },
+      "MessageToolDeclaration": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "input_schema": {
+            "type": "object",
+            "description": "Runtime finite canonical compiler: bool/null, bounded enums, exact closed objects, bounded arrays; unsupported constructs refused."
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "input_schema"
+        ],
+        "additionalProperties": false
+      },
+      "ResponseToolItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^fc_altra_[0-9a-f]{32}$"
+          },
+          "type": {
+            "const": "function_call"
+          },
+          "call_id": {
+            "type": "string",
+            "pattern": "^call_altra_[0-9a-f]{32}$"
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+          },
+          "arguments": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "in_progress",
+              "completed"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "call_id",
+          "name",
+          "arguments",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "MessageToolBlock": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "tool_use"
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^toolu_altra_[0-9a-f]{32}$"
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+          },
+          "input": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "type",
+          "id",
+          "name",
+          "input"
+        ],
+        "additionalProperties": false
+      },
+      "ResponseToolRequest": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "input": {
+            "oneOf": [
+              {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "user"
+                      },
+                      "content": {
+                        "type": "string",
+                        "maxLength": 1024
+                      },
+                      "type": {
+                        "const": "message"
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "minItems": 1,
+                "maxItems": 1
+              },
+              {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "user"
+                      },
+                      "content": {
+                        "type": "string",
+                        "maxLength": 1024
+                      },
+                      "type": {
+                        "const": "message"
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "const": "function_call"
+                      },
+                      "id": {
+                        "type": "string",
+                        "pattern": "^fc_altra_[0-9a-f]{32}$"
+                      },
+                      "call_id": {
+                        "type": "string",
+                        "pattern": "^call_altra_[0-9a-f]{32}$"
+                      },
+                      "name": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+                      },
+                      "arguments": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "const": "completed"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "call_id",
+                      "name",
+                      "arguments"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "const": "function_call_output"
+                      },
+                      "call_id": {
+                        "type": "string",
+                        "pattern": "^call_altra_[0-9a-f]{32}$"
+                      },
+                      "output": {
+                        "type": "string",
+                        "maxLength": 2048
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "call_id",
+                      "output"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "minItems": 3,
+                "maxItems": 3
+              }
+            ]
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResponseToolDeclaration"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "tool_choice": {
+            "oneOf": [
+              {
+                "const": "required"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "function"
+                  },
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "stream": {
+            "type": "boolean"
+          },
+          "temperature": {
+            "const": 0
+          },
+          "top_p": {
+            "const": 1
+          },
+          "store": {
+            "const": false
+          },
+          "background": {
+            "const": false
+          },
+          "parallel_tool_calls": {
+            "const": false
+          }
+        },
+        "required": [
+          "model",
+          "input",
+          "tools",
+          "tool_choice"
+        ],
+        "additionalProperties": false
+      },
+      "MessageToolRequest": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "messages": {
+            "oneOf": [
+              {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "user"
+                      },
+                      "content": {
+                        "type": "string",
+                        "maxLength": 1024
+                      },
+                      "type": {
+                        "const": "message"
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "minItems": 1,
+                "maxItems": 1
+              },
+              {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "user"
+                      },
+                      "content": {
+                        "type": "string",
+                        "maxLength": 1024
+                      },
+                      "type": {
+                        "const": "message"
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "assistant"
+                      },
+                      "content": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/MessageToolBlock"
+                        },
+                        "minItems": 1,
+                        "maxItems": 1
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "user"
+                      },
+                      "content": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "const": "tool_result"
+                            },
+                            "tool_use_id": {
+                              "type": "string",
+                              "pattern": "^toolu_altra_[0-9a-f]{32}$"
+                            },
+                            "content": {
+                              "type": "string",
+                              "maxLength": 2048
+                            },
+                            "is_error": {
+                              "const": false
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "tool_use_id",
+                            "content"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "minItems": 1,
+                        "maxItems": 1
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "minItems": 3,
+                "maxItems": 3
+              }
+            ]
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageToolDeclaration"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "tool_choice": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "any"
+                  },
+                  "disable_parallel_tool_use": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "tool"
+                  },
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+                  },
+                  "disable_parallel_tool_use": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "stream": {
+            "type": "boolean"
+          },
+          "temperature": {
+            "const": 0
+          },
+          "top_p": {
+            "const": 1
+          }
+        },
+        "required": [
+          "model",
+          "messages",
+          "tools",
+          "tool_choice",
+          "max_tokens"
+        ],
+        "additionalProperties": false
+      },
+      "MessageToolCountRequest": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "messages": {
+            "oneOf": [
+              {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "user"
+                      },
+                      "content": {
+                        "type": "string",
+                        "maxLength": 1024
+                      },
+                      "type": {
+                        "const": "message"
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "minItems": 1,
+                "maxItems": 1
+              },
+              {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "user"
+                      },
+                      "content": {
+                        "type": "string",
+                        "maxLength": 1024
+                      },
+                      "type": {
+                        "const": "message"
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "assistant"
+                      },
+                      "content": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/MessageToolBlock"
+                        },
+                        "minItems": 1,
+                        "maxItems": 1
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "const": "user"
+                      },
+                      "content": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "const": "tool_result"
+                            },
+                            "tool_use_id": {
+                              "type": "string",
+                              "pattern": "^toolu_altra_[0-9a-f]{32}$"
+                            },
+                            "content": {
+                              "type": "string",
+                              "maxLength": 2048
+                            },
+                            "is_error": {
+                              "const": false
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "tool_use_id",
+                            "content"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "minItems": 1,
+                        "maxItems": 1
+                      }
+                    },
+                    "required": [
+                      "role",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "minItems": 3,
+                "maxItems": 3
+              }
+            ]
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageToolDeclaration"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "tool_choice": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "any"
+                  },
+                  "disable_parallel_tool_use": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "tool"
+                  },
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+                  },
+                  "disable_parallel_tool_use": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "temperature": {
+            "const": 0
+          },
+          "top_p": {
+            "const": 1
+          }
+        },
+        "required": [
+          "model",
+          "messages",
+          "tools",
+          "tool_choice"
+        ],
+        "additionalProperties": false
+      },
+      "ToolResponsesStart": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^resp_altra_[0-9a-f]{32}$"
+          },
+          "object": {
+            "const": "response"
+          },
+          "created_at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "const": "in_progress"
+          },
+          "error": {
+            "const": null
+          },
+          "incomplete_details": {
+            "const": null
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "output": {
+            "type": "array",
+            "items": {},
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "usage": {
+            "const": null
+          },
+          "store": {
+            "const": false
+          },
+          "background": {
+            "const": false
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "temperature": {
+            "const": 0
+          },
+          "top_p": {
+            "const": 1
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResponseToolDeclaration"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "tool_choice": {
+            "const": "required"
+          },
+          "parallel_tool_calls": {
+            "const": false
+          },
+          "instructions": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          },
+          "previous_response_id": {
+            "const": null
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created_at",
+          "status",
+          "error",
+          "incomplete_details",
+          "model",
+          "output",
+          "usage",
+          "store",
+          "background",
+          "max_output_tokens",
+          "temperature",
+          "top_p",
+          "tools",
+          "tool_choice",
+          "parallel_tool_calls",
+          "instructions",
+          "metadata",
+          "previous_response_id"
+        ],
+        "additionalProperties": false
+      },
+      "ToolResponsesResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^resp_altra_[0-9a-f]{32}$"
+          },
+          "object": {
+            "const": "response"
+          },
+          "created_at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "const": "completed"
+          },
+          "error": {
+            "const": null
+          },
+          "incomplete_details": {
+            "const": null
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "output": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResponseToolItem"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "input_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 480
+              },
+              "input_tokens_details": {
+                "type": "object",
+                "properties": {
+                  "cached_tokens": {
+                    "const": 0
+                  },
+                  "cache_write_tokens": {
+                    "const": 0
+                  }
+                },
+                "required": [
+                  "cached_tokens",
+                  "cache_write_tokens"
+                ],
+                "additionalProperties": false
+              },
+              "output_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32
+              },
+              "output_tokens_details": {
+                "type": "object",
+                "properties": {
+                  "reasoning_tokens": {
+                    "const": 0
+                  }
+                },
+                "required": [
+                  "reasoning_tokens"
+                ],
+                "additionalProperties": false
+              },
+              "total_tokens": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 512
+              }
+            },
+            "required": [
+              "input_tokens",
+              "input_tokens_details",
+              "output_tokens",
+              "output_tokens_details",
+              "total_tokens"
+            ],
+            "additionalProperties": false
+          },
+          "store": {
+            "const": false
+          },
+          "background": {
+            "const": false
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "temperature": {
+            "const": 0
+          },
+          "top_p": {
+            "const": 1
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResponseToolDeclaration"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "tool_choice": {
+            "const": "required"
+          },
+          "parallel_tool_calls": {
+            "const": false
+          },
+          "instructions": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          },
+          "previous_response_id": {
+            "const": null
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created_at",
+          "status",
+          "error",
+          "incomplete_details",
+          "model",
+          "output",
+          "usage",
+          "store",
+          "background",
+          "max_output_tokens",
+          "temperature",
+          "top_p",
+          "tools",
+          "tool_choice",
+          "parallel_tool_calls",
+          "instructions",
+          "metadata",
+          "previous_response_id"
+        ],
+        "additionalProperties": false
+      },
+      "ToolMessagesResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^msg_altra_[0-9a-f]{32}$"
+          },
+          "type": {
+            "const": "message"
+          },
+          "role": {
+            "const": "assistant"
+          },
+          "model": {
+            "const": "qwen25-pinned-q8"
+          },
+          "content": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageToolBlock"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "stop_reason": {
+            "const": "tool_use"
+          },
+          "stop_sequence": {
+            "const": null
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "input_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 480
+              },
+              "output_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32
+              },
+              "cache_creation_input_tokens": {
+                "const": 0
+              },
+              "cache_read_input_tokens": {
+                "const": 0
+              }
+            },
+            "required": [
+              "input_tokens",
+              "output_tokens",
+              "cache_creation_input_tokens",
+              "cache_read_input_tokens"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "role",
+          "model",
+          "content",
+          "stop_reason",
+          "stop_sequence",
+          "usage"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "x-altra-profile": "serve-local-qwen-api",
+  "x-altra-official-model-sha256": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e",
+  "x-altra-streaming": {
+    "chat": true,
+    "responses": true,
+    "messages": true
+  },
+  "x-altra-stateful": false,
+  "x-altra-configured-profile": {
+    "context": [
+      129,
+      256
+    ],
+    "max_prompt": [
+      65,
+      240
+    ],
+    "max_output": [
+      1,
+      32
+    ],
+    "deadline_ms": 90000,
+    "concurrent_inference": 1,
+    "placement": "cpu-only",
+    "runtime_limit_relationship": "max_prompt + max_output <= context"
+  }
+}

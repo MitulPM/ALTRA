@@ -1,0 +1,160 @@
+namespace altra.lfmtokenizer
+
+// One explicitly selected finite function only; vendor adapter does not
+// execute tools. Completed call receipts are kept by the local server.
+pub struct WireToolPlan{
+    priv req:FiniteRequest,priv grammar:FiniteGrammar,
+    pub prompt:Vec<u64>,pub maximum:u64,pub name:str,pub declaration:str,
+    pub stream:bool,pub requested:u64,pub call_id:Option<str>,pub arguments:Option<str>,pub result:Option<str>
+}
+pub struct WireToolComplete{pub name:str,pub arguments:str,pub ids:Vec<u64>,pub request_sha:str,pub body:str}
+priv fn wire_keys(c:std.json.Cursor,allowed:[str])->bool{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Object){return false}
+    let c=c;let seen=Vec.new<str>()
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut c) else{return false};let .Some(f)=n else{break}
+        let .Ok(k)=try std.json.Field.key_str(f) else{return false}
+        let found=false;for a in allowed{if k==a{found=true;break}}
+        if !found||seen.contains(k){return false}
+        seen.push(k)
+    }
+    true
+}
+priv fn wire_field(c:std.json.Cursor,k:str)->Option<std.json.Cursor>{let .Ok(f)=try c.field(k) else{return .None};.Some(f)}
+priv fn wire_raw(c:std.json.Cursor)->Option<str>{let .Ok(raw)=try std.json.Cursor.raw(c) else{return .None};let .Ok(s)=try std.text.from_utf8_slice(raw) else{return .None};.Some(s.clone())}
+priv fn wire_one(c:std.json.Cursor)->Option<str>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let c=c;let .Ok(.Some(one))=try std.json.Cursor.next_elem(mut c) else{return .None}
+    if !((try std.json.Cursor.next_elem(mut c)) is .Ok(.None)){return .None}
+    wire_raw(one)
+}
+priv fn wire_message(c:std.json.Cursor,role:str)->Option<str>{
+    if !wire_keys(c,["role","content","type"])||finite_text(c,"role")!=.Some(role.clone()){return .None}
+    if wire_field(c,"type").is_some()&&finite_text(c,"type")!=.Some("message"){return .None}
+    finite_text(c,"content")
+}
+priv fn wire_result_json(text:str)->bool{
+    if text.len()==0||text.len()>2048{return false}
+    let json=std.json.Cursor.new(std.bytes.of_str(text))
+    (try std.json.Cursor.next_doc(mut json)) is .Ok(.Some(_))&&(try std.json.Cursor.next_doc(mut json)) is .Ok(.None)
+}
+pub fn wire_has_tools(raw:[u8])->bool{
+    let c=std.json.Cursor.new(raw);wire_field(c,"tools").is_some()
+}
+pub fn wire_tool_prepare(t:QwenChat,raw:[u8],responses:bool,maximum:u64,count:bool)->Option<WireToolPlan>{
+    let cursor=std.json.Cursor.new(raw)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None)){return .None}
+    let fields:Vec<str>=if responses{["model","input","tools","tool_choice","max_output_tokens","stream","store","background","parallel_tool_calls","temperature","top_p"]}else{["model","messages","tools","tool_choice","max_tokens","stream","temperature","top_p"]}
+    if !wire_keys(doc,fields)||finite_text(doc,"model")!=.Some(altra.openai_qwen_chat.model_id()){return .None}
+    for k in ["store","background","parallel_tool_calls"]{if wire_field(doc,k) is .Some(f){if (try f.as_bool())!=.Ok(false){return .None}}}
+    if wire_field(doc,"temperature") is .Some(f){if (try f.as_f64())!=.Ok(0.0){return .None}}
+    if wire_field(doc,"top_p") is .Some(f){if (try f.as_f64())!=.Ok(1.0){return .None}}
+    let requested=maximum
+    if wire_field(doc,if responses{"max_output_tokens"}else{"max_tokens"}) is .Some(f){
+        let .Ok(n)=try f.as_u64() else{return .None};if n==0||n>maximum||count{return .None};requested=n
+    }else if !responses&&!count{return .None}
+    let stream=false
+    if wire_field(doc,"stream") is .Some(f){let .Ok(b)=try f.as_bool() else{return .None};if count{return .None};stream=b}
+    let .Some(tools)=wire_field(doc,"tools") else{return .None}
+    let .Some(tool_raw)=wire_one(tools) else{return .None};let tool=std.json.Cursor.new(std.bytes.of_str(tool_raw))
+    if responses{
+        if !wire_keys(tool,["type","name","description","parameters","strict"])||finite_text(tool,"type")!=.Some("function"){return .None}
+        if wire_field(tool,"strict") is .Some(f){if (try f.as_bool())!=.Ok(true){return .None}}
+    }else if !wire_keys(tool,["name","description","input_schema"]){return .None}
+    let .Some(name)=finite_text(tool,"name") else{return .None};if !identifier(name){return .None}
+    let .Some(desc)=finite_text(tool,"description") else{return .None}
+    let .Some(schema)=wire_field(tool,if responses{"parameters"}else{"input_schema"}) else{return .None}
+    let .Some(schema_raw)=wire_raw(schema) else{return .None}
+    let .Some(choice)=wire_field(doc,"tool_choice") else{return .None}
+    if responses{
+        if (try choice.as_str())!=.Ok("required"){
+            if !wire_keys(choice,["type","name"])||finite_text(choice,"type")!=.Some("function")||finite_text(choice,"name")!=.Some(name.clone()){return .None}
+        }
+    }else{
+        if !wire_keys(choice,["type","name","disable_parallel_tool_use"]){return .None}
+        if wire_field(choice,"disable_parallel_tool_use") is .Some(f){if (try f.as_bool())!=.Ok(true){return .None}}
+        if finite_text(choice,"type")!=.Some("any")&&(finite_text(choice,"type")!=.Some("tool")||finite_text(choice,"name")!=.Some(name.clone())){return .None}
+    }
+    let .Some(messages)=wire_field(doc,if responses{"input"}else{"messages"}) else{return .None}
+    let .Ok(.Some(first))=try std.json.Cursor.next_elem(mut messages) else{return .None}
+    let .Some(text)=wire_message(first,"user") else{return .None}
+    let call_id:Option<str>=.None;let arguments:Option<str>=.None;let result:Option<str>=.None
+    let .Ok(next)=try std.json.Cursor.next_elem(mut messages) else{return .None}
+    if next is .Some(second){
+        let .Ok(.Some(third))=try std.json.Cursor.next_elem(mut messages) else{return .None}
+        if !((try std.json.Cursor.next_elem(mut messages)) is .Ok(.None)){return .None}
+        if responses{
+            if !wire_keys(second,["type","id","call_id","name","arguments","status"])||finite_text(second,"type")!=.Some("function_call")||finite_text(second,"name")!=.Some(name.clone()){return .None}
+            if wire_field(second,"status").is_some()&&finite_text(second,"status")!=.Some("completed"){return .None}
+            call_id=finite_text(second,"call_id");arguments=finite_text(second,"arguments")
+            if !wire_keys(third,["type","call_id","output"])||finite_text(third,"type")!=.Some("function_call_output")||finite_text(third,"call_id")!=call_id{return .None}
+            result=finite_text(third,"output")
+        }else{
+            if !wire_keys(second,["role","content"])||finite_text(second,"role")!=.Some("assistant")||!wire_keys(third,["role","content"])||finite_text(third,"role")!=.Some("user"){return .None}
+            let .Some(a)=wire_field(second,"content") else{return .None};let .Some(call_raw)=wire_one(a) else{return .None};let call=std.json.Cursor.new(std.bytes.of_str(call_raw))
+            let .Some(b)=wire_field(third,"content") else{return .None};let .Some(res_raw)=wire_one(b) else{return .None};let res=std.json.Cursor.new(std.bytes.of_str(res_raw))
+            if !wire_keys(call,["type","id","name","input"])||finite_text(call,"type")!=.Some("tool_use")||finite_text(call,"name")!=.Some(name.clone()){return .None}
+            call_id=finite_text(call,"id")
+            let .Some(a)=wire_field(call,"input") else{return .None};arguments=wire_raw(a)
+            if !wire_keys(res,["type","tool_use_id","content","is_error"])||finite_text(res,"type")!=.Some("tool_result")||finite_text(res,"tool_use_id")!=call_id{return .None}
+            if wire_field(res,"is_error") is .Some(f){if (try f.as_bool())!=.Ok(false){return .None}}
+            result=finite_text(res,"content")
+        }
+        if call_id.is_none()||arguments.is_none()||result.is_none()||!wire_result_json(result??""){return .None}
+    }
+    let canonical="{\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode(text)}}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(desc)},\"parameters\":$schema_raw}}],\"tool_choice\":\"required\"}"
+    let .Some(req)=finite_request(std.bytes.of_str(canonical)) else{return .None}
+    let .Some(render)=finite_prompt(t,req) else{return .None}
+    let .Ok(prompt)=try tool_tokens(t,render) else{return .None}
+    let .Some(grammar)=finite_grammar(t,req) else{return .None}
+    let depth=altra.constraint.max_depth(grammar.g)
+    if call_id.is_none()&&depth>requested{return .None}
+    let declaration=if responses{"{\"type\":\"function\",\"name\":${std.json.encode(name)},\"description\":${std.json.encode(desc)},\"parameters\":$schema_raw,\"strict\":true}"}else{"{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(desc)},\"input_schema\":$schema_raw}"}
+    .Some(WireToolPlan{req:req,grammar:grammar,prompt:prompt,maximum:depth,name:name,declaration:declaration,stream:stream,requested:requested,call_id:call_id,arguments:arguments,result:result})
+}
+pub fn wire_tool_grammar(plan:WireToolPlan)->altra.constraint.Grammar{plan.grammar.g.clone()}
+pub fn wire_tool_complete(t:QwenChat,plan:WireToolPlan,ids:[u64])->Option<WireToolComplete>{
+    let .Some(body)=finite_match(t,plan.grammar,ids) else{return .None}
+    let c=std.json.Cursor.new(std.bytes.of_str(body));let .Some(args)=wire_field(c,"arguments") else{return .None}
+    let .Some(text)=wire_raw(args) else{return .None}
+    .Some(WireToolComplete{name:plan.name.clone(),arguments:text,ids:ids.to_vec(),request_sha:plan.req.request_sha.clone(),body:body})
+}
+pub fn wire_tool_argument_prefix(t:QwenChat,plan:WireToolPlan,ids:[u64])->Option<str>{
+    if ids.len()==0||ids[0]!=FINITE_OPEN{return .None}
+    let end=ids.len()
+    if ids[end-1]==FINITE_END{end-=1}
+    if ids[end-1]==FINITE_CLOSE{end-=1}
+    if end<=1{return .Some("")}
+    let .Ok(raw)=qwen_chat_plain_decode(t,ids[1..end],false) else{return .None}
+    let prefix="\n{\"name\":${std.json.encode(plan.name)},\"arguments\":"
+    for i in 0..plan.grammar.alternatives.len(){
+        let seq=plan.grammar.alternatives[i]
+        if seq.len()<ids.len()||seq[0..ids.len()]!=ids{continue}
+        let frame="\n${plan.grammar.bodies[i]}\n"
+        if raw.len()>frame.len()||std.bytes.of_str(frame)[0..raw.len()]!=raw{return .None}
+        if raw.len()<=prefix.len(){return .Some("")}
+        let limit=std.num.min(raw.len(),frame.len()-2)
+        // Hold trailing incomplete Unicode scalar until committed bytes exist.
+        while limit>prefix.len(){
+            if (try std.text.from_utf8_slice(raw[prefix.len()..limit])) is .Ok(text){return .Some(text.clone())}
+            limit-=1
+        }
+        return .Some("")
+    }
+    .None
+}
+pub fn wire_tool_replay(t:QwenChat,plan:WireToolPlan,call:WireToolComplete)->Option<Vec<u64>>{
+    if call.request_sha!=plan.req.request_sha||call.name!=plan.name||!finite_safe(t,plan.result??""){return .None}
+    // Vendor messages may serialize the input object with whitespace. Match
+    // the exact finite schema alternative by canonical decoded JSON values.
+    let .Some(args)=plan.arguments else{return .None}
+    if args!=call.arguments{return .None}
+    let .Some(body)=finite_match(t,plan.grammar,call.ids) else{return .None}
+    if body!=call.body{return .None}
+    let ids=plan.prompt.clone()
+    for id in call.ids{ids.push(id)}
+    let suffix="\n<|im_start|>user\n<tool_response>\n${plan.result??""}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+    let .Ok(extra)=try tool_tokens(t,suffix) else{return .None};for id in extra{ids.push(id)}
+    .Some(ids)
+}

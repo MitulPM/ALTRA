@@ -8,6 +8,9 @@ on:
       - src/managed_catalog.blood
       - scripts/package-portable.py
       - tests/verify_candidate_lifecycle.py
+      - tests/verify_signed_portable.py
+      - scripts/signed-portable.py
+      - src/candidate_signature.blood
   workflow_dispatch:
 permissions:
   contents: read
@@ -54,5 +57,9 @@ jobs:
             'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$model"
           echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | sha256sum -c -
           python3 tests/verify_candidate_lifecycle.py \
+            --old-source candidate-baseline --new-source . --old-binary "$RUNNER_TEMP/previous" \
+            --new-binary "$RUNNER_TEMP/candidate" --tiny "$model"
+
+          python3 tests/verify_signed_portable.py \
             --old-source candidate-baseline --new-source . --old-binary "$RUNNER_TEMP/previous" \
             --new-binary "$RUNNER_TEMP/candidate" --tiny "$model"

@@ -1,0 +1,128 @@
+namespace altra.operator_contract
+// Public versioned registration, not ABI for dynamic loading. A registered
+// pair never authorizes execution: the actual graph, source SHA, tensor
+// role/shape and resource validators remain authoritative.
+pub const VERSION:u64=1
+priv fn graphs()->Vec<str>{["tiny-reference","lfm-dense","lfm-moe-streamed","llama-decoder","qwen2-decoder","qwen3-decoder"]}
+priv fn modes(g:str)->Vec<str>{
+    if g=="tiny-reference"{return ["scalar","fast","q8a"]}
+    if g=="lfm-dense"{return ["scalar","fast","fused","compat"]}
+    if g=="lfm-moe-streamed"{return ["scalar","moe-compat"]}
+    if g=="llama-decoder"||g=="qwen2-decoder"||g=="qwen3-decoder"{return ["scalar","fast","q8a","q8compat","q8zen4"]}
+    []
+}
+pub fn mode_registered(graph:str,mode:str)->bool{modes(graph).contains(mode)}
+priv fn operators()->Vec<str>{
+    ["embedding","output","normalization","attention-projection","feedforward-projection","ffn-down","attention","rope","rope-linear","swiglu","residual","kv-storage","qkv-bias","head-qk-normalization","shortconv","recurrent-projection","expert-router","expert-router-bias","expert-projection","expert-merge"]
+}
+priv fn role_name(op:str)->str{
+    match op{"embedding"=>"token_embd.weight","output"=>"output.weight","attention-projection"=>"blk.0.attn_q.weight","feedforward-projection"=>"blk.0.ffn_gate.weight","ffn-down"=>"blk.0.ffn_down.weight",_=>""}
+}
+priv fn activation_q8(m:str)->bool{m=="q8a"||m=="q8compat"||m=="q8zen4"||m=="compat"||m=="moe-compat"}
+priv fn lane(m:str)->bool{m=="q8compat"||m=="q8zen4"||m=="compat"||m=="moe-compat"}
+pub fn kernel(g:str,m:str,op:str,code:u32,extension:str)->Option<str>{
+    if !mode_registered(g,m)||altra.quant_formats.layout(code).is_none(){return .None}
+    if code==143{if extension!=altra.gguf.quant_extension_id(){return .None}}else if extension!="-"{return .None}
+    let tiny=g=="tiny-reference";let dense=g=="lfm-dense";let moe=g=="lfm-moe-streamed"
+    let qwen2=g=="qwen2-decoder";let qwen3=g=="qwen3-decoder"
+    if op=="normalization"||op=="head-qk-normalization"{
+        if code!=0||(op=="head-qk-normalization"&&!qwen3&&!dense&&!moe){return .None}
+        return .Some(if lane(m){"cpu.rms.f32-product-f64-sum.v1"}else{"cpu.rms.f64-reference.v1"})
+    }
+    if op=="qkv-bias"{return if qwen2&&code==0{.Some("cpu.bias.f32-add.v1")}else{.None}}
+    if op=="expert-router-bias"{return if moe&&code==0{.Some("cpu.moe.router-bias-f32.v1")}else{.None}}
+    if op=="shortconv"{return if (dense||moe)&&code==0{.Some("cpu.shortconv.f32-state.v1")}else{.None}}
+    if op=="expert-merge"{return if moe&&code==0{.Some("cpu.moe.selected-weighted-reduction-f32.v1")}else{.None}}
+    if op=="attention"{
+        if code!=0{return .None}
+        return .Some(if tiny{"cpu.attention.tiny-f32-reference.v1"}else if moe{if m=="moe-compat"{"cpu.gqa.moe-f32-compat.v1"}else{"cpu.gqa.moe-f32-reference.v1"}}else if m=="q8zen4"{"cpu.gqa.paged-f32-compat.v1"}else{"cpu.gqa.paged-f32-reference.v1"})
+    }
+    if op=="rope"{
+        if code!=0{return .None}
+        return .Some(if qwen2||qwen3||dense||moe{if m=="q8zen4"||m=="moe-compat"{"cpu.rope.split-half-compat-f32.v1"}else{"cpu.rope.split-half-f32.v1"}}else{if m=="q8zen4"{"cpu.rope.interleaved-compat-f32.v1"}else{"cpu.rope.interleaved-f32.v1"}})
+    }
+    if op=="swiglu"{return if code==0{.Some("cpu.swiglu.f32.v1")}else{.None}}
+    if op=="residual"{return if code==0{.Some("cpu.residual.f32-add.v1")}else{.None}}
+    if op=="rope-linear"{return if g=="llama-decoder"&&m=="scalar"&&code==0{.Some("cpu.rope.linear-2-or-4-f32.v1")}else{.None}}
+    if op=="kv-storage"{
+        if code==0{return .Some("cpu.kv.paged-f32.v1")}
+        if g=="llama-decoder"&&m=="scalar"&&code==1{return .Some("cpu.kv.paged-f16-tiny-only.v1")}
+        if g=="llama-decoder"&&m=="scalar"&&code==30{return .Some("cpu.kv.paged-bf16-tiny-only.v1")}
+        return .None
+    }
+    if op=="expert-router"{
+        if !moe||code!=0{return .None}
+        return .Some(if m=="moe-compat"{"cpu.moe.router-f32-lanes.v1"}else{"cpu.moe.router-f32-reference.v1"})
+    }
+    if op=="expert-projection"||op=="recurrent-projection"{
+        if (op=="expert-projection"&&!moe)||(op=="recurrent-projection"&&!dense&&!moe)||code!=8{return .None}
+    }else{
+        let name=role_name(op)
+        if name==""{return .None}
+        if tiny{
+            if op=="embedding"&&code!=8{return .None}
+            if code!=0&&code!=8&&code!=12{return .None}
+        }else if dense||moe||qwen2||qwen3{
+            if code!=8{return .None}
+        }else if !altra.llama_dense.matrix_role_supported(code,name)||(activation_q8(m)&&code!=8){return .None}
+    }
+    if op=="embedding"{return .Some(if moe{"cpu.embedding.streamed-packed-row.v1"}else{"cpu.embedding.packed-row-decode.v1"})}
+    if code==8{
+        if moe{return .Some(if lane(m){"cpu.matvec.streamed-q8-activation-lanes.v1"}else{"cpu.matvec.streamed-q8-f32-reference-or-parallel.v1"})}
+        if dense&&m=="fused"&&op=="feedforward-projection"{return .Some("cpu.matvec.q8-f32-pair.v1")}
+        if lane(m){return .Some("cpu.matvec.q8-activation-lanes.v1")}
+        if m=="q8a"{return .Some("cpu.matvec.q8-activation-block.v1")}
+        if m=="fast"||m=="fused"{return .Some("cpu.matvec.q8-f32-simd.v1")}
+        return .Some("cpu.matvec.q8-f32-reference.v1")
+    }
+    if code==0||code==12{return .Some("cpu.matvec.gguf-f32-reference.v1")}
+    .Some("cpu.matvec.packed-block-f32-reference.v1")
+}
+priv fn condition(g:str,m:str,op:str,code:u32)->str{
+    if op=="kv-storage"&&code!=0{return "exact-pinned-Tiny-only-scalar-original-rope"}
+    if op=="rope-linear"{return "explicit-derived-generic-Llama-scalar-F32-KV-only"}
+    if g=="qwen2-decoder"||g=="qwen3-decoder"{return "exact-pinned-artifact-Q8-projections"}
+    if g=="llama-decoder"&&activation_q8(m){return if m=="q8zen4"{"all-projections-Q8-and-head-dimension-64"}else{"all-projections-Q8"}}
+    if op=="ffn-down"&&code>=16&&code!=30{return "exact-validated-FFN-down-role-only"}
+    "actual-graph-shape-source-resource-admission-required"
+}
+priv fn format_codes()->Vec<u32>{[0,1,2,3,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,29,30,34,35,39,40,41,42,43,143]}
+priv fn ext(c:u32)->str{if c==143{altra.gguf.quant_extension_id()}else{"-"}}
+priv fn dtype(c:u32)->str{altra.precision_contract.dtype_name(c)}
+pub fn json()->str{
+    let out="{\"schema\":1,\"operator_contract_version\":$VERSION,\"compatibility\":\"exact-major-version-and-registered-combination-only\",\"runtime_admission\":false,\"extension_loading\":false,\"backend_registration\":[{\"id\":\"cpu\",\"abi\":\"native-blood-static-v1\",\"status\":\"registered\"},{\"id\":\"opencl\",\"status\":\"physical-qualification-unavailable\"},{\"id\":\"cuda\",\"status\":\"unsupported\"},{\"id\":\"metal\",\"status\":\"unsupported\"},{\"id\":\"hip\",\"status\":\"unsupported\"},{\"id\":\"vulkan\",\"status\":\"unsupported\"},{\"id\":\"sycl\",\"status\":\"unsupported\"}],\"architecture_registry\":"
+    out.push(altra.architecture_registry.json());out.push(",\"formats\":[")
+    let codes=format_codes()
+    for i in 0..codes.len(){
+        let code=codes[i];let .Some(l)=altra.quant_formats.layout(code) else{continue}
+        if i>0{out.push(",")}
+        out.push("{\"type_code\":$code,\"dtype\":${std.json.encode(dtype(code))},\"block_elements\":${l.elements},\"block_bytes\":${l.bytes},\"extension\":${std.json.encode(ext(code))},\"layout_recognition_not_graph_admission\":true}")
+    }
+    out.push("],\"registrations\":[")
+    let first=true
+    for g in graphs(){for m in modes(g){for op in operators(){for code in codes{
+        if kernel(g,m,op,code,ext(code)) is .Some(k){
+            if !first{out.push(",")};first=false
+            out.push("{\"graph\":${std.json.encode(g)},\"backend\":\"cpu\",\"mode\":${std.json.encode(m)},\"operator\":${std.json.encode(op)},\"type_code\":$code,\"extension\":${std.json.encode(ext(code))},\"kernel_id\":${std.json.encode(k)},\"condition\":${std.json.encode(condition(g,m,op,code))},\"runtime_validation_required\":true}")
+        }
+    }}}}
+    out.push("]}\n");out
+}
+pub fn check(args:[str])->u8 needs {std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=7||args[0]!="1"||args[2]!="cpu"{return 2}
+    let .Some(code):Option<u64>=try std.num.parse_u64(args[5]) else{return 2}
+    if code>std.u32.MAX.to_u64(){return 2}
+    let .Some(k)=kernel(args[1],args[3],args[4],code.to_u32(),args[6]) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"operator_contract_version\":$VERSION,\"graph\":${std.json.encode(args[1])},\"backend\":\"cpu\",\"mode\":${std.json.encode(args[3])},\"operator\":${std.json.encode(args[4])},\"type_code\":$code,\"extension\":${std.json.encode(args[6])},\"kernel_id\":${std.json.encode(k)},\"condition\":${std.json.encode(condition(args[1],args[3],args[4],code.to_u32()))},\"runtime_admission\":false}\n")?
+    0
+}
+test "registry refuses incompatible versioned codec roles and absent backend combinations"{
+    assert kernel("llama-decoder","scalar","ffn-down",143,altra.gguf.quant_extension_id()).is_some()
+    assert kernel("llama-decoder","scalar","output",143,altra.gguf.quant_extension_id()).is_none()
+    assert kernel("llama-decoder","scalar","ffn-down",143,"-").is_none()
+    assert kernel("qwen2-decoder","scalar","ffn-down",12,"-").is_none()
+    assert kernel("qwen3-decoder","q8zen4","head-qk-normalization",0,"-").is_some()
+    assert kernel("qwen2-decoder","q8zen4","head-qk-normalization",0,"-").is_none()
+    assert kernel("lfm-dense","compat","expert-merge",0,"-").is_none()
+    assert kernel("lfm-moe-streamed","moe-compat","expert-merge",0,"-").is_some()
+}

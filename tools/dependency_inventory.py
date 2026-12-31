@@ -13,6 +13,9 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/google-bert/bert-base-uncased/resolve/5546055f03398095e385d7dc625e636cc8910bf2/vocab.txt": ("07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3","Apache-2.0","qualification metadata only"),
+    "https://huggingface.co/google-bert/bert-base-uncased/resolve/5546055f03398095e385d7dc625e636cc8910bf2/tokenizer.json": ("ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98","Apache-2.0","qualification metadata only"),
+    "https://raw.githubusercontent.com/google-research/bert/d66a146741588fb208450bde15aa7db143baaa69/tokenization.py": ("576f8e709eaa59c999a8aed3f32c581487d59ab47079fe64b3d3fa457bc7fb34","Apache-2.0","reference test only"),
     "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q8_0.gguf": ("e1a77721fa97d412f121878223eec81fb4ae6f271e18f922d746711f67b344d1","Apache-2.0","qualification weight"),
     "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz": ("6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b","MIT + upstream third-party notices","compiler"),
     "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-arm64.tar.gz": ("657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce","MIT + upstream third-party notices","compiler"),
@@ -69,7 +72,7 @@ def inventory(root):
                 raise ValueError("Unreviewed or floating action: "+action)
             actions.setdefault(action,[]).append(rel)
         for u in sorted(set(URL.findall(s))):
-            if "/releases/download/" not in u and "/resolve/" not in u:
+            if "/releases/download/" not in u and "/resolve/" not in u and not u.startswith("https://raw.githubusercontent.com/"):
                 continue
             if u not in ARTIFACTS: raise ValueError("Unreviewed workflow artifact: "+u)
             digest, _, _ = ARTIFACTS[u]
@@ -82,6 +85,7 @@ def inventory(root):
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
             "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],
+                     "optional_local_signing":"system OpenSSL Ed25519 signature creation only when explicitly provided a private local key; native BLOOD verifies detached signature; no key bundled, no release publishing",
                      "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},
             "licenses":licenses,
             "actions":[{"pin":a,"license":ACTIONS[a],"workflows":sorted(set(w))} for a,w in sorted(actions.items())],

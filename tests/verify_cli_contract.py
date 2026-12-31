@@ -51,7 +51,7 @@ aliases={alias for item in records.values() for alias in item["aliases"]}
 assert dispatch==set(records)|aliases,(dispatch-set(records)-aliases,set(records)-dispatch)
 assert records["lfm-graph"]["stability"]=="developer-experimental"
 stable={k for k,v in records.items() if v["stability"]=="stable-v1"}
-expected={"help","version","status","completion","cli-contract","capabilities","support-matrix",
+expected={"help","version","status","completion","cli-contract","operator-contract","operator-check","capabilities","support-matrix",
           "feature-flags","catalog-official","model-info","inspect-gguf","verify-model","plan",
           "tokenizer-info","token-count-model","tokenize-model","detokenize","qwen-fim-inspect","qwen-fim","qwen-fim-score",
           "detokenize-stream","prompt-inspect","generate","generation-config-schema","generation-config-man","serve-local","doctor",

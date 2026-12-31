@@ -6,7 +6,9 @@ pub fn configure(context:u64,prompt:u64,output:u64)->Option<Limits>{
     if context<129||context>256||prompt<65||prompt>240||output==0||output>32||prompt>=context||output>context-prompt{return .None}
     .Some(Limits{context:context,prompt:prompt,output:output,token_ids:context,deadline_ns:90000000000,configured:true})
 }
+pub fn tools()->Limits{Limits{context:512,prompt:480,output:32,token_ids:512,deadline_ns:90000000000,configured:true}}
 pub fn valid(l:Limits)->bool{
+    if l.configured&&l.context==512{return l.prompt==480&&l.output==32&&l.token_ids==512&&l.deadline_ns==90000000000}
     if !l.configured{return l.context==128&&l.prompt==64&&l.output==16&&l.token_ids==128&&l.deadline_ns==30000000000}
     let .Some(v)=configure(l.context,l.prompt,l.output) else{return false}
     l.token_ids==v.token_ids&&l.deadline_ns==v.deadline_ns

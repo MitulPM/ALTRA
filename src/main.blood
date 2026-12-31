@@ -55,6 +55,7 @@ Usage:
   altra serve-local-qwen <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra serve-local-qwen-chat <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain chat sync/SSE)
   altra transport-backpressure-probe  # synthetic loopback diagnostic, no model
+  altra serve-local-qwen-api-tools <official Qwen2.5 Q8_0.gguf> <port> <connections>
   altra serve-local-qwen-api-context <official Qwen2.5 Q8_0.gguf> <port> <connections> <context> <max-prompt> <max-output>
   altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain Chat, Responses and Messages sync/SSE subsets)
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
@@ -67,6 +68,8 @@ Usage:
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
+  altra operator-contract  # machine-readable scoped graph/CPU/kernel registry
+  altra operator-check <major=1> <graph> <backend> <mode> <operator> <type-code> <extension|->
   altra architecture-registry  # versioned candidate/validator declarations
   altra architecture-check <model.gguf> <context>
   altra support-matrix  # scoped evidence, not live detection
@@ -87,6 +90,7 @@ Usage:
   altra catalog-copy <dir> <source-alias> <source-revision-sha> <new-alias>
   altra catalog-export <dir> <alias> <current-revision-sha> <new absolute output>
   altra catalog-remove <dir> <alias> <current-revision-sha>
+  altra candidate-verify-signature <private manifest> <manifest SHA> <trusted public key hex> <private detached signature>
   altra candidate-init <new private dir>
   altra candidate-stage <dir> <head SHA> <archive> <private reviewed receipt> <qualification log> <receipt SHA>
   altra candidate-promote <dir> <head SHA> <receipt SHA>
@@ -102,6 +106,7 @@ Usage:
   altra catalog-generate <dir> <alias> <generate options...> --ids <IDs...>
   altra model-info <model.gguf>
   altra inspect-gguf <model.gguf> [--hash]
+  altra metadata-edit-copy <input> <new output> <trusted SHA> <byte budget> <descriptive key> <set-string value|drop>
   altra metadata-get <model.gguf> <key> [offset count]
   altra quant-formats
   altra quant-estimate <type-code> <rows> <columns>
@@ -127,6 +132,7 @@ Usage:
   altra plan-receipt <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-check <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
+  altra wordpiece-tokenize <vocab> <vocab-SHA> <tokenizer.json> <config-SHA> <plain|single> <text>
   altra tokenizer-special-policy <model.gguf> <tokenizer-revision> <describe|encode|decode> [policy data...]
   altra tokenizer-info <model.gguf>
   altra token-count-model <model.gguf> <prompt>
@@ -201,6 +207,7 @@ Usage:
   altra private-session-import <transfer .altra-conversation> <export-sha> <new .altra-session>
   altra private-session-erase <session or conversation path> <exact SHA>
   altra private-session-start <new .altra-session> <exact-model> <model-sha> <private-ids-file> <steps>
+  altra private-session-shrink <prior> <revision-SHA> <new> <model> <model-SHA> <context> <steps> <keep-prefix> <host-ceiling-bytes>
   altra private-session-continue <prior .altra-session> <revision-sha> <new .altra-session> <exact-model> <model-sha> <private-ids-file> <steps>
   altra profile-preset-approve <dir> <name> <current-revision-sha> <model> <model-sha>
   altra profile-preset-check <preset-json> <preset-sha> <model>
@@ -271,7 +278,8 @@ Usage:
   altra requantize-gguf <absolute input> <new absolute output> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
   altra llama-help
   altra llama-role-audit <model.gguf> <trusted SHA> <context>
-  altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1 f32 q8-header-exact <ram-bytes> refuse <IDs...>
+  altra numerical-generate <exact-Tiny> <sha> <context> <steps> <strict|bounded> <scalar|fast|q8a> <K:f32|f16|bf16> <V:f32|f16|bf16> <off|manual|auto> <logit-error-micro> <KV-error-micro> <IDs...>
+  altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1 f32 q8-header-exact|q8-tokenizer-exact <ram-bytes> refuse <IDs...>
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
   altra llama-score-ids <model.gguf> <context> <mode> <IDs...>
@@ -897,6 +905,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local-qwen" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-qwen-chat" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_profile(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true)?}}
         if args[0]=="transport-backpressure-probe"&&args.len()==1{return provide {std.os.Libc}{altra.http_cli.transport_probe()?}}
+        if args[0]=="serve-local-qwen-api-tools"&&args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_tools(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-qwen-api-context"&&args.len()==7{return provide {std.os.Libc}{altra.http_cli.run_qwen_context(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0)?}}
         if args[0]=="serve-local-qwen-api" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_wire(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true,true)?}}
         if args[0]=="serve-local-moe-compat" && args.len()==4{return altra.http_cli.run_moe_compat(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
@@ -905,6 +914,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return 0
         }
         if args[0]=="feature-flags" && args.len()==1 {std.sys.Stdio.write_out(altra.feature_flags.json())?;return 0}
+        if args[0]=="operator-contract"&&args.len()==1{std.sys.Stdio.write_out(altra.operator_contract.json())?;return 0}
+        if args[0]=="operator-check"{return altra.operator_contract.check(args[1..args.len()])?}
         if args[0]=="architecture-registry"&&args.len()==1{std.sys.Stdio.write_out(altra.architecture_registry.json())?;return 0}
         if args[0]=="architecture-check"&&args.len()==3{return altra.architecture_registry.check(args[1],std.num.parse_u64(args[2])??0)?}
         if args[0]=="support-matrix" && args.len()==1 {std.sys.Stdio.write_out(altra.support_contract.json())?;return 0}
@@ -920,6 +931,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             let .Some(cfg)=altra.unified.parse(flags) else{return 2}
             return altra.unified.generate(cfg)?
         }
+        if args[0]=="candidate-verify-signature"&&args.len()==5{return altra.candidate_signature.verify(args[1],args[2],args[3],args[4])?}
         if args[0]=="candidate-init"||args[0]=="candidate-stage"||args[0]=="candidate-promote"||args[0]=="candidate-rollback"||args[0]=="candidate-status"{return altra.candidate_store.run(args[0],args[1..args.len()])?}
         if args[0]=="catalog-managed-init"||args[0]=="catalog-import"||args[0]=="catalog-copy"||args[0]=="catalog-export"||args[0]=="catalog-remove"||args[0]=="catalog-release-history"||args[0]=="catalog-reclaim"||args[0]=="catalog-history"||args[0]=="catalog-rollback"{return altra.managed_catalog.run(args[0],args[1..args.len()])?}
         if (args[0]=="catalog-list"||args[0]=="catalog-show")&&args.len()>=2&&altra.managed_catalog.selected(args[1]){return altra.managed_catalog.run(args[0],args[1..args.len()])?}
@@ -946,6 +958,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="doctor"&&args.len()==2&&args[1]=="--json"{return altra.doctor_json.run(.None)?}
         if args[0]=="doctor"&&args.len()==4&&args[1]=="--json"&&args[2]=="--model"{return altra.doctor_json.run(.Some(args[3].clone()))?}
         if args[0]=="doctor" && args.len()==1{std.sys.Stdio.write_out(altra.host.format_profile(altra.host.discover()))?;altra.gpu_probe.run_probe()?;return 0}
+        if args[0]=="metadata-edit-copy"{return altra.gguf_merge.run_metadata_edit(args[1..args.len()])?}
         if args[0]=="metadata-get" && (args.len()==3||args.len()==5){return altra.gguf.run_metadata_query(args[1],args[2],if args.len()==5{std.num.parse_u64(args[3])??std.u64.MAX}else{0},if args.len()==5{std.num.parse_u64(args[4])??0}else{64})?}
         if args[0]=="inspect-gguf" && (args.len()==2||(args.len()==3&&args[2]=="--hash")){return altra.gguf_portable.run(args[1],args.len()==3)?}
         if args[0]=="quant-estimate" && args.len()==4{return altra.quant_encode.estimate_cli(args[1],args[2],args[3])?}
@@ -1003,6 +1016,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="tokenizer-info" && args.len()==2{return altra.token_api.describe(args[1])?}
         if args[0]=="token-count-model" && args.len()==3{return altra.token_api.count(args[1],args[2])?}
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
+        if args[0]=="wordpiece-tokenize"&&args.len()==7{return altra.wordpiece.run(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="tokenizer-special-policy"&&args.len()>=4{return altra.token_api.special_policy(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="tokenize-model" && args.len()==3{return altra.unified.tokenize(args[1],args[2])?}
         if args[0]=="detokenize" && args.len()>=3{return altra.unified.detokenize(args[1],args[2..args.len()])?}
@@ -1021,6 +1035,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="private-session-import"&&args.len()==4{return altra.private_session.import_history(args[1],args[2],args[3])?}
         if args[0]=="private-session-erase"&&args.len()==3{return altra.private_session.erase_history(args[1],args[2])?}
         if args[0]=="private-session-start"&&args.len()==6{return altra.private_session.run(args[1],args[2],args[3],args[4],std.num.parse_u64(args[5])??0,.None,.None)?}
+        if args[0]=="private-session-shrink"&&args.len()==10{return altra.private_session.shrink(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0)?}
         if args[0]=="private-session-continue"&&args.len()==8{return altra.private_session.run(args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,.Some(args[1].clone()),.Some(args[2].clone()))?}
         if args[0]=="profile-preset-approve"&&args.len()==6{return altra.approved_preset.approve(args[1],args[2],args[3],args[4],args[5])?}
         if args[0]=="profile-preset-check"&&args.len()==4{return altra.approved_preset.check(args[1],args[2],args[3])?}
@@ -1244,6 +1259,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="split-gguf" && args.len()==4{return altra.gguf_merge.run_split(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}
         if args[0]=="llama-role-audit"&&args.len()==4{return altra.llama_dense_cli.role_audit(args[1],args[2],std.num.parse_u64(args[3])??0)?}
+        if args[0]=="numerical-generate"{return altra.llama_dense.numerical_policy(args[1..args.len()])?}
         if args[0]=="tiny-draft-verify"{return altra.separate_draft.run(args[1..args.len()])?}
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}

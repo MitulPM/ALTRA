@@ -185,7 +185,7 @@ priv struct Graph {
     rope_original_context:u64
     layers:Vec<Layer>
 }
-priv fn allowed_matrix(code:u32,name:str)->bool {
+pub fn matrix_role_supported(code:u32,name:str)->bool {
     // Explicit supported row decoder paths; other GGUF layout recognition
     // is deliberately not treated as architecture-level execution support.
     match code {
@@ -215,7 +215,7 @@ priv fn resolve(h:altra.gguf.ModelHeader,file_len:u64,name:str,cols:u64,rows:u64
             if t.type_code!=0{fail .UnsupportedEncoding}
         }else{
             if !logical_role_shape(t.dims,cols,rows,false){fail .Shape}
-            if !allowed_matrix(t.type_code,name){fail .UnsupportedEncoding}
+            if !matrix_role_supported(t.type_code,name){fail .UnsupportedEncoding}
         }
         let .Some(stride)=altra.quant_formats.row_bytes(t.type_code,cols) else{fail .BadTensor}
         if rows==0 || rows>std.u64.MAX/stride || t.byte_len!=rows*stride ||
@@ -1165,4 +1165,17 @@ test "logical decoder role ranks accept only trailing singleton padding"{
     assert !logical_role_shape([288,768,1,1,1],288,768,false)
     assert !logical_role_shape([288],288,1,false)
     assert !logical_role_shape([288,2],288,1,true)
+}
+
+pub struct QwenToolCursor{priv state:State}
+pub fn qwen_tool_cursor(p:Program)->QwenToolCursor fails {Error,altra.kv.Error}{
+    QwenToolCursor{state:state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?}
+}
+pub fn qwen_tool_step(p:Program,mut c:QwenToolCursor,id:u64,deadline:u64)->Vec<f32>
+ needs {std.sys.Fs,std.sys.Clock} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    if !qwen_program_unchanged(p)||std.perf.now_ns()>=deadline{fail .Budget}
+    if c.state.identity!=p.identity||c.state.capacity!=p.capacity||c.state.position>=p.capacity{fail .StateIdentity}
+    let logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut c.state,id)?
+    if !qwen_program_unchanged(p)||std.perf.now_ns()>=deadline{fail .Budget}
+    logits
 }

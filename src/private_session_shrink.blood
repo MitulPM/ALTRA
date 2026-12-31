@@ -1,0 +1,70 @@
+namespace altra.private_session
+// Explicit global-attention history compaction is NOT native sliding window
+// or in-place KV shifting. Old immutable revision stays recoverable; actual
+// retained IDs are re-prefilled in a fresh smaller admitted allocated state.
+priv fn shrink_actual(model:str,sha:str,history:[u64],steps:u64,capacity:u64,workspace:u64)->Option<(Vec<u64>,u64)> needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    let .Some(map):Option<altra.session.MappedModel>=try altra.session.open(model,26671328,workspace) else{return .None}
+    let .Some(p):Option<altra.llama_dense.Program>=try altra.llama_dense.compile(move map,capacity) else{return .None}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha{let _:Option<()>=try altra.llama_dense.close(move p);return .None}
+    let .Some(r):Option<altra.llama_dense.Runtime>=try altra.llama_dense.start(move p,.Scalar) else{return .None}
+    defer{let _:Option<()>=try altra.llama_dense.runtime_close(move r)}
+    let logits=Vec.new<f32>()
+    for id in history{
+        let .Some(v):Option<Vec<f32>>=try altra.llama_dense.step(mut r,id) else{return .None};logits=v
+    }
+    let out=Vec.new<u64>()
+    for i in 0..steps{
+        let .Ok(id)=altra.model.greedy_argmax(logits) else{return .None}
+        // Commit every actual output (including EOS), so state bytes reflect
+        // the entire new stored revision, not just the sampling prefix.
+        let .Some(v):Option<Vec<f32>>=try altra.llama_dense.step(mut r,id) else{return .None};logits=v
+        out.push(id);if id==2{break}
+    }
+    if altra.llama_dense.runtime_position(r)!=history.len()+out.len(){return .None}
+    .Some((move out,altra.llama_dense.runtime_state_bytes(r)))
+}
+pub fn shrink(prior:str,expected:str,output:str,model:str,sha:str,requested:u64,steps:u64,keep:u64,max_bytes:u64)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if sha!=TINY||!altra.local_artifact.valid_sha(expected)||!prior.ends_with(".altra-session")||!output.ends_with(".altra-session")||prior==output{return 2}
+    if requested==0||requested>80||steps==0||steps>16||steps>=requested||keep>=requested-steps||max_bytes==0{return 2}
+    let .Some(dir)=dir_of(prior) else{return 2}
+    if dir_of(output)!=.Some(dir.clone()){return 2}
+    let .Some(st)=directory(dir) else{return 2};let identity=owner(st)
+    let .Some(raw)=read(prior,dir,identity) else{return 2}
+    if sha_text(raw)!=expected{return 2}
+    let .Some(old)=parse(raw) else{return 2}
+    let .Some(binary)=altra.calibration_certificate.self_digest() else{return 2}
+    let .Some(hw)=altra.calibration_certificate.current_identity() else{return 2}
+    if old.owner!=identity||old.binary!=binary||old.hardware!=hw||old.model!=sha{return 2}
+    match (try std.sys.Fs.lstat(output)){.Ok(_)=>return 2,.Err(e)=>{if e.kind!=.NotFound{return 2}}}
+    let .Some(fp)=altra.local_artifact.fingerprint(model) else{return 2}
+    if fp.sha256!=sha||fp.bytes!=26671328{return 2}
+    let .Some(p):Option<altra.llama_dense.RopeFit>=try altra.llama_dense.preflight_rope(model,1,.Original) else{return 2}
+    let .Some(observed)=altra.host.discover().available_ram_upper_bound_bytes else{return 2}
+    let ceiling=std.num.min(observed,max_bytes)
+    let cap:u64=0;let workspace:u64=0;let reserve:u64=0
+    for c in 1..requested+1{
+        let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.fit(p.dims,c) else{break}
+        let total=fp.bytes+f.workspace_bytes+256*1024*1024
+        if total>ceiling{break}
+        cap=c;workspace=f.workspace_bytes;reserve=total
+    }
+    if cap<=steps||keep>=cap-steps||old.ids.len()+steps<=cap{return 2}
+    let retain=cap-steps
+    let tail=retain-keep
+    if tail==0||retain>=old.ids.len(){return 2}
+    let ids=old.ids[0..keep].to_vec()
+    for t in old.ids[old.ids.len()-tail..old.ids.len()]{ids.push(t)}
+    if ids.len()!=retain{return 2}
+    let .Some(pair)=shrink_actual(model,sha,ids,steps,cap,workspace) else{return 2}
+    let out=pair.0
+    let allocated=pair.1
+    if read(prior,dir,identity)!=.Some(raw)||altra.calibration_certificate.self_digest()!=.Some(binary.clone())||altra.calibration_certificate.current_identity()!=.Some(hw.clone()){return 2}
+    let stored=ids.clone();for t in out{stored.push(t)}
+    if !tokens_ok(stored,sha){return 2}
+    let new=Revision{model:sha.clone(),binary:binary,hardware:hw,owner:identity.clone(),parent:expected.clone(),ids:stored}
+    let text=render(new)
+    if parse(text).is_none()||!publish(dir,identity,output,text){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"explicit-context-rebuild\",\"revision_sha256\":${std.json.encode(sha_text(text))},\"previous_revision_sha256\":${std.json.encode(expected)},\"model_sha256\":${std.json.encode(sha)},\"requested_context\":$requested,\"effective_context\":$cap,\"observed_host_upper_bound_bytes\":$observed,\"caller_host_ceiling_bytes\":$max_bytes,\"conservative_host_reserve_bytes\":$reserve,\"runtime_workspace_reserved_bytes\":$workspace,\"actual_resident_kv_bytes\":$allocated,\"previous_history_tokens\":${old.ids.len()},\"keep_prefix_tokens\":$keep,\"keep_tail_tokens\":$tail,\"removed_middle_tokens\":${old.ids.len()-retain},\"retained_ids\":[${ids_text(ids)}],\"output_ids\":[${ids_text(out)}],\"prefill_computed_tokens\":$retain,\"kv_reused_tokens\":0,\"old_revision_preserved\":true,\"sliding_window\":false,\"in_place_kv_shift\":false,\"policy\":\"explicit-retain-prefix-plus-tail-and-recompute\",\"durable\":true}\n")?
+    0
+}

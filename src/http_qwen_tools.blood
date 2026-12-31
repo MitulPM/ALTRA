@@ -1,0 +1,138 @@
+namespace altra.http_cli
+
+priv struct ToolReceipt{id:str,protocol:altra.qwen_wire.Protocol,call:altra.lfmtokenizer.WireToolComplete,used:bool}
+priv struct ToolEvents{proto:altra.qwen_wire.Protocol,id:str,item:str,call:str,created:u64,prompt:u64,limit:u64,name:str,declaration:str,sequence:u64,args:str}
+priv fn tool_item(e:ToolEvents,status:str,args:str)->str{
+    "{\"id\":${std.json.encode(e.item)},\"type\":\"function_call\",\"call_id\":${std.json.encode(e.call)},\"name\":${std.json.encode(e.name)},\"arguments\":${std.json.encode(args)},\"status\":\"$status\"}"
+}
+priv fn tool_response(e:ToolEvents,done:bool,output:u64)->str{
+    let status=if done{"completed"}else{"in_progress"}
+    let items=if done{"[${tool_item(e,"completed",e.args)}]"}else{"[]"}
+    let use=if done{"{\"input_tokens\":${e.prompt},\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0},\"output_tokens\":$output,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":${e.prompt+output}}"}else{"null"}
+    "{\"id\":${std.json.encode(e.id)},\"object\":\"response\",\"created_at\":${e.created},\"status\":\"$status\",\"error\":null,\"incomplete_details\":null,\"model\":${std.json.encode(altra.openai_qwen_chat.model_id())},\"output\":$items,\"usage\":$use,\"store\":false,\"background\":false,\"max_output_tokens\":${e.limit},\"temperature\":0,\"top_p\":1,\"tools\":[${e.declaration}],\"tool_choice\":\"required\",\"parallel_tool_calls\":false,\"instructions\":null,\"metadata\":{},\"previous_response_id\":null}"
+}
+priv fn tool_message(e:ToolEvents,done:bool,output:u64)->str{
+    let blocks=if done{"[{\"type\":\"tool_use\",\"id\":${std.json.encode(e.call)},\"name\":${std.json.encode(e.name)},\"input\":${e.args}}]"}else{"[]"}
+    "{\"id\":${std.json.encode(e.id)},\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(altra.openai_qwen_chat.model_id())},\"content\":$blocks,\"stop_reason\":${if done{"\"tool_use\""}else{"null"}},\"stop_sequence\":null,\"usage\":{\"input_tokens\":${e.prompt},\"output_tokens\":$output,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}"
+}
+priv fn tool_event(mut e:ToolEvents,event:str,data:str)->str{
+    let seq=if e.proto==.Responses{",\"sequence_number\":${e.sequence}"}else{""}
+    e.sequence+=1
+    "event: $event\ndata: {\"type\":\"$event\"$seq$data}\n\n"
+}
+priv fn tool_start(mut e:ToolEvents)->str{
+    if e.proto==.Responses{
+        let initial=tool_response(e,false,0)
+        let out=tool_event(mut e,"response.created",",\"response\":$initial")
+        out.push(tool_event(mut e,"response.in_progress",",\"response\":$initial"))
+        out.push(tool_event(mut e,"response.output_item.added",",\"output_index\":0,\"item\":${tool_item(e,"in_progress","")}"));return out
+    }
+    let out=tool_event(mut e,"message_start",",\"message\":${tool_message(e,false,0)}")
+    out.push(tool_event(mut e,"content_block_start",",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":${std.json.encode(e.call)},\"name\":${std.json.encode(e.name)},\"input\":{}}"));out
+}
+priv fn tool_delta(mut e:ToolEvents,delta:str)->str{
+    e.args.push(delta)
+    if e.proto==.Responses{return tool_event(mut e,"response.function_call_arguments.delta",",\"item_id\":${std.json.encode(e.item)},\"output_index\":0,\"delta\":${std.json.encode(delta)}")}
+    tool_event(mut e,"content_block_delta",",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(delta)}}")
+}
+priv fn tool_finish(mut e:ToolEvents,output:u64)->str{
+    if e.proto==.Responses{
+        let out=tool_event(mut e,"response.function_call_arguments.done",",\"item_id\":${std.json.encode(e.item)},\"output_index\":0,\"arguments\":${std.json.encode(e.args)},\"name\":${std.json.encode(e.name)}")
+        out.push(tool_event(mut e,"response.output_item.done",",\"output_index\":0,\"item\":${tool_item(e,"completed",e.args)}"))
+        out.push(tool_event(mut e,"response.completed",",\"response\":${tool_response(e,true,output)}"));return out
+    }
+    let out=tool_event(mut e,"content_block_stop",",\"index\":0")
+    out.push(tool_event(mut e,"message_delta",",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":${e.prompt},\"output_tokens\":$output}"))
+    out.push(tool_event(mut e,"message_stop",""));out
+}
+priv fn tool_problem(fd:std.os.Fd,mut poll:std.sys.Poller,deadline:u64,mut e:ToolEvents,code:u64,stream:bool)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.sys.IoError}{
+    if !stream{return respond(fd,tool_error(e.proto,code))?}
+    let fields=if e.proto==.Responses{",\"code\":\"tool_stream_failed\",\"message\":\"Native tool inference failed; no completed call.\",\"param\":null"}else{",\"error\":{\"type\":\"api_error\",\"message\":\"Native tool inference failed; no completed call.\"}"}
+    let _=stream_write(fd,mut poll,tool_event(mut e,"error",fields),deadline);false
+}
+priv fn tool_error(proto:altra.qwen_wire.Protocol,code:u64)->altra.local_http.Reply{
+    if proto==.Responses{return altra.openai_subset.error(code,"tool_request_refused","Local finite single-tool request, identity, schema, replay or budget refused.",.None)}
+    altra.qwen_wire.anthropic_error(code,"Local finite single-tool request, identity, schema, replay or budget refused.")
+}
+priv fn initial_tool(fd:std.os.Fd,p:altra.llama_dense.Program,t:altra.lfmtokenizer.QwenChat,plan:altra.lfmtokenizer.WireToolPlan,proto:altra.qwen_wire.Protocol,l:altra.qwen_http_profile.Limits,mut ledger:Vec<ToolReceipt>)->bool
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.os.Libc,altra.host.MemoryIo}
+ fails {std.sys.IoError}{
+    if ledger.len()>=16{return respond(fd,tool_error(proto,429))?}
+    if !altra.qwen_http_profile.admits(l,plan.prompt.len(),plan.maximum){return respond(fd,tool_error(proto,400))?}
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(p).workspace_bytes{return respond(fd,tool_error(proto,503))?}
+    let .Some(id)=random_id(if proto==.Responses{"resp_altra_"}else{"msg_altra_"}) else{return respond(fd,tool_error(proto,500))?}
+    let .Some(item)=random_id("fc_altra_") else{return respond(fd,tool_error(proto,500))?}
+    let .Some(call)=random_id(if proto==.Responses{"call_altra_"}else{"toolu_altra_"}) else{return respond(fd,tool_error(proto,500))?}
+    let e=ToolEvents{proto:proto,id:id,item:item,call:call,created:wall_seconds(),prompt:plan.prompt.len(),limit:plan.requested,name:plan.name.clone(),declaration:plan.declaration.clone(),sequence:0,args:""}
+    let deadline=std.perf.now_ns()+l.deadline_ns
+    let stats=StreamStats{requested:plan.maximum,generated:0,text_events:0,first_data_ns:0,last_generated_ns:0}
+    std.sys.Net.set_nonblocking(fd,true)?
+    let poll=std.sys.Poll.open()?;defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable).with(.Writable))?
+    let .Some(cursor):Option<altra.llama_dense.QwenToolCursor>=try altra.llama_dense.qwen_tool_cursor(p) else{return respond(fd,tool_error(proto,500))?}
+    let logits=Vec.new<f32>()
+    for token in plan.prompt{
+        if !peer_ok(mut poll){return log_stream(stats,"tool-peer-prefill",false)}
+        let .Some(x):Option<Vec<f32>>=try altra.llama_dense.qwen_tool_step(p,mut cursor,token,deadline) else{return respond(fd,tool_error(proto,if std.perf.now_ns()>=deadline{504}else{503}))?}
+        logits=x
+    }
+    if plan.stream{
+        if !stream_write(fd,mut poll,altra.openai_sse.headers(),deadline)||!stream_write(fd,mut poll,tool_start(mut e),deadline){return log_stream(stats,"tool-header-refused",false)}
+    }
+    let grammar=altra.lfmtokenizer.wire_tool_grammar(plan);let c=altra.constraint.start();let ids=Vec.new<u64>()
+    while !altra.constraint.complete(grammar,c){
+        if !peer_ok(mut poll)||std.perf.now_ns()>=deadline{return log_stream(stats,"tool-peer-or-deadline",false)}
+        let .Ok(token)=try altra.constraint.choose(grammar,c,logits) else{return tool_problem(fd,mut poll,deadline,mut e,500,plan.stream)?}
+        if (try altra.constraint.advance(grammar,mut c,token)).is_err(){return tool_problem(fd,mut poll,deadline,mut e,500,plan.stream)?}
+        let .Some(x):Option<Vec<f32>>=try altra.llama_dense.qwen_tool_step(p,mut cursor,token,deadline) else{return tool_problem(fd,mut poll,deadline,mut e,503,plan.stream)?}
+        logits=x;ids.push(token);stats.generated+=1;stats.last_generated_ns=std.perf.now_ns()
+        let .Some(prefix)=altra.lfmtokenizer.wire_tool_argument_prefix(t,plan,ids) else{return tool_problem(fd,mut poll,deadline,mut e,500,plan.stream)?}
+        if !prefix.starts_with(e.args){return tool_problem(fd,mut poll,deadline,mut e,500,plan.stream)?}
+        if prefix.len()>e.args.len(){
+            let delta=prefix[e.args.len()..prefix.len()].clone()
+            if plan.stream{
+                let frame=tool_delta(mut e,delta)
+                if !stream_write(fd,mut poll,frame,deadline){return log_stream(stats,"tool-write-refused",false)}
+                stats.text_events+=1;if stats.first_data_ns==0{stats.first_data_ns=std.perf.now_ns()}
+            }else{e.args.push(delta)}
+        }
+    }
+    let .Some(completed)=altra.lfmtokenizer.wire_tool_complete(t,plan,ids) else{return tool_problem(fd,mut poll,deadline,mut e,500,plan.stream)?}
+    if e.args!=completed.arguments||!altra.llama_dense.qwen_program_unchanged(p)||!peer_ok(mut poll){return log_stream(stats,"tool-final-refused",false)}
+    let okay=if plan.stream{stream_write(fd,mut poll,tool_finish(mut e,ids.len()),deadline)}else{respond(fd,altra.local_http.Reply{status:200,json:if proto==.Responses{tool_response(e,true,ids.len())}else{tool_message(e,true,ids.len())}})?}
+    if okay{ledger.push(ToolReceipt{id:e.call.clone(),protocol:proto,call:completed,used:false})}
+    log_stream(stats,if okay{"tool-complete"}else{"tool-publication-refused"},okay)
+}
+priv fn handle_tool_wire(fd:std.os.Fd,p:altra.llama_dense.Program,t:altra.lfmtokenizer.QwenChat,body:[u8],proto:altra.qwen_wire.Protocol,l:altra.qwen_http_profile.Limits,mut ledger:Vec<ToolReceipt>)->bool
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.os.Libc,altra.host.MemoryIo}
+ fails {std.sys.IoError}{
+    let .Some(plan)=altra.lfmtokenizer.wire_tool_prepare(t,body,proto==.Responses,l.output,proto==.Count) else{return respond(fd,tool_error(proto,400))?}
+    if plan.call_id.is_none(){
+        if proto==.Count{
+            if plan.prompt.len()>l.prompt{return respond(fd,tool_error(proto,400))?}
+            return respond(fd,altra.qwen_wire.count(plan.prompt.len()))?
+        }
+        return initial_tool(fd,p,t,plan,proto,l,mut ledger)?
+    }
+    let ix:Option<u64>=.None
+    for i in 0..ledger.len(){if !ledger[i].used&&plan.call_id==.Some(ledger[i].id.clone())&&(ledger[i].protocol==proto||(proto==.Count&&ledger[i].protocol==.Messages)){ix=.Some(i);break}}
+    let .Some(i)=ix else{return respond(fd,tool_error(proto,400))?}
+    let .Some(prompt)=altra.lfmtokenizer.wire_tool_replay(t,plan,ledger[i].call) else{return respond(fd,tool_error(proto,400))?}
+    if !altra.qwen_http_profile.admits(l,prompt.len(),if proto==.Count{1}else{plan.requested}){return respond(fd,tool_error(proto,400))?}
+    if proto==.Count{return respond(fd,altra.qwen_wire.count(prompt.len()))?}
+    if plan.stream{
+        let okay=stream_qwen_prompt(fd,p,t,prompt,plan.requested,if proto==.Responses{.Responses}else{.Messages},false,.None,l)?
+        if okay{ledger[i].used=true};return okay
+    }
+    let result=qwen_generate_peer_bounded(fd,p,prompt,plan.requested,l)
+    let .Ok(ids)=result else{return respond(fd,tool_error(proto,500))?}
+    let eos=altra.lfmtokenizer.qwen_chat_eos(t)
+    for id in ids{if !altra.lfmtokenizer.qwen_chat_output_allowed(t,id){return respond(fd,tool_error(proto,500))?}}
+    let .Ok(bytes)=altra.lfmtokenizer.decode_qwen_chat(t,ids) else{return respond(fd,tool_error(proto,500))?}
+    let .Ok(text)=try std.text.from_utf8_slice(bytes) else{return respond(fd,tool_error(proto,500))?}
+    let .Some(id)=random_id(if proto==.Responses{"resp_altra_"}else{"msg_altra_"}) else{return respond(fd,tool_error(proto,500))?}
+    let .Some(item)=random_id("msg_altra_") else{return respond(fd,tool_error(proto,500))?}
+    let reply=if proto==.Responses{altra.qwen_wire.responses(id,item,wall_seconds(),text,prompt.len(),ids.len(),ids[ids.len()-1]==eos,plan.requested,.None)}else{altra.qwen_wire.message(id,text,prompt.len(),ids.len(),ids[ids.len()-1]==eos)}
+    let okay=respond(fd,reply)?
+    if okay{ledger[i].used=true};okay
+}

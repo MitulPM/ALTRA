@@ -1,0 +1,35 @@
+namespace altra.candidate_signature
+
+// Detached Ed25519 verification of exact bounded bytes. The trusted public
+// key must arrive independently; no embedded/self-declared trust root and
+// no private key material is loaded by the engine. No release authority.
+priv fn public_key(raw:str)->Option<[u8;32]>{
+    if !altra.local_artifact.valid_sha(raw){return .None}
+    let key:[u8;32]=[0;32]
+    let .Ok(n)=try std.enc.hex_decode(raw,mut key) else{return .None}
+    if n!=32{return .None}
+    .Some(key)
+}
+pub fn verify(path:str,expected:str,public_hex:str,signature_path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !altra.local_artifact.valid_sha(expected)||!altra.model_catalog.plain_ancestors(path)||!altra.model_catalog.plain_ancestors(signature_path){return 2}
+    let .Some(key)=public_key(public_hex) else{return 2}
+    let .Some(manifest)=altra.model_catalog.read_private_file(path,1024*1024) else{return 2}
+    let .Some(signature)=altra.model_catalog.read_private_file(signature_path,64) else{return 2}
+    if signature.len()!=64||std.enc.hex_str(std.crypto.sha256(manifest))!=expected{return 2}
+    if !(std.crypto.ed25519_verify_bytes(key,manifest,signature) is .Valid){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"algorithm\":\"Ed25519\",\"manifest_sha256\":\"$expected\",\"trusted_public_key_sha256\":\"${std.enc.hex_str(std.crypto.sha256(key))}\",\"signature_verified\":true,\"release_authority\":false}\n")?
+    0
+}
+test "candidate detached signature rejects changed bytes and wrong public key" {
+    // Deterministic unit-test-only key. Real local packaging witness uses
+    // an independently generated disposable OpenSSL Ed25519 key.
+    let seed:[u8;32]=[1;32]
+    let key=std.crypto.ed25519_public(seed)
+    let msg=std.bytes.of_str("local-candidate-manifest")
+    let sig=std.crypto.ed25519_sign_bytes(seed,msg)
+    assert std.crypto.ed25519_verify_bytes(key,msg,sig) is .Valid
+    assert std.crypto.ed25519_verify_bytes(key,std.bytes.of_str("changed"),sig) is .Invalid
+    assert std.crypto.ed25519_verify_bytes(std.crypto.ed25519_public([2;32]),msg,sig) is .Invalid
+    assert public_key(std.enc.hex_str(key))==.Some(key)
+    assert public_key("invalid").is_none()
+}

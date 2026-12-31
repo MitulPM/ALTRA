@@ -3,8 +3,38 @@ namespace altra.separate_draft
 // Canonical raw-ID output is target greedy regardless of draft correctness.
 priv fn refuse(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Separate draft refused: $reason; no fallback.");2}
 priv fn ids_json(ids:[u64])->str{let out="[";for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")};out.push("]");out}
-priv fn compatible(t:altra.unified.Header,d:altra.unified.Header)->bool{
-    t.family==.Tiny&&d.family==.Tiny&&t.size==d.size&&t.model.data_offset==d.model.data_offset&&t.model.data_offset>0&&t.model.data_offset<=t.bytes.len()&&d.model.data_offset<=d.bytes.len()&&t.bytes[0..t.model.data_offset]==d.bytes[0..d.model.data_offset]&&(try altra.reference.validate_sampling_header(t.bytes,t.model)).is_ok()&&(try altra.reference.validate_sampling_header(d.bytes,d.model)).is_ok()
+// Exact semantic metadata/tensor agreement excluding only explicitly
+// editable descriptive text. Tokenizer values and tensor geometry are never
+// inferred from names or approximate IDs; every raw value byte is compared.
+priv fn semantic_match(t:altra.unified.Header,d:altra.unified.Header)->bool{
+    if t.model.version!=d.model.version||t.model.alignment!=d.model.alignment||t.model.tensor_count!=d.model.tensor_count||t.size-t.model.data_offset!=d.size-d.model.data_offset{return false}
+    for m in t.model.metadata{
+        if altra.gguf_merge.editable_note(m.key){if m.type_code!=8{return false};continue}
+        let .Some(i)=altra.gguf.metadata_index(d.model,m.key) else{return false}
+        let n=d.model.metadata[i]
+        if m.type_code!=n.type_code||t.bytes[m.value_offset..m.value_offset+m.value_len]!=d.bytes[n.value_offset..n.value_offset+n.value_len]{return false}
+    }
+    for n in d.model.metadata{if altra.gguf_merge.editable_note(n.key){if n.type_code!=8{return false}}else if altra.gguf.metadata_index(t.model,n.key).is_none(){return false}}
+    for i in 0..t.model.tensors.len(){
+        let a=t.model.tensors[i];let b=d.model.tensors[i]
+        if a.name!=b.name||a.dims!=b.dims||a.type_code!=b.type_code||a.relative_offset!=b.relative_offset||a.byte_len!=b.byte_len{return false}
+    }
+    true
+}
+priv fn compatible(t:altra.unified.Header,d:altra.unified.Header,semantic:bool)->bool{
+    if t.family!=.Tiny||d.family!=.Tiny||t.model.data_offset==0||d.model.data_offset==0||t.model.data_offset>t.bytes.len()||d.model.data_offset>d.bytes.len()||t.model.data_offset>t.size||d.model.data_offset>d.size{return false}
+    if !(try altra.reference.validate_sampling_header(t.bytes,t.model)).is_ok()||!(try altra.reference.validate_sampling_header(d.bytes,d.model)).is_ok(){return false}
+    if semantic{return semantic_match(t,d)}
+    t.size==d.size&&t.model.data_offset==d.model.data_offset&&t.bytes[0..t.model.data_offset]==d.bytes[0..d.model.data_offset]
+}
+priv fn tokenizer_digest(h:altra.gguf.ModelHeader,data:[u8])->str{
+    let hash=std.crypto.Sha256.new()
+    for m in h.metadata{
+        if !m.key.starts_with("tokenizer."){continue}
+        let marker=std.bytes.Bytes.new();marker.push_u64_le(m.key.len());marker.push_str(m.key);marker.push_u32_le(m.type_code);marker.push_u64_le(m.value_len)
+        hash.update(marker.view_of());hash.update(data[m.value_offset..m.value_offset+m.value_len])
+    }
+    std.enc.hex_str(hash.finish())
 }
 priv fn confidence(logits:[f32],id:u64)->Option<f64>{
     if id>=logits.len(){return .None};let high=logits[id].to_f64();let total=0.0
@@ -18,14 +48,15 @@ pub fn run(args:[str])->u8
     if args.len()<15{return refuse("shape")}
     let target=args[0];let tsha=args[1];let draft=args[2];let dsha=args[3]
     let context=std.num.parse_u64(args[4])??0;let steps=std.num.parse_u64(args[5])??0;let depth=std.num.parse_u64(args[6])??99;let conf=std.num.parse_u64(args[7])??10001;let ram=std.num.parse_u64(args[12])??0
-    if tsha!=altra.openai_subset.official_sha()||!altra.local_artifact.valid_sha(dsha)||dsha==tsha||draft==target||context==0||context>128||steps==0||steps>32||depth>4||conf>10000||args[8]!="cpu"||args[9]!="1"||args[10]!="f32"||args[11]!="q8-header-exact"||ram<=256*1024*1024||args[13]!="refuse"{return refuse("manual-draft-constraints")}
+    if tsha!=altra.openai_subset.official_sha()||!altra.local_artifact.valid_sha(dsha)||dsha==tsha||draft==target||context==0||context>128||steps==0||steps>32||depth>4||conf>10000||args[8]!="cpu"||args[9]!="1"||args[10]!="f32"||(args[11]!="q8-header-exact"&&args[11]!="q8-tokenizer-exact")||ram<=256*1024*1024||args[13]!="refuse"{return refuse("manual-draft-constraints")}
     let prompt=Vec.new<u64>();for a in args[14..args.len()]{let id=std.num.parse_u64(a)??32000;if id>=32000{return refuse("token-id")};prompt.push(id)}
     if prompt.len()+steps>context{return refuse("context")}
     let .Some(th)=altra.unified.read_header(target) else{return refuse("target-header")}
     let .Some(dh)=altra.unified.read_header(draft) else{return refuse("draft-header")}
-    if !compatible(th,dh){return refuse("draft-shape-or-tokenizer-before-model-map")}
+    let semantic=args[11]=="q8-tokenizer-exact"
+    if !compatible(th,dh,semantic){return refuse("draft-shape-or-tokenizer-before-model-map")}
     let .Some(f)=altra.unified.fit(.Tiny,th.size,context) else{return refuse("fit")}
-    let workspace=f.state_bytes+f.workspace_bytes;let draft_workspace=workspace+f.state_bytes;let total=2*th.size+workspace+draft_workspace+f.headroom_bytes
+    let workspace=f.state_bytes+f.workspace_bytes;let draft_workspace=workspace+f.state_bytes;let total=th.size+dh.size+workspace+draft_workspace+f.headroom_bytes
     if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return refuse("joint-memory-admission")}
     let tm=altra.session.open(target,th.size,workspace)?;defer{let _:Option<()>=try altra.session.close(move tm)}
     let dm=altra.session.open(draft,dh.size,draft_workspace)?;defer{let _:Option<()>=try altra.session.close(move dm)}
@@ -33,14 +64,15 @@ pub fn run(args:[str])->u8
     if std.enc.hex_str(td)!=tsha||std.enc.hex_str(dd)!=dsha{return refuse("artifact-digest")}
     let tb=altra.session.view_of(tm);let db=altra.session.view_of(dm)
     let .Ok(t)=altra.gguf.inspect(tb) else{return 2};let .Ok(d)=altra.gguf.inspect(db) else{return 2}
-    if tb[0..t.data_offset]!=db[0..d.data_offset]||t.data_offset!=th.model.data_offset||tb[0..t.data_offset]!=th.bytes[0..th.model.data_offset]{return refuse("mapped-header-changed")}
+    if t.data_offset!=th.model.data_offset||d.data_offset!=dh.model.data_offset||tb[0..t.data_offset]!=th.bytes[0..th.model.data_offset]||db[0..d.data_offset]!=dh.bytes[0..dh.model.data_offset]{return refuse("mapped-header-changed")}
+    if tokenizer_digest(t,tb)!=tokenizer_digest(d,db){return refuse("tokenizer-revision-changed")}
     altra.reference.validate_model(tb,t)?;altra.reference.validate_model(db,d)?
     let ta=altra.session.accounting(tm)?;let da=altra.session.accounting(dm)?
     if ta.ledger.ready.host+da.ledger.ready.host+f.headroom_bytes!=total{return 2}
     let signal=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move signal)};let start=std.sys.Clock.now();let time:u64=120000000000
     let ts=altra.reference.state_new();let ds=altra.reference.state_new();let tl=Vec.new<f32>();let dl=Vec.new<f32>()
     for id in prompt{if altra.cancel.inspect(signal,start,time)? is .Some(stop){return altra.cancel.cancelled(stop,"separate-prefill",0)};tl=altra.reference.step_mode(tb,t,mut ts,id,.F32Scalar)?;dl=altra.reference.step_mode(db,d,mut ds,id,.F32Scalar)?}
-    std.sys.Stdio.write_out("{\"type\":\"draft_config\",\"schema\":1,\"target_sha256\":${std.json.encode(tsha)},\"draft_sha256\":${std.json.encode(dsha)},\"exact_header_tokenizer_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(tb[0..t.data_offset])))},\"context\":$context,\"max_tokens\":$steps,\"depth\":$depth,\"minimum_confidence_bp\":$conf,\"device\":\"cpu\",\"threads\":1,\"draft_kv\":\"f32\",\"draft_quant\":\"exact-header\",\"joint_admitted_bytes\":$total,\"fallback\":\"refuse\",\"speed_claimed\":false}\n")?
+    std.sys.Stdio.write_out("{\"type\":\"draft_config\",\"schema\":1,\"target_sha256\":${std.json.encode(tsha)},\"draft_sha256\":${std.json.encode(dsha)},\"exact_header_tokenizer_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(tb[0..t.data_offset])))},\"tokenizer_metadata_sha256\":${std.json.encode(tokenizer_digest(t,tb))},\"semantic_descriptive_exclusions\":$semantic,\"context\":$context,\"max_tokens\":$steps,\"depth\":$depth,\"minimum_confidence_bp\":$conf,\"device\":\"cpu\",\"threads\":1,\"draft_kv\":\"f32\",\"draft_quant\":${std.json.encode(if semantic{"exact-tokenizer-roles"}else{"exact-header"})},\"joint_admitted_bytes\":$total,\"fallback\":\"refuse\",\"speed_claimed\":false}\n")?
     let committed=Vec.new<u64>();let proposed:u64=0;let accepted:u64=0;let mismatch:u64=0;let declined:u64=0
     while committed.len()<steps{
         if !altra.session.unchanged(tm)||!altra.session.unchanged(dm){return 2}

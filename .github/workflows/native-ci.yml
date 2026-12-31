@@ -170,6 +170,19 @@ jobs:
           python3 tests/verify_manual_memory.py "$bin" "$model"
           python3 tests/verify_process_sandbox.py --binary "$bin" --tiny "$model"
           python3 tests/verify_separate_draft.py "$bin" "$model"
+          python3 tests/verify_context_shrink.py "$bin" "$model"
+          python3 tests/verify_numerical_policy.py "$bin" "$model"
+          python3 tests/verify_metadata_edit.py --binary "$bin" --tiny "$model"
+          python3 tests/verify_operator_contract.py --altra "$bin" --tiny "$model" --output "$RUNNER_TEMP/operator-tiny.json"
+          wp="$RUNNER_TEMP/wordpiece"
+          mkdir "$wp"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/google-bert/bert-base-uncased/resolve/5546055f03398095e385d7dc625e636cc8910bf2/vocab.txt -o "$wp/vocab.txt"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/google-bert/bert-base-uncased/resolve/5546055f03398095e385d7dc625e636cc8910bf2/tokenizer.json -o "$wp/tokenizer.json"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://raw.githubusercontent.com/google-research/bert/d66a146741588fb208450bde15aa7db143baaa69/tokenization.py -o "$wp/google-tokenization.py"
+          echo "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3  $wp/vocab.txt" | sha256sum -c -
+          echo "ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98  $wp/tokenizer.json" | sha256sum -c -
+          echo "576f8e709eaa59c999a8aed3f32c581487d59ab47079fe64b3d3fa457bc7fb34  $wp/google-tokenization.py" | sha256sum -c -
+          python3 tests/verify_wordpiece.py "$bin" "$wp/vocab.txt" "$wp/tokenizer.json" "$wp/google-tokenization.py"
           python3 tests/verify_laptop_runtime_independence.py --binary "$bin" --tiny "$model"
           for kind in shared static; do
             bash scripts/build-c-abi-linux.sh "$RUNNER_TEMP/altra-abi-$kind" "$kind"

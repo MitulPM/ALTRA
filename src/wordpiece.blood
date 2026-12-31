@@ -1,0 +1,107 @@
+namespace altra.wordpiece
+// Exact author-pinned BERT base uncased metadata. No model weights loaded.
+priv const VOCAB:str="07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
+priv const CONFIG:str="ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98"
+priv struct Span{lo:u64,hi:u64}
+priv fn read_pin(path:str,expected:str,limit:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>limit{return .None}
+    let .Ok(b)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(b))!=expected||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(move b)
+}
+priv fn spans(raw:str)->Vec<Span>{
+    let out=Vec.new<Span>()
+    for item in raw.split(","){let a=item.split(":");if a.len()==2{out.push(Span{lo:std.num.parse_u64(a[0])??0,hi:std.num.parse_u64(a[1])??0})}}
+    out
+}
+priv fn contains_range(rows:[Span],cp:u64)->bool{
+    let lo:u64=0;let hi=rows.len()
+    while lo<hi{let mid=lo+(hi-lo)/2;if cp<rows[mid].lo{hi=mid}else if cp>rows[mid].hi{lo=mid+1}else{return true}}
+    false
+}
+priv fn cjk(n:u64)->bool{
+    (n>=0x4e00&&n<=0x9fff)||(n>=0x3400&&n<=0x4dbf)||(n>=0x20000&&n<=0x2a6df)||(n>=0x2a700&&n<=0x2b73f)||(n>=0x2b740&&n<=0x2b81f)||(n>=0x2b820&&n<=0x2ceaf)||(n>=0xf900&&n<=0xfaff)||(n>=0x2f800&&n<=0x2fa1f)
+}
+priv fn ascii_punct(n:u64)->bool{(n>=33&&n<=47)||(n>=58&&n<=64)||(n>=91&&n<=96)||(n>=123&&n<=126)}
+priv fn cp_text(n:u64)->Option<str>{
+    let buf=Vec.filled<u8>(4,0)
+    let .Ok(k)=try std.bytes.encode_utf8_at(mut buf,0,n.to_u32()) else{return .None}
+    let .Ok(s)=try std.text.from_utf8_slice(buf[0..k]) else{return .None}
+    .Some(s)
+}
+priv fn normalization()->Map<u64,str>{
+    let out=Map.new<u64,str>()
+    for row in WP_NORMAL.trim().split("\n"){
+        let a=row.split(":");if a.len()!=2{continue}
+        let cp=std.num.parse_u64(a[0])??0
+        let text=""
+        if a[1]!=""{for item in a[1].split(","){if cp_text(std.num.parse_u64(item)??0) is .Some(s){text.push(s)}}}
+        out.insert(cp,text)
+    }
+    out
+}
+priv fn pieces(text:str)->Option<Vec<str>>{
+    if text.len()>8192{return .None}
+    let norm=normalization();let punct=spans(WP_PUNCT);let space=spans(WP_SPACE);let ctrl=spans(WP_CONTROL);let marks=spans(WP_UNSUPPORTED_MARK)
+    let out=Vec.new<str>();let word="";let i:u64=0
+    while i<text.len(){
+        let rune=std.text.decode_char(text,i)
+        let cp=rune.c.to_u64();i+=rune.len
+        // Context-sensitive final sigma and non-Mn combining reordering
+        // are not qualified in this static scalar normalization profile.
+        if cp==0x3a3||contains_range(marks,cp){return .None}
+        if cp==0||cp==0xfffd{continue}
+        let white=cp==9||cp==10||cp==13||contains_range(space,cp)
+        if white{if word!=""{out.push(word.clone());word=""};continue}
+        if contains_range(ctrl,cp){continue}
+        let s=norm.lookup(cp)??(cp_text(cp)??"")
+        if cjk(cp)||ascii_punct(cp)||contains_range(punct,cp){
+            if word!=""{out.push(word.clone());word=""}
+            if s!=""{out.push(s.clone())}
+        }else{word.push(s)}
+    }
+    if word!=""{out.push(word)}
+    .Some(move out)
+}
+priv fn word_ids(v:Map<str,u64>,word:str)->Vec<u64>{
+    let boundaries=Vec.new<u64>();boundaries.push(0)
+    let pos:u64=0
+    while pos<word.len(){let r=std.text.decode_char(word,pos);pos+=r.len;boundaries.push(pos)}
+    if boundaries.len()>101{return [100u64]}
+    let ids=Vec.new<u64>();let start:u64=0
+    while start+1<boundaries.len(){
+        let end=boundaries.len()-1;let found=false
+        while end>start{
+            let part=if start==0{word[boundaries[start]..boundaries[end]].clone()}else{"##${word[boundaries[start]..boundaries[end]]}"}
+            if v.lookup(part) is .Some(id){ids.push(id);start=end;found=true;break}
+            end-=1
+        }
+        if !found{return [100u64]}
+    }
+    ids
+}
+pub fn run(vocab_path:str,vocab_sha:str,config_path:str,config_sha:str,policy:str,text:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if vocab_sha!=VOCAB||config_sha!=CONFIG||(policy!="plain"&&policy!="single"){return 2}
+    for special in ["[PAD]","[UNK]","[CLS]","[SEP]","[MASK]"]{if text.contains(special){return 2}}
+    let .Some(raw)=read_pin(vocab_path,VOCAB,512*1024) else{return 2}
+    let .Some(cfg)=read_pin(config_path,CONFIG,1024*1024) else{return 2}
+    if cfg.len()==0{return 2}
+    let .Ok(vocab)=try std.text.from_utf8_slice(raw) else{return 2}
+    let tokens=vocab.trim_end().split("\n")
+    if tokens.len()!=30522||tokens[0]!="[PAD]"||tokens[100]!="[UNK]"||tokens[101]!="[CLS]"||tokens[102]!="[SEP]"||tokens[103]!="[MASK]"{return 2}
+    let index=Map.new<str,u64>()
+    for i in 0..tokens.len(){if tokens[i]==""||index.contains(tokens[i]){return 2};index.insert(tokens[i].clone(),i)}
+    let .Some(words)=pieces(text) else{return 2}
+    let out=Vec.new<u64>();if policy=="single"{out.push(101)}
+    let unknown:u64=0
+    for w in words{for id in word_ids(index,w){if id==100{unknown+=1};out.push(id)}}
+    if policy=="single"{out.push(102)}
+    if out.len()>8192{return 2}
+    let s="["
+    for i in 0..out.len(){if i>0{s.push(",")};s.push("${out[i]}")};s.push("]")
+    std.sys.Stdio.write_out("{\"schema\":1,\"tokenizer\":\"bert-base-uncased-wordpiece\",\"vocab_sha256\":\"$VOCAB\",\"tokenizer_json_sha256\":\"$CONFIG\",\"policy\":${std.json.encode(policy)},\"token_ids\":$s,\"unknown_count\":$unknown,\"unicode_data\":\"15.0.0\",\"normalization\":\"clean-lower-NFD-strip-Mn\",\"model_weights_loaded\":false,\"encoder_inference\":false,\"truncated\":false}\n")?
+    0
+}
