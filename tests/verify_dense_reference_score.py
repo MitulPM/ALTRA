@@ -84,7 +84,7 @@ def native(binary,model,arithmetic):
     assert r.returncode==0,(r.returncode,r.stderr[-1000:]);return json.loads(r.stdout)
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--binary',type=Path);p.add_argument('--server',required=True,type=Path);p.add_argument('--model',required=True,type=Path);p.add_argument('--reference-cache',required=True,type=Path);p.add_argument('--reference-only',action='store_true');p.add_argument('--reference-sha');p.add_argument('--output',type=Path);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--binary',type=Path);p.add_argument('--server',required=True,type=Path);p.add_argument('--model',required=True,type=Path);p.add_argument('--reference-cache',required=True,type=Path);p.add_argument('--reference-only',action='store_true');p.add_argument('--reference-sha');p.add_argument('--output',type=Path);p.add_argument('--ablations',action='store_true',help='diagnostic only: separately vary activation matvec and RMS arithmetic');a=p.parse_args()
     model=a.model.resolve();server=a.server.resolve();assert digest(model)==SHA
     if a.reference_only:
         # Explicit one-time disposable comparator run. Never silently reuse an
@@ -100,7 +100,7 @@ def main():
     h=json.loads(subprocess.check_output([binary,'inspect-gguf',model],timeout=30));tok=next(x for x in h['metadata'] if x['key']=='tokenizer.ggml.tokens')
     with model.open('rb') as f:f.seek(tok['offset']);vh=hashlib.sha256(f.read(tok['bytes'])).hexdigest()
     report={'schema':1,'status':'passed','binary_sha256':digest(binary),'model_sha256':SHA,'reference_cache_sha256':digest(a.reference_cache),'comparator_identity':ref['comparator_identity'],'comparator_flags':FLAGS,'teacher_forced_ids':IDS,'vocabulary_metadata_value_sha256':vh,'reference_sequence_checks':ref['sequence_checks'],'scope':'four teacher-forced positions, full aligned 128k token distributions; comparator API pre-sampling log-probabilities FP32 approximate normalization, renormalized FP64; not raw-logit equivalence or representative language-task accuracy','modes':{}}
-    for mode in ('fast','compat'):
+    for mode in (('fast','compat','q8-only','rms-only') if a.ablations else ('fast','compat')):
         d=native(binary,model,mode)
         assert d['artifact_sha256']==SHA and d['context']==128 and d['workers']==1 and d['vocabulary_count']==VOCAB and d['vocabulary_metadata_value_sha256']==vh and d['arithmetic']==mode and d['teacher_forced'] and d['full_logits_exported'] and not d['quality_gate_passed']
         rows=[];sum_native=0.;sum_ref=0.
@@ -123,6 +123,19 @@ def main():
     assert f['native_greedy']==1278 and c['native_greedy']==22 and c['reference_greedy']==22
     assert all(row['native_greedy']==row['reference_greedy'] for row in report['modes']['compat']['positions'])
     report['compat_reduces_decisive_kl']=c['reference_to_native_kl']<f['reference_to_native_kl']
+    if a.ablations:
+        # The two original paths remain exact, and all four are independently
+        # compared on the same full-vocabulary distributions. No thresholds
+        # are changed; no winner is promoted from this narrow experiment.
+        report['two_factor_ablation']={
+            'axes': {'fast':[False,False],'q8-only':[True,False],'rms-only':[False,True],'compat':[True,True]},
+            'axis_order':['q8_activation_lane_matvec','f32_product_scale_rms'],
+            'decisive_position':decision+1,
+            'greedy_matches':{m:sum(row['native_greedy']==row['reference_greedy'] for row in v['positions']) for m,v in report['modes'].items()},
+            'decisive_reference_to_native_kl':{m:v['positions'][decision]['reference_to_native_kl'] for m,v in report['modes'].items()},
+            'decisive_margin_22_minus_1278':{m:v['positions'][decision]['decisive_margin_22_minus_1278_native'] for m,v in report['modes'].items()},
+            'scope':'Factor isolation at native graph arithmetic policy, not broad quality qualification or production change.',
+        }
     assert digest(model)==SHA;report['original_unchanged']=True
     with a.output.open('x') as f:json.dump(report,f,indent=2)
     print(json.dumps({'status':'passed','binary_sha256':report['binary_sha256'],'positions_per_mode':len(IDS)-1,'aligned_values_per_mode':VOCAB*(len(IDS)-1),'fast_decisive_kl':report['modes']['fast']['positions'][2]['reference_to_native_kl'],'compat_decisive_kl':report['modes']['compat']['positions'][2]['reference_to_native_kl'],'compat_greedy_match_all':True,'quality_gate_passed':False}))

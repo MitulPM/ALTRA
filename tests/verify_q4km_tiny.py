@@ -33,9 +33,9 @@ with tempfile.TemporaryDirectory() as d:
         else:same+=1
         if old[name][1]==code:assert a0==raw[oldbase+old[name][2]:oldbase+old[name][2]+length]
     assert not mismatches,mismatches
-    # The official writer pads singleton dimensions; current native strict
-    # source-rank admission refuses that container. Preserve this finding.
-    call(a.altra,'llama-run-ids',ref,16,2,'scalar',1,306,1724,ok=False)
+    # S38 admits exact logical trailing-singleton role dimensions.
+    padded_ids=call(a.altra,'llama-run-ids',ref,16,2,'scalar',1,306,1724)
+    padded_score=call(a.altra,'llama-score-ids',ref,16,'scalar',1,306,1724)
     from verify_whole_model_quantization import decoder, independent_logits
     import ctypes as C
     import numpy as np
@@ -48,12 +48,13 @@ with tempfile.TemporaryDirectory() as d:
     oracle,ids=independent_logits(W,[1,306,1724])
     r=call(a.altra,'llama-run-ids',local,16,2,'scalar',1,306,1724)
     native_ids=list(map(int,r.stdout.split()))
-    assert native_ids==ids and len(ids)==2
+    assert native_ids==ids==list(map(int,padded_ids.stdout.split())) and len(ids)==2
     score=call(a.altra,'llama-score-ids',local,16,'scalar',1,306,1724)
+    assert score.stdout==padded_score.stdout
     native_logits=np.array([float(line.split()[1]) for line in score.stdout.decode().splitlines()],dtype=np.float32)
     assert native_logits.shape==oracle.shape and np.isfinite(native_logits).all()
     err=float(np.max(np.abs(native_logits-oracle)))
     assert err<=.005,err
     call(a.altra,'quantize-mixed',a.tiny,Path(d)/'refused.gguf','0'*64,'allow-lossy',recipe,ok=False)
     call(a.altra,'quantize-mixed',a.tiny,Path(d)/'refused.gguf',sha,'allow-lossy','6:^token_embd.weight$',ok=False)
-    print(json.dumps({'all_57_exact_packed_tensor_bytes':same,'changed_41':True,'upstream_singleton_rank_padding':rank_padding,'tokens':native_ids,'independent_logits_max_abs':err,'official_raw_rank_refused':True,'native_recipe_sha':receipt['recipe_sha256'],'source_unchanged':hashlib.sha256(a.tiny.read_bytes()).hexdigest()==sha,'scope':'exact Tiny, no imatrix, not UD or universal recipe'},indent=2))
+    print(json.dumps({'binary_sha256':hashlib.sha256(a.altra.read_bytes()).hexdigest(),'reference_quantizer_sha256':hashlib.sha256(a.reference_quantize.read_bytes()).hexdigest(),'reference_ggml_sha256':hashlib.sha256(libpath.read_bytes()).hexdigest(),'all_57_exact_packed_tensor_bytes':same,'changed_41':True,'upstream_singleton_rank_padding':rank_padding,'tokens':native_ids,'independent_logits_max_abs':err,'official_raw_rank_admitted_exact':True,'native_recipe_sha':receipt['recipe_sha256'],'source_unchanged':hashlib.sha256(a.tiny.read_bytes()).hexdigest()==sha,'scope':'exact Tiny, no imatrix, not UD or universal recipe'},indent=2))

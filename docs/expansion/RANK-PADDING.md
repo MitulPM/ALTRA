@@ -1,0 +1,5 @@
+# Decoder role singleton rank admission
+
+The generic decoder graph resolver accepts declared role vectors and matrices with at most rank four and only trailing singleton dimensions. Leading dimensions must equal exact role dimensions, type and payload byte counts remain separately checked; existing tensor names, counts, architecture metadata, pinned identities and quantization role guards remain unchanged. No GGUF raw descriptor, rank, offset, content, or identity is rewritten. This is not arbitrary reshape/squeeze or broadened model support. The fixed Tiny reference route and unrelated LFM/MoE roles are not changed.
+
+The pinned upstream Q4_K_M Tiny artifact writes 56 descriptors with trailing singletons. The independent witness produces native and upstream derived outputs, verifies all 57 packed tensors remain exactly equal, checks exact identical full 32,000 native logit bytes and committed IDs, and refuses structurally legal shape rearrangements with equal element count but non-singleton tail or wrong leading dimensions. No new weights or production dependencies.

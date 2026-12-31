@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -100,16 +101,37 @@ with tempfile.TemporaryDirectory(prefix="altra-reclaim-") as t:
     crash_sha=sha(crash_source)
     child=subprocess.Popen([binary,"catalog-import",str(crash_dir),"interrupted","new",str(crash_source),crash_sha],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     observed=False
+    def holds_native_kernel_lock(pid):
+        # Observe real kernel-owned lock rather than repeatedly launching a
+        # competing binary that can consume the entire fast copy window.
+        try:
+            return any(len(row)>5 and row[4]==str(pid) and row[3]=="WRITE"
+                       for row in (line.split() for line in Path('/proc/locks').read_text().splitlines()))
+        except OSError:
+            return False
     try:
-        for _ in range(200):
-            if child.poll() is not None:break
-            res=subprocess.run([binary,"catalog-list",str(crash_dir)],capture_output=True,timeout=10)
-            if res.returncode==2 and b"busy" in res.stderr:
-                observed=True;child.kill();child.wait(timeout=10);break
-            time.sleep(.001)
+        deadline=time.monotonic()+10
+        while child.poll() is None and time.monotonic()<deadline:
+            if holds_native_kernel_lock(child.pid):
+                try: child.send_signal(signal.SIGSTOP)
+                except ProcessLookupError: break
+                # Confirm the actual process is stopped and its lock remains
+                # kernel-owned before asking the native competing command.
+                for _ in range(500):
+                    if child.poll() is not None: break
+                    try: stopped=next(line for line in Path(f'/proc/{child.pid}/status').read_text().splitlines() if line.startswith('State:')).split()[1]=='T'
+                    except (OSError,StopIteration): break
+                    if stopped: break
+                    time.sleep(.001)
+                if holds_native_kernel_lock(child.pid):
+                    res=subprocess.run([binary,"catalog-list",str(crash_dir)],capture_output=True,timeout=10)
+                    assert res.returncode==2 and b"busy" in res.stderr,(res.returncode,res.stderr)
+                    observed=True;child.kill();child.wait(timeout=10);break
+                if child.poll() is None: child.send_signal(signal.SIGCONT)
+            time.sleep(.0005)
     finally:
         if child.poll() is None:child.kill();child.wait(timeout=10)
-    assert observed,"did not observe a native held lock before process exit"
+    assert observed,"did not observe a native held kernel lock before process exit"
     post=j("catalog-list",crash_dir)
     if post["models"]:
         assert j("catalog-show",crash_dir,"interrupted")["verified_now"]

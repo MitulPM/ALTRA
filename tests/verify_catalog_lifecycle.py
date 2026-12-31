@@ -13,19 +13,20 @@ def valid(value,schema):
         assert schema["$ref"].startswith("#/components/schemas/")
         return valid(value,SPEC["components"]["schemas"][schema["$ref"].split("/")[-1]])
     if "oneOf" in schema:return sum(valid(value,x) for x in schema["oneOf"])==1
+    if "anyOf" in schema:return any(valid(value,x) for x in schema["anyOf"])
     assert not set(schema)-{"type","const","enum","minimum","maximum","minItems","maxItems","items","required","properties","additionalProperties","pattern","description","default"}
     def same(a,b):return type(a) is type(b) and a==b
     if "const" in schema and not same(value,schema["const"]):return False
     if "enum" in schema and not any(same(value,x) for x in schema["enum"]):return False
     if "type" in schema:
         allowed=schema["type"] if isinstance(schema["type"],list) else [schema["type"]]
-        if {dict:"object",list:"array",str:"string",int:"integer",bool:"boolean",type(None):"null"}.get(type(value)) not in allowed:return False
+        if {dict:"object",list:"array",str:"string",int:"integer",float:"number",bool:"boolean",type(None):"null"}.get(type(value)) not in allowed and not (type(value) is int and "number" in allowed):return False
     if type(value) is dict:
         props=schema.get("properties",{})
         if not set(schema.get("required",[]))<=set(value):return False
         if schema.get("additionalProperties") is False and not set(value)<=set(props):return False
         if any(not valid(v,props[k]) for k,v in value.items() if k in props):return False
-    if type(value) is int and not schema.get("minimum",value)<=value<=schema.get("maximum",value):return False
+    if type(value) in (int,float) and not schema.get("minimum",value)<=value<=schema.get("maximum",value):return False
     if type(value) is list:
         if not schema.get("minItems",0)<=len(value)<=schema.get("maxItems",len(value)):return False
         if "items" in schema and not all(valid(x,schema["items"]) for x in value):return False

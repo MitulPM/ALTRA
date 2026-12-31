@@ -1,0 +1,105 @@
+namespace altra.http_cli
+
+// Read-only explicit status sampling, never in the graph hot path. No process
+// addresses, filenames, sysfs identifiers, raw diagnostics or keys leave the server.
+priv struct MappedSample{rss:Option<u64>,referenced:Option<u64>}
+priv fn memory_bytes(raw:str,key:str)->Option<u64>{altra.host.parse_proc_kib(raw,key)}
+priv fn proc_counter(raw:str,key:str)->Option<u64>{
+    for line in raw.lines(){
+        if line.starts_with("$key:"){return try std.num.parse_u64(line[key.len()+1..line.len()].trim())}
+    }
+    .None
+}
+// Mapping header is address, perms, offset, device, inode, then the exact
+// optional pathname. Spaces in the pathname itself must not become delimiters.
+priv fn mapping_path(line:str)->Option<str>{
+    let pos:u64=0
+    for field in 0..5{
+        while pos<line.len()&&(line.byte(pos)==32||line.byte(pos)==9){pos+=1}
+        let start=pos
+        while pos<line.len()&&line.byte(pos)!=32&&line.byte(pos)!=9{pos+=1}
+        if pos==start{return .None}
+    }
+    while pos<line.len()&&(line.byte(pos)==32||line.byte(pos)==9){pos+=1}
+    if pos==line.len(){return .None}
+    .Some(line[pos..line.len()].clone())
+}
+priv fn mapped_sample(raw:str,path:str)->MappedSample{
+    let in_model=false
+    let seen=false
+    let rss:u64=0
+    let referenced:u64=0
+    let rss_seen=false
+    let ref_seen=false
+    for line in raw.lines(){
+        // Linux smaps mapping header starts with hexadecimal range, not field
+        // labels. Exact path match follows a separating space, never suffix-only.
+        let first=(try line.find(" ")).ok()
+        if first is .Some(pos){
+            let f=line[0..pos]
+            if f.len()>0&&(try f.find("-")).ok().is_some()&&!f.ends_with(":"){
+                in_model=path.starts_with("/")&&mapping_path(line)==.Some(path.clone())
+                if in_model{seen=true}
+                continue
+            }
+        }
+        if in_model&&line.starts_with("Rss:"){
+            if memory_bytes(line,"Rss") is .Some(n){if n>18446744073709551615-rss{return MappedSample{rss:.None,referenced:.None}};rss+=n;rss_seen=true}
+            else{return MappedSample{rss:.None,referenced:.None}}
+        }else if in_model&&line.starts_with("Referenced:"){
+            if memory_bytes(line,"Referenced") is .Some(n){if n>18446744073709551615-referenced{return MappedSample{rss:.None,referenced:.None}};referenced+=n;ref_seen=true}
+            else{return MappedSample{rss:.None,referenced:.None}}
+        }
+    }
+    MappedSample{rss:if seen&&rss_seen{.Some(rss)}else{.None},referenced:if seen&&ref_seen{.Some(referenced)}else{.None}}
+}
+priv fn memory_read(path:str)->str needs {std.sys.Fs}{
+    let v:Option<str>=try std.sys.Fs.read_text(path)
+    v??""
+}
+priv fn battery_percent()->Option<u64> needs {std.sys.Fs}{
+    let value:Option<u64>=.None
+    let count:u64=0
+    if (try std.sys.Fs.list("/sys/class/power_supply")) is .Ok(entries){
+        for e in entries{
+            let base="/sys/class/power_supply/${e.name}"
+            if memory_read("$base/type").trim()=="Battery"{
+                count+=1
+                let n:Option<u64>=try std.num.parse_u64(memory_read("$base/capacity").trim())
+                if n is .Some(v){if v<=100{value=.Some(v)}}
+            }
+        }
+    }
+    if count==1{value}else{.None}
+}
+priv fn thermal_peak()->Option<i64> needs {std.sys.Fs}{
+    let peak:Option<i64>=.None
+    if (try std.sys.Fs.list("/sys/class/thermal")) is .Ok(entries){
+        for e in entries{
+            if e.name.starts_with("thermal_zone"){
+                let t:Option<i64>=try std.num.parse_i64(memory_read("/sys/class/thermal/${e.name}/temp").trim())
+                if t is .Some(v){if v>=-100000&&v<=200000&&(peak.is_none()||v>(peak??0)){peak=.Some(v)}}
+            }
+        }
+    }
+    peak
+}
+priv fn pressure_number(value:Option<f64>)->str{
+    if value is .Some(v){if std.f64.is_finite(v){return "$v"}};"null"
+}
+priv fn process_memory_json(status:str,rollup:str,io:str,pressure:altra.telemetry.PressureSample,battery:Option<u64>,temperature:Option<i64>)->str{
+    let psi=if pressure.some is .Some(p){"{\"avg10\":${pressure_number(p.avg10)},\"avg60\":${pressure_number(p.avg60)},\"avg300\":${pressure_number(p.avg300)},\"total_us\":${elapsed_json(p.total_us)}}"}else{"null"}
+    let temp=if temperature is .Some(v){"$v"}else{"null"}
+    "{\"scope\":\"admin-process\",\"source\":\"linux-procfs\",\"rss_bytes\":${elapsed_json(memory_bytes(status,"VmRSS"))},\"virtual_bytes\":${elapsed_json(memory_bytes(status,"VmSize"))},\"peak_rss_bytes\":${elapsed_json(memory_bytes(status,"VmHWM"))},\"pss_bytes\":${elapsed_json(memory_bytes(rollup,"Pss"))},\"working_set_referenced_bytes\":${elapsed_json(memory_bytes(rollup,"Referenced"))},\"host_storage_read_bytes\":${elapsed_json(proc_counter(io,"read_bytes"))},\"gpu_transfer_bytes\":0,\"persistent_kv\":false,\"cache_kind\":\"none\",\"cache_hits\":0,\"cache_evictions\":0,\"memory_pressure_some\":$psi,\"battery_percent\":${elapsed_json(battery)},\"max_thermal_zone_millideg_c\":$temp}"
+}
+
+test "mapping memory ledger exact path and separated mapping ranges"{
+    let raw="100-200 r--p 0000 00:00 1 /tmp/other/x.gguf\nRss: 99 kB\nReferenced: 99 kB\n200-300 r--p 0000 00:00 2 /tmp/model x.gguf\nRss: 12 kB\nReferenced: 6 kB\n300-400 ---p 0000 00:00 0\nRss: 200 kB\nReferenced: 200 kB\n400-500 r--p 0000 00:00 2 /tmp/model x.gguf\nRss: 8 kB\nReferenced: 2 kB\n"
+    let m=mapped_sample(raw,"/tmp/model x.gguf")
+    assert m.rss==.Some(20*1024u64)&&m.referenced==.Some(8*1024u64)
+    assert mapped_sample(raw,"x.gguf").rss.is_none()
+    assert mapped_sample(raw,"/tmp/missing").referenced.is_none()
+    assert mapped_sample(raw,"/tmp/model x.gguf ").rss.is_none()
+    assert mapping_path("100-200 r--p 0000 00:00 1    /tmp/model x.gguf")==.Some("/tmp/model x.gguf")
+    assert proc_counter("rchar: 50\nread_bytes: 32\n","read_bytes")==.Some(32u64)
+}

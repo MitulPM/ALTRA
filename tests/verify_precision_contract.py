@@ -4,10 +4,12 @@ import argparse, collections, hashlib, json, math, mmap, subprocess, tempfile
 from pathlib import Path
 from verify_gguf_defensive_admission import parse,rewrite
 p=argparse.ArgumentParser()
-p.add_argument('--binary',required=True,type=Path);p.add_argument('--tiny',required=True,type=Path);p.add_argument('--qwen',type=Path);p.add_argument('--dense',type=Path);p.add_argument('--moe',type=Path)
+p.add_argument('--binary',required=True,type=Path);p.add_argument('--tiny',required=True,type=Path);p.add_argument('--qwen',type=Path);p.add_argument('--dense',type=Path);p.add_argument('--moe',type=Path);p.add_argument('--qwen3',type=Path);p.add_argument('--smol',type=Path)
 a=p.parse_args()
 TINY='2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6'
 QWEN='ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e'
+QWEN3='9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031'
+SMOL='a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220'
 DENSE='1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9'
 MOE='3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20'
 TYPES={0:('f32',1,4),8:('q8_0',32,34),2:('q4_0',32,18),12:('q4_k',256,144)}
@@ -70,6 +72,10 @@ assert results[0]['tokens']==[9038]
 if a.qwen:
     results.append(verify(a.qwen,QWEN,'q8zen4'))
     run('generate','--model',a.qwen,'--sha256',QWEN,'--mode','q8zen4','--max-tokens',1,'--k-precision','f16','--ids',1,ok=False)
+if a.qwen3:
+    results.append(verify(a.qwen3,QWEN3,'q8zen4',prompt='9707',generic=True))
+if a.smol:
+    results.append(verify(a.smol,SMOL,'q8zen4',prompt='1'))
 for flag in ('--weight-dtype','--compute-dtype','--activation-dtype','--accumulator-dtype','--kv-type-k'):
     run('generate','--model','/no-model','--max-tokens',1,flag,'f16','--ids',1,ok=False)
 results.append(verify(a.tiny,TINY,'scalar',explicit=False))

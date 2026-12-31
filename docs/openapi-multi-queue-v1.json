@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ALTRA explicit dual resident native queue API",
-    "version": "1.0.0",
-    "description": "Opt-in serve-local-multi-queue only. Two pinned CPU models loaded simultaneously, serial native compute, independent per-model admission caps. Legacy queue shape unchanged."
+    "version": "1.1.0",
+    "description": "Opt-in serve-local-multi-queue only. Two pinned CPU models loaded simultaneously, serial native compute, independent per-model admission caps. Legacy queue shape unchanged. Read-only live admin process/mapping memory ledger and owner-scoped native committed context positions."
   },
   "servers": [
     {
@@ -1787,6 +1787,16 @@
           },
           "network_fallback": {
             "const": false
+          },
+          "process_memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProcessMemory"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -1812,7 +1822,8 @@
           "queued",
           "admission_open",
           "silent_substitution",
-          "network_fallback"
+          "network_fallback",
+          "process_memory"
         ],
         "additionalProperties": false
       },
@@ -2690,6 +2701,16 @@
           },
           "network_fallback": {
             "const": false
+          },
+          "process_memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProcessMemory"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2715,7 +2736,8 @@
           "queued",
           "admission_open",
           "silent_substitution",
-          "network_fallback"
+          "network_fallback",
+          "process_memory"
         ],
         "additionalProperties": false
       },
@@ -2903,6 +2925,16 @@
           },
           "network_fallback": {
             "const": false
+          },
+          "process_memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProcessMemory"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2928,7 +2960,8 @@
           "queued",
           "admission_open",
           "silent_substitution",
-          "network_fallback"
+          "network_fallback",
+          "process_memory"
         ],
         "additionalProperties": false
       },
@@ -3116,6 +3149,16 @@
           },
           "network_fallback": {
             "const": false
+          },
+          "process_memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProcessMemory"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -3141,7 +3184,8 @@
           "queued",
           "admission_open",
           "silent_substitution",
-          "network_fallback"
+          "network_fallback",
+          "process_memory"
         ],
         "additionalProperties": false
       },
@@ -3274,13 +3318,207 @@
             "type": "integer",
             "minimum": 100,
             "maximum": 30000
+          },
+          "workspace_reserved_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "mapped_rss_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "mapped_working_set_referenced_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "active_context_position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 80
+          },
+          "active_stage": {
+            "enum": [
+              null,
+              "prefill",
+              "decode"
+            ]
           }
         },
         "required": [
           "profile",
           "queued",
           "queue_capacity",
-          "queue_wait_ms"
+          "queue_wait_ms",
+          "workspace_reserved_bytes",
+          "mapped_rss_bytes",
+          "mapped_working_set_referenced_bytes",
+          "active_context_position",
+          "active_stage"
+        ],
+        "additionalProperties": false
+      },
+      "MemoryPressure": {
+        "type": "object",
+        "properties": {
+          "avg10": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "avg60": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "avg300": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "total_us": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        },
+        "required": [
+          "avg10",
+          "avg60",
+          "avg300",
+          "total_us"
+        ],
+        "additionalProperties": false
+      },
+      "ProcessMemory": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "const": "admin-process"
+          },
+          "source": {
+            "const": "linux-procfs"
+          },
+          "rss_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "virtual_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "peak_rss_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "pss_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "working_set_referenced_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "host_storage_read_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "gpu_transfer_bytes": {
+            "const": 0
+          },
+          "persistent_kv": {
+            "const": false
+          },
+          "cache_kind": {
+            "const": "none"
+          },
+          "cache_hits": {
+            "const": 0
+          },
+          "cache_evictions": {
+            "const": 0
+          },
+          "memory_pressure_some": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemoryPressure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "battery_percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "max_thermal_zone_millideg_c": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": -100000,
+            "maximum": 200000
+          }
+        },
+        "required": [
+          "scope",
+          "source",
+          "rss_bytes",
+          "virtual_bytes",
+          "peak_rss_bytes",
+          "pss_bytes",
+          "working_set_referenced_bytes",
+          "host_storage_read_bytes",
+          "gpu_transfer_bytes",
+          "persistent_kv",
+          "cache_kind",
+          "cache_hits",
+          "cache_evictions",
+          "memory_pressure_some",
+          "battery_percent",
+          "max_thermal_zone_millideg_c"
         ],
         "additionalProperties": false
       }

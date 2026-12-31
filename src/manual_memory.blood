@@ -1,0 +1,75 @@
+namespace altra.manual_memory
+priv const HEAD:u64=256*1024*1024
+priv fn key(s:str)->bool{s=="--load-mode"||s=="--fit"||s=="--ram-limit"||s=="--vram-limit"||s=="--expert-cache"||s=="--expert-cpu-share"||s=="--prefetch"||s=="--placement"||s=="--overlap"||s=="--fallback"}
+pub fn requested(raw:[str])->bool{
+    for s in raw{if s=="--ids"{return false};if key(s){return true}};false
+}
+priv fn vals(s:str,allowed:[str])->bool{for a in allowed{if s==a{return true}};false}
+priv fn reject(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Manual memory refused: $reason; no fallback.");2}
+pub fn run(raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo,altra.session.Seals,std.os.Libc}
+    fails {std.sys.IoError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    let rest=Vec.new<str>();let seen=Vec.new<str>();let mode="mmap";let placement="fixed";let fallback="refuse";let ram=std.u64.MAX;let vram:u64=0;let fit=true
+    let i:u64=0
+    // Profile selectors precede option pairs; do not interpret their values.
+    if raw.len()>=4&&raw[0]=="--named-profile"{for k in 0..4{rest.push(raw[k].clone())};i=4}
+    else if raw.len()>=2&&raw[0]=="--config"{rest.push(raw[0].clone());rest.push(raw[1].clone());i=2}
+    while i<raw.len(){
+        let k=raw[i]
+        if k=="--ids"{for j in i..raw.len(){rest.push(raw[j].clone())};break}
+        if i+1>=raw.len(){return reject("missing-value")};let v=raw[i+1];i+=2
+        if !key(k){rest.push(k.clone());rest.push(v.clone());continue}
+        if seen.contains(k){return reject("duplicate-constraint")};seen.push(k.clone())
+        if k=="--load-mode"{if !vals(v,["mmap","read","mlock","direct"]){return reject("unknown-load-mode")};mode=v.clone()}
+        else if k=="--fit"{if v!="true"&&v!="false"{return reject("fit-requires-true-or-false")};fit=v=="true"}
+        else if k=="--ram-limit"{ram=std.num.parse_u64(v)??0;if ram==0{return reject("invalid-ram-limit-bytes")}}
+        else if k=="--vram-limit"{let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return reject("invalid-vram-limit-bytes")};vram=n}
+        else if k=="--placement"{if !vals(v,["auto","fixed"]){return reject("unknown-placement")};placement=v.clone()}
+        else if k=="--fallback"{if !vals(v,["refuse","cpu"]){return reject("unknown-fallback")};fallback=v.clone()}
+        else if k=="--expert-cache"||k=="--expert-cpu-share"||k=="--prefetch"{if v!="0"{return reject("nonzero-expert-control-unqualified")}}
+        else if k=="--overlap"{if v!="false"{return reject("overlap-unqualified")}}
+    }
+    if !fit{return reject("disabling-admission-not-supported")}
+    if mode=="mlock"||mode=="direct"{return reject("load-mode-unqualified")}
+    if mode=="read"&&std.os.target()!=.Linux{return reject("sealed-read-linux-only")}
+    if ram<=HEAD{return reject("ram-limit-below-required-headroom-before-model-io")}
+    if altra.generate_input.requested(rest)||!altra.cli_help.generate_shape(rest){return reject("raw-id-ordinary-scope-only")}
+    let path:Option<str>=.None
+    let pos:u64=if rest[0]=="--named-profile"{4}else if rest[0]=="--config"{2}else{0}
+    while pos<rest.len(){if rest[pos]=="--ids"{break};if rest[pos]=="--model"{path=.Some(rest[pos+1].clone())};pos+=2}
+    let .Some(model_path)=path else{return reject("model-required")}
+    let .Ok(st)=try std.sys.Fs.lstat(model_path) else{return reject("model-stat-required")}
+    if st.kind!=.File||st.len==0||st.len>64*1024*1024{return reject("exact-tiny-size-required")}
+    let initial_total=HEAD+st.len+6*128*288*8+16*1024*1024+(if mode=="read"{st.len+1024*1024}else{0})
+    if initial_total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<initial_total{return reject("ram-fit-refused-before-model-content-io")}
+    let .Some(expanded)=altra.profile_registry.expand(rest) else{return reject("profile-invalid")}
+    let .Some(config)=altra.unified.parse(expanded) else{return reject("invalid-generation")}
+    if config.expected_sha!=.Some(altra.openai_subset.official_sha())||config.mode!=.Scalar||config.workers!=1||config.context>128||altra.unified.alternate_policy(config){return reject("exact-tiny-scalar-single-worker-only")}
+    for id in config.ids{if id>=32000{return reject("tiny-invalid-id")}}
+    let .Some(h)=altra.unified.read_header(config.model) else{return reject("model-header-invalid")}
+    if h.family!=.Tiny||h.size!=st.len{return reject("family-or-size-unqualified")}
+    let .Some(p)=altra.unified.fit(h.family,h.size,config.context) else{return reject("shape-unqualified")}
+    let total=if mode=="read"{p.total_bytes+h.size+1024*1024}else{p.total_bytes}
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return reject("ram-fit-refused-before-weights-mapped")}
+    let workspace=p.state_bytes+p.workspace_bytes
+    let model=if mode=="read"{altra.session.open_sealed_limit(config.model,altra.openai_subset.official_sha(),workspace,h.size)?}else{altra.session.open(config.model,h.size,workspace)?}
+    defer{let _:Option<()>=try altra.session.close(move model)}
+    let .Some(actual)=altra.session.digest(model) else{return 2}
+    if std.enc.hex_str(actual)!=altra.openai_subset.official_sha(){return 2}
+    let bytes=altra.session.view_of(model);let .Ok(header)=altra.gguf.inspect(bytes) else{return 2}
+    altra.reference.validate_model(bytes,header)?
+    if mode=="read"&&(!altra.session.is_sealed(model)||!altra.session.sealed_current(model)){return 2}
+    let state=altra.reference.state_new();let logits=Vec.new<f32>();let output=Vec.new<u64>()
+    for id in config.ids{if id>=32000{return 2};logits=altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar)?}
+    for j in 0..config.steps{
+        let id=altra.reference.greedy(logits)?;if !altra.session.unchanged(model){return 2};output.push(id)
+        if id==2||j+1==config.steps{break};logits=altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar)?
+    }
+    if mode=="read"&&!altra.session.sealed_current(model){return 2}
+    let acc=altra.session.accounting(model)?
+    if acc.ledger.ready.host+HEAD!=total||total>ram{return 2}
+    let line="";for i in 0..output.len(){if i>0{line.push(" ")};line.push("${output[i]}")};line.push("\n")
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.eprintln("ALTRA manual-memory-state {\"schema\":1,\"requested_load_mode\":${std.json.encode(mode)},\"effective_load_mode\":${std.json.encode(if mode=="read"{"sealed-read-copy"}else{"mmap"})},\"requested_placement\":${std.json.encode(placement)},\"effective_placement\":\"cpu-fixed\",\"requested_fallback\":${std.json.encode(fallback)},\"fallback_occurred\":false,\"fit_enforced\":true,\"ram_limit_bytes\":${ram},\"vram_limit_bytes\":$vram,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"headroom_bytes\":$HEAD,\"admitted_total_bytes\":$total,\"effective_vram_bytes\":0,\"expert_cache_bytes\":0,\"expert_cpu_share\":null,\"prefetch\":0,\"overlap\":false,\"rss_measured\":false}")
+    0
+}

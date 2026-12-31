@@ -30,10 +30,10 @@ priv fn kind_name(k:ValueKind)->str{
 priv fn member(xs:[str],f:str)->bool{for x in xs{if x==f{return true}};false}
 priv fn kind(c:Control)->ValueKind{
     let f=c.flag
-    if member(["--max-tokens","--context","--threads","--seed","--top-k","--repeat-last-n","--top-logprobs","--deadline-ms","--dry-allowed-length","--dry-last-n","prefill-threads","context","prompt-count","max-output","steps","port","max-connections","idle-ttl-ms","queue-capacity","queue-wait-ms","rate-window-ms","admin-limit","inference-limit","target-type","max_tokens","max_output_tokens","n"],f){return .Integer}
+    if member(["--ram-limit","--vram-limit","--expert-cache","--expert-cpu-share","--prefetch","--max-tokens","--context","--threads","--seed","--top-k","--repeat-last-n","--top-logprobs","--deadline-ms","--dry-allowed-length","--dry-last-n","prefill-threads","context","prompt-count","max-output","steps","port","max-connections","idle-ttl-ms","queue-capacity","queue-wait-ms","rate-window-ms","admin-limit","inference-limit","target-type","max_tokens","max_output_tokens","n"],f){return .Integer}
     if member(["--temperature","--top-p","--min-p","--typical-p","--top-n-sigma","--repeat-penalty","--presence-penalty","--frequency-penalty","--dry-multiplier","--dry-base","--dynatemp-range","--dynatemp-exponent","--xtc-probability","--xtc-threshold","--mirostat-tau","--mirostat-eta","temperature","top_p","presence_penalty","frequency_penalty"],f){return .Decimal}
-    if member(["--env","--no-logprobs","--stdin","--ids-stdin","--interactive","--ignore-eos","--fast","--preflight","stream","echo","store","background"],f){return .Boolean}
-    if member(["--mode","--output","--rope","--k-precision","--v-precision","mode","rope","numa","priority","backend","device","k-precision","v-precision","preset","fallback","load-policy","route","lossy-opt-in"],f){return .EnumValue}
+    if member(["--fit","--overlap","--env","--no-logprobs","--stdin","--ids-stdin","--interactive","--ignore-eos","--fast","--preflight","stream","echo","store","background"],f){return .Boolean}
+    if member(["--load-mode","--placement","--fallback","--mode","--output","--rope","--k-precision","--v-precision","mode","rope","numa","priority","backend","device","k-precision","v-precision","preset","fallback","load-policy","route","lossy-opt-in"],f){return .EnumValue}
     if member(["--model","--prompt-file","--ids-file","--config","input","output","model","registry"],f){return .Path}
     if member(["--sha256","expected-sha","revision-sha"],f){return .Digest}
     if f=="--ids"{return .IdList}
@@ -43,6 +43,7 @@ priv fn kind(c:Control)->ValueKind{
 }
 priv fn units(c:Control)->str{
     let f=c.flag
+    if member(["--ram-limit","--vram-limit","--expert-cache"],f){return "bytes"}
     if member(["--deadline-ms","idle-ttl-ms","queue-wait-ms","rate-window-ms"],f){return "milliseconds"}
     if member(["--context","--max-tokens","--repeat-last-n","--dry-allowed-length","--dry-last-n","context","prompt-count","max-output","steps","max_tokens","max_output_tokens"],f){return "tokens"}
     if member(["--threads","prefill-threads","workers","worker-cap"],f){return "workers"}
@@ -86,6 +87,7 @@ priv fn enum_values(c:Control)->str{
         out.push("]");return out
     }
     let values:Vec<str>=match c.flag{
+        "--load-mode"=>["mmap","read"],"--placement"=>["fixed","auto"],"--fallback"=>["refuse","cpu"],
         "--mode"=>modes(),
         "--output"=>["ids","text","json","jsonl"],
         "mode"=>{if c.command=="context-budget"{["scalar","fast","fused","q8a","compat","q8zen4","moe-compat"]}else{[]}},
@@ -132,6 +134,16 @@ priv fn generate_controls()->Vec<Control>{
        Control{command:"generate",flag:"--env",values:"present or absent",default_value:"false",constraints:"first only; explicit CLI > opted-in environment > profile > default; model and prompt never from environment",effect:"enable only the declared typed ordinary settings from declared environment keys",tier:"scoped-real-native",active_report:"ALTRA config-sources receipt; effective unified generation receipt"},
        Control{command:"generate",flag:"--config",values:"local ALTRA_PROFILE_V1",default_value:"none",constraints:"first after optional --env; exclusive with named-profile; explicit CLI > opted-in environment > profile",effect:"load strict saved defaults; no executable settings",tier:"scoped-real-native",active_report:"config-show, effective unified generation receipt"},
        Control{command:"generate",flag:"--log",values:"private log dir, error|warn|info|debug, redacted|content",default_value:"off",constraints:"first only; bounded direct argv input 1..64 outputs; explicit private rotating store",effect:"run the same native generate with bounded buffered capture and structured opt-in diagnostics",tier:"scoped-native-logged-cli",active_report:"logs-status and local managed log segment"},
+       Control{command:"generate",flag:"--load-mode",values:"mmap|read",default_value:"mmap",constraints:"exact pinned Tiny scalar raw IDs; mlock/direct refused; read is Linux sealed copy",effect:"actual bounded load",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
+       Control{command:"generate",flag:"--fit",values:"true",default_value:"true",constraints:"exact pinned Tiny scalar raw IDs; false refused",effect:"live admission",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
+       Control{command:"generate",flag:"--ram-limit",values:"positive bytes",default_value:"none",constraints:"exact pinned Tiny scalar raw IDs; includes mapped/copy workspace and headroom",effect:"hard declared cap",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
+       Control{command:"generate",flag:"--vram-limit",values:"nonnegative bytes",default_value:"0",constraints:"exact pinned Tiny scalar raw IDs; CPU only; no device allocation",effect:"device cap",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
+       Control{command:"generate",flag:"--expert-cache",values:"0",default_value:"0",constraints:"exact pinned Tiny scalar raw IDs; nonzero refused",effect:"no expert cache",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
+       Control{command:"generate",flag:"--expert-cpu-share",values:"0",default_value:"0",constraints:"exact pinned Tiny scalar raw IDs; nonzero refused; no experts in this family",effect:"not-applicable",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
+       Control{command:"generate",flag:"--prefetch",values:"0",default_value:"0",constraints:"exact pinned Tiny scalar raw IDs; nonzero refused",effect:"no prefetch",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
+       Control{command:"generate",flag:"--placement",values:"fixed|auto",default_value:"fixed",constraints:"exact pinned Tiny scalar raw IDs; CPU-only eligible selection",effect:"effective fixed CPU",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
+       Control{command:"generate",flag:"--overlap",values:"false",default_value:"false",constraints:"exact pinned Tiny scalar raw IDs; true refused",effect:"no overlap",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
+       Control{command:"generate",flag:"--fallback",values:"refuse|cpu",default_value:"refuse",constraints:"exact pinned Tiny scalar raw IDs; CPU only; never retries or silently substitutes",effect:"no fallback",tier:"scoped-native-manual-memory",active_report:"ALTRA manual-memory-state"},
        Control{command:"generate",flag:"--named-profile",values:"private registry directory/name/current revision SHA",default_value:"none",constraints:"first after optional --env; current exact revision; explicit CLI > opted-in environment > profile",effect:"resolve immutable profile settings",tier:"scoped-real-native",active_report:"profiles-effective (preflight only); effective unified generation receipt"}
     ]
 }

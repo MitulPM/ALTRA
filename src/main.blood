@@ -150,6 +150,7 @@ Usage:
   altra qwen-tool-validate <model.gguf> <typed-request.json> <IDs...>  # nonexecuting strict single-call check
   altra qwen-tool-batch-capabilities <model>
   altra qwen-tool-batch <model> <sha> <request> <context> <mode> <min> <max> <parallel|serial>
+  altra qwen-tool-template-replay <model> <SHA> <request> <receipt> <receipt-SHA> <results>
   altra qwen-tool-batch-result <model> <sha> <request> <receipt> <receipt-sha> <results> <context> <mode> <continue|retry:call_id> <steps>
   altra qwen-tool-batch-retry-result <model> <sha> <request> <receipt> <receipt-sha> <results> <context> <mode> <retry:call_id> <steps> <retry-receipt> <retry-sha> <retry-results>
   altra qwen-tool-constrained <model.gguf> <sha256> <finite-request.json> <context> <scalar|fast|q8a|q8zen4>
@@ -165,7 +166,7 @@ Usage:
   altra constrain-json <TinyStories model> <bounded JSON Schema> -- <prompt IDs...>
   altra constrain-json-stream <TinyStories model> <sha256> <bounded JSON Schema> -- <prompt IDs...>
   altra logit-compare <reference logits> <candidate logits> <vocabulary-size>
-  altra lfm-reference-score <exact dense model> <trusted SHA> <fast|compat> <top-k 1..32> <summary|full> <IDs 2..9>
+  altra lfm-reference-score <exact dense model> <trusted SHA> <fast|compat|q8-only|rms-only> <top-k 1..32> <summary|full> <IDs 2..9>
   altra reference-score <exact Tiny model> <trusted SHA> <top-k 1..32> <summary|full> <IDs 2..9>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
   altra decision-score <official TinyStories GGUF> <trusted SHA> <prefix IDs...> --choices <candidate IDs...>
@@ -223,6 +224,7 @@ Usage:
   altra calibrate-certificate <model> <expected SHA> <new absolute .altra-calibration.json>
   altra tune-memory-cache-select <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
   altra tune-memory-cache-requalify <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
+  altra generate [profile] --load-mode mmap|read --ram-limit <bytes> --fit true --placement fixed|auto --fallback refuse|cpu ... --ids <IDs...>  # exact Tiny scalar only; unsupported controls fail closed
   altra tune-memory-plan <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3
   altra tune-memory-run <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3 <new.altra-memory-tune.json>
   altra tune-memory-compare <certificate> <certificate-sha> <Qwen model>
@@ -965,6 +967,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             if args[8]!="parallel"&&args[8]!="serial"{return 2}
             return altra.lfmtokenizer.qwen_tool_batch(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5],std.num.parse_u64(args[6])??100,std.num.parse_u64(args[7])??100,args[8]=="parallel")?
         }
+        if args[0]=="qwen-tool-template-replay"&&args.len()==7{return altra.lfmtokenizer.qwen_template_replay(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="qwen-tool-batch-result"&&args.len()==11{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,"","","")?}
         if args[0]=="qwen-tool-batch-retry-result"&&args.len()==14{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,args[11],args[12],args[13])?}
         if args[0]=="qwen-tool-constrained"&&args.len()==6{return altra.lfmtokenizer.qwen_tool_constrained(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5])?}
@@ -1044,6 +1047,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="generation-config-schema"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.schema())?;return 0}
         if args[0]=="generation-config-man"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.man())?;return 0}
+        if args[0]=="generate"&&altra.manual_memory.requested(args[1..args.len()]){
+            provide {altra.session.Seals,std.os.Libc}{return altra.manual_memory.run(args[1..args.len()])?}
+        }
         if args[0]=="generate" {
             let .Some(raw)=altra.generation_config.resolve(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid opted-in generation environment. See altra generation-config-schema.");return 2}
             if altra.generate_input.requested(raw){

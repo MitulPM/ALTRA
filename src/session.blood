@@ -93,12 +93,15 @@ priv fn sealed_digest_fd(fd:std.os.Fd,observed:std.sys.Stat)->Option<[u8;32]> ne
 }
 pub fn open_sealed(path:str,expected:str,workspace:u64)->MappedModel
     needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo,Seals,std.os.Libc}
+    fails {std.sys.IoError,altra.policy.AdmissionError}{open_sealed_limit(path,expected,workspace,SEALED_CAP)?}
+pub fn open_sealed_limit(path:str,expected:str,workspace:u64,limit:u64)->MappedModel
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo,Seals,std.os.Libc}
     fails {std.sys.IoError,altra.policy.AdmissionError}{
     if std.os.target()!=.Linux||!altra.local_artifact.valid_sha(expected){fail .Stale}
     let source=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
     defer{std.sys.Fs.close_quiet(move source)}
     let st=std.sys.Fs.stat_fd(source)?
-    if st.kind!=.File||st.len==0||st.len>SEALED_CAP{fail .NoCapacity}
+    if st.kind!=.File||st.len==0||st.len>SEALED_CAP||st.len>limit{fail .NoCapacity}
     if (try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
     let available=altra.host.discover().available_ram_upper_bound_bytes??0
     let budget=altra.policy.Budget{

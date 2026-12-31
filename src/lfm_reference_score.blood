@@ -35,7 +35,7 @@ priv fn row(logits:[f32],target:u64,pos:u64,input:u64,top:u64,full:bool)->Option
 pub fn run(path:str,sha:str,arithmetic:str,raw_top:str,mode:str,raw_ids:[str])->u8
     needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError}{
-    if sha!="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"||raw_ids.len()<2||raw_ids.len()>9||(mode!="summary"&&mode!="full")||(arithmetic!="fast"&&arithmetic!="compat"){return 2}
+    if sha!="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"||raw_ids.len()<2||raw_ids.len()>9||(mode!="summary"&&mode!="full")||(arithmetic!="fast"&&arithmetic!="compat"&&arithmetic!="q8-only"&&arithmetic!="rms-only"){return 2}
     let .Some(top):Option<u64>=try std.num.parse_u64(raw_top) else{return 2}
     if top==0||top>32{return 2}
     let ids=Vec.new<u64>()
@@ -54,10 +54,11 @@ pub fn run(path:str,sha:str,arithmetic:str,raw_top:str,mode:str,raw_ids:[str])->
     let vocab_hash=std.enc.hex_str(std.crypto.sha256(data[token_md.value_offset..token_md.value_offset+token_md.value_len]))
     let state=altra.lfm.state_new(128)?
     let compat=altra.lfm.compat_state_new(128)?
+    let ablation=altra.lfm.ablation_state_new(128,arithmetic=="q8-only")?
     let out="{\"schema\":1,\"profile\":\"pinned-dense-lfm-reference-score\",\"artifact_sha256\":${std.json.encode(sha)},\"context\":128,\"workers\":1,\"vocabulary_count\":128000,\"vocabulary_metadata_value_sha256\":${std.json.encode(vocab_hash)},\"arithmetic\":${std.json.encode(arithmetic)},\"full_logits_exported\":${mode=="full"},\"teacher_forced\":true,\"numeric_comparison_performed\":false,\"quality_gate_passed\":false,\"positions\":["
     let sum:f64=0.0
     for i in 0..ids.len()-1{
-        let logits=if arithmetic=="compat"{altra.lfm.step_compat_compiled(program,mut compat,ids[i],true)?}else{altra.lfm.step_compiled(program,mut state,ids[i],true,1)?}
+        let logits=if arithmetic=="compat"{altra.lfm.step_compat_compiled(program,mut compat,ids[i],true)?}else if arithmetic=="q8-only"||arithmetic=="rms-only"{altra.lfm.step_ablation_compiled(program,mut ablation,ids[i])?}else{altra.lfm.step_compiled(program,mut state,ids[i],true,1)?}
         let .Some(s)=altra.scoring.score(logits,ids[i+1]) else{return 2}
         sum+=s.log_probability
         let .Some(text)=row(logits,ids[i+1],i+1,ids[i],top,mode=="full") else{return 2}

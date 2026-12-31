@@ -1,0 +1,33 @@
+namespace altra.lfmtokenizer
+// Read-only exact native agent replay audit. Requires the actual original
+// request, validated batch receipt and complete ordered client results.
+// No external tool execution or claim that a receipt authenticates a host.
+pub fn qwen_template_replay(path:str,sha:str,request:str,receipt:str,receipt_sha:str,results_path:str)->u8
+ needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if sha!=altra.llama_dense.qwen_official_sha()||!altra.local_artifact.valid_sha(receipt_sha){return 2}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
+    let .Some(fp)=altra.local_artifact.fingerprint(path) else{return 2}
+    if fp.sha256!=sha||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    let .Some(raw)=finite_file(request,8192) else{return 2}
+    let .Some(req)=batch_request(raw) else{return 2}
+    let .Some(receipt_raw)=finite_file(receipt,8192) else{return 2}
+    if finite_sha(receipt_raw)!=receipt_sha{return 2}
+    let .Some(result_raw)=finite_file(results_path,4096) else{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    if h.family!=.Qwen2Experimental{return 2}
+    let .Ok(t)=load_qwen_chat(h.bytes,h.model) else{return 2}
+    let .Some(r)=batch_read(t,req,receipt_raw) else{return 2}
+    if r.parent!=""||r.result!=""||r.model!=sha||r.ids.len()==0||r.bodies.len()==0{return 2}
+    let .Some(results)=batch_results(t,r,result_raw) else{return 2}
+    let text_req=FiniteRequest{tools:req.tools.clone(),messages:req.messages.clone(),choice:if req.choice=="auto"{"required"}else{req.choice.clone()},request_sha:req.request_sha.clone()}
+    let .Some(initial_text)=finite_prompt(t,text_req) else{return 2}
+    let .Some(initial)=batch_prompt(t,req) else{return 2}
+    let .Some(replay)=batch_add_result(t,initial,r,results) else{return 2}
+    if initial.len()+r.ids.len()>r.context||replay.len()>=1024{return 2}
+    let .Ok(generated)=decode_qwen(t.tokenizer,r.ids,true) else{return 2}
+    let .Ok(generated_text)=try std.text.from_utf8_slice(generated) else{return 2}
+    let rendered=initial_text.clone();rendered.push(generated_text);rendered.push(results.suffix)
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"qwen-template-agent-replay\",\"model_sha256\":${std.json.encode(sha)},\"template_sha256\":${std.json.encode(TOOL_QWEN_SHA)},\"request_sha256\":${std.json.encode(req.request_sha)},\"receipt_sha256\":${std.json.encode(receipt_sha)},\"results_sha256\":${std.json.encode(results.sha)},\"initial_rendered\":${std.json.encode(initial_text)},\"generated_text\":${std.json.encode(generated_text)},\"result_suffix\":${std.json.encode(results.suffix)},\"rendered\":${std.json.encode(rendered)},\"initial_ids\":${finite_ids(initial)},\"actual_generated_ids\":${finite_ids(r.ids)},\"replay_ids\":${finite_ids(replay)},\"replay_ids_sha256\":${std.json.encode(finite_sha(std.bytes.of_str(finite_ids(replay))))},\"ordered_results\":true,\"receipt_authenticity_claimed\":false,\"model_mapped\":false,\"inference_run\":false,\"tool_execution_supported\":false}\n")?
+    0
+}

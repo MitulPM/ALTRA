@@ -196,14 +196,25 @@ priv fn allowed_matrix(code:u32,name:str)->bool {
         _=>false
     }
 }
+// Graph-role-local logical view only. GGUF raw descriptor rank, offsets,
+// wire bytes, type ID and payload length remain unchanged. Official b13368
+// may serialize vectors/matrices with trailing singleton dimensions.
+// No squeeze/reorder, leading singleton, or non-singleton trailing extent.
+priv fn logical_role_shape(d:[u64],cols:u64,rows:u64,vector:bool)->bool{
+    let rank:u64=if vector{1}else{2}
+    if cols==0||rows==0||d.len()<rank||d.len()>4||d[0]!=cols{return false}
+    if vector{if rows!=1{return false}}else{if d[1]!=rows{return false}}
+    for i in rank..d.len(){if d[i]!=1{return false}}
+    true
+}
 priv fn resolve(h:altra.gguf.ModelHeader,file_len:u64,name:str,cols:u64,rows:u64,vector:bool)->Span fails {Error} {
     for t in h.tensors {
         if t.name!=name {continue}
         if vector {
-            if rows!=1 || t.dims.len()!=1 || t.dims[0]!=cols{fail .Shape}
+            if !logical_role_shape(t.dims,cols,rows,true){fail .Shape}
             if t.type_code!=0{fail .UnsupportedEncoding}
         }else{
-            if t.dims.len()!=2 || t.dims[0]!=cols || t.dims[1]!=rows{fail .Shape}
+            if !logical_role_shape(t.dims,cols,rows,false){fail .Shape}
             if !allowed_matrix(t.type_code,name){fail .UnsupportedEncoding}
         }
         let .Some(stride)=altra.quant_formats.row_bytes(t.type_code,cols) else{fail .BadTensor}
@@ -1098,4 +1109,16 @@ pub fn rope_linear_execute(p:Program,prompt:[u64],steps:u64,positions:[u64],scor
     if !altra.session.unchanged(p.model){fail .StaleModel}
     out.push("],\"token_ids\":${kv_ids_json(ids)},\"committed_positions\":${state.position},\"reserved_kv_bytes\":${altra.kv.reserved_bytes(state.kv)},\"allocated_kv_bytes\":${altra.kv.allocated_payload_bytes(state.kv)},\"no_truncation\":true,\"no_context_reset\":true,\"long_context_quality_verified\":false}")
     out
+}
+
+test "logical decoder role ranks accept only trailing singleton padding"{
+    assert logical_role_shape([288],288,1,true)
+    assert logical_role_shape([288,1,1,1],288,1,true)
+    assert logical_role_shape([288,768,1,1],288,768,false)
+    assert !logical_role_shape([288,768,1,2],288,768,false)
+    assert !logical_role_shape([288,1,768,1],288,768,false)
+    assert !logical_role_shape([1,288,1,1],288,1,true)
+    assert !logical_role_shape([288,768,1,1,1],288,768,false)
+    assert !logical_role_shape([288],288,1,false)
+    assert !logical_role_shape([288,2],288,1,true)
 }

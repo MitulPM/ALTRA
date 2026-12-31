@@ -16,3 +16,7 @@ python tests/verify_dense_reference_score.py --server "$LLAMA_SERVER" --model "$
 ```
 
 Set CACHE_SHA to the actual hash printed by the first invocation. The harness validates the comparator binary/library identities and all flags before accepting the cached data; it never silently downloads another model or comparator.
+
+### Factorized diagnostic (no default change)
+
+The existing fast and compat outputs are frozen. Separate `q8-only` and `rms-only` diagnostic-only native states isolate the two policy axes: activation quantization/lane dot vs FP32 activation, and F32 product/scale RMS vs wider reference normalization. No ordinary session, model, cache or default policy changes. `verify_dense_reference_score.py --ablations` compares all four against the same independently hash-bound 128k vocabulary reference cache, recording full-distribution KL, NLL, exact greedy IDs and decisive margin. A narrow improvement does not establish broad accuracy or qualify a new runtime mode.

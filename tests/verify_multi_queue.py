@@ -12,7 +12,7 @@ def audit():
     declared={(m.upper(),p) for p,ops in SPEC["paths"].items() for m in ops}
     observed=set(re.findall(r'"(GET|POST) (/[a-z0-9/-]+) HTTP/1\.1"=>\.',(DOC.parent.parent/"src/http_queue.blood").read_text()))
     assert declared==observed=={("GET","/health"),("GET",B+"status"),*{("POST",B+x) for x in ("submit","result","cancel","stop")}}
-    assert SPEC["info"]["version"]=="1.0.0"
+    assert SPEC["info"]["version"]=="1.1.0"
     assert SPEC["components"]["schemas"]["StatusReady"]["properties"]["resident_models"]=={"const":2}
     try:import jsonschema
     except ImportError:pass
