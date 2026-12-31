@@ -52,6 +52,9 @@ on:
       - tests/verify_support_probe.py
       - tests/verify_native_benchmark.py
       - tests/verify_benchmark_telemetry.py
+      - tests/verify_qwen_prefill_optimization.py
+      - tests/verify_queue_dispatch_admission.py
+      - src/queue_admission.blood
       - src/bench_telemetry.blood
       - tests/verify_ordinary_policy.py
       - src/native_benchmark.blood
@@ -217,6 +220,8 @@ jobs:
           python3 tests/verify_catalog_router.py "$bin" "$tiny" "$model"
           python3 tests/verify_scoped_router.py "$bin" "$tiny" "$model"
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_native_queue.py "$bin" "$tiny" "$model"
+          "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_queue_dispatch_admission.py --altra "$bin" --tiny "$tiny" --qwen "$model" --output "$RUNNER_TEMP/queue-admission.json"
+          python3 tests/verify_qwen_prefill_optimization.py --binary "$bin" --binary-sha "$(sha256sum "$bin" | cut -d ' ' -f1)" --model "$model" --output "$RUNNER_TEMP/qwen-prefill-arithmetic.json" --task-id arithmetic
           python3 tests/verify_private_session.py "$bin" "$tiny" "$model"
           python3 tests/verify_conversation_transfer.py --binary "$bin" --model "$model" --sha "$sha"
           python3 tests/verify_user_cli.py "$bin" "$tiny" --qwen "$model"

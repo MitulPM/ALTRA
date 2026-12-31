@@ -525,6 +525,18 @@ pub fn step_prefill_compiled(program: CompiledProgram, mut state: State, token: 
     assert ignored.len()==0
 }
 
+// Explicit independent phase policy; same step_core, no accelerator,
+ // no fused projection-pair path and no numerical mode substitution.
+pub fn step_cpu_dispatch_compiled(program:CompiledProgram,mut state:State,token:u64,workers:u64,need_logits:bool,mut metrics:GraphMetrics)->Vec<f32>
+    needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError}{
+    if !state.valid||!program_unchanged(program)||!metrics.cpu_dispatch_enabled||workers==0||workers>std.tasks.Tasks.width() {state.valid=false;fail .BadTensor}
+    let runtime:Option<altra.gpu.Q8GraphRuntime>=.None
+    defer{let _=graph_runtime_close(move runtime)}
+    let trace=Vec.new<u64>()
+    let out=step_core(program_view(program),program.graph,mut state,token,true,workers,need_logits,false,mut trace,0,0,false,false,false,false,false,false,false,mut runtime,mut metrics)?
+    if !program_unchanged(program){state.valid=false;fail .BadTensor}
+    out
+}
 pub fn step_trace_compiled(program:CompiledProgram,mut state:State,token:u64,fast:bool,workers:u64,need_logits:bool)
     -> TracedStep needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError} {
     if !state.valid || !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
@@ -574,7 +586,26 @@ pub struct MatrixTrace {
     pub wait_ns:Option<u64>
     pub fallback:bool
 }
+pub struct CpuDispatch {
+    pub matvecs:u64
+    pub rows:u64
+    pub serial_matvecs:u64
+    pub joined_partitions:u64
+    pub min_partitions:u64
+    pub max_partitions:u64
+}
+pub fn cpu_dispatch_new()->CpuDispatch{CpuDispatch{matvecs:0,rows:0,serial_matvecs:0,joined_partitions:0,min_partitions:0,max_partitions:0}}
+priv fn record_cpu_dispatch(mut d:CpuDispatch,rows:u64,partitions:u64){
+    d.matvecs+=1;d.rows+=rows
+    if partitions==0{d.serial_matvecs+=1}else{
+        d.joined_partitions+=partitions
+        if d.min_partitions==0||partitions<d.min_partitions{d.min_partitions=partitions}
+        d.max_partitions=std.num.max(d.max_partitions,partitions)
+    }
+}
 pub struct GraphMetrics {
+    pub cpu_dispatch_enabled:bool
+    pub cpu_dispatch:CpuDispatch
     pub trace_enabled:bool
     pub trace_skipped:u64
     pub trace:Vec<MatrixTrace>
@@ -595,7 +626,7 @@ pub struct GraphMetrics {
     pub device_samples:u64
 }
 pub fn graph_metrics_new()->GraphMetrics {
-    GraphMetrics {trace_enabled:false,trace_skipped:0,trace:Vec.new<MatrixTrace>(),matvecs:0,fallbacks:0,resident_hits:0,gpu_rows:0,cpu_rows:0,uploaded_bytes:0,downloaded_bytes:0,kernel_ns:0,kernel_samples:0,host_ns:0,cpu_ns:0,upload_ns:0,download_ns:0,host_wait_ns:0,device_samples:0}
+    GraphMetrics {cpu_dispatch_enabled:false,cpu_dispatch:cpu_dispatch_new(),trace_enabled:false,trace_skipped:0,trace:Vec.new<MatrixTrace>(),matvecs:0,fallbacks:0,resident_hits:0,gpu_rows:0,cpu_rows:0,uploaded_bytes:0,downloaded_bytes:0,kernel_ns:0,kernel_samples:0,host_ns:0,cpu_ns:0,upload_ns:0,download_ns:0,host_wait_ns:0,device_samples:0}
 }
 pub fn graph_metrics_add(mut metrics:GraphMetrics,tensor_id:u64,r:altra.gpu.GraphMatvecReport) {
     if metrics.trace_enabled {
@@ -634,6 +665,17 @@ priv fn dispatch_matrix(data:[u8],t:Span,input:[f32],fast:bool,workers:u64,gpu_p
     match move current {
         .None=>{
             runtime=.None
+            if metrics.cpu_dispatch_enabled{
+                // Only the explicit CPU SIMD phase path enables this proof.
+                // Keep ordinary graph dispatch and numerical kernel unchanged.
+                if !fast||gpu_percent!=0||t.code!=8||input.len()!=t.cols||workers==0{fail LfmError.Shape}
+                let out=Vec.filled<f32>(t.rows,0.0)
+                let joined:u64=0
+                if workers>1{joined=altra.cpu.matvec_q8_0_parallel_counted(span(data,t)?,input,mut out,workers)?}
+                else{altra.cpu.matvec_q8_0_simd(span(data,t)?,input,mut out)?}
+                record_cpu_dispatch(mut metrics.cpu_dispatch,t.rows,joined)
+                return out
+            }
             multiply(data,t,input,fast,workers,gpu_percent,gpu_budget)?
         }
         .Some(r)=>{

@@ -792,6 +792,11 @@ pub fn bench_q8_0_simd(mut b: std.perf.Bencher) -> u64 {
 // and join before output is copied into the caller's tentative buffer.
 pub fn matvec_q8_0_parallel(weights: [u8], input: [f32], mut output: [f32], workers: u64)
     needs { std.tasks.Tasks } fails { CpuError } {
+    let _=matvec_q8_0_parallel_counted(weights,input,mut output,workers)?
+}
+// Actual successful joined row partitions, not requested worker metadata.
+pub fn matvec_q8_0_parallel_counted(weights: [u8], input: [f32], mut output: [f32], workers: u64)->u64
+    needs { std.tasks.Tasks } fails { CpuError } {
     if workers == 0 {
         fail .Shape
     }
@@ -843,6 +848,7 @@ pub fn matvec_q8_0_parallel(weights: [u8], input: [f32], mut output: [f32], work
     if std.tasks.scope_cancelled() {
         fail .Cancelled
     }
+    let joined=values.len()
     let pos: u64 = 0
     for chunk in values {
         for value in chunk {
@@ -850,6 +856,8 @@ pub fn matvec_q8_0_parallel(weights: [u8], input: [f32], mut output: [f32], work
             pos += 1
         }
     }
+    assert pos==rows
+    joined
 }
 
 test "parallel Q8 exact SIMD per-row parity at bounded worker counts and irregular partitions" {

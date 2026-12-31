@@ -721,7 +721,7 @@ priv fn norm_heads(data:[u8],weights:Option<Span>,mut values:[f32],head:u64,epsi
         for j in 0..head{values[h*head+j]=normalized[j]}
     }
 }
-priv fn graph_step_collect(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64])->Vec<f32>
+priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64],need_logits:bool)->Vec<f32>
     fails {Error,altra.cpu.CpuError,altra.kv.Error} {
     if !state.valid || state.identity!=identity||state.rope_factor!=g.rope_factor{fail Error.StateIdentity}
     if moments.len()!=0&&moments.len()!=g.layers.len()*g.dims.feed_forward{fail Error.Shape}
@@ -771,6 +771,12 @@ priv fn graph_step_collect(data:[u8],g:Graph,identity:[u8;32],mut state:State,to
         let down=multiply(data,g.layers[i].down,gate,state.mode)?
         for j in 0..x.len(){x[j]+=down[j]}
     }
+    // Teacher-forced nonterminal prefill does not sample logits. K/V,
+    // every transformer layer, and the committed position are still full.
+    if !need_logits{
+        state.position+=1
+        return Vec.new<f32>()
+    }
     let final=norm(data,g.final_norm,x,g.dims.epsilon,state.mode)?
     let logits=multiply(data,g.output,final,state.mode)?
     for x in logits{if !std.f32.is_finite(x){fail Error.NonFinite}}
@@ -778,6 +784,10 @@ priv fn graph_step_collect(data:[u8],g:Graph,identity:[u8;32],mut state:State,to
     // layer slot and never read a future position. Prior committed slots stay.
     state.position+=1
     logits
+}
+priv fn graph_step_collect(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64])->Vec<f32>
+    fails {Error,altra.cpu.CpuError,altra.kv.Error} {
+    graph_step_impl(data,g,identity,mut state,token,mut moments,true)?
 }
 priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)->Vec<f32> fails {Error,altra.cpu.CpuError,altra.kv.Error}{
     let empty=Vec.new<f64>()
@@ -811,6 +821,21 @@ pub fn step(mut r:Runtime,token:u64)->Vec<f32>
     logits
 }
 
+// Same native graph, exact state transition, deliberately no unused output
+// projection. Only available through the explicitly measured Qwen chat
+// prefill policy; no sampling/score path may use this for final logits.
+pub fn step_qwen_prefill(mut r:Runtime,token:u64)
+    needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    if !qwen_program_unchanged(r.program)||r.state.mode!=.Q8Zen4||r.state.comparator_swiglu{fail Error.StaleModel}
+    let empty=Vec.new<f64>()
+    let skipped=graph_step_impl(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,token,mut empty,false)?
+    assert skipped.len()==0
+    if !altra.session.unchanged(r.program.model){r.state.valid=false;fail Error.StaleModel}
+}
+pub fn qwen_prefill_state_digest(r:Runtime)->Option<str> needs {std.sys.Fs}{
+    if !qwen_program_unchanged(r.program)||r.state.capacity>384||r.state.comparator_swiglu{return .None}
+    .Some(altra.kv.raw_payload_digest(r.state.kv))
+}
 // Metadata-only preflight uses the authoritative ordinary single-file parser.
 // Mapping identity is established later with exact digest+snapshot and all
 // shape/role checks are repeated against that retained mapping.

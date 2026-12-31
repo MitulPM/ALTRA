@@ -23,7 +23,7 @@ priv fn dynamic_status(s:JobState,p:Pinned,capacity:u64,wait:u64,owner:u64,now:u
     let queued:u64=0
     let active_position:Option<u64>=.None
     for r in s.rows{if owner==2||r.owner==owner{if r.state=="queued"||r.state=="publishing"{queued+=1};if owner!=2&&(r.state=="active"||r.state=="cancel-requested"){active_position=.Some(r.context_position)}}}
-    altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"profile\":\"tiny-dynamic-token-scheduling-v1\",\"status\":${std.json.encode(status)},\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"scope\":${std.json.encode(scope)},\"resident_models\":1,\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"max_active_lanes\":2,\"cpu_compute_workers\":1,\"fused_graph_batching\":false,\"dynamic_token_interleaving\":true,\"dynamic_admission_between_quanta\":true,\"physical_gpu_execution\":false,\"network_fallback\":false,\"serial_fallback\":true,\"admission_open\":${!s.faulted&&!s.stop&&!s.draining},\"active_lanes\":$active,\"active_context_position\":${elapsed_json(active_position)},\"queued\":$queued,\"queue_capacity\":$capacity,\"queue_wait_ms\":$wait,\"owner_outstanding_token_budget\":160,\"outstanding_tokens\":$outstanding,\"successful_native_quanta\":$turns,\"overlap_quanta\":$overlap,\"mixed_prefill_decode_quanta\":$mixed,\"record_limit\":64,\"per_key_requests_per_second\":64,\"uptime_ns\":${now-s.started_at}}"}
+    altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"profile\":\"tiny-dynamic-token-scheduling-v1\",\"status\":${std.json.encode(status)},\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"scope\":${std.json.encode(scope)},\"resident_models\":1,\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"max_active_lanes\":2,\"cpu_compute_workers\":1,\"fused_graph_batching\":false,\"dynamic_token_interleaving\":true,\"dynamic_admission_between_quanta\":true,\"physical_gpu_execution\":false,\"network_fallback\":false,\"serial_fallback\":true,\"admission_open\":${!s.faulted&&!s.stop&&!s.draining},\"active_lanes\":$active,\"active_context_position\":${elapsed_json(active_position)},\"queued\":$queued,\"queue_capacity\":$capacity,\"queue_wait_ms\":$wait,\"owner_outstanding_token_budget\":160,\"outstanding_tokens\":$outstanding,\"successful_native_quanta\":$turns,\"overlap_quanta\":$overlap,\"mixed_prefill_decode_quanta\":$mixed,\"record_limit\":64,\"per_key_requests_per_second\":64,\"uptime_ns\":${now-s.started_at},\"dispatch_admission\":${queue_admission_json(s,owner)}}"}
 }
 priv fn dynamic_choose(mut s:JobState,owner:u64,now:u64)->Option<Work>{
     expire(mut s,now)
@@ -38,9 +38,12 @@ priv fn dynamic_choose(mut s:JobState,owner:u64,now:u64)->Option<Work>{
 }
 priv fn dynamic_admit(state:std.sync.Mutex<JobState>,owner:u64)->Option<DynamicLane> needs {std.sys.Clock,std.sys.Fs,altra.host.MemoryIo}{
     if !(state.with {mut s=>let yes=false;for row in s.rows{if row.owner==owner&&row.state=="queued"{yes=true;break}};yes}){return .None}
-    if (altra.host.discover().available_ram_upper_bound_bytes??0)<288*1024*1024{return .None}
     let now=std.perf.now_ns()
     let .Some(w)=state.with {mut s=>dynamic_choose(mut s,owner,now)} else{return .None}
+    if !queue_dispatch_guard(state,w.slot){
+        state.with {mut s=>let i=w.index;let finished=std.perf.now_ns();s.rows[i].state="failed";s.rows[i].finish_reason=.Some("memory-admission");s.rows[i].timing.computed=.Some(finished);s.rows[i].timing.finished=.Some(finished)}
+        return .None
+    }
     .Some(DynamicLane{work:w,state:altra.reference.state_new(),logits:[],input_at:0,out:[],deadline:now+INFER_NS,obs:JobObservation{prefill:.None,first:.None,reason:"inference-failed"}})
 }
 priv fn dynamic_boundary(r:Resident,p:Pinned,mut l:DynamicLane,ledger:std.sync.Mutex<JobState>,watch:std.sys.SignalWatcher)->bool needs {std.sys.Fs,std.sys.Clock,std.sys.Signals}{
@@ -131,7 +134,7 @@ priv fn dynamic_run(r:Resident,p:Pinned,listener:std.os.Fd,port:u64,auth:JobAuth
 }
 
 test "dynamic queue admits one lane per owner, scoped outstanding reservation and FIFO"{
-    let s=JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[0u64,0,0],rate_used:[0u64,0,0],faulted:false,started_at:0,loaded_at:0,listener_at:0,mapped:0,workspace_bytes:0,slot_workspaces:[],journal:.None,draining:false,drain_due:0,signal_code:0,dynamic:true,dynamic_quanta:0,dynamic_overlap:0,dynamic_mixed:0,dynamic_turns:[0u64,0]}
+    let s=JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[0u64,0,0],rate_used:[0u64,0,0],faulted:false,started_at:0,loaded_at:0,listener_at:0,mapped:0,workspace_bytes:0,slot_workspaces:[],journal:.None,draining:false,drain_due:0,signal_code:0,dynamic:true,dynamic_quanta:0,dynamic_overlap:0,dynamic_mixed:0,dynamic_turns:[0u64,0],dispatch_limit:std.u64.MAX,admission_samples:0,admission_refusals:0,admission_available:.None,admission_required:.None,admission_effective:.None}
     for i in 0..3{s.rows.push(JobRecord{context_position:0,slot:0,owner:if i==1{1u64}else{0u64},id:"$i",ids:[1u64],steps:2,deadline:100,state:"queued",dispatch:0,result:[],prompt_tokens:1,timing:job_timing(0),finish_reason:.None})}
     assert dynamic_outstanding(s,0)==6&&dynamic_outstanding(s,1)==3
     let .Some(a)=dynamic_choose(mut s,0,1) else{assert false;return}

@@ -1054,7 +1054,8 @@
             "enum": [
               "rate_limit",
               "queue_full",
-              "owner_token_budget"
+              "owner_token_budget",
+              "owner_request_budget"
             ]
           }
         },
@@ -2284,6 +2285,9 @@
               "null"
             ],
             "minimum": 0
+          },
+          "dispatch_admission": {
+            "$ref": "#/components/schemas/DispatchAdmission"
           }
         },
         "required": [
@@ -2317,7 +2321,8 @@
           "uptime_ns",
           "active_context_position",
           "overlap_quanta",
-          "mixed_prefill_decode_quanta"
+          "mixed_prefill_decode_quanta",
+          "dispatch_admission"
         ],
         "additionalProperties": false,
         "allOf": [
@@ -2383,6 +2388,100 @@
             }
           }
         ]
+      },
+      "DispatchAdmission": {
+        "type": "object",
+        "properties": {
+          "policy": {
+            "const": "resident-cpu-live-dispatch-v1"
+          },
+          "max_context_tokens": {
+            "const": 128
+          },
+          "max_prompt_tokens": {
+            "const": 64
+          },
+          "max_output_tokens": {
+            "const": 16
+          },
+          "owner_outstanding_request_limit": {
+            "const": 4
+          },
+          "outstanding_requests": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 16
+          },
+          "cpu_headroom_bytes": {
+            "const": 268435456
+          },
+          "gpu_placement_allowed": {
+            "const": false
+          },
+          "shared_igpu_reserve_bytes": {
+            "type": "null"
+          },
+          "configured_ram_cap_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "last_observed_available_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "last_effective_available_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "last_required_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "dispatch_samples": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "dispatch_refusals": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        },
+        "required": [
+          "policy",
+          "max_context_tokens",
+          "max_prompt_tokens",
+          "max_output_tokens",
+          "owner_outstanding_request_limit",
+          "outstanding_requests",
+          "cpu_headroom_bytes",
+          "gpu_placement_allowed",
+          "shared_igpu_reserve_bytes",
+          "configured_ram_cap_bytes",
+          "last_observed_available_bytes",
+          "last_effective_available_bytes",
+          "last_required_bytes",
+          "dispatch_samples",
+          "dispatch_refusals"
+        ],
+        "additionalProperties": false
       }
     }
   }

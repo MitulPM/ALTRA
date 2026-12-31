@@ -1,0 +1,58 @@
+namespace altra.cpu_phase_workers
+// Explicit Linux inherited-affinity phase worker policy for the exact dense
+// LFM graph. Both phases use the same SIMD arithmetic and shared state.
+pub fn official_sha()->str{"1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"}
+priv fn receipt(d:altra.lfm.CpuDispatch,workers:u64,positions:u64)->str{
+    "{\"requested_workers\":$workers,\"positions\":$positions,\"q8_matvecs\":${d.matvecs},\"rows_committed\":${d.rows},\"serial_matvecs\":${d.serial_matvecs},\"joined_task_partitions\":${d.joined_partitions},\"min_joined_partitions_per_parallel_matvec\":${d.min_partitions},\"max_joined_partitions_per_parallel_matvec\":${d.max_partitions}}"
+}
+priv fn valid(d:altra.lfm.CpuDispatch,workers:u64,positions:u64)->bool{
+    if positions==0{return d.matvecs==0&&d.rows==0&&d.joined_partitions==0}
+    if d.matvecs==0||d.rows==0{return false}
+    if workers==1{return d.serial_matvecs==d.matvecs&&d.joined_partitions==0}
+    // Every eligible dense matrix has sufficient rows for this bounded
+    // count. A smaller dispatch is refusal, not hidden cap substitution.
+    d.serial_matvecs==0&&d.min_partitions==workers&&d.max_partitions==workers&&d.joined_partitions==d.matvecs*workers
+}
+pub fn run(c:altra.unified.Config,batch:u64)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError}{
+    if !std.os.linux()||c.expected_sha!=.Some(official_sha())||c.mode!=.Fast||altra.unified.alternate_policy(c)||c.context>128||c.steps>16||c.ids.len()+c.steps>c.context||c.ids.len()==0||c.steps==0||batch==0||c.workers==0||batch>std.tasks.Tasks.width()||c.workers>std.tasks.Tasks.width(){return 2}
+    // One output is a prefill-only request; refuse as an independent
+    // worker experiment when no decode continuation was requested.
+    if batch!=c.workers&&c.steps<2{return 2}
+    for id in c.ids{if id>=128000{return 2}}
+    let .Some(h)=altra.unified.read_header(c.model) else{return 2}
+    if h.family!=.Dense||!(try altra.lfm.validate_sampling_header(h.bytes,h.model)).is_ok(){return 2}
+    let .Some(p)=altra.unified.fit(h.family,h.size,c.context) else{return 2}
+    let profile=altra.host.discover()
+    if (profile.available_ram_upper_bound_bytes??0)<p.total_bytes||altra.unified.effective_workers(batch,profile)!=batch||altra.unified.effective_workers(c.workers,profile)!=c.workers{return 2}
+    let map=altra.session.open(c.model,3*1024*1024*1024,p.state_bytes+p.workspace_bytes)?
+    let actual=altra.session.digest(map)
+    if actual.is_none()||std.enc.hex_str(actual??[0u8;32])!=official_sha(){let _:Option<()>=try altra.session.close(move map);return 2}
+    let program=altra.lfm.program_compile(move map)?
+    defer{let _:Option<()>=try altra.lfm.program_close(move program)}
+    let state=altra.lfm.state_new(c.context)?
+    let pre=altra.lfm.graph_metrics_new();pre.cpu_dispatch_enabled=true
+    let dec=altra.lfm.graph_metrics_new();dec.cpu_dispatch_enabled=true
+    let logits=Vec.new<f32>();let done:u64=0
+    for i in 0..c.ids.len(){logits=altra.lfm.step_cpu_dispatch_compiled(program,mut state,c.ids[i],batch,i+1==c.ids.len(),mut pre)?}
+    let output=Vec.new<u64>()
+    for j in 0..c.steps{
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
+        if !altra.lfm.program_unchanged(program){return 2}
+        output.push(next)
+        if next==124900||j+1==c.steps{break}
+        logits=altra.lfm.step_cpu_dispatch_compiled(program,mut state,next,c.workers,true,mut dec)?;done+=1
+    }
+    if !valid(pre.cpu_dispatch,batch,c.ids.len())||!valid(dec.cpu_dispatch,c.workers,done)||(batch!=c.workers&&done==0)||!altra.lfm.program_unchanged(program){return 2}
+    // Publish only after all dispatch proofs and immutable identity checks.
+    for id in output{std.sys.Stdio.write_out("$id\n")?}
+    std.sys.Stdio.eprintln("ALTRA cpu-phase-dispatch {\"schema\":1,\"model_sha256\":${std.json.encode(official_sha())},\"mode\":\"fast\",\"pool_width\":${std.tasks.Tasks.width()},\"prefill\":${receipt(pre.cpu_dispatch,batch,c.ids.len())},\"decode\":${receipt(dec.cpu_dispatch,c.workers,done)},\"prefill_includes_first_logits\":true,\"actual_joined_task_partition_counts\":true,\"physical_simultaneity_measured\":false,\"host_settings_changed\":false,\"fallback\":false}")
+    0
+}
+test "CPU phase worker receipt requires successful actual joins and refuses a silent cap"{
+    let d=altra.lfm.cpu_dispatch_new()
+    assert valid(d,2,0)&&!valid(d,2,1)
+    d.matvecs=2;d.rows=8;d.joined_partitions=4;d.min_partitions=2;d.max_partitions=2
+    assert valid(d,2,1)&&!valid(d,3,1)&&!valid(d,1,1)
+}

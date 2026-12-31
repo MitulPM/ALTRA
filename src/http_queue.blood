@@ -121,7 +121,8 @@ priv struct JobState{
     rows:Vec<JobRecord>,next_owner:u64,dispatches:u64,connections:u64,accepted:u64,
     rejected:u64,expired:u64,cancelled:u64,stop:bool,
     rate_start:Vec<u64>,rate_used:Vec<u64>,faulted:bool,started_at:u64,loaded_at:u64,listener_at:u64,mapped:u64,workspace_bytes:u64,slot_workspaces:Vec<u64>,journal:Option<QueueJournal>,draining:bool,drain_due:u64,signal_code:u8,
-    dynamic:bool,dynamic_quanta:u64,dynamic_overlap:u64,dynamic_mixed:u64,dynamic_turns:Vec<u64>
+    dynamic:bool,dynamic_quanta:u64,dynamic_overlap:u64,dynamic_mixed:u64,dynamic_turns:Vec<u64>,
+    dispatch_limit:u64,admission_samples:u64,admission_refusals:u64,admission_available:Option<u64>,admission_required:Option<u64>,admission_effective:Option<u64>
 }
 priv fn pending(s:JobState)->u64{
     let n:u64=0
@@ -204,7 +205,7 @@ priv fn queue_status(s:JobState,p:Pinned,capacity:u64,wait:u64,owner:u64,now:u64
     let live=active(s)
     let health=if s.faulted{"faulted"}else if s.stop||s.draining{"stopping"}else{"ready"}
     let service="{\"health\":${std.json.encode(health)},\"started_at_ns\":0,\"loaded_at_ns\":${s.loaded_at-s.started_at},\"listener_at_ns\":${s.listener_at-s.started_at},\"uptime_ns\":${now-s.started_at},\"active_slots\":${if live{1u64}else{0u64}},\"available_slots\":${if live||s.faulted||s.stop||s.draining{0u64}else{1u64}},\"admission_open\":${!s.faulted&&!s.stop&&!s.draining},\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"resident_rss_bytes\":null,\"working_set_bytes\":null,\"gpu_transfer_bytes\":0,\"host_storage_read_bytes\":null,\"persistent_kv\":false,\"cache_hits\":null,\"cache_evictions\":null,\"memory_pressure\":null,\"battery_percent\":null,\"temperature_celsius\":null}"
-    altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"queued\":${pending(s)},\"active\":${live},\"queue_capacity\":$capacity,\"queue_wait_ms\":$wait,\"dispatches\":${s.dispatches},\"accepted\":${s.accepted},\"backpressure_refusals\":${s.rejected},\"expired\":${s.expired},\"cancelled\":${s.cancelled},\"resident_models\":1,\"concurrent_inference\":1,\"continuous_batching\":false,\"serial_fallback\":true,\"record_limit\":64,\"per_key_requests_per_second\":64,\"service\":$service,\"metrics\":${queue_metrics(s,owner,now)}}"}
+    altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"queued\":${pending(s)},\"active\":${live},\"queue_capacity\":$capacity,\"queue_wait_ms\":$wait,\"dispatches\":${s.dispatches},\"accepted\":${s.accepted},\"backpressure_refusals\":${s.rejected},\"expired\":${s.expired},\"cancelled\":${s.cancelled},\"resident_models\":1,\"concurrent_inference\":1,\"continuous_batching\":false,\"serial_fallback\":true,\"record_limit\":64,\"per_key_requests_per_second\":64,\"service\":$service,\"metrics\":${queue_metrics(s,owner,now)},\"dispatch_admission\":${queue_admission_json(s,owner)}}"}
 }
 priv fn queue_error(code:u64,msg:str)->altra.local_http.Reply{altra.local_http.Reply{status:code,json:"{\"error\":${std.json.encode(msg)}}"}}
 priv struct JobReply{reply:altra.local_http.Reply,submitted:Option<u64>}
@@ -238,7 +239,7 @@ priv fn queue_status_models(s:JobState,models:[Pinned],capacities:[u64],wait:u64
         entries.push("{\"profile\":${route_model(p)},\"queued\":${pending_slot(s,i)},\"queue_capacity\":${capacities[i]},\"queue_wait_ms\":$wait,\"workspace_reserved_bytes\":${s.slot_workspaces[i]},\"mapped_rss_bytes\":${elapsed_json(observed.rss)},\"mapped_working_set_referenced_bytes\":${elapsed_json(observed.referenced)},\"active_context_position\":${elapsed_json(position)},\"active_stage\":$phase}")
     }
     entries.push("]")
-    altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"status\":${std.json.encode(health)},\"models\":$entries,\"resident_models\":2,\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"concurrent_inference\":1,\"continuous_batching\":false,\"serial_fallback\":true,\"queue_capacity_total\":${capacities[0]+capacities[1]},\"active\":$live,\"queued\":${pending(s)},\"dispatches\":${s.dispatches},\"accepted\":${s.accepted},\"backpressure_refusals\":${s.rejected},\"expired\":${s.expired},\"cancelled\":${s.cancelled},\"admission_open\":${!s.faulted&&!s.stop&&!s.draining},\"silent_substitution\":false,\"network_fallback\":false,\"process_memory\":$process,\"record_limit\":64,\"per_key_requests_per_second\":64,\"metrics\":${queue_metrics(s,owner,now)}}"}
+    altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"status\":${std.json.encode(health)},\"models\":$entries,\"resident_models\":2,\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"concurrent_inference\":1,\"continuous_batching\":false,\"serial_fallback\":true,\"queue_capacity_total\":${capacities[0]+capacities[1]},\"active\":$live,\"queued\":${pending(s)},\"dispatches\":${s.dispatches},\"accepted\":${s.accepted},\"backpressure_refusals\":${s.rejected},\"expired\":${s.expired},\"cancelled\":${s.cancelled},\"admission_open\":${!s.faulted&&!s.stop&&!s.draining},\"silent_substitution\":false,\"network_fallback\":false,\"process_memory\":$process,\"record_limit\":64,\"per_key_requests_per_second\":64,\"metrics\":${queue_metrics(s,owner,now)},\"dispatch_admission\":${queue_admission_json(s,owner)}}"}
 }
 priv fn handle_job(mut s:JobState,models:[Pinned],capacities:[u64],wait:u64,op:JobOp,r:Received,owner:u64,cancel:std.sync.WaitFlag)->JobReply
  needs {std.sys.Clock,std.sys.Fs}{
@@ -269,7 +270,9 @@ priv fn handle_job(mut s:JobState,models:[Pinned],capacities:[u64],wait:u64,op:J
         let .Some(slot)=job_model(input,models) else{return JobReply{reply:altra.local_http.error(400),submitted:.None}}
         let p=models[slot]
         if p.family==.Tiny{for id in input.ids{if id>=32000{return JobReply{reply:altra.local_http.error(400),submitted:.None}}}}
+        if !context_valid(input.ids.len(),input.steps){return JobReply{reply:altra.local_http.error(400),submitted:.None}}
         if s.dynamic&&dynamic_outstanding(s,owner)+input.ids.len()+input.steps>160{s.rejected+=1;return JobReply{reply:queue_error(429,"owner_token_budget"),submitted:.None}}
+        if owner_outstanding_requests(s,owner)>=owner_request_limit(s){s.rejected+=1;return JobReply{reply:queue_error(429,"owner_request_budget"),submitted:.None}}
         if pending_slot(s,slot)>=capacities[slot]||s.rows.len()>=64{s.rejected+=1;return JobReply{reply:queue_error(429,"queue_full"),submitted:.None}}
         let i=s.rows.len()
         let prompt_count=input.ids.len()
@@ -358,6 +361,7 @@ priv fn job_generate(r:Resident,p:Pinned,work:Work,cancel:std.sync.WaitFlag,mut 
  needs {std.sys.Fs,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}{
     let deadline=std.perf.now_ns()+INFER_NS
     if !job_boundary(r,p,cancel,deadline,mut obs,watch,ledger){return .None}
+    if !queue_dispatch_guard(ledger,work.slot){obs.reason="memory-admission";return .None}
     match r{
         .Tiny{model,header}=>{
             let bytes=altra.session.view_of(model)
@@ -386,7 +390,6 @@ priv fn job_generate(r:Resident,p:Pinned,work:Work,cancel:std.sync.WaitFlag,mut 
             .Some(out)
         },
         .Qwen{program}=>{
-            if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(program).workspace_bytes{obs.reason="memory-admission";return .None}
             let .Some(cursor):Option<altra.llama_dense.QwenStream>=try altra.llama_dense.qwen_stream_open(program,work.ids.len(),work.steps) else{return .None}
             for id in work.ids{
                 if !job_boundary(r,p,cancel,deadline,mut obs,watch,ledger){return .None}
@@ -422,6 +425,8 @@ priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other
     let .Some(b)=std.sys.Env.var("ALTRA_QUEUE_USER_B_TOKEN") else{return 2}
     if !altra.local_http.valid_token(admin)||!altra.local_http.valid_token(a)||!altra.local_http.valid_token(b)||a==b||a==admin||b==admin{return 2}
     let auth=JobAuth{admin:admin,a:a,b:b}
+    let dispatch_limit=std.u64.MAX
+    if std.sys.Env.var("ALTRA_QUEUE_DISPATCH_RAM_LIMIT") is .Some(cap){let .Some(n):Option<u64>=try std.num.parse_u64(cap) else{return 2};if n==0{return 2};dispatch_limit=n}
     let journal:Option<QueueJournal>=.None
     if journal_dir is .Some(dirpath){
         if other_alias.is_none(){return 2}
@@ -473,7 +478,7 @@ priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other
     let port=std.sys.Net.local_port(listener)?.to_u64()
     if dynamic{std.sys.Stdio.eprintln("ALTRA dynamic Tiny queue listening at http://127.0.0.1:$port; bearer required; one CPU worker, two independent token lanes.")}else{std.sys.Stdio.eprintln("ALTRA job queue listening at http://127.0.0.1:$port; bearer required; serial native fallback.")}
     let now=std.perf.now_ns()
-    let state=std.sync.Mutex.new(JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[now,now,now],rate_used:[0u64,0,0],faulted:false,started_at:started,loaded_at:loaded,listener_at:now,mapped:mapped,workspace_bytes:reserved,slot_workspaces:slot_workspaces,journal:journal,draining:false,drain_due:0,signal_code:0,dynamic:dynamic,dynamic_quanta:0,dynamic_overlap:0,dynamic_mixed:0,dynamic_turns:[0u64,0]})
+    let state=std.sync.Mutex.new(JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[now,now,now],rate_used:[0u64,0,0],faulted:false,started_at:started,loaded_at:loaded,listener_at:now,mapped:mapped,workspace_bytes:reserved,slot_workspaces:slot_workspaces,journal:journal,draining:false,drain_due:0,signal_code:0,dynamic:dynamic,dynamic_quanta:0,dynamic_overlap:0,dynamic_mixed:0,dynamic_turns:[0u64,0],dispatch_limit:dispatch_limit,admission_samples:0,admission_refusals:0,admission_available:.None,admission_required:.None,admission_effective:.None})
     defer{let _=std.sync.Mutex.into_inner(move state)}
     if dynamic{return dynamic_run(r,p,listener,port,auth,models,sources,capacities,wait,maximum,state,watch)}
     let last=std.perf.now_ns()
@@ -547,7 +552,7 @@ pub fn run_durable_queue(dir:str,a:str,asha:str,b:str,bsha:str,port_arg:u64,maxi
  fails {std.sys.IoError}{run_queue_models(dir,a,asha,.Some(b.clone()),.Some(bsha.clone()),port_arg,maximum,capacity,other_capacity,wait,.Some(history.clone()),false)?}
 
 test "queued round robin owners FIFO and deadline avoid dispatch"{
-    let s=JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[0u64,0,0],rate_used:[0u64,0,0],faulted:false,started_at:0,loaded_at:0,listener_at:0,mapped:0,workspace_bytes:0,slot_workspaces:[],journal:.None,draining:false,drain_due:0,signal_code:0,dynamic:false,dynamic_quanta:0,dynamic_overlap:0,dynamic_mixed:0,dynamic_turns:[0u64,0]}
+    let s=JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[0u64,0,0],rate_used:[0u64,0,0],faulted:false,started_at:0,loaded_at:0,listener_at:0,mapped:0,workspace_bytes:0,slot_workspaces:[],journal:.None,draining:false,drain_due:0,signal_code:0,dynamic:false,dynamic_quanta:0,dynamic_overlap:0,dynamic_mixed:0,dynamic_turns:[0u64,0],dispatch_limit:std.u64.MAX,admission_samples:0,admission_refusals:0,admission_available:.None,admission_required:.None,admission_effective:.None}
     s.rows.push(JobRecord{context_position:0,slot:0,owner:0,id:"a1",ids:[1u64],steps:1,deadline:100,state:"queued",dispatch:0,result:[],prompt_tokens:1,timing:job_timing(0),finish_reason:.None})
     s.rows.push(JobRecord{context_position:0,slot:0,owner:0,id:"a2",ids:[1u64],steps:1,deadline:100,state:"queued",dispatch:0,result:[],prompt_tokens:1,timing:job_timing(0),finish_reason:.None})
     s.rows.push(JobRecord{context_position:0,slot:0,owner:1,id:"b1",ids:[1u64],steps:1,deadline:100,state:"queued",dispatch:0,result:[],prompt_tokens:1,timing:job_timing(0),finish_reason:.None})

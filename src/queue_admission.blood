@@ -1,0 +1,54 @@
+namespace altra.http_cli
+// Queue-scoped live CPU admission. Actual resident mapping/workspace and
+// current available RAM observed at dispatch; no speculative GPU placement.
+priv const QUEUE_HEADROOM:u64=256*1024*1024
+priv const QUEUE_CONTEXT:u64=128
+priv const QUEUE_PROMPT:u64=64
+priv const QUEUE_OUTPUT:u64=16
+priv fn owner_request_limit(s:JobState)->u64{if s.dynamic{4}else{8}}
+priv fn owner_outstanding_requests(s:JobState,owner:u64)->u64{
+    let n:u64=0
+    for row in s.rows{if (owner==2||row.owner==owner)&&(row.state=="queued"||row.state=="publishing"||row.state=="active"||row.state=="cancel-requested"){n+=1}}
+    n
+}
+priv fn context_valid(prompt:u64,steps:u64)->bool{prompt>0&&prompt<=QUEUE_PROMPT&&steps>0&&steps<=QUEUE_OUTPUT&&prompt+steps<=QUEUE_CONTEXT}
+// Include all currently mapped CPU model bytes conservatively (possibly
+// already reflected in current available RAM), fixed workspace for every
+// active lane, and small request context ID storage upper bound.
+priv fn queue_required(s:JobState,slot:u64)->Option<u64>{
+    if slot>=s.slot_workspaces.len(){return .None}
+    let workspace=s.slot_workspaces[slot];let context:u64=0
+    let lanes:u64=0
+    for row in s.rows{if row.state=="active"||row.state=="cancel-requested"{
+        if !context_valid(row.prompt_tokens,row.steps){return .None}
+        context+=row.prompt_tokens+row.steps;lanes+=1
+    }}
+    if lanes==0||lanes>(if s.dynamic{2u64}else{1u64}){return .None}
+    if s.dynamic{if workspace%2!=0{return .None};workspace=workspace/2*lanes}
+    let base:Option<u64>=try altra.policy.add_checked(s.mapped,workspace)
+    let .Some(b)=base else{return .None}
+    let with_headroom:Option<u64>=try altra.policy.add_checked(b,QUEUE_HEADROOM)
+    let .Some(h)=with_headroom else{return .None}
+    try altra.policy.add_checked(h,context*16)
+}
+priv fn queue_dispatch_guard(ledger:std.sync.Mutex<JobState>,slot:u64)->bool needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    let observed=altra.host.discover().available_ram_upper_bound_bytes
+    ledger.with {mut s=>
+        let required=queue_required(s,slot)
+        let effective:Option<u64>=if observed is .Some(v){.Some(std.num.min(v,s.dispatch_limit))}else{.None}
+        s.admission_samples+=1;s.admission_available=observed;s.admission_required=required;s.admission_effective=effective
+        let ok=required.is_some()&&effective.is_some()&&(effective??0)>=(required??std.u64.MAX)
+        if !ok{s.admission_refusals+=1}
+        ok
+    }
+}
+priv fn queue_admission_json(s:JobState,owner:u64)->str{
+    let admin=owner==2
+    let cap=if admin&&s.dispatch_limit!=std.u64.MAX{"${s.dispatch_limit}"}else{"null"}
+    let samples=if admin{"${s.admission_samples}"}else{"null"}
+    let refused=if admin{"${s.admission_refusals}"}else{"null"}
+    let available=if admin{elapsed_json(s.admission_available)}else{"null"}
+    let required=if admin{elapsed_json(s.admission_required)}else{"null"}
+    let effective=if admin{elapsed_json(s.admission_effective)}else{"null"}
+    "{\"policy\":\"resident-cpu-live-dispatch-v1\",\"max_context_tokens\":$QUEUE_CONTEXT,\"max_prompt_tokens\":$QUEUE_PROMPT,\"max_output_tokens\":$QUEUE_OUTPUT,\"owner_outstanding_request_limit\":${owner_request_limit(s)},\"outstanding_requests\":${owner_outstanding_requests(s,owner)},\"cpu_headroom_bytes\":$QUEUE_HEADROOM,\"gpu_placement_allowed\":false,\"shared_igpu_reserve_bytes\":null,\"configured_ram_cap_bytes\":$cap,\"last_observed_available_bytes\":$available,\"last_effective_available_bytes\":$effective,\"last_required_bytes\":$required,\"dispatch_samples\":$samples,\"dispatch_refusals\":$refused}"
+}
