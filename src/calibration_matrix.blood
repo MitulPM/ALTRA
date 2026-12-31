@@ -287,3 +287,34 @@ test "calibrated dispatch only accepts nonfuture same-hour observations"{
     assert !current_hour("2026-01-01T00:12:10Z","2026-01-01T01:00:00Z")
     assert !current_hour("2026-01-01T00:46:10Z","2026-01-01T00:45:00Z")
 }
+
+// An exact full-row Q8 SIMD candidate consumed by the actual Tiny decoder
+// graph. No profile prefix, prefill, other format or implicit workers.
+pub struct GraphCost {
+    pub role:str
+    pub width:u64
+    pub rows:u64
+    pub use_simd:bool
+    pub provenance:str
+    pub stamp:str
+}
+pub fn graph_cost(path:str,pin:str,model:str,hardware:str,binary:str,isa:str,now:str)->Option<GraphCost> needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(pin){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>16384||st.mode&63!=0{return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
+    if sha(text)!=pin{return .None}
+    let .Some(r)=parse(text) else{return .None}
+    let k=r.key
+    if k.model_sha!=model||k.binary_sha!=binary||k.host_sha!=hardware||k.isa!=isa||!current_hour(k.stamp,now)||k.mode!="simd"||k.phase!="decode-matvec"||k.workers!=1||k.quant!=8||!r.numeric_match{return .None}
+    let simd=selected(r)=="simd"
+    let ns=if simd{median(r.candidate)}else{median(r.reference)}
+    let samples=if simd{samples_json(r.candidate)}else{samples_json(r.reference)}
+    let provenance="{\"receipt_sha256\":${std.json.encode(pin)},\"key\":${key_json(k)},\"reference_ns\":${samples_json(r.reference)},\"candidate_ns\":${samples_json(r.candidate)},\"cost_samples_ns\":$samples,\"cost_p50_ns\":$ns,\"selected\":${std.json.encode(if simd{"simd"}else{"scalar"})},\"confidence\":\"five-warm-pairs-observed-range-not-population-ci\"}"
+    .Some(GraphCost{role:k.tensor.clone(),width:k.width,rows:k.rows,use_simd:simd,provenance:provenance,stamp:k.stamp.clone()})
+}
+pub fn graph_cost_current(cost:GraphCost,now:str)->bool{current_hour(cost.stamp,now)}

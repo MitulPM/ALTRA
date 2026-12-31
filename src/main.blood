@@ -151,6 +151,7 @@ Usage:
   altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19|win-below-normal|win-lowest> <backend:cpu> <device:cpu> <generate raw-ID options...>
   altra host-memory-probe
   altra host-session-proof
+  altra host-session-map-fault <disposable pinned Tiny> <SHA> # explicit independent child diagnostic
   altra plan <model.gguf> <context>
   altra context-budget <model> <trusted SHA> <mode> <context> <prompt-count> <max-output> <none|original|linear:2|linear:4>
   altra resource-estimate <model.gguf> <context> <storage-dir> <auto|hypothetical-device-MiB>
@@ -284,6 +285,7 @@ Usage:
   altra debug-profile <exact Tiny model> <SHA> <steps 1..8> <scalar|fast> <IDs 1..32>
   altra power-profile
   altra calibrate
+  altra tiny-calibrated-run <model> <trusted SHA> <steps> <profile-count> <receipt path> <receipt SHA> [...] --ids <raw IDs>
   altra execute-cpu-matrix <receipt> <trusted receipt SHA> <model> <tensor> <rows> <workers> <phase> <mode> <width>
   altra calibrate-cpu-matrix <model> <trusted SHA> <tensor> <rows> <workers> <decode-matvec|prefill-batch4> <scalar|simd|parallel|tiled|tiled-simd> <new .altra-cpu-calibration.json>
   altra check-cpu-matrix <receipt> <model> <tensor> <rows> <workers> <phase> <mode> <width>
@@ -328,6 +330,8 @@ Usage:
   altra awq-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
   altra gptq-run-ids <official safetensors> <trusted SHA> <config> <tokenizer> <tokenizer config> <derived GGUF> <derived SHA> <context> <steps> <IDs...>
   altra gptq-convert-full <official safetensors> <trusted SHA> <config> <tokenizer> <tokenizer config> <new GGUF> <output cap>
+  altra awq-run-ids <official safetensors> <trusted SHA> <config> <tokenizer> <tokenizer config> <derived GGUF> <derived SHA> <context> <steps> <IDs...>
+  altra awq-convert-full <official safetensors> <trusted SHA> <config> <tokenizer> <tokenizer config> <new GGUF> <output cap>
   altra gptq-inspect <publisher header prefix> <publisher config>
   altra gptq-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
   altra gptq-sample <header prefix> <config> <packed range> <scale range> <new partial.gguf>
@@ -409,6 +413,7 @@ Usage:
   altra lfm-graph <model> <steps> <GPU-percent> <total-MiB> <resident-MiB> <serial|overlap> <refuse|fallback> <IDs...>
   altra lfm-offload <LFM model> <steps> <GPU-row-percent (1..100)> <device-budget-MiB> <token IDs...>
   altra lfm-run-ids-prefill <LFM model> <steps> <prompt token IDs...>
+  altra lfm-fusion-ablation <exact LFM GGUF> <SHA> <steps 1..4> <workers 1|2> <profile|capture> <IDs 1..16>
   altra lfm-run-ids-fused <LFM model> <steps> <workers> <prompt token IDs...>
   altra lfm-run-ids-parallel <LFM model> <steps> <workers> <prompt token IDs...>
   altra lfm-run-ids-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
@@ -789,13 +794,10 @@ priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool, auto: 
             std.sys.Stdio.eprintln("Parallel calibration: sequential=${c.sequential_ns}ns parallel=${c.parallel_ns}ns exact=${c.exact_match}; worker ceiling=${candidate}")
         }
     }
+    // A projection microbench is not whole-token fusion admission.
+    // The explicit ablation/diagnostic remains available; no automatic promotion.
     let fused=false
-    if auto && fast {
-        if altra.planner.calibrate_pair(bytes,header,candidate) is .Some(c) {
-            fused=altra.planner.prefer_parallel(c)
-            std.sys.Stdio.eprintln("FFN pair calibration: separate=${c.sequential_ns}ns pair=${c.parallel_ns}ns exact=${c.exact_match}; selected=${fused}")
-        }
-    }
+    if auto&&fast{std.sys.Stdio.eprintln("FFN pair fusion automatic selection disabled; explicit whole-token ablation required.")}
     let thermal_config = altra.thermal.Config {sample_period_ns:1000000000, stale_after_ns:5000000000,dwell_ns:2000000000,consecutive_threshold:2,healthy_workers:candidate,conservative_workers:1,min_available_bytes:512*1024*1024,hot_millideg_c:.None,cool_millideg_c:.None}
     let .Some(control) = altra.thermal.init(thermal_config,.None,profile.captured_ns) else {return 2}
     let _ = altra.thermal.record(mut control,altra.thermal.from_profile(profile,.None))
@@ -1111,6 +1113,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="cpu-topology"&&args.len()==1{return altra.cpu_topology.run_observe()?}
         if args[0]=="cpu-policy-run"&&args.len()>=8{provide {altra.cpu_priority.PriorityIo}{return altra.cpu_topology.run_policy(args[1..args.len()])?}}
         if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
+        if args[0]=="host-session-map-fault"&&args.len()==3{let r:Option<u8>=try altra.session.mapping_fault_proof(args[1],args[2]);return r??2}
         if args[0]=="host-session-proof" && args.len()==1{
             let r:Option<u8>=try altra.session_proof.run()
             if r.is_none(){std.sys.Stdio.eprintln("FAIL real native session proof; no admission fallback")}
@@ -1368,6 +1371,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="pressure-run"{return altra.tune.pressure_run(args[1..args.len()])?}
         if args[0]=="tune-memory-plan"||args[0]=="tune-memory-run"||args[0]=="tune-memory-compare"||args[0]=="tune-memory-apply"||args[0]=="tune-memory-rollback"{return altra.tune.memory_run(args[0],args[1..args.len()])?}
         if args[0]=="tune-plan"||args[0]=="tune-run"||args[0]=="tune-compare"||args[0]=="tune-apply"||args[0]=="tune-rollback"{return altra.tune.run(args[0],args[1..args.len()])?}
+        if args[0]=="tiny-calibrated-run"{return altra.reference.calibrated_run(args[1..args.len()])?}
         if args[0]=="execute-cpu-matrix"{return altra.calibration_matrix.execute(args[1..args.len()])?}
         if args[0]=="calibrate-cpu-matrix"{return altra.calibration_matrix.create(args[1..args.len()])?}
         if args[0]=="check-cpu-matrix"{return altra.calibration_matrix.check(args[1..args.len()])?}
@@ -1481,6 +1485,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="awq-project"{return altra.hf_import.awq_project(args[1..args.len()])?}
         if args[0]=="gptq-run-ids"{return altra.hf_import.gptq_full_run(args[1..args.len()])?}
         if args[0]=="gptq-convert-full"{return altra.hf_import.gptq_full_convert(args[1..args.len()])?}
+        if args[0]=="awq-run-ids"{return altra.hf_import.awq_full_run(args[1..args.len()])?}
+        if args[0]=="awq-convert-full"{return altra.hf_import.awq_full_convert(args[1..args.len()])?}
         if args[0]=="gptq-inspect"{return altra.hf_import.gptq_inspect(args[1..args.len()])?}
         if args[0]=="gptq-project"{return altra.hf_import.gptq_project(args[1..args.len()])?}
         if args[0]=="gptq-sample"{return altra.hf_import.gptq_sample(args[1..args.len()])?}
@@ -1520,6 +1526,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return lfm_offload(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,std.num.parse_u64(args[4]) ?? 0,args[5..args.len()])?
         }
         if args[0] == "lfm-run-ids-prefill" && args.len() >= 4 {return lfm_run(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()],true,0,true,false)?}
+        if args[0]=="lfm-fusion-ablation"&&args.len()>=7{return altra.lfm.fusion_ablation(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5],args[6..args.len()])?}
         if args[0]=="lfm-run-ids-fused" && args.len()>=5 {return lfm_run(args[1],std.num.parse_u64(args[2]) ?? 0,args[4..args.len()],true,std.num.min(std.num.parse_u64(args[3]) ?? 1,64),true,true)?}
         if args[0] == "lfm-run-ids-parallel" && args.len() >= 5 { return lfm_run(args[1],std.num.parse_u64(args[2]) ?? 0,args[4..args.len()],true,std.num.min(std.num.parse_u64(args[3]) ?? 1,64),false,false)? }
         if args[0] == "lfm-tokenize" && args.len() == 3 { return lfm_text(args[1],0,args[2],true,false,false,"")? }

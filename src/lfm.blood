@@ -605,6 +605,7 @@ priv fn record_cpu_dispatch(mut d:CpuDispatch,rows:u64,partitions:u64){
 }
 pub struct GraphMetrics {
     pub cpu_dispatch_enabled:bool
+    pub completed_projection_pairs:u64
     pub cpu_dispatch:CpuDispatch
     pub trace_enabled:bool
     pub trace_skipped:u64
@@ -626,7 +627,7 @@ pub struct GraphMetrics {
     pub device_samples:u64
 }
 pub fn graph_metrics_new()->GraphMetrics {
-    GraphMetrics {cpu_dispatch_enabled:false,cpu_dispatch:cpu_dispatch_new(),trace_enabled:false,trace_skipped:0,trace:Vec.new<MatrixTrace>(),matvecs:0,fallbacks:0,resident_hits:0,gpu_rows:0,cpu_rows:0,uploaded_bytes:0,downloaded_bytes:0,kernel_ns:0,kernel_samples:0,host_ns:0,cpu_ns:0,upload_ns:0,download_ns:0,host_wait_ns:0,device_samples:0}
+    GraphMetrics {cpu_dispatch_enabled:false,completed_projection_pairs:0,cpu_dispatch:cpu_dispatch_new(),trace_enabled:false,trace_skipped:0,trace:Vec.new<MatrixTrace>(),matvecs:0,fallbacks:0,resident_hits:0,gpu_rows:0,cpu_rows:0,uploaded_bytes:0,downloaded_bytes:0,kernel_ns:0,kernel_samples:0,host_ns:0,cpu_ns:0,upload_ns:0,download_ns:0,host_wait_ns:0,device_samples:0}
 }
 pub fn graph_metrics_add(mut metrics:GraphMetrics,tensor_id:u64,r:altra.gpu.GraphMatvecReport) {
     if metrics.trace_enabled {
@@ -865,6 +866,7 @@ priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
             let a=Vec.filled<f32>(10752,0.0)
             let b=Vec.filled<f32>(10752,0.0)
             altra.cpu.matvec_q8_0_pair(span(data,lp.gate)?,span(data,lp.up)?,ff,mut a,mut b,std.num.max(workers,1))?
+            metrics.completed_projection_pairs+=1
             (move a,move b)
         } else {
             let a=dispatch_matrix(data,lp.gate,ff,fast,workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?

@@ -1,28 +1,28 @@
 # Frozen v8 independent acceptance gap audit
 
-Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. S47-final independent matched-serial raw reference evidence advances S04-AC03 and S14-AC01 within the frozen selected CPU architecture scope; the distinct batch32 quality gate remains held. Actual S64 full official MoE prediction on/off matched every committed route and raw F32 state/logit, with verified ready cache consumption, advancing S12-AC01 in admitted native CPU scope. Actual S67 pinned MoE saturation and precedence with mandatory reserve, cancelled and expired speculative work, exact consumer identity and eventual speculative service advances S12-AC03. S69 exact ordinary stochastic-law model tests and explicit unsupported combinations advance S15-AC02 within frozen CPU scope. Actual S69 archived native MoE routes, separate calibration and held-out bounded native capacity replay advance S11-AC04 with independently checked all baselines/oracle. S70 actual Tiny scalar/fast critical path, independent byte/stall reconstruction, cap and paired profiling timings advance S08-AC06. This is not a fresh target-laptop or all-criteria rerun.
+Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. S47-final independent matched-serial raw reference evidence advances S04-AC03 and S14-AC01 within the frozen selected CPU architecture scope; the distinct batch32 quality gate remains held. Actual S64 full official MoE prediction on/off matched every committed route and raw F32 state/logit, with verified ready cache consumption, advancing S12-AC01 in admitted native CPU scope. Actual S67 pinned MoE saturation and precedence with mandatory reserve, cancelled and expired speculative work, exact consumer identity and eventual speculative service advances S12-AC03. S69 exact ordinary stochastic-law model tests and explicit unsupported combinations advance S15-AC02 within frozen CPU scope. Actual S69 archived native MoE routes, separate calibration and held-out bounded native capacity replay advance S11-AC04 with independently checked all baselines/oracle. S70 actual Tiny scalar/fast critical path, independent byte/stall reconstruction, cap and paired profiling timings advance S08-AC06. S71 actual post-reservation native ENOMEM, recovery and active lease retirement advances S03-AC05. S71 actual paired LFM fusion/no-fusion resident workload gate and explicit nonpromotion/capture refusal advances S08-AC05. S71 actual six-profile Tiny scalar-checked decoder consumes measured per-role costs and advances S02-AC05. This is not a fresh target-laptop or all-criteria rerun.
 
 A = documentary evidence supports the criterion as written within the frozen selected-model scope; P = partial or missing complete proof; X = actual hardware/target witness required (may also involve unfinished source); Q = explicit failed/held quality gate. A is a provisional audit determination, not a rerun on this commit, target laptop certification, or addition to the separate 180 ledger.
 
 | Status | Count |
 |---|---:|
-| A: Documentary qualified scoped criterion | 58 |
-| P: Partial / combined evidence missing | 21 |
+| A: Documentary qualified scoped criterion | 61 |
+| P: Partial / combined evidence missing | 18 |
 | X: External target-hardware qualification required | 30 |
 | Q: Numerical/quality gate held | 3 |
 
-**58/112 documentary scoped criteria, 54 held; no claim that the v8 product is 100% accepted.**
+**61/112 documentary scoped criteria, 51 held; no claim that the v8 product is 100% accepted.**
 
 | Spec | A | P | X | Q |
 |---|---:|---:|---:|---:|
 | 01 | 5 | 0 | 1 | 0 |
-| 02 | 1 | 2 | 3 | 0 |
-| 03 | 5 | 1 | 0 | 0 |
+| 02 | 2 | 1 | 3 | 0 |
+| 03 | 6 | 0 | 0 | 0 |
 | 04 | 5 | 0 | 0 | 1 |
 | 05 | 2 | 1 | 3 | 0 |
 | 06 | 4 | 1 | 0 | 1 |
 | 07 | 0 | 0 | 6 | 0 |
-| 08 | 3 | 2 | 1 | 0 |
+| 08 | 4 | 1 | 1 | 0 |
 | 09 | 1 | 1 | 3 | 0 |
 | 10 | 1 | 1 | 3 | 0 |
 | 11 | 3 | 2 | 1 | 0 |
@@ -50,13 +50,13 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S02-AC02 | A | evidence/sprint-43-cpu-calibration-matrix.json; cpu-calibration-matrix | Nine actual durable exact-key records, 90 timed CPU kernels across native ISA/shape/worker/quant/phase, actual Tiny/Qwen Q8 and Tiny-derived Q4_K; numeric agreement, exact checked readbacks, 24 refusals. No physical GPU or scheduler-consumption claim. |
 | S02-AC03 | X | DESKTOP-OPENCL; evidence/sprint-05.md | No actual physical GPU concurrent transfer/kernel timeline and driver identity. |
 | S02-AC04 | P | CPU-RESOURCE-REFUSAL; SAMPLER-PREFLIGHT; evidence/sprint-05.md | CPU pressure/absence/refusal proven; stale sensor/profile and real attached GPU calibration failures need combined runtime witness. |
-| S02-AC05 | P | IMMUTABLE-PLAN-RECEIPT; READ-ONLY-MONITOR; MEMORY-TUNE | Actual immutable plan and measured CPU calibration; full reused raw profile/cost provenance and confidence across backend absent. |
+| S02-AC05 | A | docs/evidence/calibrated-graph-s71-local.json; docs/cpu-calibration-matrix.md | Actual six whole Tiny Q8 role profiles across six layers, exact model/build/hardware/current-hour confidence/applicability and 60 raw measured samples. Real decoder consumes 36 role decisions (24 SIMD/12 scalar), exact ordinary scalar generated IDs and full state/logit checks max1.049e-5; five identity/expiry/shape/affinity refusals. Scoped supported CPU path; no whole planner/device overhead or GPU proof. |
 | S02-AC06 | X | evidence/sprint-05.md; QUALIFICATION-MATRIX | Cloud isolated timing exists; matched setup/idle/hot-path coarse polling on laptop not measured. |
 | S03-AC01 | A | C01-R1/R3/R4/R6; ARCHITECTURE-REGISTRY | Actual selected checkpoint exact tensor descriptors, explicit version/shard scope, scoped split staging. |
 | S03-AC02 | A | C01-R1/R2/R3/R6; GGUF-DEFENSIVE-ADMISSION; FUZZ-QUALIFICATION | Actual malformed refusal, typed bounds, legacy/unqualified formats fail. |
 | S03-AC03 | A | IMMUTABLE-SEALED-MAPPING; C01-R4/R5; evidence/sprint-05.md | Ordinary cooperative read-only mapped exact packed ranges and bounded sparse reader; malicious active truncation of large mapping unqualified but not this AC's ordinary contract. |
 | S03-AC04 | A | C03-R6; IMMUTABLE-PLAN-RECEIPT; CHECKPOINTS | Exact hash/provenance and stale checkpoint/alias model invalidation demonstrated. |
-| S03-AC05 | P | C01-R5; IMMUTABLE-SEALED-MAPPING; evidence/sprint-06-cancel.json | Actual cancellation/source replacement/lease mechanics; hostile/default active truncation and combined map-failure/unload pressure recovery not fully qualified. |
+| S03-AC05 | A | docs/evidence/session-map-fault-s71-local.json | Actual Tiny Linux native post-reservation ENOMEM12 via child-only restored RLIMIT_AS, no ready mapping and FD baseline after failure; same-process recovery, stale disposable source replacement refusal, deferred active lease and new reader refusal, actual unmap/release zero ledger, interrupted loading SIGTERM/no output and exact generation recovery, sealed hostile disposable test. Explicit cooperative default active hostile truncation unsupported; no physical device claim. |
 | S03-AC06 | A | evidence/sprint-05.md; PORTABILITY; C01-R6 | Actual CPU parse/hash measurements and independent tensor identity qualified; no laptop claim. |
 | S04-AC01 | A | C03-R1/R6; MOE-RESIDENT-WITNESS; QWEN2-PINNED-WITNESS | Exact selected architecture roles and full pinned CPU runs; unknown architectures refused. |
 | S04-AC02 | A | evidence/sprint-05.md; SPECIAL-TOKEN-POLICY; sprint-36-special-tokens.json | 127 reference Unicode/template comparisons plus current pinned token policy witness. |
@@ -86,7 +86,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S08-AC02 | A | CPU-RESOURCE-REFUSAL; IMMUTABLE-SEALED-MAPPING; TYPED-PAGED-KV | Actual bounded CPU state scratch/lease proof; physical GPU ownership separate S08-AC03. |
 | S08-AC03 | X | DESKTOP-OPENCL | No real qualified GPU fence and numerical gate. |
 | S08-AC04 | P | CHECKPOINTS; CPU-RESOURCE-REFUSAL; sprint-06-cancel.json | CPU transaction/retry/recovery proven; integrated GPU fallback/device failure not verified. |
-| S08-AC05 | P | PREFILL-OPT-WITNESS; NEGATIVE-RESULTS | Optional capture absent/refused; measured cloud fused/prefill evidence, repeatable whole-token fusion benefit/disable decision not complete for enabled methods. |
+| S08-AC05 | A | docs/evidence/fusion-ablation-s71-local.json | Actual exact pinned LFM resident matched pair-fusion/no-fusion short and longer 12 runs, 360 genuine paired calls, full available logits/raw KV/recurrent and IDs exact, ordinary fast oracle. Predeclared every-pair >=5% both workloads fails (longer -12.27%/+4.32%/+5.42%); automatic promotion explicitly rejected, selectable diagnostic retained, capture refused before model I/O. No physical GPU/speed claim. |
 | S08-AC06 | A | docs/evidence/graph-critical-s70.json | Four actual complete Tiny scalar/fast serial critical paths113 nodes each, independent operator and measured gap reconstruction; exact logical packed/KV bytes, mapped/reserved/RSS and observer cap, two truncated cap4 paths with explicit drops, eight refusals, paired tracing times and exact state/logits/IDs across12 runs. No private prompt/output/digest, opaque queue/scratch unknown and physical GPU trace separately held. |
 | S09-AC01 | X | DESKTOP-OPENCL; QUALIFICATION-MATRIX | CPU path exists, actual physical GPU/offload template qualification absent. |
 | S09-AC02 | A | MOE-RESIDENT-WITNESS; evidence/sprint-05.md; sprint-13-moe-five-pair.json | Selected actual sublayer all 2048 outputs plus actual full CPU model and mixed route fixture; no GPU numeric qualification implied. |

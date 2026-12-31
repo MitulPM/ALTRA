@@ -16,7 +16,11 @@ pub linear struct MappedModel {
     priv reader: altra.policy.Ticket
 }
 
-pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
+// Pending ownership is private: no caller can observe a partially admitted
+// model. Separate reserve from kernel map so the explicit fault witness can
+// exercise the identical native finish path under a real child-only limit.
+priv linear struct PendingModel {fd:std.os.Fd,path:str,observed:std.sys.Stat,workspace:u64,ledger:altra.policy.Ledger,lease:altra.policy.LeaseId}
+priv fn prepare(path: str, limit: u64, workspace: u64) -> PendingModel
     needs { std.sys.Fs, std.sys.Clock ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.policy.AdmissionError} {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
@@ -35,6 +39,12 @@ pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
     let ledger = altra.policy.ledger_new(move budget, 2, 2)?
     let claim = altra.policy.Bytes {host: altra.policy.add_checked(st.len, workspace)?, device: 0, pinned: 0}
     let lease = altra.policy.reserve(mut ledger, claim, .Mandatory)?
+    PendingModel{fd:move fd,path:path.clone(),observed:st,workspace:workspace,ledger:move ledger,lease:lease}
+}
+priv fn finish(move pending:PendingModel)->MappedModel needs {std.sys.Fs} fails {std.sys.IoError,altra.policy.AdmissionError}{
+    let PendingModel{fd,path,observed:st,workspace,ledger,lease}=move pending
+    errdefer{std.sys.Fs.close_quiet(move fd)}
+    errdefer{let _:Option<()>=try altra.policy.retire(mut ledger,lease)}
     let mapped = std.sys.Fs.mmap_ro_fd(fd)?
     errdefer { let _ = try std.ReadMap.close(move mapped) }
     let after = std.sys.Fs.stat_fd(fd)?
@@ -43,6 +53,10 @@ pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
     altra.policy.mark_ready(mut ledger, lease)?
     let reader = altra.policy.retain_read(mut ledger, lease)?
     MappedModel {map: move mapped,fd:move fd, path:path.clone(), observed:st,sealed:false,workspace:workspace, ledger: move ledger, lease, reader}
+}
+pub fn open(path:str,limit:u64,workspace:u64)->MappedModel needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError,altra.policy.AdmissionError}{
+    let pending=prepare(path,limit,workspace)?
+    finish(move pending)?
 }
 
 // Explicit, bounded Linux kernel-sealed anonymous memfd snapshot. This is

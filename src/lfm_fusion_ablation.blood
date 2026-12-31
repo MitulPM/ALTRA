@@ -1,0 +1,103 @@
+namespace altra.lfm
+
+// Compare exact existing ordinary fast and explicit fused-mode schedules.
+// No alternative graph, no automatic fusion/capture promotion.
+priv struct FusionPass{
+    pub paired:bool
+    pub elapsed:u64
+    pub total:u64
+    pub pair_calls:u64
+    pub position:u64
+    pub state_payload:u64
+    pub rss:Option<u64>
+    pub peak_rss:Option<u64>
+    pub rows:Vec<str>
+    pub ids:Vec<u64>
+}
+priv fn fusion_step(p:CompiledProgram,mut state:State,id:u64,workers:u64,head:bool,paired:bool,mut metrics:GraphMetrics)->Vec<f32>
+ needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs}
+ fails {LfmError,altra.cpu.CpuError}{
+    if !state.valid||!program_unchanged(p){fail .BadTensor}
+    let trace=Vec.new<u64>();let runtime:Option<altra.gpu.Q8GraphRuntime>=.None
+    defer{let _=graph_runtime_close(move runtime)}
+    let result=step_core(program_view(p),p.graph,mut state,id,true,workers,head,false,mut trace,0,0,paired,false,false,false,false,false,false,mut runtime,mut metrics)?
+    if !program_unchanged(p){fail .BadTensor};result
+}
+priv fn fusion_row(s:State,logits:[f32],head:bool)->str{
+    "{\"position\":${s.position},\"head_executed\":$head,\"full_logits_sha256\":${if head{std.json.encode(dense_range_f32(logits))}else{"null"}},\"raw_kv_sha256\":${std.json.encode(altra.kv.raw_payload_digest(s.kv))},\"committed_recurrent_sha256\":${std.json.encode(dense_range_f32(s.conv))}}"
+}
+priv fn fusion_pass(p:CompiledProgram,prompt:[u64],steps:u64,workers:u64,paired:bool)->FusionPass
+ needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs}
+ fails {LfmError,altra.cpu.CpuError}{
+    let state=state_new(prompt.len()+steps)?
+    let metrics=graph_metrics_new();let logits=Vec.new<f32>();let rows=Vec.new<str>();let ids=Vec.new<u64>()
+    let elapsed:u64=0
+    let started=std.perf.now_ns()
+    for i in 0..prompt.len(){
+        let head=i+1==prompt.len()
+        let t=std.perf.now_ns()
+        logits=fusion_step(p,mut state,prompt[i],workers,head,paired&&head,mut metrics)?
+        elapsed+=std.perf.now_ns()-t
+        rows.push(fusion_row(state,logits,head))
+    }
+    for i in 0..steps{
+        let t=std.perf.now_ns()
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{fail .NonFinite}
+        ids.push(next)
+        if next==124900||i+1==steps{elapsed+=std.perf.now_ns()-t;break}
+        logits=fusion_step(p,mut state,next,workers,true,paired,mut metrics)?
+        elapsed+=std.perf.now_ns()-t
+        rows.push(fusion_row(state,logits,true))
+    }
+    let total=std.perf.now_ns()-started
+    let m=altra.telemetry.memory()
+    FusionPass{paired:paired,elapsed:elapsed,total:total,pair_calls:metrics.completed_projection_pairs,position:state.position,state_payload:state_resident_bytes(state),rss:m.rss_bytes,peak_rss:m.peak_rss_bytes,rows:move rows,ids:move ids}
+}
+priv fn fusion_pass_json(r:FusionPass)->str{
+    let out="{\"mode\":${std.json.encode(if r.paired{"paired"}else{"separate"})},\"whole_token_compute_ns\":${r.elapsed},\"diagnostic_wall_ns\":${r.total},\"completed_projection_pairs\":${r.pair_calls},\"position\":${r.position},\"actual_state_payload_bytes\":${r.state_payload},\"observed_process_rss_bytes\":${dense_range_num(r.rss)},\"cumulative_process_peak_rss_bytes\":${dense_range_num(r.peak_rss)},\"token_ids\":["
+    for i in 0..r.ids.len(){if i>0{out.push(",")};out.push("${r.ids[i]}")}
+    out.push("],\"boundaries\":[")
+    for i in 0..r.rows.len(){if i>0{out.push(",")};out.push(r.rows[i])}
+    out.push("]}");out
+}
+pub fn fusion_ablation(path:str,sha:str,steps:u64,workers:u64,mode:str,raw:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+ fails {std.sys.IoError,LfmError,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if mode=="capture"{std.sys.Stdio.eprintln("Graph capture explicitly unavailable on the native CPU reference; no fallback.");return 2}
+    if mode!="profile"||sha!=DENSE_RANGE_SHA||steps==0||steps>4||raw.len()==0||raw.len()>16||(workers!=1&&workers!=2){return 2}
+    if std.tasks.Tasks.width()<workers||altra.unified.effective_workers(workers,altra.host.discover())!=workers{return 2}
+    if std.os.linux()&&!altra.cpu_topology.validate_policy("inherit",workers,"inherit","inherit","cpu","cpu",workers){return 2}
+    let ids=Vec.new<u64>()
+    for t in raw{let .Some(id):Option<u64>=try std.num.parse_u64(t) else{return 2};if id>=128000{return 2};ids.push(id)}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
+    if st.kind!=.File||st.len!=2874779648{return 2}
+    let context=ids.len()+steps
+    let state_bytes=state_payload_bytes(context)?
+    let workspace=256*1024*1024+state_bytes
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<st.len+workspace+256*1024*1024{return 2}
+    let map=altra.session.open(path,st.len,workspace)?
+    let program=program_compile(move map)?
+    defer{let _:Option<()>=try program_close(move program)}
+    let .Some(digest)=program_digest(program) else{return 2}
+    if std.enc.hex_32(digest)!=sha{return 2}
+    let acc=program_accounting(program)?
+    let .Some(binary)=altra.calibration_certificate.self_digest() else{return 2}
+    let order:Vec<bool>=[false,true,true,false,false,true]
+    let passes=Vec.new<FusionPass>()
+    for paired in order{passes.push(fusion_pass(program,ids,steps,workers,paired)?)}
+    let parity=true;let wins=true
+    for r in passes{
+        if r.rows!=passes[0].rows||r.ids!=passes[0].ids||r.position!=passes[0].position||r.state_payload!=passes[0].state_payload{parity=false}
+        if r.pair_calls!=(if r.paired{r.ids.len()*30}else{0}){return 2}
+    }
+    for pair in 0..3{
+        let off=if passes[pair*2].paired{passes[pair*2+1].elapsed}else{passes[pair*2].elapsed}
+        let on=if passes[pair*2].paired{passes[pair*2].elapsed}else{passes[pair*2+1].elapsed}
+        if on.to_f64()>off.to_f64()*0.95{wins=false}
+    }
+    if !program_unchanged(program){return 2}
+    let out="{\"schema\":1,\"kind\":\"actual-dense-whole-token-fusion-ablation\",\"binary_sha256\":${std.json.encode(binary)},\"model_sha256\":${std.json.encode(sha)},\"workers\":$workers,\"context\":$context,\"prompt_count\":${ids.len()},\"requested_steps\":$steps,\"paired_order\":\"AB BA AB\",\"ordinary_schedule\":\"skip-unused-prefill-head; pair-only-terminal-and-decode\",\"resident_model_shared\":true,\"all_actual_state_and_logits_and_output_exact\":$parity,\"every_pair_at_least_five_percent_benefit\":$wins,\"candidate_eligible_on_this_host\":${parity&&wins},\"automatic_promotion\":false,\"capture_available\":false,\"admitted_workspace_bytes\":${acc.workspace_reserved},\"mapped_bytes\":${acc.mapped_bytes},\"reserved_state_bytes\":$state_bytes,\"physical_gpu_qualified\":false,\"passes\":["
+    for i in 0..passes.len(){if i>0{out.push(",")};out.push(fusion_pass_json(passes[i]))}
+    out.push("]}\n");std.sys.Stdio.write_out(out)?
+    0
+}

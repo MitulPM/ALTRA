@@ -145,6 +145,31 @@ def native_ready(process,stderr,timeout=90):
         if process.poll() is not None or stderr.eof.is_set():break
     return None
 
+class ActiveGuardServer(http.server.ThreadingHTTPServer):
+    """Track accepted handlers before spawning, so teardown cannot race them."""
+    daemon_threads=True
+    def __init__(self,*args):
+        super().__init__(*args);self.active=0;self.completed=0;self.condition=threading.Condition()
+    def process_request(self,request,address):
+        with self.condition:self.active+=1
+        try:super().process_request(request,address)
+        except BaseException:
+            with self.condition:self.active-=1;self.condition.notify_all()
+            raise
+    def process_request_thread(self,request,address):
+        try:super().process_request_thread(request,address)
+        finally:
+            with self.condition:self.active-=1;self.completed+=1;self.condition.notify_all()
+    def drain(self,timeout):
+        start=time.monotonic();self.shutdown()
+        with self.condition:
+            before=self.active
+            drained=self.condition.wait_for(lambda:self.active==0,timeout=timeout)
+            return {"active_at_join":before,"active_after_join":self.active,"completed_handlers":self.completed,
+                    "all_handlers_joined":drained,"wait_seconds":time.monotonic()-start,"bound_seconds":timeout}
+    def state(self):
+        with self.condition:return {"active":self.active,"completed":self.completed}
+
 def run():
     base={'schema':1,'official_release':'v2.7.0','official_archive_sha256':'da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60','official_archive_bytes':131118988,'actual_agent_started':False,'native_requests':0,'named_host_accepted':False,'cloud_fallback':False,'real_credentials_used':False}
     try:base['isolation']=preflight()
@@ -158,7 +183,7 @@ def run():
     native_initial_cgroup=native_memory()
     p=subprocess.Popen([str(B),'serve-local-qwen-api-context',str(Q),'0','24','768','736','32'],env={**baseenv,'ALTRA_HTTP_TOKEN':key},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
     stderr=NativePipe(p.stderr,stderr=True);stdout=NativePipe(p.stdout)
-    calls=[];answers=[];proxy=None;thread=None;result=None
+    calls=[];answers=[];proxy=None;thread=None;result=None;drain_result=None;agent_exit_ns=None;teardown_ns=None
     try:
         # Scope independent native server and official agent process-group cleanup.
         # Never share the harness group; no privilege/network/tool changes.
@@ -167,6 +192,8 @@ def run():
         native=native_ready(p,stderr)
         if native is None:raise RuntimeError('native_listener_not_ready')
         class Guard(http.server.BaseHTTPRequestHandler):
+            def setup(self):
+                super().setup();self.connection.settimeout(130)
             def log_message(self,*args):pass
             def do_GET(self):self.send_error(403)
             def do_POST(self):
@@ -185,45 +212,69 @@ def run():
                     calls.append({**row,'guard_refusal':True,'reason':'model_or_tool_declarations'});self.send_error(422);return
                 c=http.client.HTTPConnection('127.0.0.1',native,timeout=130)
                 row['native_running_before_forward']=p.poll() is None
-                row['native_forward_attempted']=True;forward_started=time.monotonic()
+                row['native_forward_attempted']=True;forward_started=time.monotonic();row['native_forward_start_ns']=time.monotonic_ns()
                 try:
                     # Raw actual wrapper payload is forwarded unchanged.
                     c.request('POST',self.path,body=raw,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
                     r=c.getresponse();typ=r.getheader('Content-Type','');row.update(native=True,native_status=r.status,content_type=typ)
-                    self.send_response(r.status);self.send_header('Content-Type',typ);self.send_header('Connection','close')
+                    row['native_response_headers_ns']=time.monotonic_ns()
+                    # Finish reading the *same* bounded native transaction even
+                    # when the agent abandons its downstream socket. Such a
+                    # diagnostic is never considered delivered or accepted.
+                    downstream=True
+                    try:
+                        self.send_response(r.status);self.send_header('Content-Type',typ);self.send_header('Connection','close')
+                        if typ.startswith('text/event-stream'):self.end_headers()
+                    except OSError:downstream=False
                     if typ.startswith('text/event-stream'):
-                        self.end_headers();parts=[];done=False;proof=hashlib.sha256()
+                        parts=[];done=False;proof=hashlib.sha256();size=0
                         while True:
-                            chunk=r.readline()
+                            if size>=65536 or time.monotonic()-forward_started>130:raise RuntimeError('native_response_bound')
+                            chunk=r.readline(65536-size+1)
                             if not chunk:break
-                            proof.update(chunk);self.wfile.write(chunk);self.wfile.flush()
+                            size+=len(chunk)
+                            if size>65536:raise RuntimeError('native_response_bound')
+                            proof.update(chunk)
+                            if downstream:
+                                try:self.wfile.write(chunk);self.wfile.flush()
+                                except OSError:downstream=False
                             if chunk.startswith(b'data: '):
                                 msg=chunk[6:].strip()
-                                if msg==b'[DONE]':done=True
+                                if msg==b'[DONE]':
+                                    done=True;row['native_done_monotonic_ns']=time.monotonic_ns()
+                                    if downstream:row['downstream_complete_monotonic_ns']=time.monotonic_ns()
                                 else:
                                     event=json.loads(msg)
                                     if event.get('usage') is not None:row['usage']=event['usage']
                                     for ch in event.get('choices',[]):
                                         part=ch.get('delta',{}).get('content')
                                         if isinstance(part,str):parts.append(part)
-                        txt=''.join(parts);row.update(response_sha256=proof.hexdigest(),native_done=done,answer_matches=txt.strip()=='7')
+                        txt=''.join(parts);row.update(response_sha256=proof.hexdigest(),native_done=done,answer_matches=txt.strip()=='7',native_response_bytes=size)
                         if done:answers.append(txt)
+                        downstream=downstream and done
                     else:
-                        data=r.read(65536);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
-                        j=json.loads(data);row['response_sha256']=digest(data)
+                        data=r.read(65537)
+                        if len(data)>65536:raise RuntimeError('native_response_bound')
+                        j=json.loads(data);row['response_sha256']=digest(data);row['native_response_bytes']=len(data);row['native_done']=True;row['native_done_monotonic_ns']=time.monotonic_ns()
                         if r.status==200:
                             txt=j['choices'][0]['message']['content'];answers.append(txt);row.update(answer_matches=txt.strip()=='7',usage=j['usage'])
                         else:row['native_error_code']=j.get('error',{}).get('code')
-                    row['native_forward_elapsed_seconds']=time.monotonic()-forward_started;calls.append(row)
+                        if downstream:
+                            try:
+                                self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);self.wfile.flush()
+                            except OSError:downstream=False
+                    row['downstream_delivery_complete']=downstream
+                    if downstream and 'downstream_complete_monotonic_ns' not in row:row['downstream_complete_monotonic_ns']=time.monotonic_ns()
+                    row['native_forward_elapsed_seconds']=time.monotonic()-forward_started;row['native_forward_end_ns']=time.monotonic_ns();calls.append(row)
                 except Exception as e:
                     # Observe before cleanup: do not confuse intentional final
                     # SIGTERM with an unexpected listener disconnect/death.
                     if isinstance(e,(http.client.RemoteDisconnected,ConnectionResetError,BrokenPipeError)) and p.poll() is None:
                         try:p.wait(timeout=.25)
                         except subprocess.TimeoutExpired:pass
-                    calls.append({**row,'transport_error':type(e).__name__,'native_forward_elapsed_seconds':time.monotonic()-forward_started,'native_process_at_transport_error':native_snapshot(p,stderr,stdout)})
+                    calls.append({**row,'transport_error':type(e).__name__,'native_forward_elapsed_seconds':time.monotonic()-forward_started,'native_forward_end_ns':time.monotonic_ns(),'downstream_delivery_complete':False,'native_process_at_transport_error':native_snapshot(p,stderr,stdout)})
                 finally:c.close()
-        proxy=http.server.ThreadingHTTPServer(('127.0.0.1',0),Guard);port=proxy.server_address[1];thread=threading.Thread(target=proxy.serve_forever,daemon=True);thread.start()
+        proxy=ActiveGuardServer(('127.0.0.1',0),Guard);port=proxy.server_address[1];thread=threading.Thread(target=proxy.serve_forever,daemon=True);thread.start()
         fixture=Path('/work/example.txt');fixture.write_text('ALTRA_CANARY=7\n');fixture.chmod(0o444);before=sha(fixture)
         policies=[{'action':'provider.use','resource':'*','effect':'deny'},{'action':'provider.use','resource':'altra','effect':'allow'}]+[{'action':a,'resource':'*','effect':'deny'} for a in ['tool.use','integration.connect','integration.use','mcp.use','skill.use','plugin.use','websearch.use','experimental.server.pair']]+[{'action':'integration.use','resource':'altra','effect':'allow'}]
         # Native official built-in provider. No third-party npm package can
@@ -234,20 +285,28 @@ def run():
             res=subprocess.run([str(A),'run','--standalone','--format','json','--agent','localcheck','--model','altra/'+MODEL,'--file','example.txt','What is ALTRA_CANARY in the attached example? Reply only the number.'],cwd='/work',env={**baseenv,'ALTRA_LOCAL_KEY':key},stdin=subprocess.DEVNULL,capture_output=True,timeout=220,start_new_session=True)
             out,err,rc=res.stdout,res.stderr,res.returncode
         except subprocess.TimeoutExpired as e:out,err,rc=e.stdout or b'',e.stderr or b'',124
+        agent_exit_ns=time.monotonic_ns()
+        # No new requests after actual agent exit. Keep native alive until
+        # already-accepted handlers either finish or exhaust a bounded join.
+        drain_result=proxy.drain(145)
+        proxy.server_close();thread.join(timeout=5)
         events=[]
         for line in out.splitlines():
             try:j=json.loads(line)
             except Exception:continue
             if isinstance(j,dict):events.append(str(j.get('type','')))
-        native_count=sum(bool(x.get('native')) for x in calls);native_ok=sum(bool(x.get('native_status')==200) for x in calls)
+        for x in calls:
+            x['delivered_before_agent_exit']=bool(x.get('downstream_delivery_complete') and x.get('downstream_complete_monotonic_ns',agent_exit_ns+1)<=agent_exit_ns)
+        native_count=sum(bool(x.get('native')) for x in calls);native_http_200=sum(bool(x.get('native_status')==200) for x in calls);native_ok=sum(bool(x.get('native_status')==200 and x.get('native_done') and x.get('delivered_before_agent_exit')) for x in calls)
         unchanged=sha(fixture)==before;tool_event=any('tool' in e.lower() for e in events)
-        accepted=rc==0 and native_ok==1 and all(0<x.get('usage',{}).get('completion_tokens',0)<=32 and x.get('usage',{}).get('prompt_tokens')==x.get('native_prompt_diagnostic',{}).get('rendered_prompt_tokens') for x in calls if x.get('native_status')==200) and len(answers)==1 and answers[0].strip()=='7' and unchanged and not tool_event and all(x.get('native') or (x.get('guard_refusal') and x.get('reason')=='model_or_tool_declarations' and x.get('actual_model')==MODEL and x.get('tool_declarations')) for x in calls)
-        result={**base,'status':'accepted_read_only_named_host' if accepted else 'observed_named_host_not_accepted','named_host_accepted':accepted,'native_requests':native_count,'native_successes':native_ok,'native_calls':calls,'agent_exit':rc,'agent_event_types':events,'agent_stdout_sha256':digest(out),'agent_stderr_sha256':digest(err),'fixture_unchanged':unchanged,'tool_event_observed':tool_event,'actual_answer_match':len(answers)==1 and answers[0].strip()=='7'}
+        accepted=drain_result['all_handlers_joined'] and rc==0 and native_ok==1 and all(0<x.get('usage',{}).get('completion_tokens',0)<=32 and x.get('usage',{}).get('prompt_tokens')==x.get('native_prompt_diagnostic',{}).get('rendered_prompt_tokens') for x in calls if x.get('native_status')==200 and x.get('native_done') and x.get('delivered_before_agent_exit')) and len(answers)==1 and answers[0].strip()=='7' and unchanged and not tool_event and all(x.get('native') or (x.get('guard_refusal') and x.get('reason')=='model_or_tool_declarations' and x.get('actual_model')==MODEL and x.get('tool_declarations')) for x in calls)
+        result={**base,'status':'accepted_read_only_named_host' if accepted else 'observed_named_host_not_accepted','named_host_accepted':accepted,'native_requests':native_count,'native_successes':native_ok,'native_http_200_responses':native_http_200,'native_calls':list(calls),'active_handler_drain':drain_result,'agent_exit_monotonic_ns':agent_exit_ns,'agent_exit':rc,'agent_event_types':events,'agent_stdout_sha256':digest(out),'agent_stderr_sha256':digest(err),'fixture_unchanged':unchanged,'tool_event_observed':tool_event,'actual_answer_match':len(answers)==1 and answers[0].strip()=='7'}
     except Exception as e:
         result={**base,'status':'blocked_native_listener_or_harness','named_host_accepted':False,'failure_type':type(e).__name__,'native_calls':calls}
     finally:
-        if proxy:proxy.shutdown();proxy.server_close()
+        if proxy and drain_result is None:drain_result=proxy.drain(145);proxy.server_close()
         if thread:thread.join(timeout=5)
+        teardown_ns=time.monotonic_ns();handlers_at_teardown=proxy.state() if proxy else None
         before_cleanup=native_snapshot(p,stderr,stdout);cleanup='already_exited'
         if p.poll() is None:
             cleanup='terminate'
@@ -261,6 +320,9 @@ def run():
         if result is not None:
             events_before=native_initial_cgroup['memory.events'];events_after=final['cgroup']['memory.events']
             delta={k:events_after[k]-v if v is not None and events_after[k] is not None and events_after[k]>=v else None for k,v in events_before.items()}
-            result['native_process_diagnostics']={'before_start_cgroup':native_initial_cgroup,'before_cleanup':before_cleanup,'cleanup_action':cleanup,'after_cleanup':final,'cgroup_memory_event_delta':delta,'forward_attempts':sum(bool(x.get('native_forward_attempted')) for x in calls),'raw_native_output_retained':False}
+            result['active_handler_drain']=drain_result
+            result['agent_exit_monotonic_ns']=agent_exit_ns
+            result['native_teardown_start_monotonic_ns']=teardown_ns
+            result['native_process_diagnostics']={'before_start_cgroup':native_initial_cgroup,'before_cleanup':before_cleanup,'cleanup_action':cleanup,'after_cleanup':final,'cgroup_memory_event_delta':delta,'forward_attempts':sum(bool(x.get('native_forward_attempted')) for x in calls),'handlers_at_native_teardown':handlers_at_teardown,'raw_native_output_retained':False}
     return result
 if __name__=='__main__':print(json.dumps(run(),indent=2))

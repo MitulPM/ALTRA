@@ -882,6 +882,8 @@ priv fn execute_runtime(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:Sta
     let head_dim=p.hidden/p.heads
     let x=embedding(fd,g.embed,token,observed.len,mut b)?
     let next_conv=Vec.filled<f32>(p.moe.layers*p.hidden,0.0)
+    let route_weights=Vec.new<f32>()
+    let static_cpu=altra.moe_placement.cpu_pair_workers(placement)>0
     let routes=Vec.with_capacity<u64>((p.moe.layers-p.moe.dense_leading)*p.moe.topk)
     for i in 0..g.layers.len() {
         if std.tasks.scope_cancelled() {fail altra.cpu.CpuError.Cancelled}
@@ -957,6 +959,7 @@ priv fn execute_runtime(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:Sta
                 gpu_fallbacks+=routed.gpu_fallbacks
                 if routed.largest_range>b.largest {b.largest=routed.largest_range}
                 for id in routed.route.ids {routes.push(id)}
+                if static_cpu{for weight in routed.route.weights{route_weights.push(weight)}}
                 for j in 0..p.hidden {x[j]+=routed.output[j]}
             }
         }
@@ -983,7 +986,10 @@ priv fn execute_runtime(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:Sta
     }
     state.position+=1
     actual_read=b.used-logical_expert+expert_actual
-    let proof:Option<str>=if audit{.Some(runtime_step_proof(pos,token,routes,x,logits))}else{.None}
+    let proof:Option<str>=if audit{
+        let base=runtime_step_proof(pos,token,routes,x,logits)
+        if static_cpu{.Some("${base[0..base.len()-1]},\"route_weights_f32le_sha256\":${std.json.encode(raw_f32_sha(route_weights))},\"keys_f32le_sha256\":${std.json.encode(raw_f32_sha(state.keys))},\"values_f32le_sha256\":${std.json.encode(raw_f32_sha(state.values))},\"conv_f32le_sha256\":${std.json.encode(raw_f32_sha(state.conv))}}")}else{.Some(base)}
+    }else{.None}
     RuntimeStepResult {proof,logits:move logits,actual_bytes:actual_read,logical_bytes:b.used,
         largest_range:b.largest,routed_count:routes.len(),gpu_pairs:gpu_pairs,gpu_fallbacks:gpu_fallbacks,prefetch_bytes:prefetch_bytes}
 }

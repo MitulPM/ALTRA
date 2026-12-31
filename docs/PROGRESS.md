@@ -1,9 +1,9 @@
-# Current development acceptance (S70)
+# Current development acceptance (S71)
 
-- Expansion: **127/180 accepted (70.6%)**, 37 partial, 16 open; original 83-partial cohort 35 remain (new closure was originally open).
-- Frozen v8: **58/112 scoped criteria**; 21 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
-- S70: 554 native tests, 62 independent and 13 independent package cleanup tests. Actual two-model optional UI and standalone preset plans; actual MoE route capacity replay with all baselines/oracle; real Tiny serial critical-path trace and bounded profiling. S69 hosted full-source AWQ selected projections and two-model sandboxed browser passed; actual macOS installed sparse APFS range proof passed with guarded backing and cleanup.
-- Whole official GPTQ conversion, Mac Accelerate and broader calibrated scheduler/agent workflow are not yet accepted; real physical laptop GPU/driver/thermal and comparative performance remain external. No release or universal speed claim.
+- Expansion: **127/180 accepted (70.6%)**, 38 partial, 15 open; original 83-partial cohort 35 remain. Advanced UI moved open→partial, not accepted.
+- Frozen v8: **61/112 scoped criteria**; 18 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
+- S71: 554 native and 62 independent tests plus package policy checks; actual post-reservation ENOMEM/recovery/lease retirement, exact measured Tiny calibrated graph, paired LFM fusion gate (automatic promotion rejected), actual advanced local UI. S70 hosted whole official GPTQ conversion independently checked494,032,768 values and three raw comparator pairs; actual Nix package lifecycle and native macOS Accelerate output head all28 independent rows passed.
+- Full official AWQ conversion, broader quantized formats, static MoE matched CPU scheduling, agent interoperability and active thermal controls remain unqualified. Real physical laptop GPU/driver/thermal qualification and competitive performance remain external. No release claim.
 
 # Historical frozen v8 source-scope reconciliation
 

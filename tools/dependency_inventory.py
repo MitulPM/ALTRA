@@ -13,6 +13,8 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-AWQ/resolve/db09cd27ead7fee40cdee309693cf83601b9c899/tokenizer.json": ("c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539","Apache-2.0 publisher model card","qualification metadata only"),
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-AWQ/resolve/db09cd27ead7fee40cdee309693cf83601b9c899/tokenizer_config.json": ("5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583","Apache-2.0 publisher model card","qualification metadata only"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/tokenizer.json": ("22bfef58b74d2fa40f402ac0c8d638d9e54d12137da2e2c7e9f32a1e7534e42f","Apache-2.0 publisher model card","qualification metadata only"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/tokenizer_config.json": ("e655ea4ae4391d0d1ff98f4483206cd8f0e99dd25f79ee82d791dcea73ca2367","Apache-2.0 publisher model card","qualification metadata only"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-AWQ/resolve/db09cd27ead7fee40cdee309693cf83601b9c899/config.json": ("bd20ae34a91eb38230b870d39f56677d1cda1e8b6688ad627e6efb6ca9f44090","Apache-2.0 publisher model card","qualification metadata only"),

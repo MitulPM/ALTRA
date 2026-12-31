@@ -1,0 +1,63 @@
+namespace altra.session
+// Explicit Linux disposable process diagnostic; no automatic production
+// fault injection or kernel resource mutation inside ALTRA. An independent
+// parent observes actual phases and changes only this child's soft RLIMIT_AS.
+priv fn fault_ack(value:u8)->bool needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let b=std.bytes.Bytes.new();let n=std.sys.Stdio.read_in(mut b)?;n==1&&b.view_of()==[value]
+}
+priv fn fault_finish(move p:PendingModel)->bool needs {std.sys.Fs} fails {std.os.Errno,altra.policy.AdmissionError}{
+    let denied=try {
+        let recovered=finish(move p)?
+        close(move recovered)?
+        false
+    } catch {std.sys.IoError{kind:k,..}=>k==.Other{code:12},_=>?}
+    denied
+}
+priv fn fault_retire(move m:MappedModel)->bool needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.os.Errno,altra.policy.AdmissionError}{
+    let MappedModel{map,fd,path,observed:st,sealed:_,workspace:_,ledger,lease,reader}=move m
+    defer{std.sys.Fs.close_quiet(move fd)}
+    errdefer{let _=try std.ReadMap.close(move map)}
+    // Real mapping still exists and its owner has the original read ticket.
+    let before=altra.policy.ledger_summary(ledger)?
+    if before.readers!=1||before.ready.host!=st.len||map.len()!=st.len||map.view_of()[0..4]!=[71u8,71,85,70]{let _=try std.ReadMap.close(move map);return false}
+    altra.policy.retire(mut ledger,lease)?
+    let after=altra.policy.ledger_summary(ledger)?
+    let rejected=try altra.policy.retain_read(mut ledger,lease)
+    if rejected is .Ok(ticket){altra.policy.release_read(mut ledger,ticket)?;let _=try std.ReadMap.close(move map);return false}
+    if rejected!=.Err(.WrongStage)||after.readers!=1||after.retired.host!=st.len||after.ready.host!=0||(try std.sys.Fs.lstat(path))==.Ok(st){let _=try std.ReadMap.close(move map);return false}
+    // Existing reader may finish using old immutable inode; no new reader
+    // can be admitted after retirement. Never write/truncate the old inode.
+    if map.view_of()[0..4]!=[71u8,71,85,70]{let _=try std.ReadMap.close(move map);return false}
+    std.sys.Stdio.eprintln("ALTRA map-fault stage=retired-active bytes=${after.retired.host} readers=${after.readers} new_reader_refused=true")
+    let ack=try fault_ack(85u8)
+    let closed:Option<()>=try std.ReadMap.close(move map);if closed.is_none(){return false}
+    if (try altra.policy.release_read(mut ledger,reader)).is_err(){return false}
+    let .Ok(end)=try altra.policy.ledger_summary(ledger) else{return false}
+    ack==.Ok(true)&&end.ready.host==0&&end.reserved.host==0&&end.allocated.host==0&&end.retired.host==0&&end.readers==0&&end.fences==0
+}
+pub fn mapping_fault_proof(path:str,sha:str)->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError,std.os.Errno,altra.policy.AdmissionError}{
+    if !std.os.linux()||std.os.host_cpu()!=.X86_64||sha!=altra.openai_subset.official_sha()||!altra.model_catalog.plain_ancestors(path){return 2}
+    let .Some(f)=altra.local_artifact.fingerprint(path) else{return 2};if f.sha256!=sha||f.bytes==0||f.bytes>64*1024*1024{return 2}
+    std.sys.Stdio.eprintln("ALTRA map-fault stage=baseline")
+    if !fault_ack(80u8)?{return 2}
+    let pending=prepare(path,64*1024*1024,0)?
+    let .Ok(summary)=try altra.policy.ledger_summary(pending.ledger) else{let PendingModel{fd,path:_,observed:_,workspace:_,ledger:_,lease:_}=move pending;std.sys.Fs.close_quiet(move fd);return 2}
+    if summary.reserved.host!=f.bytes||summary.ready.host!=0||summary.readers!=0{let PendingModel{fd,path:_,observed:_,workspace:_,ledger:_,lease:_}=move pending;std.sys.Fs.close_quiet(move fd);return 2}
+    std.sys.Stdio.eprintln("ALTRA map-fault stage=reserved bytes=${summary.reserved.host} ready=0")
+    let proceed=try fault_ack(77u8)
+    if proceed!=.Ok(true){let PendingModel{fd,path:_,observed:_,workspace:_,ledger:_,lease:_}=move pending;std.sys.Fs.close_quiet(move fd);return 2}
+    if !fault_finish(move pending)?{return 2}
+    std.sys.Stdio.eprintln("ALTRA map-fault stage=map-refused errno=12")
+    if !fault_ack(82u8)?{return 2}
+    let recovered=open(path,64*1024*1024,0)?
+    if digest(recovered).is_none()||!unchanged(recovered){close(move recovered)?;return 2}
+    let .Some(actual)=digest(recovered) else{close(move recovered)?;return 2}
+    if std.enc.hex_str(actual)!=sha{close(move recovered)?;return 2}
+    std.sys.Stdio.eprintln("ALTRA map-fault stage=recovered bytes=${f.bytes}")
+    let stale_ack=try fault_ack(83u8)
+    if stale_ack!=.Ok(true)||unchanged(recovered)||digest(recovered).is_some(){close(move recovered)?;return 2}
+    if !fault_retire(move recovered)?{return 2}
+    std.sys.Stdio.eprintln("ALTRA map-fault stage=all-released")
+    if !fault_ack(70u8)?{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"actual_native_mmap_enomem_after_reservation\":true,\"same_process_recovery\":true,\"source_replacement_refused\":true,\"active_reader_retirement_deferred\":true,\"new_reader_refused\":true,\"ledger_zero_after_release\":true,\"model_sha256\":${std.json.encode(sha)},\"partial_model_published\":false}\n")?;0
+}

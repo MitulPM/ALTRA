@@ -980,6 +980,29 @@ priv fn cpu_pair(a:ExpertSpan,aw:[u8],ax:[f32],b:ExpertSpan,bw:[u8],bx:[f32],
     altra.cpu.matvec_gguf(a.ggml_type,aw,ax,mut ao)?
     altra.cpu.matvec_gguf(b.ggml_type,bw,bx,mut bo)?
 }
+priv struct CpuPairChunk{values:Vec<f32>,tid:Option<u64>}
+priv fn cpu_pair_parallel(a:ExpertSpan,aw:[u8],ax:[f32],b:ExpertSpan,bw:[u8],bx:[f32],mut ao:[f32],mut bo:[f32],mut planner:altra.moe_placement.Planner)
+ needs {std.tasks.Tasks,std.sys.Fs} fails {altra.cpu.CpuError}{
+    if std.tasks.Tasks.width()<2||std.tasks.scope_cancelled(){fail .Cancelled}
+    let sample=altra.moe_placement.cpu_pair_sample(planner)
+    let ar=a.rows;let br=b.rows;let ac=a.ggml_type;let bc=b.ggml_type
+    let parts=std.tasks.all_n<CpuPairChunk,altra.cpu.CpuError>(2,2){worker=>
+        try{
+            let values=Vec.filled<f32>(if worker==0{ar}else{br},0.0)
+            if std.tasks.scope_cancelled(){fail .Cancelled}
+            if worker==0{altra.cpu.matvec_gguf(ac,aw,ax,mut values)?}else{altra.cpu.matvec_gguf(bc,bw,bx,mut values)?}
+            if std.tasks.scope_cancelled(){fail .Cancelled}
+            let tid:Option<u64>=.None
+            if sample{let seen:Option<str>=try std.sys.Fs.read_text("/proc/thread-self/stat");if seen is .Some(s){if altra.cpu_priority.parse_stat(s) is .Some(obs){tid=.Some(obs.tid)}}}
+            CpuPairChunk{values:move values,tid:tid}
+        }
+    }
+    let chunks=match move parts{.Ok(xs)=>xs,.Err(e)=>fail e}
+    if chunks.len()!=2||chunks[0].values.len()!=ao.len()||chunks[1].values.len()!=bo.len()||std.tasks.scope_cancelled(){fail .Cancelled}
+    for i in 0..ao.len(){ao[i]=chunks[0].values[i]}
+    for i in 0..bo.len(){bo[i]=chunks[1].values[i]}
+    altra.moe_placement.note_parallel_pair(mut planner,sample,chunks[0].tid,chunks[1].tid)
+}
 priv fn gpu_pair(mut gpu:altra.gpu.Q8GraphRuntime,reverse:bool,
     a:ExpertSpan,aw:[u8],ax:[f32],b:ExpertSpan,bw:[u8],bx:[f32],mut ao:[f32],mut bo:[f32])
     ->altra.gpu.GraphMatvecReport needs {altra.gpu.Loader,altra.gpu.CL,std.sys.Clock}
@@ -996,7 +1019,7 @@ priv fn pair_projection(mut gpu:altra.gpu.Q8GraphRuntime,mut planner:altra.moe_p
     key:altra.moe_placement.Key,io_ns:u64,
     a:ExpertSpan,aw:[u8],ax:[f32],b:ExpertSpan,bw:[u8],bx:[f32])
     -> (Vec<f32>,Vec<f32>,u64,u64)
-    needs {altra.gpu.Loader,altra.gpu.CL,std.sys.Clock}
+    needs {altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.tasks.Tasks,std.sys.Fs}
     fails {altra.cpu.CpuError,altra.gpu.KernelError} {
     let ao=Vec.filled<f32>(a.rows,0.0)
     let bo=Vec.filled<f32>(b.rows,0.0)
@@ -1045,7 +1068,8 @@ priv fn pair_projection(mut gpu:altra.gpu.Q8GraphRuntime,mut planner:altra.moe_p
         altra.moe_placement.observe_commit(mut planner,candidate,elapsed_ns(start),io_ns,pairs==1,fallbacks==1)
     } else {
         let start=std.sys.Clock.now()
-        cpu_pair(a,aw,ax,b,bw,bx,mut ao,mut bo)?
+        if altra.moe_placement.cpu_pair_workers(planner)==2{cpu_pair_parallel(a,aw,ax,b,bw,bx,mut ao,mut bo,mut planner)?}
+        else{cpu_pair(a,aw,ax,b,bw,bx,mut ao,mut bo)?;altra.moe_placement.note_serial_pair(mut planner)}
         altra.moe_placement.observe_commit(mut planner,key,elapsed_ns(start),io_ns,false,false)
     }
     (move ao,move bo,pairs,fallbacks)
@@ -1057,7 +1081,7 @@ priv fn pair_projection(mut gpu:altra.gpu.Q8GraphRuntime,mut planner:altra.moe_p
 pub fn forward_layer_runtime_planned(fd:std.os.Fd,layer:Layer,x:[f32],scope:u64,layer_id:u64,token:u64,
     phase:altra.policy.CachePhase,source:altra.transfer.Source,mut runtime:altra.expert_runtime.Runtime,
     mut gpu:altra.gpu.Q8GraphRuntime,mut planner:altra.moe_placement.Planner,max_range:u64,max_total:u64)
-    -> RuntimeResult needs {std.sys.Fs,std.os.Libc,std.sys.Clock,altra.gpu.Loader,altra.gpu.CL}
+    -> RuntimeResult needs {std.sys.Fs,std.os.Libc,std.sys.Clock,altra.gpu.Loader,altra.gpu.CL,std.tasks.Tasks}
     fails {MoeError,std.sys.IoError,altra.cpu.CpuError,altra.expert_runtime.RuntimeError,
            altra.transfer.TransferError,altra.policy.AdmissionError,altra.forecast.ForecastError,altra.gpu.KernelError} {
     let observed=std.sys.Fs.stat_fd(fd)?
@@ -1149,7 +1173,7 @@ pub fn forward_layer_runtime_planned(fd:std.os.Fd,layer:Layer,x:[f32],scope:u64,
 pub fn forward_layer_runtime(fd:std.os.Fd,layer:Layer,x:[f32],scope:u64,layer_id:u64,token:u64,
     phase:altra.policy.CachePhase,source:altra.transfer.Source,mut runtime:altra.expert_runtime.Runtime,
     mut gpu:altra.gpu.Q8GraphRuntime,hybrid:bool,max_range:u64,max_total:u64)
-    -> RuntimeResult needs {std.sys.Fs,std.os.Libc,std.sys.Clock,altra.gpu.Loader,altra.gpu.CL}
+    -> RuntimeResult needs {std.sys.Fs,std.os.Libc,std.sys.Clock,altra.gpu.Loader,altra.gpu.CL,std.tasks.Tasks}
     fails {MoeError,std.sys.IoError,altra.cpu.CpuError,altra.expert_runtime.RuntimeError,
            altra.transfer.TransferError,altra.policy.AdmissionError,altra.forecast.ForecastError,altra.gpu.KernelError} {
     let mode:altra.moe_placement.Mode=if hybrid {.FixedHybrid}else{.Cpu}

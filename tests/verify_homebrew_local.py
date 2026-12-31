@@ -114,7 +114,11 @@ def cleanup_owned(keg_root,opt_link,fq,tap,before_inventory,before_taps,binsha,e
         # This exact name and tap were absent before, and no new formula
         # except this one exists. No installed dependent was introduced.
         # Skip expensive dependency discovery, never force or autoremoval.
-        call([BREW,"uninstall","--formula","--ignore-dependencies",fq],env,timeout=150)
+        # Disable Homebrew's automatic removal of any unused installed
+        # dependencies for this exact owned keg transaction. The documented
+        # HOMEBREW_NO_AUTOREMOVE control is independent of --ignore-dependencies.
+        cleanup_env={**env,"HOMEBREW_NO_AUTOREMOVE":"1"}
+        call([BREW,"uninstall","--formula","--ignore-dependencies","--verbose",fq],cleanup_env,timeout=150)
     assert not keg_root.exists() and not keg_root.is_symlink()
     assert not opt_link.exists() and not opt_link.is_symlink()
     assert text([BREW,"list","--formula","--versions"],env).splitlines()==before_inventory
@@ -133,7 +137,7 @@ def verify(a):
         sentinel=owner/"retain.txt";sentinel.write_bytes(b"retain exact owner data")
         env={k:v for k,v in os.environ.items() if k in ("HOME","USER","LOGNAME","SHELL","TMPDIR","PATH","LANG","LC_ALL","CI","GITHUB_ACTIONS","RUNNER_OS","RUNNER_TEMP")}
         env.update({"HOMEBREW_NO_AUTO_UPDATE":"1","HOMEBREW_NO_INSTALL_FROM_API":"1","HOMEBREW_NO_ANALYTICS":"1","HOMEBREW_NO_INSTALL_CLEANUP":"1",
-                    "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK":"1","HOMEBREW_NO_INSTALL_UPGRADE":"1","HOMEBREW_CACHE":str(cache),"HOMEBREW_LOGS":str(logs)})
+                    "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK":"1","HOMEBREW_NO_INSTALL_UPGRADE":"1","HOMEBREW_NO_AUTOREMOVE":"1","HOMEBREW_CACHE":str(cache),"HOMEBREW_LOGS":str(logs)})
         version=text([BREW,"--version"],env).splitlines()[0]
         prefix=Path(text([BREW,"--prefix"],env)).resolve();cellar=Path(text([BREW,"--cellar"],env)).resolve()
         assert prefix==Path("/opt/homebrew") and cellar==prefix/"Cellar"
@@ -207,6 +211,13 @@ def verify(a):
             primary_error=repr(exc)
         finally:
             try:cleanup_owned(keg_root,opt_link,fq,tap,before_inventory,before_taps,binsha,env)
+            except subprocess.TimeoutExpired as exc:
+                # Retain only bounded diagnostic identities, never arbitrary
+                # raw diagnostic text or environment values.
+                def diag(v):
+                    raw=v if isinstance(v,bytes) else (v or "").encode()
+                    return {"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"mentions_autoremove":b"autoremove" in raw.lower(),"mentions_uninstall":b"uninstall" in raw.lower()}
+                cleanup_error={"type":"TimeoutExpired","timeout_seconds":exc.timeout,"stdout":diag(exc.stdout),"stderr":diag(exc.stderr)}
             except Exception as exc:cleanup_error=repr(exc)
         if primary_error or cleanup_error:
             # Preserve independent failure and cleanup receipts rather than

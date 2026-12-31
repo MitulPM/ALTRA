@@ -44,12 +44,46 @@ pub struct Planner {
     candidates:Vec<Candidate>
     trial_limit:u64
     stats:Stats
+    cpu_pair_workers:u64
+    cpu_serial_pairs:u64
+    cpu_parallel_pairs:u64
+    cpu_joined:u64
+    cpu_tids:Vec<u64>
+    cpu_samples:u64
+    cpu_unknown:u64
 }
 
 pub fn new(mode:Mode,qualified:bool,trial_limit:u64)->Planner {
     Planner {mode:mode,qualified:qualified,candidates:Vec.with_capacity<Candidate>(128),
-        trial_limit:std.num.min(trial_limit,64),
+        trial_limit:std.num.min(trial_limit,64),cpu_pair_workers:0,cpu_serial_pairs:0,cpu_parallel_pairs:0,cpu_joined:0,cpu_tids:[],cpu_samples:0,cpu_unknown:0,
         stats:Stats{observations:0,trials:0,rejected:0,physical_trials:0,gpu_commits:0,cpu_commits:0,fallback_commits:0}}
+}
+// Versioned static CPU-only schedules; no change to legacy modes.
+pub fn set_cpu_pair_workers(mut p:Planner,n:u64)->bool{
+    if p.mode!=.Cpu||(n!=1&&n!=2)||p.stats.cpu_commits!=0{return false}
+    p.cpu_pair_workers=n;true
+}
+pub fn cpu_pair_workers(p:Planner)->u64{p.cpu_pair_workers}
+pub fn cpu_pair_sample(p:Planner)->bool{p.cpu_parallel_pairs%132==0}
+pub fn note_serial_pair(mut p:Planner){if p.cpu_pair_workers==1{p.cpu_serial_pairs+=1}}
+pub fn note_parallel_pair(mut p:Planner,sample:bool,first:Option<u64>,second:Option<u64>){
+    p.cpu_parallel_pairs+=1;p.cpu_joined+=2
+    if sample{
+        for tid in [first,second]{
+            p.cpu_samples+=1
+            if tid is .Some(t){if !p.cpu_tids.contains(t){p.cpu_tids.push(t)}}else{p.cpu_unknown+=1}
+        }
+    }
+}
+pub fn static_cpu_valid(p:Planner,positions:u64)->bool{
+    let pairs=132*positions
+    p.stats.cpu_commits==pairs&&p.stats.gpu_commits==0&&p.stats.fallback_commits==0&&p.stats.trials==0&&
+        (if p.cpu_pair_workers==1{p.cpu_serial_pairs==pairs&&p.cpu_parallel_pairs==0&&p.cpu_joined==0}
+         else if p.cpu_pair_workers==2{p.cpu_serial_pairs==0&&p.cpu_parallel_pairs==pairs&&p.cpu_joined==2*pairs&&p.cpu_samples==2*positions&&p.cpu_unknown==0&&p.cpu_tids.len()>=2}
+         else{false})
+}
+pub fn static_cpu_receipt(p:Planner,positions:u64,extra:u64)->str needs {std.tasks.Tasks}{
+    "{\"policy_version\":1,\"policy\":${std.json.encode(if p.cpu_pair_workers==2{"fixed-cpu-independent-pair-v1"}else{"fixed-cpu-forced-serial-v1"})},\"cpu_pair_workers\":${p.cpu_pair_workers},\"committed_positions\":$positions,\"serial_projection_pairs\":${p.cpu_serial_pairs},\"parallel_projection_pairs\":${p.cpu_parallel_pairs},\"actual_joined_partitions\":${p.cpu_joined},\"sampled_threads\":${p.cpu_samples},\"unknown_threads\":${p.cpu_unknown},\"distinct_os_threads\":${p.cpu_tids.len()},\"task_pool_width\":${std.tasks.Tasks.width()},\"extra_workspace_reserved_bytes\":$extra,\"physical_gpu\":false,\"physical_simultaneity_measured\":false,\"fallback\":false}"
 }
 pub fn stats(p:Planner)->Stats {p.stats}
 pub fn qualified(p:Planner)->bool {p.qualified}

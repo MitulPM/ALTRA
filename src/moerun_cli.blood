@@ -84,7 +84,7 @@ pub fn run_text(path:str,steps:u64,prompt:str) -> u8
 
 // An explicit CPU-only expert cache control surface. Legacy modes retain
 // historical defaults; flags cannot silently enable hybrid/GPU execution.
-priv struct CpuControls {cache:u64,prefetch:bool,ram:u64,refuse:bool,start:u64,audit:bool,window:u64}
+priv struct CpuControls {cache:u64,prefetch:bool,ram:u64,refuse:bool,start:u64,audit:bool,window:u64,pair_workers:u64}
 priv fn parse_cpu_controls(mode:str,args:[str])->Option<CpuControls>{
     let cache:u64=32*1024*1024
     let prefetch=true
@@ -92,9 +92,10 @@ priv fn parse_cpu_controls(mode:str,args:[str])->Option<CpuControls>{
     let refuse=false
     let audit=false
     let window:u64=1
+    let pair_workers:u64=0
     let at:u64=0
     if args.len()==0{return .None}
-    if !args[0].starts_with("--"){return .Some(CpuControls{cache,prefetch,ram,refuse,start:0,audit:false,window:1})}
+    if !args[0].starts_with("--"){return .Some(CpuControls{cache,prefetch,ram,refuse,start:0,audit:false,window:1,pair_workers:0})}
     if mode!="cache"{return .None}
     let seen=Vec.new<str>()
     while at<args.len() && args[at]!="--ids" {
@@ -104,6 +105,7 @@ priv fn parse_cpu_controls(mode:str,args:[str])->Option<CpuControls>{
         if seen.contains(k){return .None}
         seen.push(k.clone())
         match k {
+            "--cpu-pair-workers"=>{pair_workers=std.num.parse_u64(v)??0;if pair_workers!=1&&pair_workers!=2{return .None}},
             "--expert-cache"=>{cache=std.num.parse_u64(v)??std.u64.MAX;if cache>256*1024*1024 || (cache!=0 && cache<4*1024*1024){return .None}},
             "--expert-cpu-share"=>{if v!="100"{return .None}},
             "--prefetch"=>{if v!="0"&&v!="1"{return .None};prefetch=v=="1"},
@@ -121,9 +123,14 @@ priv fn parse_cpu_controls(mode:str,args:[str])->Option<CpuControls>{
         at+=2
     }
     if at+1>=args.len() || args[at]!="--ids" || (cache==0 && prefetch)||(!prefetch&&seen.contains("--prediction-window-layers")){return .None}
-    .Some(CpuControls{cache,prefetch,ram,refuse,start:at+1,audit,window})
+    if pair_workers>0&&(cache!=0||prefetch||!refuse||!audit){return .None}
+    .Some(CpuControls{cache,prefetch,ram,refuse,start:at+1,audit,window,pair_workers})
 }
 test "MoE CPU controls explicitly reject incompatible and duplicate flags" {
+    assert parse_cpu_controls("cache",["--cpu-pair-workers","2","--expert-cache","0","--prefetch","0","--fallback","refuse","--audit-equivalence","1","--ids","1"]).is_some()
+    assert parse_cpu_controls("cache",["--cpu-pair-workers","3","--expert-cache","0","--prefetch","0","--fallback","refuse","--audit-equivalence","1","--ids","1"]).is_none()
+    assert parse_cpu_controls("cache",["--cpu-pair-workers","2","--ids","1"]).is_none()
+    assert parse_cpu_controls("cache",["--cpu-pair-workers","2","--expert-cache","0","--prefetch","0","--fallback","refuse","--ids","1"]).is_none()
     assert parse_cpu_controls("cache",["1"]).is_some()
     assert parse_cpu_controls("cache",["--expert-cache","0","--prefetch","0","--ids","1"]).is_some()
     assert parse_cpu_controls("cache",["--expert-cache","0","--ids","1"]).is_none()
@@ -161,6 +168,8 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     }
     let observed=altra.host.discover().available_ram_upper_bound_bytes ?? 0
     let available=if control.ram==0{observed}else{std.num.min(observed,control.ram)}
+    let extra=if control.pair_workers>0{16*1024*1024}else{0}
+    if control.pair_workers>0&&(!std.os.linux()||std.tasks.Tasks.width()<control.pair_workers||!altra.cpu_topology.validate_policy("inherit",control.pair_workers,"inherit","inherit","cpu","cpu",control.pair_workers)||altra.unified.effective_workers(control.pair_workers,altra.host.discover())!=control.pair_workers||available<512*1024*1024+extra){return 2}
     if available<512*1024*1024 || (control.start!=0 && available<512*1024*1024+control.cache) {return 2}
     if control.start!=0 {std.sys.Stdio.eprintln("ALTRA expert-controls requested_cache_bytes=${control.cache}; effective_cache_limit_bytes=${control.cache}; prefetch=${control.prefetch}; cpu_share_percent=100; observed_ram_upper_bound_bytes=${observed}; effective_ram_limit_bytes=${available}; vram_bytes=0; load_mode=read; placement=fixed; overlap=false; requested_fallback=${if control.refuse{"refuse"}else{"cpu"}}")}
     std.sys.Stdio.eprintln("Verifying complete pinned official model artifact; no full mmap.")
@@ -181,7 +190,7 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     std.sys.Stdio.eprintln("Preparing trusted expert range SHA manifest from verified immutable artifact (second bounded read pass).")
     let source=altra.moerun.open_runtime_source(p,path)?
     defer {altra.transfer.close_source(move source)}
-    let rt=altra.moerun.runtime_new(p,source,control.cache,available,control.prefetch)?
+    let rt=altra.moerun.runtime_new(p,source,control.cache,available-extra,control.prefetch)?
     if !altra.expert_runtime.set_prediction_window(mut rt,control.window){return 2}
     if control.audit{altra.expert_runtime.set_consumer_audit(mut rt,true)}
     let auto=mode=="hybrid-auto"
@@ -201,12 +210,13 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     let graph_mode:altra.gpu.GraphMode=if hybrid {.Hybrid(50)} else {.CpuOnly}
     let placement_mode:altra.moe_placement.Mode=if auto {.Adaptive} else if hybrid {.FixedHybrid}else{.Cpu}
     let placement=altra.moe_placement.new(placement_mode,qualified,48)
+    if control.pair_workers>0&&!altra.moe_placement.set_cpu_pair_workers(mut placement,control.pair_workers){return 2}
     if auto {std.sys.Stdio.eprintln("Adaptive expert placement; actual local GPU fixture qualified=${qualified}; CPU until measured exact pair advantage.")}
     let fallback:altra.gpu.GraphFallback=if mode=="hybrid-strict" || control.refuse {.Refuse} else {.ExplicitCpu}
     let gpu=altra.gpu.new_q8_graph_runtime(altra.gpu.Q8GraphConfig{
        model_id:altra.moerun.runtime_scope(),generation:1,mode:graph_mode,fallback:fallback,
        resident_tensor_a:.None,resident_tensor_b:.None,resident_budget_bytes:if auto&&qualified{16*1024*1024}else{0},
-       stream_budget_bytes:32*1024*1024,forced_serial:false})?
+       stream_budget_bytes:32*1024*1024,forced_serial:control.pair_workers==1})?
     defer {let cleanup=try altra.gpu.close_q8_graph_runtime(move gpu)
         if cleanup.is_err(){std.sys.Stdio.eprintln("Warning: GPU cleanup failure.")}
     }
@@ -218,6 +228,7 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
         if generation_end<=generation_start{return 2}
         std.sys.Stdio.eprintln("ALTRA expert-depth-timing window_layers=${if control.prefetch{control.window}else{0}}; graph_elapsed_ns=${generation_end-generation_start}; actual_bytes=${r.actual_bytes}; logical_bytes=${r.logical_bytes}")
     }
+    if control.pair_workers>0{if !altra.moe_placement.static_cpu_valid(placement,r.committed){return 2};std.sys.Stdio.eprintln("ALTRA static-cpu-policy ${altra.moe_placement.static_cpu_receipt(placement,r.committed,extra)}")}
     let ps=altra.moe_placement.stats(placement)
     if auto {
        std.sys.Stdio.eprintln("Adaptive receipts: trials=${ps.trials}; physical trials=${ps.physical_trials}; rejected=${ps.rejected}; GPU commits=${ps.gpu_commits}; CPU commits=${ps.cpu_commits}; explicit fallback commits=${ps.fallback_commits}")

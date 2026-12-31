@@ -41,7 +41,7 @@ def run(binary,tiny,qwen,browser):
                 script=re.search(rb"<script>(.*?)</script>",html,re.S)[1]
                 assert "sha256-"+base64.b64encode(hashlib.sha256(script).digest()).decode() in h["Content-Security-Policy"]
                 assert h["X-Frame-Options"]=="DENY" and b"story.gguf" not in html and TINY_SHA.encode() not in html and QWEN_SHA.encode() not in html
-                for route in ("/ui/fit","/ui/presets","/ui/logs","/ui/preset-plans",B+"status"):
+                for route in ("/ui/fit","/ui/presets","/ui/logs","/ui/preset-plans","/ui/advanced",B+"status"):
                     req(route,auth=False,status=401);req(route,origin="https://evil.invalid",status=403)
                 req("/ui",auth=False,host="evil.invalid",status=400)
                 j(B+"select",{"alias":"story","sha256":QWEN_SHA},status=400,origin=base)
@@ -78,6 +78,32 @@ def run(binary,tiny,qwen,browser):
                 assert state["requested"]["context"]==64 and state["requested"]["threads"]==1 and state["requested"]["mode"]=="scalar" and state["requested"]["explicit_digest"] is True
                 assert state["active"]["backend"]=="cpu" and state["active"]["worker_cap"]==1 and state["active"]["context_capacity"]==128
                 assert sha(sample)==TINY_SHA and j(B+"status")==before_plan
+
+                advanced_raw,_=req("/ui/advanced");assert str(d).encode() not in advanced_raw and str(qwen).encode() not in advanced_raw
+                advanced=json.loads(advanced_raw);assert advanced["schema"]==1 and advanced["scope"]=="explicit-read-only-router-observation" and advanced["plan_scope"]=="standalone-owner-local-not-run"
+                assert advanced["policy"]=={"backend":"cpu","worker_cap":1,"power_mode":"inherit","thermal_control":"not-active-fixed-router","os_settings_changed":False}
+                resources=advanced["resources"]
+                for name in ("logical_cpus","cpu_quota_us","cpu_period_us","available_ram_upper_bound_bytes","process_rss_bytes","process_pss_bytes","process_peak_rss_bytes","max_observed_zone_mC"):
+                    assert resources[name] is None or type(resources[name]) is int
+                assert resources["on_ac"] in (None,True,False) and type(resources["powercap_counter_readable"]) is bool and resources["interval_energy_uj"] is None
+                assert resources["process_rss_bytes"]>0 and resources["process_peak_rss_bytes"]>0
+                ap={x["alias"]:x for x in advanced["plans"]};assert set(ap)=={"story","assistant"}
+                assert ap["story"]["sha256"]==TINY_SHA and ap["assistant"]["sha256"]==QWEN_SHA and ap["assistant"]["calibration"] is None
+                for alias,kind,digest,mode,example in (("story","tiny",TINY_SHA,"scalar","1"),("assistant","qwen2",QWEN_SHA,"q8zen4","9707")):
+                    assert shlex.split(ap[alias]["benchmark"])==["altra","bench-native",kind,"./local-model.gguf",digest,"128","3","1","1","json-telemetry",mode,example]
+                bench=json.loads(subprocess.check_output([str(binary),*shlex.split(ap["story"]["benchmark"])[1:]],cwd=d,timeout=30))
+                assert bench["status"]=="completed" and bench["model_sha256"]==TINY_SHA and bench["binary_sha256"]==sha(binary) and bench["backend"]=="cpu" and bench["external_comparison"] is False
+                assert [x["phase"] for x in bench["samples"]]==["cold","warm"] and all(x["output_ids"]==[9038,2501,263] and x["request_elapsed_ns"]>0 for x in bench["samples"])
+                assert "telemetry" in bench and bench["cold_os_page_cache_controlled"] is False
+                cal=shlex.split(ap["story"]["calibration"]);assert cal==["altra","calibrate-cpu-matrix","./local-model.gguf",TINY_SHA,"token_embd.weight","64","1","decode-matvec","simd","/absolute/private-dir/result.altra-cpu-calibration.json"]
+                receipt=d/"result.altra-cpu-calibration.json";cal[-1]=str(receipt)
+                raw=subprocess.check_output([str(binary),*cal[1:]],cwd=d,timeout=30)
+                assert raw==receipt.read_bytes() and receipt.stat().st_mode&0o777==0o600
+                payload=json.loads(raw)["payload"]
+                assert payload["numeric_match"] is True and payload["auto_apply"] is False and payload["whole_model_qualified"] is False and payload["gpu_qualified"] is False
+                assert payload["key"]["model_sha256"]==TINY_SHA and payload["key"]["binary_sha256"]==sha(binary) and payload["repeats"]==5
+                assert all(x>0 for x in payload["reference_ns"]+payload["candidate_ns"])
+                assert sha(sample)==TINY_SHA and j(B+"status")==before_plan
                 sample.unlink()
 
                 from playwright.sync_api import sync_playwright,expect
@@ -104,6 +130,24 @@ def run(binary,tiny,qwen,browser):
                         expect(page.locator("#run-command")).to_have_text(plan["command_template"])
                         expect(page.get_by_role("button",name="Copy command template")).to_be_enabled()
                         assert j(B+"status")["status"]=="unselected"
+                        expect(page.locator("#advanced-result")).to_be_hidden()
+                        page.get_by_text("Advanced runtime & diagnostics",exact=True).click()
+                        page.get_by_role("button",name="Inspect runtime").click()
+                        expect(page.locator("#advanced-result")).to_be_visible()
+                        expect(page.locator("#advanced-policy")).to_contain_text("inherited OS power policy")
+                        expect(page.locator("#advanced-sensors")).to_contain_text("interval energy: Unknown")
+                        expect(page.locator("#advanced-command")).to_be_hidden()
+                        page.get_by_role("button",name="Show benchmark plan").click()
+                        expect(page.locator("#advanced-command")).to_have_text(ap["story"]["benchmark"])
+                        page.get_by_role("button",name="Show calibration plan").click()
+                        expect(page.locator("#advanced-command")).to_have_text(ap["story"]["calibration"])
+                        expect(page.locator("#copy-advanced")).to_be_enabled()
+                        page.get_by_label("Model to load").select_option("assistant")
+                        expect(page.locator("#advanced-result")).to_be_hidden()
+                        page.get_by_role("button",name="Inspect runtime").click()
+                        expect(page.locator("#advanced-model")).to_contain_text("Calibration unavailable")
+                        expect(page.get_by_role("button",name="Show calibration plan")).to_be_disabled()
+                        assert j(B+"status")["status"]=="unselected"
 
                         def choose(alias,expected):
                             page.get_by_label("Model to load").select_option(alias)
@@ -118,6 +162,9 @@ def run(binary,tiny,qwen,browser):
                             row=j(B+"status");assert row["selected_alias"]==alias and row["resident_models"]==1
                             return row
                         a=choose("story",TINY_SHA);assert a["load_count"]==1
+                        page.get_by_role("button",name="Inspect runtime").click();expect(page.locator("#advanced-result")).to_be_visible()
+                        expect(page.locator("#advanced-model")).to_contain_text("story")
+                        observed=j("/ui/advanced");assert observed["resources"]["process_rss_bytes"]>0 and j(B+"status")==a
                         assert j(B+"generate",{"alias":"story","sha256":TINY_SHA,"input_ids":[1],"max_tokens":3})["token_ids"]==[9038,2501,263]
                         bstate=choose("assistant",QWEN_SHA);assert bstate["load_count"]==2 and bstate["release_count"]==1
                         assert j(B+"generate",{"alias":"assistant","sha256":QWEN_SHA,"input_ids":[9707],"max_tokens":3})["token_ids"]==[271,40,1079]
@@ -131,6 +178,7 @@ def run(binary,tiny,qwen,browser):
                         expect(page.locator("#notice")).to_have_text("Selection refused (HTTP 503)",timeout=60000)
                         assert j(B+"status")["selected_alias"]=="assistant"
                         req("/ui/preset-plans",status=503)
+                        held={x["alias"]:x for x in j("/ui/advanced")["plans"]};assert held["story"]["benchmark"] is None and held["story"]["calibration"] is None and held["assistant"]["benchmark"] is not None
                         expect(page.locator("#alias")).to_have_text("assistant")
                         shutil.copyfile(tiny,replacement);os.replace(replacement,source)
                         cstate=choose("story",TINY_SHA);assert cstate["load_count"]==3 and cstate["release_count"]==2
@@ -147,7 +195,7 @@ def run(binary,tiny,qwen,browser):
                 j(B+"stop",{});assert child.wait(timeout=10)==0
                 assert before=={str(x.relative_to(cat)):sha(x) for x in cat.rglob("*") if x.is_file()}
                 assert sha(tiny)==TINY_SHA and sha(qwen)==QWEN_SHA
-                return {"schema":1,"status":"passed","binary_sha256":sha(binary),"actual_sandboxed_chromium":True,"actual_browser_switch_tiny_qwen_tiny":True,"actual_native_selected_generations":[[9038,2501,263],[271,40,1079]],"actual_inactive_stale_source_refusal_preserved_resident":True,"actual_unload_and_reselect_recovery":True,"exact_csp_and_bearer_origin":True,"fixed_presets_and_redacted_native_logs":True,"standalone_preset_plan_actual_cli":[9038,2501,263],"standalone_preset_context_requested":64,"server_unchanged_by_preset_plan":True,"no_secret_storage_or_off_origin":True,"catalog_unchanged":True,"no_physical_gpu_claim":True}
+                return {"schema":1,"status":"passed","binary_sha256":sha(binary),"actual_sandboxed_chromium":True,"actual_browser_switch_tiny_qwen_tiny":True,"actual_native_selected_generations":[[9038,2501,263],[271,40,1079]],"actual_inactive_stale_source_refusal_preserved_resident":True,"actual_unload_and_reselect_recovery":True,"exact_csp_and_bearer_origin":True,"fixed_presets_and_redacted_native_logs":True,"standalone_preset_plan_actual_cli":[9038,2501,263],"standalone_preset_context_requested":64,"advanced_actual_runtime_observation":True,"advanced_native_benchmark_samples":2,"advanced_native_calibration_pairs":5,"advanced_no_server_mutation":True,"server_unchanged_by_preset_plan":True,"no_secret_storage_or_off_origin":True,"catalog_unchanged":True,"no_physical_gpu_claim":True}
             finally:
                 if child.poll() is None:child.terminate();child.wait(timeout=5)
 if __name__=="__main__":

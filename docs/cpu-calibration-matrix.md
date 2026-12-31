@@ -47,3 +47,39 @@ This is a measured **operator** scheduler on exactly the benchmark's synthetic
 activation workload, not evidence of calibrated whole-model scheduling or
 accelerator performance. The receipt does not predict the duration of other
 input distributions, shape classes, layers or cache states.
+
+## Explicit full Tiny decoder graph using measured role costs
+
+Calibrate each complete Q8 projection role wanted in the plan (not the
+embedding prefix or output head). For example, the actual pinned Tiny
+attention-Q matrix is 288 × 288:
+
+```sh
+altra calibrate-cpu-matrix /absolute/tiny.gguf <trusted-model-sha> blk.0.attn_q.weight 288 1 decode-matvec simd /absolute/private/calibration/l0-q.altra-cpu-calibration.json
+altra tiny-calibrated-run /absolute/tiny.gguf <trusted-model-sha> 4 1 /absolute/private/calibration/l0-q.altra-cpu-calibration.json <trusted-receipt-file-sha256> --ids 1
+```
+
+This is an opt-in, audited native generation command, limited to the exact
+pinned Tiny model, 2–8 new raw IDs and 1–42 complete (non-duplicate) Q8 matrix
+roles of the six layers. It evaluates each receipt's canonical five-pair
+selection rule, ties retaining scalar, verifies exact model, executable,
+host/ISA, role dimensions, packed format, one worker, decode phase and
+current UTC-hour observation, then consumes the selected kernel in the
+existing graph. Prefill, output head and unprofiled roles remain scalar.
+Applicability is rechecked at the decode boundary.
+
+A selected SIMD operator runs against the actual graph activation and must
+pass live scalar comparison at 1e-4 relative/absolute tolerance. A separate
+actual scalar graph runs on the same prompt and generated IDs; every decoded
+position must preserve greedy identity, and all logits and KV values must
+agree within 0.002 maximum absolute error. A mismatch refuses without
+publishing generated output or silently falling back. The returned JSON
+includes exact profile keys, raw selected and alternate costs, median,
+actual consumed calls, dispatch-only elapsed time, and full per-position
+state/logit checks. These are explicit calibration decisions, not a timing
+prediction for arbitrary tensor activations.
+
+The duplicate whole-graph scalar and per-operator audit paths add deliberate
+verification cost; neither their total wall time nor selected operator timing
+certifies faster ordinary generation. No GPU, other model family, whole
+hardware matrix or automatic default policy is claimed.

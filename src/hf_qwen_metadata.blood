@@ -25,9 +25,9 @@ priv fn qwen_metadata(b:CheckedBundle,dir:str,msha:str,map_sha:str,full:bool)->V
     let .Some(tc)=find(b.snapshots,"tokenizer_config.json") else{fail .Manifest}
     if a.entry.sha!=HF_CONFIG||t.entry.sha!=HF_TOKENIZER||tc.entry.sha!=HF_TOKENIZER_CONFIG{fail .Identity}
     let cfg=get_json(dir,b.snapshots,"config.json")?;let tok=get_json(dir,b.snapshots,"tokenizer.json")?;let cfg_tok=get_json(dir,b.snapshots,"tokenizer_config.json")?
-    qwen_metadata_body(c,cfg,tok,cfg_tok,msha,map_sha,full,false)?
+    qwen_metadata_body(c,cfg,tok,cfg_tok,msha,map_sha,full,false,false)?
 }
-priv fn qwen_metadata_body(c:Config,cfg:[u8],tok:[u8],cfg_tok:[u8],msha:str,map_sha:str,full:bool,gptq:bool)->Vec<u8> fails {Error}{
+priv fn qwen_metadata_body(c:Config,cfg:[u8],tok:[u8],cfg_tok:[u8],msha:str,map_sha:str,full:bool,gptq:bool,awq:bool)->Vec<u8> fails {Error}{
     let .Some(cd)=json_doc(cfg) else{fail .Json};let cr=cd.root()
     let .Some(theta)=cr.get("rope_theta") else{fail .Architecture};let .Some(eps)=cr.get("rms_norm_eps") else{fail .Architecture}
     if theta.as_f64()!=.Some(1000000.0)||eps.as_f64()!=.Some(0.000001)||field(cr,"hidden_act")!=.Some("silu"){fail .Architecture}
@@ -54,7 +54,7 @@ priv fn qwen_metadata_body(c:Config,cfg:[u8],tok:[u8],cfg_tok:[u8],msha:str,map_
     let .Some(add_bos)=tcr.get("add_bos_token") else{fail .Tokenizer}
     if add_bos.as_bool()!=.Some(false)||field(tcr,"eos_token")!=.Some("<|im_end|>")||field(tcr,"pad_token")!=.Some("<|endoftext|>"){fail .Tokenizer}
     let out=std.bytes.Bytes.new()
-    lineage(mut out,"general.architecture","qwen2");lineage(mut out,"general.name",if gptq{"Qwen2.5-0.5B-Instruct exact GPTQ F32 tied conversion"}else if full{"Qwen2.5-0.5B-Instruct exact HF BF16 tied conversion"}else{"Qwen2.5-0.5B-Instruct partial HF norm/tokenizer conversion"});uint_wire(mut out,"general.alignment",32)
+    lineage(mut out,"general.architecture","qwen2");lineage(mut out,"general.name",if awq{"Qwen2.5-0.5B-Instruct exact AWQ F32 explicit head conversion"}else if gptq{"Qwen2.5-0.5B-Instruct exact GPTQ F32 tied conversion"}else if full{"Qwen2.5-0.5B-Instruct exact HF BF16 tied conversion"}else{"Qwen2.5-0.5B-Instruct partial HF norm/tokenizer conversion"});uint_wire(mut out,"general.alignment",32)
     uint_wire(mut out,"qwen2.block_count",c.layers);uint_wire(mut out,"qwen2.context_length",c.context);uint_wire(mut out,"qwen2.embedding_length",c.hidden);uint_wire(mut out,"qwen2.feed_forward_length",c.intermediate)
     uint_wire(mut out,"qwen2.attention.head_count",c.heads);uint_wire(mut out,"qwen2.attention.head_count_kv",c.kv_heads)
     float_wire(mut out,"qwen2.rope.freq_base",1000000.0);float_wire(mut out,"qwen2.attention.layer_norm_rms_epsilon",0.000001)
@@ -68,9 +68,9 @@ priv fn qwen_metadata_body(c:Config,cfg:[u8],tok:[u8],cfg_tok:[u8],msha:str,map_
     uint_wire(mut out,"tokenizer.ggml.eos_token_id",151645);uint_wire(mut out,"tokenizer.ggml.bos_token_id",151643);uint_wire(mut out,"tokenizer.ggml.padding_token_id",151643)
     string_wire(mut out,"tokenizer.ggml.add_bos_token");out.push_u32_le(7);out.push_byte(0)
     lineage(mut out,"tokenizer.chat_template",template)
-    lineage(mut out,"altra.import.manifest_sha256",msha);lineage(mut out,"altra.import.config_sha256",if gptq{GPTQ_CONFIG_SHA}else{HF_CONFIG});lineage(mut out,"altra.import.tokenizer_sha256",if gptq{GPTQ_TOK_SHA}else{HF_TOKENIZER});lineage(mut out,"altra.import.tokenizer_config_sha256",if gptq{GPTQ_TC_SHA}else{HF_TOKENIZER_CONFIG})
-    lineage(mut out,"altra.import.role_map_sha256",map_sha);lineage(mut out,"altra.import.scope",if gptq{"full-pinned-gptq-f32-tied"}else if full{"full-pinned-hf-bf16-tied"}else{"partial-selected-norms-no-generation"});lineage(mut out,"altra.import.hf_normalization","NFC-present-native-GGUF-tokenizer-does-not-claim-HF-normalization-parity")
-    if full{lineage(mut out,"altra.import.hf_source_sha256",if gptq{GPTQ_SHA}else{"fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"});lineage(mut out,"altra.import.hf_source_revision",if gptq{"c1da1a1c02295e216f275064b3df494628284359"}else{"7ae557604adf67be50417f59c2c2f167def9a775"})}
+    lineage(mut out,"altra.import.manifest_sha256",msha);lineage(mut out,"altra.import.config_sha256",if awq{AWQ_CONFIG_SHA}else if gptq{GPTQ_CONFIG_SHA}else{HF_CONFIG});lineage(mut out,"altra.import.tokenizer_sha256",if gptq{GPTQ_TOK_SHA}else{HF_TOKENIZER});lineage(mut out,"altra.import.tokenizer_config_sha256",if gptq{GPTQ_TC_SHA}else{HF_TOKENIZER_CONFIG})
+    lineage(mut out,"altra.import.role_map_sha256",map_sha);lineage(mut out,"altra.import.scope",if awq{"full-pinned-awq-f32-explicit-head"}else if gptq{"full-pinned-gptq-f32-tied"}else if full{"full-pinned-hf-bf16-tied"}else{"partial-selected-norms-no-generation"});lineage(mut out,"altra.import.hf_normalization","NFC-present-native-GGUF-tokenizer-does-not-claim-HF-normalization-parity")
+    if full{lineage(mut out,"altra.import.hf_source_sha256",if awq{AWQ_SHA}else if gptq{GPTQ_SHA}else{"fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"});lineage(mut out,"altra.import.hf_source_revision",if awq{"db09cd27ead7fee40cdee309693cf83601b9c899"}else if gptq{"c1da1a1c02295e216f275064b3df494628284359"}else{"7ae557604adf67be50417f59c2c2f167def9a775"})}
     std.bytes.Bytes.into_vec(move out)
 }
 priv fn qwen_plan(b:CheckedBundle,dir:str,msha:str,budget:u64)->Conversion needs {std.sys.Fs} fails {Error}{

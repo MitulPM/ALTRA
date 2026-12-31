@@ -19,7 +19,7 @@ class Cleanup(unittest.TestCase):
     def call(self,args,env,timeout=0):
         self.commands.append(args)
         if args[1]=='uninstall':
-            assert args==[m.BREW,'uninstall','--formula','--ignore-dependencies',self.fq]
+            assert args==[m.BREW,'uninstall','--formula','--ignore-dependencies','--verbose',self.fq] and env['HOMEBREW_NO_AUTOREMOVE']=='1'
             if self.mode=='timeout':raise subprocess.TimeoutExpired(args,timeout)
             import shutil;shutil.rmtree(self.keg);self.inventory=self.old[:]
         elif args[1]=='untap':

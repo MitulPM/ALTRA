@@ -19,6 +19,7 @@ priv fn parse(xs:[str])->Option<Config>{
     for raw in xs[9..xs.len()]{let n=std.num.parse_u64(raw)??std.u64.MAX;if n>=vocab{return .None};ids.push(n)}
     .Some(Config{kind:kind.clone(),path:xs[1].clone(),sha:xs[2].clone(),context:context,steps:steps,repeats:repeats,clients:clients,format:xs[7].clone(),mode:xs[8].clone(),ids:move ids})
 }
+pub fn admits_plan(args:[str])->bool{parse(args).is_some()}
 priv struct Sample{repeat:u64,phase:str,client:u64,model_setup:u64,queue_wait:u64,state_setup:u64,prefill:u64,first:u64,decode:u64,total:u64,intervals:Vec<u64>,output:Vec<u64>,finish:str}
 priv fn sample_valid(s:Sample,steps:u64,eos:bool)->bool{
     if s.output.len()==0||s.output.len()>steps||(!eos&&s.output.len()!=steps)||s.intervals.len()+1!=s.output.len(){return false}
