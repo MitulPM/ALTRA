@@ -150,6 +150,9 @@ pub fn parse_generation(bytes:[u8])->Option<Generation>{
 pub fn parse_moe_generation(bytes:[u8])->Option<Generation>{
     parse_generation_vocab(bytes,65536)
 }
+pub fn parse_qwen_generation(bytes:[u8])->Option<Generation>{
+    parse_generation_vocab(bytes,151936)
+}
 priv fn parse_generation_vocab(bytes:[u8],vocabulary:u64)->Option<Generation>{
     if bytes.len()==0 || bytes.len()>BODY_LIMIT{return .None}
     let stream=std.json.Cursor.new(bytes)
@@ -264,4 +267,12 @@ test "each individual bearer byte mutation keeps request unauthorized" {
             assert !(parse_head(changed,8080,token) is .Ready)
         }
     }
+}
+
+test "Qwen raw parser preserves separate pinned vocabulary and existing bounds" {
+    assert parse_qwen_generation(std.bytes.of_str("{\"input_ids\":[151935],\"max_tokens\":1}").view_of()).is_some()
+    assert parse_qwen_generation(std.bytes.of_str("{\"input_ids\":[151936],\"max_tokens\":1}").view_of()).is_none()
+    assert parse_generation(std.bytes.of_str("{\"input_ids\":[151935],\"max_tokens\":1}").view_of()).is_none()
+    assert parse_moe_generation(std.bytes.of_str("{\"input_ids\":[151935],\"max_tokens\":1}").view_of()).is_none()
+    assert parse_qwen_generation(std.bytes.of_str("{\"input_ids\":[1],\"max_tokens\":17}").view_of()).is_none()
 }

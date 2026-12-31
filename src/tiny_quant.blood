@@ -84,6 +84,7 @@ priv fn matvec_policy(weights: [u8], input: [f32], mut output: [f32], lanes:bool
         let start = r*row_bytes
         let acc: f32 = 0.0
         let partial:[f32;8]=[0.0;8]
+        let lanes_acc=std.simd.f32x8.splat(0.0)
         for b in 0..blocks {
             let w = start+b*34
             let scale = altra.cpu.decode_f16(weights[w].to_u16() | (weights[w+1].to_u16()<<8))?
@@ -102,10 +103,8 @@ priv fn matvec_policy(weights: [u8], input: [f32], mut output: [f32], lanes:bool
                     let factor=scale*scales[b]
                     let groups_lo=std.simd.i32x4.to_array(lo)
                     let groups_hi=std.simd.i32x4.to_array(hi)
-                    for g in 0..4 {
-                        partial[g]=(groups_lo[g].to_f64()*factor.to_f64()+partial[g].to_f64()).to_f32()
-                        partial[g+4]=(groups_hi[g].to_f64()*factor.to_f64()+partial[g+4].to_f64()).to_f32()
-                    }
+                    let vals:[f32;8]=[groups_lo[0].to_f32(),groups_lo[1].to_f32(),groups_lo[2].to_f32(),groups_lo[3].to_f32(),groups_hi[0].to_f32(),groups_hi[1].to_f32(),groups_hi[2].to_f32(),groups_hi[3].to_f32()]
+                    lanes_acc=std.simd.f32x8.fma(std.simd.f32x8.from_array(vals),std.simd.f32x8.splat(factor),lanes_acc)
                 } else {
                     let local=std.simd.i32x4.reduce_add(lo)+std.simd.i32x4.reduce_add(hi)
                     acc += local.to_f32()*(scale*scales[b])
@@ -133,6 +132,7 @@ priv fn matvec_policy(weights: [u8], input: [f32], mut output: [f32], lanes:bool
                 acc += local.to_f32()*(scale*scales[b])
             }
         }
+        if lanes&&vectorized{partial=std.simd.f32x8.to_array(lanes_acc)}
         if lanes {acc=((partial[4]+partial[0])+(partial[6]+partial[2]))+((partial[5]+partial[1])+(partial[7]+partial[3]))}
         if !std.f32.is_finite(acc) { fail .NonFiniteInput }
         output[r] = acc
@@ -236,4 +236,32 @@ test "prefill activation validation retains Q8 quantizer refusal and zero semant
     assert (try validate_activation_blocks(x)).is_err()
     x[1]=0.00000001
     validate_activation_blocks(x)?
+}
+
+test "lane FMA parity across finite scale exponent extremes" {
+    let blocks=128
+    let rows=4
+    let w=Vec.filled<u8>(rows*blocks*34,0)
+    let x=Vec.filled<f32>(blocks*32,0.0)
+    for trial in 0..64{
+        for r in 0..rows{
+            for b in 0..blocks{
+                let at=(r*blocks+b)*34
+                let bits=(((trial*7919+r*117+b*389)%31744)+(if (b+r)%2==0{32768}else{0}))
+                w[at]=(bits&255).to_u8();w[at+1]=(bits>>8).to_u8()
+                for j in 0..32{w[at+2+j]=((j*17+b*97+r*37+trial*83)%256).to_u8()}
+            }
+        }
+        for i in 0..x.len(){
+            let exponent=(i/32*23+trial*31)%40
+            let power=std.f64.pow(2.0,exponent.to_f64()-20.0).to_f32()
+            x[i]=((i%127).to_f32()-63.0)*power/63.0
+        }
+        let a=Vec.filled<f32>(rows,0.0)
+        let b=Vec.filled<f32>(rows,0.0)
+        let old:Option<()>=try matvec_policy(w,x,mut a,true,false)
+        let new:Option<()>=try matvec_policy(w,x,mut b,true,true)
+        assert old.is_some()==new.is_some()
+        if old.is_some(){for r in 0..rows{assert std.f32.to_bits(a[r])==std.f32.to_bits(b[r])}}
+    }
 }

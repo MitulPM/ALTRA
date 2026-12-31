@@ -14,6 +14,7 @@ Usage:
   altra status
   altra serve-local <TinyStories model> <port; 0=ephemeral> <max-connections 1..1024>
   altra serve-local-q8a <TinyStories model> <port> <max-connections> (explicit raw comparator arithmetic)
+  altra serve-local-qwen <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
   altra support-matrix  # scoped evidence, not live detection
@@ -649,6 +650,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="serve-local" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-q8a" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_mode(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,.X86Q8Activation)?}}
+        if args[0]=="serve-local-qwen" && args.len()==4{return altra.http_cli.run_qwen(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
         if args[0]=="serve-local-moe-compat" && args.len()==4{return altra.http_cli.run_moe_compat(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
         if args[0] == "status" {
             std.sys.Stdio.write_out(readiness_text())?

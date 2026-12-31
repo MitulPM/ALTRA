@@ -17,9 +17,9 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C02-R5 | PARTIAL | Existing exact LFM tensor role checks and row codecs; no general mixed-model/GPU role matrix. |
 | C02-R6 | PARTIAL | Explicit q8a vs fp32, F32 KV default and experimental quant KV; broader compute/cache/backend types remain. |
 | C03-R1 | PARTIAL | Unified candidate registry and metadata-driven Llama dense graph, common generate/plan route and separate exact validators; broad architecture registry incomplete. |
-| C03-R2 | PARTIAL | TinyStories, dense LFM, real SmolLM/GQA and official full LFM2-MoE native execution with 10/10 measured exact token pairs in frozen two-case comparator-mode quality gate; actual official Qwen2.5-0.5B Q8 raw 6/6 narrow token witness; broader families and task evaluation open. |
+| C03-R2 | PARTIAL | TinyStories, dense LFM, real SmolLM/GQA and official full LFM2-MoE native execution with 10/10 measured exact token pairs in frozen two-case comparator-mode quality gate; actual official Qwen2.5-0.5B and Qwen3-0.6B Q8 raw 6/6 each narrow token witnesses; broader families and task evaluation open. |
 | C03-R3 | PARTIAL | Existing LFM MoE/shortconv/GQA and general dense Llama GQA/RoPE/SwiGLU; broader encoder, sparse/MLA/SSM family coverage incomplete. |
-| C03-R4 | PARTIAL | Exact selected dense/LFM roles plus native Llama tied/explicit output and GQA; Qwen split-half rotary and Q/K/V bias pinned graph now real raw generation; broader numerical semantics incomplete. |
+| C03-R4 | PARTIAL | Exact selected dense/LFM roles plus native Llama tied/explicit output and GQA; Qwen2 split-half rotary and Q/K/V bias, Qwen3 separate Q width and per-head Q/K RMSNorm pinned graphs now real raw generation; broader numerical semantics incomplete. |
 | C03-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C03-R6 | PARTIAL | Official pinned actual SmolLM 135M intake with exact narrow q8zen4 comparator and actual official full MoE execution; broad family qualification policy incomplete. |
 | C04-R1 | PARTIAL | Native catalog of four exact public artifact identities, local path/hash reference and model-info; no network acquisition or current availability claim. |
@@ -100,7 +100,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C16-R4 | PARTIAL | Native finite structured output and raw generation only; FIM/tool and genuine agent loop absent. |
 | C16-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C16-R6 | PARTIAL | Native API/constraint docs and test harness; no actual Codex/Claude/OpenCode verification. |
-| C17-R1 | PARTIAL | Actual fixed Tiny model mapped once in native HTTP, serial requests and idle/cap exit; load/unload/TTL dynamic lifecycle absent. |
+| C17-R1 | PARTIAL | Actual fixed Tiny, pinned Qwen2.5 and official MoE mapped once in native HTTP, serial requests and bounded exit; actual Qwen2 A→B→A state isolation. Dynamic load/unload/TTL lifecycle absent. |
 | C17-R2 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C17-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C17-R4 | PARTIAL | Native independent request sessions and old exact-prefix state; no service-level reuse or multi-user owned cache. |
@@ -130,7 +130,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C21-R4 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C21-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C21-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C22-R1 | PARTIAL | Pinned benchmark matrix plus actual matched resident HTTP Tiny CPU benchmark and 3-way signed SIMD optimization (15/15 exact); actual full MoE 10/10 resident completed-task exact boundary, native 1.89/2.36s vs llama.cpp .33/.39s; broader device/concurrent/sustained engine-phase evidence incomplete. |
+| C22-R1 | PARTIAL | Pinned benchmark matrix plus actual matched resident HTTP Tiny CPU benchmark and 3-way signed SIMD optimization (15/15 exact); actual full MoE 10/10 resident completed-task exact boundary, native 1.89/2.36s vs llama.cpp .33/.39s; actual pinned Qwen2.5 resident raw 15/15 measured pairs exact (slower than llama.cpp); broader device/concurrent/sustained engine-phase evidence incomplete. |
 | C22-R2 | PARTIAL | Native score teacher-forced rank/probability/PPL and Llama score IDs; full logit export and per-layer oracle broader comparisons incomplete. |
 | C22-R3 | PARTIAL | Native teacher-forced perplexity and aligned logit KL/MSE/cosine; actual SmolLM full 49152-logit q8zen4 witness max absolute 9e-7, KL 4.065e-14; broader contexts/model and task quality incomplete. |
 | C22-R4 | PARTIAL | Existing phase/telemetry/transfer and power unknown semantics; real hardware/concurrency not qualified. |

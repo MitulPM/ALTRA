@@ -31,14 +31,34 @@ from qualify_model_matrix import (
 )
 
 PROFILE = "stories15m-q8"
+PROFILE_QWEN = "qwen25-raw-exploratory"
+MODE_QWEN = "qwen-q8zen4"
+QWEN_SHA = "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
 PROFILE_MOE = "lfm2-moe-q8"
 MODE_MOE = "x86-q8-moe-comparator"
 COMMANDS = {"scalar":"serve-local", "x86-q8-activation":"serve-local-q8a",
-            MODE_MOE:"serve-local-moe-compat"}
-MODEL_IDS = {32000:"tinystories-llama-reference",65536:"lfm2-moe-pinned-q8"}
+            MODE_MOE:"serve-local-moe-compat", MODE_QWEN:"serve-local-qwen"}
+MODEL_IDS = {32000:"tinystories-llama-reference",65536:"lfm2-moe-pinned-q8",151936:"qwen25-pinned-q8"}
 
 class Refused(RuntimeError):
     pass
+
+def load_qwen(path):
+    from qualify_model_matrix import canonical_hash
+    m=json.loads(path.read_text())
+    p=m.get("profiles",{}).get(PROFILE_QWEN,{})
+    expected={"model_sha256":QWEN_SHA,"vocab":151936,"context":128,"eos":151645,
+              "scope":"exploratory-not-frozen-v8","llama_effective_context":256}
+    if m.get("schema")!=1 or m.get("llama_cpp")!={"build_number":BUILD,"commit":COMMIT} or any(p.get(k)!=v for k,v in expected.items()):
+        raise ValueError("invalid pinned exploratory Qwen profile")
+    cases=p.get("cases")
+    if not isinstance(cases,list) or not 1<=len(cases)<=20:raise ValueError("invalid Qwen cases")
+    seen=set()
+    for c in cases:
+        if not isinstance(c,dict) or not isinstance(c.get("id"),str) or not c["id"] or c["id"] in seen or not valid_ids(c.get("prompt"),151936) or len(c["prompt"])>64 or type(c.get("output_count")) is not int or not 1<=c["output_count"]<=16:
+            raise ValueError("invalid Qwen case")
+        seen.add(c["id"])
+    return p,canonical_hash(m)
 
 def qualify_altra(obj, case, profile):
     if not isinstance(obj, dict):
@@ -147,7 +167,7 @@ def wait_llama(server,model,secret,profile,timeout,log,opener):
     except BaseException:
         child.kill();child.wait();raise
 
-def moe_preflight(opener,url,key,timeout):
+def moe_preflight(opener,url,key,timeout,vocab=65536):
     """Five untimed actual requests before timing; no stored bearer key."""
     cap=request(opener,url+"/altra/v1/capabilities",key,timeout=timeout)
     if (cap.get("protocol")!="altra-native-http-v1" or cap.get("input")!="raw-token-ids"
@@ -160,7 +180,7 @@ def moe_preflight(opener,url,key,timeout):
     for route,auth,body,want in (
         ("/health","invalid",None,401),
         ("/v1/models",key,None,404),
-        ("/altra/v1/generate",key,{"input_ids":[65536],"max_tokens":1},400),
+        ("/altra/v1/generate",key,{"input_ids":[vocab],"max_tokens":1},400),
         ("/altra/v1/generate",key,{"input_ids":[1],"max_tokens":17},400),
     ):
         try:request(opener,url+route,auth,body,timeout=timeout)
@@ -173,7 +193,8 @@ def moe_preflight(opener,url,key,timeout):
 
 def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout,profile_id=PROFILE):
     allowed=((profile_id==PROFILE and mode in ("scalar","x86-q8-activation")) or
-             (profile_id==PROFILE_MOE and mode==MODE_MOE))
+             (profile_id==PROFILE_MOE and mode==MODE_MOE) or
+             (profile_id==PROFILE_QWEN and mode==MODE_QWEN))
     if not allowed or not 5<=repeats<=20 or not 1<=timeout<=180:
         raise ValueError("invalid benchmark configuration")
     if not hasattr(os,"sched_getaffinity"):
@@ -193,7 +214,7 @@ def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout,profile_i
             "cpu_affinity_before":sorted(original),"cpu_affinity_benchmark":[cpu],
             "clock":"monotonic_ns","timing_boundary":"resident HTTP request begin through parsed complete response, same client",
             "cache_policy":"OS page cache uncontrolled; resident verified program/model both; no KV reuse; sequential calls; one warmup per case per engine",
-            "execution_note":("MoE retains FD+descriptor graph, streamed selected weights; ALTRA commits final output token and may execute more internal work than llama.cpp" if mode==MODE_MOE else "Tiny mapped reference; different internal arithmetic and batching"),
+            "execution_note":("MoE retains FD+descriptor graph, streamed selected weights; ALTRA commits final output token and may execute more internal work than llama.cpp" if mode==MODE_MOE else ("Qwen mapped reference, requested context 128; llama.cpp rounds slot to 256; no KV reuse and same raw IDs; engine phase comparison not claimed" if mode==MODE_QWEN else "Tiny mapped reference; different internal arithmetic and batching")),
             "environment":ENV,"network_scope":"loopback only","repeats":repeats,"arithmetic_mode":mode,
             "pairs":[],"status":"started"}
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -204,15 +225,15 @@ def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout,profile_i
             os.sched_setaffinity(0,{cpu})
             # ALTRA exact cap ensures successful completion of all scheduled
             # requests and natural exit. Health and model listing are untimed.
-            count=2+len(profile["cases"])*(repeats+1)+(5 if mode==MODE_MOE else 0)
+            count=2+len(profile["cases"])*(repeats+1)+(5 if mode in (MODE_MOE,MODE_QWEN) else 0)
             # Comparator first for large MoE so the ALTRA 60s idle deadline
             # never includes a potentially long comparator loading phase.
-            if mode==MODE_MOE:
+            if mode in (MODE_MOE,MODE_QWEN):
                 l,pl,tl,la=wait_llama(server,model,keys["llama"],profile,timeout,llog,opener)
                 children["llama"]=l;ports["llama"]=pl
             a,pa,ta,aa=start_altra(binary,model,keys["altra"],count,mode,timeout,alog)
             children["altra"]=a;ports["altra"]=pa
-            if mode!=MODE_MOE:
+            if mode not in (MODE_MOE,MODE_QWEN):
                 l,pl,tl,la=wait_llama(server,model,keys["llama"],profile,timeout,llog,opener)
                 children["llama"]=l;ports["llama"]=pl
             report["startup_ns"]={"altra":ta,"llama":tl}
@@ -223,13 +244,13 @@ def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout,profile_i
             report["altra_health"]=health;report["altra_models"]=models
             if health.get("status")!="ready" or health.get("workers")!=1 or health.get("model_validated") is not True:
                 raise Refused("ALTRA readiness contract mismatch")
-            expected_backend={"scalar":"cpu-scalar","x86-q8-activation":"cpu-q8-activation",MODE_MOE:"cpu-moe-compat"}[mode]
+            expected_backend={"scalar":"cpu-scalar","x86-q8-activation":"cpu-q8-activation",MODE_MOE:"cpu-moe-compat",MODE_QWEN:"cpu-qwen-q8zen4"}[mode]
             if not any(m.get("sha256")==profile["model_sha256"] and m.get("context")==profile["context"] and
                        m.get("backend")==expected_backend and m.get("id")==MODEL_IDS[profile["vocab"]] and
                        m.get("vocabulary")==profile["vocab"] for m in models.get("models",[])):
                 raise Refused("ALTRA model identity or arithmetic mismatch")
-            if mode==MODE_MOE:
-                report["moe_raw_safety_preflight"]=moe_preflight(opener,urls["altra"],keys["altra"],timeout)
+            if mode in (MODE_MOE,MODE_QWEN):
+                report["moe_raw_safety_preflight" if mode==MODE_MOE else "qwen_raw_safety_preflight"]=moe_preflight(opener,urls["altra"],keys["altra"],timeout,profile["vocab"])
             startup_ok=True
             for case in profile["cases"]:
                 for pair in range(repeats+1):
@@ -267,6 +288,14 @@ def run(binary,server,model,profile,manifest_hash,repeats,mode,timeout,profile_i
     except (OSError,ValueError):stable=False
     report["input_hashes_stable"]=stable
     if not stable:report["status"]="changed_input"
+    if mode==MODE_QWEN:
+        import re
+        match=re.search(r"n_ctx_slot\s*=\s*(\d+)",report.get("logs",{}).get("llama",""))
+        effective=int(match.group(1)) if match else None
+        report["observed_llama_context_slot"]=effective
+        if effective!=profile["llama_effective_context"]:
+            startup_ok=False
+            report["status"]="comparator_context_unverified"
     report["summary"]=summarize(profile,report["pairs"],repeats,stable,startup_ok,clean,mode)
     return report
 
@@ -275,11 +304,11 @@ def main():
     p.add_argument("--manifest",type=Path,default=Path(__file__).with_name("benchmark_profiles.json"))
     p.add_argument("--altra",type=Path,required=True);p.add_argument("--server",type=Path,required=True)
     p.add_argument("--model",type=Path,required=True);p.add_argument("--output",type=Path,required=True)
-    p.add_argument("--profile",choices=(PROFILE,PROFILE_MOE),default=PROFILE)
+    p.add_argument("--profile",choices=(PROFILE,PROFILE_MOE,PROFILE_QWEN),default=PROFILE)
     p.add_argument("--mode",choices=tuple(COMMANDS),default="scalar")
     p.add_argument("--repeats",type=int,default=5);p.add_argument("--timeout",type=int,default=30)
     a=p.parse_args()
-    profile,h=load_profile(a.manifest,a.profile)
+    profile,h=load_qwen(a.manifest) if a.profile==PROFILE_QWEN else load_profile(a.manifest,a.profile)
     with a.output.open("x") as out:
         try:report=run(a.altra.resolve(strict=True),a.server.resolve(strict=True),a.model.resolve(strict=True),profile,h,a.repeats,a.mode,a.timeout,a.profile)
         except (OSError,ValueError,subprocess.SubprocessError) as e:

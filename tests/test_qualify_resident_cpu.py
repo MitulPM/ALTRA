@@ -72,4 +72,18 @@ class MoeResidentWitnessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"invalid benchmark configuration"):
             run(Path("/missing"),Path("/missing"),Path("/missing"),self.p,"hash",5,"scalar",30,PROFILE_MOE)
 
+class QwenResidentWitnessTests(unittest.TestCase):
+    def test_exploratory_manifest_and_mode_separation(self):
+        from qualify_resident_cpu import PROFILE_QWEN,load_qwen,run
+        p,_=load_qwen(Path(__file__).with_name("qwen_resident_exploratory.json"))
+        self.assertEqual(p["scope"],"exploratory-not-frozen-v8")
+        self.assertEqual(p["llama_effective_context"],256)
+        with self.assertRaisesRegex(ValueError,"invalid benchmark configuration"):
+            run(Path("/missing"),Path("/missing"),Path("/missing"),p,"hash",5,"scalar",30,PROFILE_QWEN)
+        case=p["cases"][0]
+        answer={"schema":1,"model":"qwen25-pinned-q8","sha256":p["model_sha256"],"finish_reason":"length","token_ids":[271,40,1079]}
+        self.assertEqual(qualify_altra(answer,case,p),"success")
+        answer["token_ids"]=[271,40,151936]
+        self.assertEqual(qualify_altra(answer,case,p),"invalid_tokens")
+
 if __name__=="__main__":unittest.main()
