@@ -28,7 +28,7 @@ actual model identity before executing a model-specific workflow.
 | Machine discovery | cli-contract, capabilities, support-matrix, catalog-official | JSON |
 | Inspection/admission | model-info, inspect-gguf, verify-model, plan, tokenizer-info | JSON |
 | Tokenize/decode/count | tokenize-model, detokenize, token-count-model, detokenize-stream | IDs per line, reversible bytes, one decimal line, JSONL respectively |
-| Local generation | generate | One decimal token ID per line |
+| Local generation | generate | Decimal IDs (raw default), UTF-8 text (text input default), explicit JSON or JSONL |
 | Native local server | serve-local | Authenticated loopback HTTP, readiness/errors to stderr |
 | Diagnostics | doctor | Human-readable; `--json` emits JSON |
 
@@ -90,11 +90,44 @@ equal to the prompt ID count plus the maximum generated token count.
 A supported config or named profile can supply defaults; explicit flags
 win. Use decimal IDs, place `--ids` last, and check the actual model's
 potentially lower context/mode limits in `support-matrix`. Model path,
-maximum token count (or profile default) and prompt IDs must be supplied.
+maximum token count (or profile default) and exactly one prompt source must be supplied. Existing raw ID invocations remain unchanged.
 `serve-local` requires explicit port and connection budget; port zero
 means the OS chooses an ephemeral loopback port. The exact secret is never
 printed; paths beginning with a dash should use an absolute or `./` path.
 Positional text arguments can themselves begin with dashes.
+
+### Native prompt and script modes
+
+```sh
+altra generate --model model.gguf --max-tokens 8 --prompt 'Hello'
+altra generate --model model.gguf --max-tokens 8 --prompt-file prompt.txt --output json
+printf 'Hello' | altra generate --model model.gguf --max-tokens 8 --stdin --output jsonl
+printf '1 9038' | altra generate --model model.gguf --max-tokens 8 --ids-stdin
+altra generate --model model.gguf --max-tokens 8 --ids-file ids.txt
+altra generate --model model.gguf --max-tokens 8 --interactive
+```
+
+Choose one source only. Files are bounded regular files (no symlink) with
+valid UTF-8; stdin and prompt bytes are bounded to 64 KiB, raw IDs to 8192
+and effective context/output to the existing model-specific admission limits.
+ID files/stdin accept decimal IDs separated by ASCII whitespace. Output flags
+go before the legacy trailing `--ids` list. `--interactive` accepts one
+independent prompt per line; it does not pretend to retain conversation or
+KV history. `:quit` or EOF exits; stderr contains prompt markers and
+diagnostics, stdout only output data. Redirected line-oriented interactive
+mode is also supported. Text requires the exact model's qualified tokenizer,
+valid UTF-8 output and stable model identity. Unknown/unsupported text
+tokenizers refuse; use raw IDs only where the raw generation path is qualified.
+Qwen3 text is not qualified. Dedicated MoE raw entry remains separately
+scoped. No implicit model downloads or backend fallback.
+
+`--output ids` preserves the prior committed decimal streams. JSON emits a
+single object with schema, token IDs and finish reason; JSONL emits indexed
+token records followed by a terminal done record. Structured and text
+formats buffer a successful result before publication; legacy decimal output
+may be incomplete on failure, so check process status. Text output is the
+generated continuation, not the input prompt. This is a stateless prompt
+interface, not chat history or model-native tool routing.
 
 Unknown commands and malformed ordinary arguments fail with nonzero
 status and help remedies. The generate lexical preflight rejects unknown

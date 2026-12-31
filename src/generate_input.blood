@@ -1,0 +1,197 @@
+namespace altra.generate_input
+
+// Bounded explicit text/ID sources. No auto-detection or shell execution.
+priv const MAX_INPUT:u64=altra.feature_flags.INPUT_BYTES_MAX
+priv enum Input { Args{value:str}, File{path:str}, Stdin, RawArgs{ids:Vec<str>}, RawFile{path:str}, RawStdin, Interactive }
+priv struct Options {base:Vec<str>,source:Input,format:altra.generation_output.Format}
+pub fn requested(args:[str])->bool{
+    let i:u64=0
+    if args.len()>0&&args[0]=="--config"{i=2}
+    else if args.len()>0&&args[0]=="--named-profile"{i=4}
+    while i<args.len(){
+        let k=args[i]
+        if k=="--ids"{return false}
+        if altra.feature_flags.generate_input_key(k){return true}
+        i+=2
+    }
+    false
+}
+priv fn options(args:[str])->Option<Options>{
+    let base=Vec.new<str>()
+    let i:u64=0
+    if args.len()>0&&args[0]=="--config"{
+        if args.len()<2{return .None}
+        base.push(args[0].clone());base.push(args[1].clone());i=2
+    }else if args.len()>0&&args[0]=="--named-profile"{
+        if args.len()<4{return .None}
+        for j in 0..4{base.push(args[j].clone())};i=4
+    }
+    let source:Option<Input>=.None
+    let format:Option<altra.generation_output.Format>=.None
+    while i<args.len(){
+        let k=args[i];i+=1
+        if k=="--ids"{
+            if source.is_some()||i==args.len(){return .None}
+            let ids=Vec.new<str>()
+            for x in args[i..args.len()]{ids.push(x.clone())}
+            source=.Some(.RawArgs{ids:move ids});i=args.len();break
+        }
+        if k=="--stdin"||k=="--ids-stdin"||k=="--interactive"{
+            if source.is_some(){return .None}
+            source=.Some(if k=="--stdin"{.Stdin}else if k=="--ids-stdin"{.RawStdin}else{.Interactive})
+            continue
+        }
+        if i>=args.len(){return .None}
+        let value=args[i];i+=1
+        if k=="--output"{
+            if format.is_some(){return .None}
+            format=altra.generation_output.parse(value)
+            if format.is_none(){return .None}
+        }else if k=="--prompt"||k=="--prompt-file"||k=="--ids-file"{
+            if source.is_some()||value.len()==0||value.len()>MAX_INPUT{return .None}
+            if k!="--prompt"&&value.starts_with("-"){return .None}
+            source=.Some(if k=="--prompt"{.Args{value:value.clone()}}else if k=="--prompt-file"{.File{path:value.clone()}}else{.RawFile{path:value.clone()}})
+        }else{
+            base.push(k.clone());base.push(value.clone())
+        }
+    }
+    let .Some(input)=source else{return .None}
+    let raw=input is .RawArgs{ids:_}||input is .RawStdin||input is .RawFile{path:_}
+    let mode=format??(if raw{.Ids}else{.Text})
+    // Reuse the existing preflight for every model/profile option.
+    let shape=base.clone();shape.push("--ids");shape.push("1")
+    if !altra.cli_help.generate_shape(shape){return .None}
+    .Some(Options{base:move base,source:move input,format:mode})
+}
+priv fn file_text(path:str)->Option<str> needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>MAX_INPUT||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(b)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    try std.bytes.to_str(b)
+}
+priv fn stdin_text()->Option<str> needs {std.sys.Stdio}{
+    let buf=std.bytes.Bytes.new()
+    while true{
+        let .Ok(n)=try std.sys.Stdio.read_in(mut buf) else{return .None}
+        if buf.len()>MAX_INPUT{return .None}
+        if n==0{break}
+    }
+    if buf.len()==0{return .None}
+    try buf.to_str()
+}
+priv fn space(c:u8)->bool {c==32||c==9||c==10||c==13}
+priv fn raw_ids(text:str)->Option<Vec<str>>{
+    if text.len()==0||text.len()>MAX_INPUT{return .None}
+    let ids=Vec.new<str>()
+    let i:u64=0
+    while i<text.len(){
+        if space(text.byte(i)){i+=1;continue}
+        let start=i
+        while i<text.len()&&!space(text.byte(i)){
+            let c=text.byte(i);if c<48||c>57{return .None};i+=1
+        }
+        if ids.len()>=altra.feature_flags.CONTEXT_MAX||i-start>20{return .None}
+        ids.push(text[start..i].clone())
+    }
+    if ids.len()==0{return .None}
+    .Some(ids)
+}
+priv fn with_ids(base:[str],ids:[str])->Option<altra.unified.Config> needs {std.sys.Fs}{
+    let args=Vec.new<str>();for x in base{args.push(x.clone())}
+    args.push("--ids");for id in ids{args.push(id.clone())}
+    if !altra.cli_help.generate_shape(args){return .None}
+    let .Some(expanded)=altra.profile_registry.expand(args) else{return .None}
+    altra.unified.parse(expanded)
+}
+priv fn pin(mut c:altra.unified.Config)->bool needs {std.sys.Fs}{
+    let .Some(actual)=altra.local_artifact.fingerprint(c.model) else{return false}
+    if c.expected_sha.is_some()&&c.expected_sha!=.Some(actual.sha256.clone()){return false}
+    c.expected_sha=.Some(actual.sha256.clone());true
+}
+priv fn run_ids(base:[str],ids:[str],format:altra.generation_output.Format)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    let .Some(c)=with_ids(base,ids) else{return 2}
+    if format==.Text&&!pin(mut c){return 2}
+    altra.unified.generate_formatted(c,format)?
+}
+priv fn run_prompt(base:[str],text:str,format:altra.generation_output.Format)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if text.len()==0||text.len()>MAX_INPUT{return 2}
+    let .Some(probe)=with_ids(base,["1"]) else{return 2}
+    if !pin(mut probe){return 2}
+    let .Some(ids)=altra.unified.prompt_ids(probe.model,text) else{std.sys.Stdio.eprintln("Text tokenizer unavailable or invalid for this exact model. Use --ids.");return 2}
+    if ids.len()==0||ids.len()>altra.feature_flags.CONTEXT_MAX{return 2}
+    let .Some(after)=altra.local_artifact.fingerprint(probe.model) else{return 2}
+    if probe.expected_sha!=.Some(after.sha256){return 2}
+    let raw=Vec.new<str>();for id in ids{raw.push("$id")}
+    let .Some(c)=with_ids(base,raw) else{return 2}
+    if c.model!=probe.model{return 2}
+    if c.expected_sha.is_some()&&c.expected_sha!=probe.expected_sha{return 2}
+    c.expected_sha=probe.expected_sha.clone()
+    altra.unified.generate_formatted(c,format)?
+}
+priv fn interactive(base:[str],format:altra.generation_output.Format)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if with_ids(base,["1"]).is_none(){return 2}
+    std.sys.Stdio.eprintln("ALTRA independent prompts; enter one line, :quit to exit. No conversation history.")
+    let line=Vec.new<u8>()
+    std.sys.Stdio.eprintln("altra>")
+    while true{
+        let chunk=std.bytes.Bytes.new()
+        let n=std.sys.Stdio.read_in(mut chunk)?
+        if n==0{
+            if line.len()==0{return 0}
+            let .Ok(text)=try std.bytes.to_str(line) else{return 2}
+            if text==":quit"{return 0}
+            return run_prompt(base,text,format)?
+        }
+        for b in chunk.view_of(){
+            if b==10 {
+                let .Ok(raw)=try std.bytes.to_str(line) else{return 2}
+                let text=if raw.ends_with("\r"){raw[0..raw.len()-1].clone()}else{raw.clone()}
+                if text==":quit"{return 0}
+                if text.len()>0{
+                    let code=run_prompt(base,text,format)?
+                    if code!=0{return code}
+                }
+                line=Vec.new<u8>()
+                std.sys.Stdio.eprintln("altra>")
+            }else{
+                if line.len()>=MAX_INPUT{return 2}
+                line.push(b)
+            }
+        }
+    }
+    0
+}
+pub fn run(args:[str])->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    let .Some(o)=options(args) else{std.sys.Stdio.eprintln("Invalid input source or output format; select exactly one. See altra generate --help.");return 2}
+    let source=match o.source{.Args{value:_}=>"argv-text",.File{path:_}=>"file-text",.Stdin=>"stdin-text",.RawArgs{ids:_}=>"argv-ids",.RawFile{path:_}=>"file-ids",.RawStdin=>"stdin-ids",.Interactive=>"interactive-independent"}
+    let format=match o.format{.Ids=>"ids",.Text=>"text",.Json=>"json",.Jsonl=>"jsonl"}
+    let code=match move o.source{
+        .Args{value}=>run_prompt(o.base,value,o.format)?,
+        .File{path}=>{let .Some(text)=file_text(path) else{return 2};run_prompt(o.base,text,o.format)?},
+        .Stdin=>{let .Some(text)=stdin_text() else{return 2};run_prompt(o.base,text,o.format)?},
+        .RawArgs{ids}=>run_ids(o.base,ids,o.format)?,
+        .RawFile{path}=>{let .Some(text)=file_text(path) else{return 2};let .Some(ids)=raw_ids(text) else{return 2};run_ids(o.base,ids,o.format)?},
+        .RawStdin=>{let .Some(text)=stdin_text() else{return 2};let .Some(ids)=raw_ids(text) else{return 2};run_ids(o.base,ids,o.format)?},
+        .Interactive=>interactive(o.base,o.format)?
+    }
+    if code==0{std.sys.Stdio.eprintln("ALTRA input-output {\"schema\":1,\"source\":\"$source\",\"output\":\"$format\",\"input_values_logged\":false}")}
+    code
+}
+test "bounded raw prompt parser accepts only decimal IDs and ASCII whitespace"{
+    assert raw_ids("1 2\n3\r\t") == .Some(["1","2","3"])
+    assert raw_ids("1 --bad").is_none()
+    assert raw_ids("").is_none()
+    assert options(["--model","x","--max-tokens","1","--stdin","--prompt","bad"]).is_none()
+    assert options(["--model","x","--max-tokens","1","--prompt","--literal"]).is_some()
+}

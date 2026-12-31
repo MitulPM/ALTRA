@@ -12,6 +12,7 @@ priv fn wire(verb:str)->str{
         "cli-contract"=>"json",
         "capabilities"=>"json",
         "support-matrix"=>"json",
+        "feature-flags"=>"json",
         "catalog-official"=>"json",
         "model-info"=>"json",
         "inspect-gguf"=>"json",
@@ -66,7 +67,9 @@ pub fn json(help:str)->str{
             n+=1
         }
         forms.push("]")
-        out.push("{\"verb\":${std.json.encode(verb)},\"stability\":${std.json.encode(if kind=="experimental"{"developer-experimental"}else{"stable-v1"})},\"stdout\":${std.json.encode(kind)},\"aliases\":${aliases(verb)},\"forms\":$forms}")
+        out.push("{\"verb\":${std.json.encode(verb)},\"stability\":${std.json.encode(if kind=="experimental"{"developer-experimental"}else{"stable-v1"})},\"stdout\":${std.json.encode(kind)},\"aliases\":${aliases(verb)},\"forms\":$forms")
+        if verb=="generate"{out.push(",\"stdout_modes\":[\"ids\",\"text\",\"json\",\"jsonl\"],\"text_source_default\":\"text\",\"raw_source_default\":\"ids\"")}
+        out.push("}")
     }
     out.push("]}\n")
     out

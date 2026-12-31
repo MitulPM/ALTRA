@@ -32,6 +32,7 @@ pub fn command_help(help:str,verb:str)->Option<str>{
     out.push("\n")
     if verb=="generate"||verb=="catalog-generate"||verb=="profiles-effective"{
         out.push("Defaults: scalar CPU, one thread, context=prompt IDs+max-tokens. Explicit flags override profile fields, then ordinary defaults apply. --model and --ids are required (catalog supplies verified model identity); --max-tokens required unless profile supplies it. --ids must be last; all IDs are decimal. Context 1..8192, threads 1..64, output 1..8192; exact model may impose narrower limits. Use support-matrix and plan before generation. Expected SHA optional for ordinary models but required by pinned admission policy where applicable.\n")
+        if verb=="generate"{out.push("Choose exactly one prompt source: --prompt <text>, --prompt-file <file>, --stdin, --ids-file <file>, --ids-stdin, --interactive or --ids <IDs...>. Text/ID files and stdin are bounded to 64 KiB. --output ids|text|json|jsonl goes before --ids. Interactive prompts are independent; :quit exits. Text generation requires a qualified tokenizer.\n")}
     }else if verb=="serve-local"||verb=="serve-local-q8a"||verb=="serve-local-qwen"||verb=="serve-local-moe-compat"{
         out.push("No implicit listener, model or connection budget. Use port 0 for an ephemeral loopback port; connections must be 1..1024. ALTRA_HTTP_TOKEN must be an explicit random 64-character lowercase hex secret. Check model digest and support matrix. No cloud fallback.\n")
     }else if verb=="doctor"{out.push("Default output is readable host diagnostics; use --json and optional --model for redacted machine-readable report. Hardware observation is not acceleration qualification.\n")}
@@ -90,11 +91,11 @@ pub fn generate_shape(args:[str])->bool{
             if i+1>=args.len(){return false}
             for v in args[i+1..args.len()]{
                 let .Some(id):Option<u64>=try std.num.parse_u64(v) else{return false}
-                if id>=262144{return false}
+                if id>=altra.feature_flags.ID_MAX_EXCLUSIVE{return false}
             }
             return true
         }
-        if k!="--model"&&k!="--sha256"&&k!="--max-tokens"&&k!="--threads"&&k!="--context"&&k!="--mode"{return false}
+        if !altra.feature_flags.generate_key(k){return false}
         if seen.contains(k)||i+1>=args.len()||args[i+1].starts_with("-")||args[i+1].len()==0{return false}
         seen.push(k.clone());i+=2
     }
@@ -120,7 +121,7 @@ pub fn completion(help:str,shell:str)->Option<str>{
     for k in verbs(help){if names.len()>0{names.push(" ")};names.push(k)}
     names.push(" --help -h --version -V --capabilities --completion")
     let d="$"
-    let opts="--model --sha256 --max-tokens --context --threads --mode --ids --config --named-profile --help"
+    let opts="--prompt --prompt-file --stdin --ids-file --ids-stdin --interactive --output --model --sha256 --max-tokens --context --threads --mode --ids --config --named-profile --help"
     if shell=="bash"{
         return .Some("_altra_complete() {\n  local cur prev cmd\n  cur=\"${d}{COMP_WORDS[COMP_CWORD]}\"\n  prev=\"${d}{COMP_WORDS[COMP_CWORD-1]}\"\n  cmd=\"${d}{COMP_WORDS[1]}\"\n  COMPREPLY=()\n  if (( COMP_CWORD == 1 )) || [[ \"${d}cmd\" == help || \"${d}cmd\" == --help || \"${d}cmd\" == -h ]]; then\n    COMPREPLY=( ${d}(compgen -W '${names}' -- \"${d}cur\") )\n    return\n  fi\n  case \"${d}cmd\" in\n    completion|--completion) COMPREPLY=( ${d}(compgen -W 'bash zsh' -- \"${d}cur\") ) ;;\n    generate)\n      case \"${d}prev\" in\n        --mode) COMPREPLY=( ${d}(compgen -W 'scalar fast fused q8a compat q8zen4' -- \"${d}cur\") ) ;;\n        --model|--config|--named-profile) COMPREPLY=(); return ;;\n        *) if [[ \"${d}cur\" == -* || -z \"${d}cur\" ]]; then COMPREPLY=( ${d}(compgen -W '${opts}' -- \"${d}cur\") ); fi ;;\n      esac ;;\n    doctor) COMPREPLY=( ${d}(compgen -W '--json --model --help' -- \"${d}cur\") ) ;;\n    *) if [[ \"${d}cur\" == -* ]]; then COMPREPLY=( ${d}(compgen -W '--help' -- \"${d}cur\") ); fi ;;\n  esac\n}\ncomplete -o default -F _altra_complete altra\n")
     }

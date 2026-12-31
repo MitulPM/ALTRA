@@ -92,9 +92,9 @@ pub fn parse(raw:[str])->Option<Config> {
         i+=1
         if key=="--ids" {
             while i<raw.len(){
-                if ids.len()>=8192{return .None}
+                if ids.len()>=altra.feature_flags.CONTEXT_MAX{return .None}
                 let .Some(id):Option<u64>=try std.num.parse_u64(raw[i]) else{return .None}
-                if id>=262144{return .None}
+                if id>=altra.feature_flags.ID_MAX_EXCLUSIVE{return .None}
                 ids.push(id);i+=1
             }
         } else {
@@ -103,19 +103,19 @@ pub fn parse(raw:[str])->Option<Config> {
             i+=1
             if key=="--model" && path.is_none() && item.len()>0 {path=.Some(item.clone())}
             else if key=="--sha256"&&expected.is_none(){if !altra.local_artifact.valid_sha(item){return .None};expected=.Some(item.clone())}
-            else if key=="--max-tokens" && steps.is_none() {let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>8192{return .None};steps=.Some(n)}
-            else if key=="--context" && context.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>8192{return .None};context=.Some(n)}
-            else if key=="--threads" && workers.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>64{return .None};workers=.Some(n)}
-            else if key=="--mode" && mode.is_none(){mode=match item {"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"fused"=>.Some(.Fused),"q8a"=>.Some(.Q8Activation),"compat"=>.Some(.Compat),"q8zen4"=>.Some(.Q8Zen4),_=>return .None}}
+            else if key=="--max-tokens" && steps.is_none() {let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if !altra.feature_flags.number_allowed(key,n){return .None};steps=.Some(n)}
+            else if key=="--context" && context.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if !altra.feature_flags.number_allowed(key,n){return .None};context=.Some(n)}
+            else if key=="--threads" && workers.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if !altra.feature_flags.number_allowed(key,n){return .None};workers=.Some(n)}
+            else if key=="--mode" && mode.is_none(){if !altra.feature_flags.valid_mode(item){return .None};mode=match item {"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"fused"=>.Some(.Fused),"q8a"=>.Some(.Q8Activation),"compat"=>.Some(.Compat),"q8zen4"=>.Some(.Q8Zen4),_=>return .None}}
             else{return .None}
         }
     }
     let .Some(model)=path else{return .None}
     let .Some(n)=steps else{return .None}
-    if ids.len()==0 || ids.len()+n>8192{return .None}
+    if ids.len()==0 || ids.len()+n>altra.feature_flags.CONTEXT_MAX{return .None}
     let c=context ?? (ids.len()+n)
     if c<ids.len()+n{return .None}
-    .Some(Config{model:move model,expected_sha:move expected,steps:n,context:c,workers:workers??1,mode:mode??.Scalar,ids:move ids})
+    .Some(Config{model:move model,expected_sha:move expected,steps:n,context:c,workers:workers??altra.feature_flags.DEFAULT_THREADS,mode:mode??.Scalar,ids:move ids})
 }
 
 pub fn effective_workers(request:u64,p:altra.host.HardwareProfile)->u64 {
@@ -159,26 +159,56 @@ pub fn plan(path:str,context:u64)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Cl
     if admissible{0}else{2}
 }
 
-pub fn tokenize(path:str,prompt:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,altra.tokenizer.TokenizerError} {
-    let .Some(h)=read_header(path) else{return 2}
+pub fn prompt_ids(path:str,prompt:str)->Option<Vec<u64>> needs {std.sys.Fs} {
+    let .Some(h)=read_header(path) else{return .None}
     let ids=if h.family==.Tiny {
-        let v=altra.tokenizer.load(h.bytes,h.model)?
-        altra.tokenizer.encode(v,prompt)?
+        let .Ok(v)=try altra.tokenizer.load(h.bytes,h.model) else{return .None}
+        let .Ok(n)=try altra.tokenizer.encode(v,prompt) else{return .None}
+        n
     } else if h.family==.Dense || h.family==.Moe {
-        let .Ok(v)=altra.lfmtokenizer.load(h.bytes,h.model) else{return 2}
-        let .Ok(n)=altra.lfmtokenizer.encode_unicode(v,prompt,true) else{return 2}
+        let .Ok(v)=altra.lfmtokenizer.load(h.bytes,h.model) else{return .None}
+        let .Ok(n)=altra.lfmtokenizer.encode_unicode(v,prompt,true) else{return .None}
         n
     }else if h.family==.LlamaExperimental{
-        let .Ok(v)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return 2}
-        let .Ok(n)=altra.lfmtokenizer.encode_smol(v,prompt,.Model) else{return 2}
+        let .Ok(v)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return .None}
+        let .Ok(n)=altra.lfmtokenizer.encode_smol(v,prompt,.Model) else{return .None}
         n
     }else if h.family==.Qwen2Experimental{
-        let .Ok(v)=altra.lfmtokenizer.load_qwen(h.bytes,h.model) else{return 2}
-        let .Ok(n)=altra.lfmtokenizer.encode_qwen(v,prompt,.Model) else{return 2}
+        let .Ok(v)=altra.lfmtokenizer.load_qwen(h.bytes,h.model) else{return .None}
+        let .Ok(n)=altra.lfmtokenizer.encode_qwen(v,prompt,.Model) else{return .None}
         n
-    }else{return 2}
+    }else{return .None}
+    .Some(ids)
+}
+
+pub fn tokenize(path:str,prompt:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,altra.tokenizer.TokenizerError} {
+    let .Some(ids)=prompt_ids(path,prompt) else{return 2}
     for id in ids{std.sys.Stdio.write_out("${id}\n")?}
     0
+}
+pub fn decode_text(path:str,ids:[u64])->Option<str> needs {std.sys.Fs}{
+    let .Some(h)=read_header(path) else{return .None}
+    if h.family==.Tiny{
+        let .Ok(v)=try altra.tokenizer.load(h.bytes,h.model) else{return .None}
+        let .Ok(b)=try altra.tokenizer.decode(v,ids) else{return .None}
+        return try std.bytes.to_str(b.view_of())
+    }
+    if h.family==.Dense||h.family==.Moe{
+        let .Ok(v)=altra.lfmtokenizer.load(h.bytes,h.model) else{return .None}
+        let .Ok(b)=altra.lfmtokenizer.decode_bytes(v,ids,false) else{return .None}
+        return try std.bytes.to_str(b)
+    }
+    if h.family==.LlamaExperimental{
+        let .Ok(v)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return .None}
+        let .Ok(b)=altra.lfmtokenizer.decode_smol(v,ids,false) else{return .None}
+        return try std.bytes.to_str(b)
+    }
+    if h.family==.Qwen2Experimental{
+        let .Ok(v)=altra.lfmtokenizer.load_qwen(h.bytes,h.model) else{return .None}
+        let .Ok(b)=altra.lfmtokenizer.decode_qwen(v,ids,false) else{return .None}
+        return try std.bytes.to_str(b)
+    }
+    .None
 }
 
 pub fn detokenize(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,altra.tokenizer.TokenizerError} {
@@ -215,6 +245,12 @@ pub fn detokenize(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails
 // Output IDs are written as real committed tokens; model bytes stay mapped once.
 pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error} {
+    generate_formatted(config,.Ids)?
+}
+pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error} {
+    let emitted=Vec.new<u64>()
+    let ended=false
     let .Some(h)=read_header(config.model) else{return 2}
     if h.family==.LlamaExperimental||h.family==.Qwen2Experimental||h.family==.Qwen3Experimental {
         if config.workers!=1||config.mode==.Fused{return 2}
@@ -222,7 +258,9 @@ pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock
         for id in config.ids{raw.push("${id}")}
         let mode=match config.mode {.Scalar=>"scalar",.Fast=>"fast",.Q8Activation=>"q8a",.Compat=>"q8compat",.Q8Zen4=>"q8zen4",.Fused=>return 2}
         std.sys.Stdio.eprintln("Experimental decoder-only CPU path; model quality qualification is separate.")
-        return altra.llama_dense_cli.run_verified(config.model,config.context,config.steps,mode,raw,false,config.expected_sha)?
+        let status=altra.llama_dense_cli.run_formatted(config.model,config.context,config.steps,mode,raw,false,config.expected_sha,format)?
+        if status==0{std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,1,config.context,mode)}")}
+        return status
     }
     let .Some(p)=fit(h.family,h.size,config.context) else{return 2}
     let profile=altra.host.discover()
@@ -247,11 +285,14 @@ pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock
         for j in 0..config.steps{
             let next=altra.reference.greedy(logits)?
             if !altra.session.unchanged(map){return 2}
-            std.sys.Stdio.write_out("${next}\n")?
-            if next==2||j+1==config.steps{break}
+            altra.generation_output.emit(mut emitted,next,format)?
+            if next==2{ended=true;break}
+            if j+1==config.steps{break}
             logits=altra.reference.step_mode(data,header,mut state,next,arithmetic)?
         }
-        return 0
+        let status=altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?
+        if status==0{std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,1,128,altra.feature_flags.mode_name(config.mode))}")}
+        return status
     }
     if h.family!=.Dense||config.mode==.Q8Activation||config.mode==.Q8Zen4{return 2}
     for id in config.ids{if id>=128000{return 2}}
@@ -275,11 +316,14 @@ pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock
         for j in 0..config.steps{
             let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
             if !altra.lfm.program_unchanged(program){return 2}
-            std.sys.Stdio.write_out("${next}\n")?
-            if next==124900||j+1==config.steps{break}
+            altra.generation_output.emit(mut emitted,next,format)?
+            if next==124900{ended=true;break}
+            if j+1==config.steps{break}
             logits=altra.lfm.step_compat_compiled(program,mut state,next,true)?
         }
-        return 0
+        let status=altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?
+        if status==0{std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,1,config.context,"compat")}")}
+        return status
     }
     let state=altra.lfm.state_new(config.context)?
     let logits=Vec.new<f32>()
@@ -291,11 +335,14 @@ pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock
     for j in 0..config.steps{
         let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
         if !altra.lfm.program_unchanged(program){return 2}
-        std.sys.Stdio.write_out("${next}\n")?
-        if next==124900||j+1==config.steps{break}
+        altra.generation_output.emit(mut emitted,next,format)?
+        if next==124900{ended=true;break}
+        if j+1==config.steps{break}
         logits=if config.mode==.Fused{altra.lfm.step_fused_compiled(program,mut state,next,count,true)?}else{altra.lfm.step_compiled(program,mut state,next,fast,count)?}
     }
-    0
+    let status=altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?
+    if status==0{std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,count,config.context,altra.feature_flags.mode_name(config.mode))}")}
+    status
 }
 
 test "unified parser rejects missing duplicate unsafe and unknown options before model I/O" {

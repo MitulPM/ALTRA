@@ -21,10 +21,10 @@ pub struct Official {
 }
 pub fn official()->Vec<Official> {
     [
-        Official{id:"stories15m-q8",repo:"ggml-org/tiny-llamas",revision:"file-digest-pinned; source revision not established",file:"stories15M-q8_0.gguf",sha256:"2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",bytes:26671328,license:"Original karpathy/tinyllamas MIT; test conversion source",evidence:"real CPU reference fixture; not an assistant model"},
+        Official{id:"stories15m-q8",repo:"ggml-org/tiny-llamas",revision:"99dd1a73db5a37100bd4ae633f4cfce6560e1567",file:"stories15M-q8_0.gguf",sha256:"2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",bytes:26671328,license:"Original karpathy/tinyllamas MIT; HF conversion card unlabelled",evidence:"real CPU reference fixture; not an assistant model"},
         Official{id:"lfm25-dense-q8",repo:"LiquidAI/LFM2.5-2.6B-GGUF",revision:"e7caca5d835a3901a8e0d63e94009429bafafdfc",file:"LFM2.5-2.6B-Q8_0.gguf",sha256:"1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9",bytes:2874779648,license:"LFM Open License 1.0",evidence:"full official artifact observed; explicit lane CPU frozen exact quality gate passed; matched performance distinct"},
         Official{id:"smollm135m-q8",repo:"HuggingFaceTB/smollm-135M-instruct-v0.2-Q8_0-GGUF",revision:"53066c72a815622e28d006aefbe32df6dd4b1835",file:"smollm-135m-instruct-add-basics-q8_0.gguf",sha256:"a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220",bytes:144811552,license:"Apache-2.0",evidence:"real GQA CPU generation; experimental generic Llama q8zen4 narrow exact witness; older mismatch retained"},
-        Official{id:"lfm2-moe-q8",repo:"LiquidAI/LFM2-8B-A1B-GGUF",revision:"145e98524a2ed11d35a45e0080febcee063749b6",file:"LFM2-8B-A1B-Q8_0.gguf",sha256:"3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20",bytes:8868428480,license:"Model license must be checked at pinned source before redistribution",evidence:"full official artifact CPU observed; explicit comparator frozen five-pair quality passed; broad hardware and timing unqualified"},
+        Official{id:"lfm2-moe-q8",repo:"LiquidAI/LFM2-8B-A1B-GGUF",revision:"145e98524a2ed11d35a45e0080febcee063749b6",file:"LFM2-8B-A1B-Q8_0.gguf",sha256:"3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20",bytes:8868428480,license:"Official HF card: other; redistribution terms not independently established",evidence:"full official artifact CPU observed; explicit comparator frozen five-pair quality passed; broad hardware and timing unqualified"},
         Official{id:"qwen25-05b-q8",repo:"Qwen/Qwen2.5-0.5B-Instruct-GGUF",revision:"9217f5db79a29953eb74d5343926648285ec7e67",file:"qwen2.5-0.5b-instruct-q8_0.gguf",sha256:altra.llama_dense.qwen_official_sha(),bytes:675710816,license:"Apache-2.0",evidence:"exact official artifact; pinned raw CPU, tokenizer and plain chat witnesses; broader architecture and tools unqualified"},
         Official{id:"qwen3-06b-q8",repo:"Qwen/Qwen3-0.6B-GGUF",revision:"23749fefcc72300e3a2ad315e1317431b06b590a",file:"Qwen3-0.6B-Q8_0.gguf",sha256:altra.llama_dense.qwen3_official_sha(),bytes:639446688,license:"Apache-2.0",evidence:"exact pinned raw CPU witness; broader model, text, chat and hardware unqualified"}
     ]
@@ -39,7 +39,7 @@ pub fn official_json()->str {
     for i in 0..models.len(){
         let m=models[i]
         if i!=0{result.push(",")}
-        result.push("{\"id\":${std.json.encode(m.id)},\"repo\":${std.json.encode(m.repo)},\"revision\":${std.json.encode(m.revision)},\"file\":${std.json.encode(m.file)},\"sha256\":${std.json.encode(m.sha256)},\"bytes\":${m.bytes},\"license\":${std.json.encode(m.license)},\"evidence\":${std.json.encode(m.evidence)}}")
+        result.push("{\"id\":${std.json.encode(m.id)},\"repo\":${std.json.encode(m.repo)},\"revision\":${std.json.encode(m.revision)},\"file\":${std.json.encode(m.file)},\"sha256\":${std.json.encode(m.sha256)},\"bytes\":${m.bytes},\"license\":${std.json.encode(m.license)},${altra.catalog_discovery.static_metadata(m.id)},\"evidence\":${std.json.encode(m.evidence)}}")
     }
     result.push("]}\n")
     result
@@ -66,7 +66,7 @@ pub fn valid_path(p:str)->bool {
     }
     true
 }
-priv fn plain_ancestors(path:str)->bool needs {std.sys.Fs} {
+pub fn plain_ancestors(path:str)->bool needs {std.sys.Fs} {
     if !valid_path(path){return false}
     for i in 1..path.len(){
         if path.byte(i)==47{
@@ -76,16 +76,16 @@ priv fn plain_ancestors(path:str)->bool needs {std.sys.Fs} {
     }
     true
 }
-priv fn private_dir(path:str)->Option<std.sys.Stat> needs {std.sys.Fs} {
+pub fn private_dir(path:str)->Option<std.sys.Stat> needs {std.sys.Fs} {
     if !plain_ancestors(path){return .None}
     let .Ok(st)=try std.sys.Fs.lstat(path) else{return .None}
     if st.kind!=.Dir||(st.mode&63)!=0{return .None}
     .Some(st)
 }
-priv fn same_dir(a:std.sys.Stat,b:std.sys.Stat)->bool{
+pub fn same_dir(a:std.sys.Stat,b:std.sys.Stat)->bool{
     a.kind==.Dir&&b.kind==.Dir&&a.dev==b.dev&&a.inode==b.inode&&a.inode_hi==b.inode_hi&&(b.mode&63)==0
 }
-priv fn read_private_file(path:str,limit:u64)->Option<Vec<u8>> needs {std.sys.Fs} {
+pub fn read_private_file(path:str,limit:u64)->Option<Vec<u8>> needs {std.sys.Fs} {
     let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
     defer{std.sys.Fs.close_quiet(move fd)}
     let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
@@ -170,7 +170,7 @@ priv fn read_reference(dir:str,alias:str)->Option<Receipt> needs {std.sys.Fs}{
     if r.alias!=alias{return .None}
     .Some(move r)
 }
-priv fn structural_format(path:str)->Option<str> needs {std.sys.Fs}{
+pub fn structural_format(path:str)->Option<str> needs {std.sys.Fs}{
     if altra.unified.read_header(path).is_some(){return .Some("gguf-single")}
     let result:Option<altra.safetensors.ModelInfo>=try altra.safetensors.inspect_file(path)
     if result.is_some(){return .Some("safetensors")}

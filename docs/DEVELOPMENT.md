@@ -65,3 +65,32 @@ for a client, exercise actual native service/ABI and version refusal.
 Do not mark any matrix record supported until every corresponding
 acceptance criterion is satisfied. Preserve the original synthetic
 fixture as regression coverage where it remains useful.
+
+### Native feature flags and actual runtime selection
+
+```sh
+altra feature-flags
+altra generate --model /local/tiny.gguf --max-tokens 2 --ids 1
+python3 tests/verify_feature_flags.py /local/altra /local/stories15M-q8_0.gguf
+```
+
+The v1 inventory lists ordinary inference and documented experimental
+optimization controls: accepted values, defaults, constraints, effects,
+evidence tier and the location of active-state reporting. Merely reading
+the inventory does not select a feature. Unified generation and profile
+parsers share its mode/limit validation; the runtime still checks exact
+family, graph, format and memory admission. Successful unified generation
+emits a redacted `ALTRA feature-state` JSON record on stderr, preserving
+stdout token lines. It distinguishes requested context from actual fixed
+Tiny cache capacity, requested mode from selected arithmetic and requested
+threads from effective worker cap (not observed thread utilization).
+Rejected invocations do not emit a completed-state record. Sample-ids
+reports configured controls and whether stochastic filters are actually
+active; greedy mode can retain unused requested filters.
+
+Legacy developer experiments do not yet all emit a common structured
+active-state record. Their route-specific receipt locations and limitations
+are explicit in the schema; null active state in this inventory is not a
+claim that an experiment ran. GPU/automatic placement remains opt-in and
+physical acceleration must be qualified separately. Experimental options
+never become part of the ordinary default merely because they appear here.

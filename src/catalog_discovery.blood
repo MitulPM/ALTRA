@@ -1,0 +1,199 @@
+namespace altra.catalog_discovery
+
+// Explicit local inspection only; cache resolution never follows an arbitrary
+// symlink or downloads content. Receipts are evidence about local bytes,
+// not model execution, source availability or redistribution approval.
+priv const MAX_ENTRIES:u64=128
+priv const MAX_DEPTH:u64=3
+priv fn n(v:Option<u64>)->str{if v is .Some(x){"$x"}else{"null"}}
+priv fn tf(v:Option<bool>)->str{if v is .Some(x){"$x"}else{"null"}}
+pub fn declared_context(id:str)->u64{
+    match id{"stories15m-q8"=>128,"lfm25-dense-q8"=>131072,"smollm135m-q8"=>2048,"lfm2-moe-q8"=>128000,"qwen25-05b-q8"=>32768,"qwen3-06b-q8"=>40960,_=>0}
+}
+pub fn static_metadata(id:str)->str{
+    let c=declared_context(id)
+    if c==0{return "\"declared_context\":null,\"modality\":null,\"quant\":null"}
+    "\"declared_context\":$c,\"modality\":\"text\",\"quant\":\"Q8_0\""
+}
+priv fn repo_revision(s:str)->bool{
+    if s.len()!=40{return false}
+    for b in std.bytes.of_str(s){if !((b>=48&&b<=57)||(b>=97&&b<=102)){return false}}
+    true
+}
+priv fn segment(s:str)->bool{
+    if s.len()==0||s.len()>255||s=="."||s==".."{return false}
+    for b in std.bytes.of_str(s){if !((b>=48&&b<=57)||(b>=65&&b<=90)||(b>=97&&b<=122)||b==45||b==46||b==95){return false}}
+    true
+}
+priv fn repo_key(repo:str)->Option<str>{
+    let p=repo.split("/")
+    if p.len()!=2||!segment(p[0])||!segment(p[1])||p[0].contains("--")||p[1].contains("--"){return .None}
+    .Some("models--${p[0]}--${p[1]}")
+}
+priv fn file_parts(file:str)->Option<u64>{
+    if file.len()==0||file.len()>1000||!file.ends_with(".gguf"){return .None}
+    let p=file.split("/")
+    if p.len()==0||p.len()>MAX_DEPTH+1{return .None}
+    for part in p{if !segment(part){return .None}}
+    .Some(p.len())
+}
+priv fn context(s:str)->Option<u64>{
+    let .Some(v):Option<u64>=try std.num.parse_u64(s) else{return .None}
+    if v==0||v>8192{return .None}
+    .Some(v)
+}
+priv fn fit_json(weights:u64,total:Option<u64>,available:Option<u64>,c:u64)->str {
+    let weights_fit:Option<bool>=if available is .Some(a){.Some(a>=weights)}else{.None}
+    let complete:Option<bool>=if total is .Some(t){
+        if available is .Some(a){.Some(a>=t)}else{.None}
+    }else if weights_fit==.Some(false){.Some(false)}else{.None}
+    "{\"context_requested\":$c,\"weights_bytes\":$weights,\"estimated_total_cpu_bytes\":${n(total)},\"observed_available_upper_bound_bytes\":${n(available)},\"weights_only_fit\":${tf(weights_fit)},\"estimated_cpu_fit\":${tf(complete)},\"gpu_fit\":null,\"estimate\":true,\"runtime_validated\":false,\"required_ram_bytes\":${n(total)}}"
+}
+priv fn llama_total(d:altra.llama_dense.Dimensions,bytes:u64,c:u64)->Option<u64>{
+    let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.fit(d,c) else{return .None}
+    .Some(bytes+f.workspace_bytes+256*1024*1024)
+}
+priv fn official_total(id:str,bytes:u64,c:u64)->Option<u64>{
+    if id=="stories15m-q8"||id=="lfm25-dense-q8"{
+        let family:altra.unified.Family=if id=="stories15m-q8"{.Tiny}else{.Dense}
+        let .Some(f)=altra.unified.fit(family,bytes,c) else{return .None}
+        return .Some(f.total_bytes)
+    }
+    // Exact model header geometry from existing pinned raw witnesses. Estimate
+    // only; actual local file plan recompiles graph roles during preflight.
+    if id=="smollm135m-q8"{return llama_total(altra.llama_dense.Dimensions{embedding:576,feed_forward:1536,layers:30,heads:9,kv_heads:3,head_dim:64,rotary_dim:64,context:2048,vocab:49152,eos:2,theta:10000.0,epsilon:0.00001},bytes,c)}
+    if id=="qwen25-05b-q8"{return llama_total(altra.llama_dense.Dimensions{embedding:896,feed_forward:4864,layers:24,heads:14,kv_heads:2,head_dim:64,rotary_dim:64,context:32768,vocab:151936,eos:151645,theta:1000000.0,epsilon:0.000001},bytes,c)}
+    if id=="qwen3-06b-q8"{return llama_total(altra.llama_dense.Dimensions{embedding:1024,feed_forward:3072,layers:28,heads:16,kv_heads:8,head_dim:128,rotary_dim:128,context:40960,vocab:151936,eos:151645,theta:1000000.0,epsilon:0.000001},bytes,c)}
+    // No ordinary immutable MoE fit path; weights-only lower bound explicit.
+    .None
+}
+pub fn official_report(raw:str)->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    let .Some(c)=context(raw) else{return 2}
+    let available=altra.host.discover().available_ram_upper_bound_bytes
+    let out="{\"schema\":1,\"kind\":\"official-catalog-fit\",\"network_requests\":false,\"availability_checked\":false,\"models\":["
+    let models=altra.model_catalog.official()
+    for i in 0..models.len(){
+        let m=models[i]
+        if i!=0{out.push(",")}
+        out.push("{\"id\":${std.json.encode(m.id)},\"repo\":${std.json.encode(m.repo)},\"revision\":${std.json.encode(m.revision)},\"file\":${std.json.encode(m.file)},\"sha256\":${std.json.encode(m.sha256)},\"bytes\":${m.bytes},\"license\":${std.json.encode(m.license)},${static_metadata(m.id)},\"fit\":${fit_json(m.bytes,official_total(m.id,m.bytes,c),available,c)}}")
+    }
+    out.push("]}\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+priv fn local_total(h:altra.unified.Header,path:str,c:u64)->Option<u64> needs {std.sys.Fs}{
+    if h.family==.LlamaExperimental||h.family==.Qwen2Experimental||h.family==.Qwen3Experimental{
+        let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,c) else{return .None}
+        return .Some(h.size+f.workspace_bytes+256*1024*1024)
+    }
+    let .Some(f)=altra.unified.fit(h.family,h.size,c) else{return .None}
+    .Some(f.total_bytes)
+}
+priv fn summary(path:str,expected:Option<str>,c:u64,available:Option<u64>)->Option<str> needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(path){return .None}
+    let .Ok(before)=try std.sys.Fs.lstat(path) else{return .None}
+    if before.kind!=.File||before.len==0{return .None}
+    let .Some(h)=altra.unified.read_header(path) else{return .None}
+    let .Some(f)=altra.local_artifact.fingerprint(path) else{return .None}
+    if h.size!=f.bytes||before.len!=f.bytes{return .None}
+    if expected is .Some(s){if f.sha256!=s{return .None}}
+    let arch:Option<str>=altra.gguf.metadata_string(h.bytes,h.model,"general.architecture").ok()
+    let declared:Option<u64>=if arch is .Some(a){altra.gguf.metadata_uint(h.bytes,h.model,"$a.context_length").ok()}else{.None}
+    let file_type:Option<u64>=altra.gguf.metadata_uint(h.bytes,h.model,"general.file_type").ok()
+    let claimed_license:Option<str>=altra.gguf.metadata_string(h.bytes,h.model,"general.license").ok()
+    let license=if claimed_license is .Some(l){if l.len()<=256{std.json.encode(l)}else{"null"}}else{"null"}
+    let official=altra.model_catalog.matched_official(f.sha256,f.bytes)
+    let oid=if official is .Some(id){std.json.encode(id)}else{"null"}
+    let metadata=if official is .Some(id){static_metadata(id)}else{
+        "\"declared_context\":${n(declared)},\"modality\":null,\"quant\":null"
+    }
+    let total=local_total(h,path,c)
+    if (try std.sys.Fs.lstat(path))!=.Ok(before)||!altra.model_catalog.plain_ancestors(path){return .None}
+    .Some("{\"path\":${std.json.encode(path)},\"sha256\":${std.json.encode(f.sha256)},\"bytes\":${f.bytes},\"format\":\"gguf-single\",\"family_candidate\":${std.json.encode(altra.unified.family_name(h.family))},\"architecture\":${if arch is .Some(a){std.json.encode(a)}else{"null"}},\"gguf_file_type_code\":${n(file_type)},\"tensor_count\":${h.model.tensor_count},\"untrusted_header_license\":$license,\"matched_official_catalog_id\":$oid,$metadata,\"fit\":${fit_json(f.bytes,total,available,c)}}")
+}
+priv struct Scan{records:Vec<str>,refused:Vec<str>,seen:u64}
+priv fn walk(path:str,depth:u64,c:u64,available:Option<u64>,mut scan:Scan)->bool needs {std.sys.Fs}{
+    if depth>MAX_DEPTH||scan.seen>=MAX_ENTRIES||!altra.model_catalog.plain_ancestors(path){return false}
+    let .Ok(before)=try std.sys.Fs.lstat(path) else{return false}
+    if before.kind!=.Dir{return false}
+    let .Ok(entries)=try std.sys.Fs.list(path) else{return false}
+    if entries.len()>MAX_ENTRIES-scan.seen{return false}
+    let names=Vec.with_capacity<str>(entries.len())
+    for e in entries{names.push(e.name.clone())}
+    names.sort()
+    for name in names{
+        if scan.seen>=MAX_ENTRIES{return false}
+        scan.seen+=1
+        let child=std.path.join(path,name)
+        let .Ok(st)=try std.sys.Fs.lstat(child) else{return false}
+        if st.kind==.Dir{
+            if depth==MAX_DEPTH||!walk(child,depth+1,c,available,mut scan){return false}
+        }else if name.ends_with(".gguf"){
+            if st.kind!=.File{scan.refused.push("{\"path\":${std.json.encode(child)},\"reason\":\"nonregular-or-symbolic-link\"}")}
+            else if summary(child,.None,c,available) is .Some(row){scan.records.push(row)}
+            else{scan.refused.push("{\"path\":${std.json.encode(child)},\"reason\":\"malformed-or-changed-GGUF\"}")}
+        }
+    }
+    (try std.sys.Fs.lstat(path))==.Ok(before)
+}
+pub fn discover(path:str,raw_context:str,expected:Option<str>)->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    let .Some(c)=context(raw_context) else{return 2}
+    if expected is .Some(s){if !altra.local_artifact.valid_sha(s){return 2}}
+    if !altra.model_catalog.plain_ancestors(path){return 2}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
+    let available=altra.host.discover().available_ram_upper_bound_bytes
+    if st.kind==.File{
+        let .Some(s)=summary(path,expected,c,available) else{return 2}
+        std.sys.Stdio.write_out("$s\n")?
+        return 0
+    }
+    if st.kind!=.Dir||expected.is_some(){return 2}
+    let scan=Scan{records:Vec.new<str>(),refused:Vec.new<str>(),seen:0}
+    if !walk(path,0,c,available,mut scan){return 2}
+    let out="{\"schema\":1,\"kind\":\"bounded-local-gguf-folder\",\"network_requests\":false,\"records\":["
+    for i in 0..scan.records.len(){if i>0{out.push(",")};out.push(scan.records[i])}
+    out.push("],\"refused\":[")
+    for i in 0..scan.refused.len(){if i>0{out.push(",")};out.push(scan.refused[i])}
+    out.push("]}\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+pub fn cache(root:str,repo:str,revision:str,file:str,sha:str,raw_context:str)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    let .Some(key)=repo_key(repo) else{return 2}
+    let .Some(parts)=file_parts(file) else{return 2}
+    let .Some(c)=context(raw_context) else{return 2}
+    if !repo_revision(revision)||!altra.local_artifact.valid_sha(sha)||!altra.model_catalog.plain_ancestors(root){return 2}
+    let base=std.path.join(root,key)
+    let snap=std.path.join(std.path.join(std.path.join(base,"snapshots"),revision),file)
+    if !altra.model_catalog.plain_ancestors(snap){return 2}
+    let .Ok(before)=try std.sys.Fs.lstat(snap) else{return 2}
+    let source=if before.kind==.File{snap.clone()}else if before.kind==.Symlink{
+        let wanted=""
+        for i in 0..parts+1{wanted.push("../")}
+        wanted.push("blobs/$sha")
+        let .Ok(link)=try std.sys.Fs.read_link(snap) else{return 2}
+        if link!=wanted{return 2}
+        std.path.join(std.path.join(base,"blobs"),sha)
+    }else{return 2}
+    let matched=false
+    for m in altra.model_catalog.official(){
+        if m.repo==repo&&m.file==file&&m.revision==revision{
+            if sha!=m.sha256{return 2}
+            matched=true
+        }
+    }
+    let available=altra.host.discover().available_ram_upper_bound_bytes
+    let .Some(row)=summary(source,.Some(sha.clone()),c,available) else{return 2}
+    if (try std.sys.Fs.lstat(snap))!=.Ok(before)||!altra.model_catalog.plain_ancestors(snap){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"explicit-huggingface-local-cache\",\"repo\":${std.json.encode(repo)},\"revision\":${std.json.encode(revision)},\"file\":${std.json.encode(file)},\"exact_catalog_source_match\":$matched,\"network_requests\":false,\"artifact\":$row}\n")?
+    0
+}
+test "cache coordinates reject traversal mutable revisions and non-GGUF paths"{
+    assert repo_key("Qwen/Qwen2.5-0.5B-Instruct-GGUF").is_some()
+    assert repo_key("../bad").is_none()&&repo_key("foo--bar/baz").is_none()
+    assert !repo_revision("main")
+    assert file_parts("../bad.gguf").is_none()&&file_parts("/absolute.gguf").is_none()
+    assert file_parts("subdir/small.gguf")==.Some(2)
+    assert context("8193").is_none()
+}

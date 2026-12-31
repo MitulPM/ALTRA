@@ -50,13 +50,13 @@ assert dispatch==set(records)|aliases,(dispatch-set(records)-aliases,set(records
 assert records["lfm-graph"]["stability"]=="developer-experimental"
 stable={k for k,v in records.items() if v["stability"]=="stable-v1"}
 expected={"help","version","status","completion","cli-contract","capabilities","support-matrix",
-          "catalog-official","model-info","inspect-gguf","verify-model","plan",
+          "feature-flags","catalog-official","model-info","inspect-gguf","verify-model","plan",
           "tokenizer-info","token-count-model","tokenize-model","detokenize",
           "detokenize-stream","generate","serve-local","doctor"}
 assert stable==expected
 assert b"not qualified" in run("status")
 for verb,args in {
-    "capabilities":[], "support-matrix":[], "catalog-official":[],
+    "capabilities":[], "support-matrix":[], "feature-flags":[], "catalog-official":[],
     "model-info":[model], "inspect-gguf":[model], "verify-model":[model,SHA],
     "plan":[model,"128"], "tokenizer-info":[model], "doctor":["--json"],
 }.items():

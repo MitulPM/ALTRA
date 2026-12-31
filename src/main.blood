@@ -20,9 +20,22 @@ Usage:
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
   altra support-matrix  # scoped evidence, not live detection
+  altra feature-flags  # versioned controls and runtime receipt contract
   altra format-policy  # native admission versus inspection-only formats
   altra catalog-official
+  altra catalog-official-fit <context>
+  altra catalog-discover <absolute model-or-folder> <context> [expected SHA-256 for file]
+  altra catalog-cache <absolute HF hub cache> <repo> <revision> <file.gguf> <sha256> <context>
   altra catalog-init <new absolute private dir>
+  altra catalog-managed-init <new absolute private dir>
+  altra catalog-import <dir> <alias> <new|current-revision-sha> <absolute source> <expected SHA-256>
+  altra catalog-copy <dir> <source-alias> <source-revision-sha> <new-alias>
+  altra catalog-export <dir> <alias> <current-revision-sha> <new absolute output>
+  altra catalog-remove <dir> <alias> <current-revision-sha>
+  altra catalog-release-history <dir> <blob-sha> <catalog-head-sha> RELEASE-HISTORY
+  altra catalog-reclaim <dir> <blob-sha> <catalog-head-sha> RECLAIM-BLOB
+  altra catalog-history <dir> <alias>
+  altra catalog-rollback <dir> <alias> <current-revision-sha> <historical-revision-sha>
   altra catalog-add-reference <dir> <alias> <absolute model> <expected SHA-256>
   altra catalog-list <dir>
   altra catalog-show <dir> <alias>
@@ -72,7 +85,7 @@ Usage:
   altra sample-ids-help
   altra sample-ids <tiny|lfm> <model> <steps> <options and IDs...> (see sample-ids-help)
   altra profiles-init <new private registry dir>
-  altra profiles-create <dir> <name> <exact|fast|quiet>
+  altra profiles-create <dir> <name> <balanced|max-performance|quiet|battery|exact|low-memory|manual|fast>
   altra profiles-list <dir>
   altra profiles-show <dir> <name> [revision]
   altra profiles-history <dir> <name>
@@ -89,11 +102,13 @@ Usage:
   altra profile-preset-check <preset-json> <preset-sha> <model>
   altra profile-preset-run <preset-json> <preset-sha> <model> <IDs...>
   altra generate --named-profile <dir> <name> <current-revision-sha> <generate options...>
-  altra config-example <exact|fast|quiet>
-  altra config-save <exact|fast|quiet> <new .altra-profile>
+  altra preset-catalog  # explicit CPU preset defaults and constraints
+  altra config-example <balanced|max-performance|quiet|battery|exact|low-memory|manual|fast>
+  altra config-save <balanced|max-performance|quiet|battery|exact|low-memory|manual|fast> <new .altra-profile>
   altra config-show <profile>
   altra config-clone <profile> <new .altra-profile>
   altra generate [--config <profile>] --model <path> [--sha256 <expected>] --max-tokens <n> [--context <n>] [--threads <n>] [--mode scalar|fast|fused|q8a|compat|q8zen4] --ids <IDs...>
+  altra generate [--config <profile>] --model <path> --max-tokens <n> [--output ids|text|json|jsonl] [--prompt <text>|--prompt-file <file>|--stdin|--ids-file <file>|--ids-stdin|--interactive|--ids <IDs...>]
   altra profile
   altra telemetry
   altra storage-profile <path> <block-bytes> <repeats>
@@ -173,7 +188,7 @@ Usage:
 
 Narrow CPU references: TinyStories Q8_0 and LFM2.5-2.6B Q8_0 raw tokens, full Unicode tokenizer and pinned plain multi-turn chat branch.
 No general model compatibility, generic chat-template interpreter or GPU qualification.
-Generate defaults: scalar, one thread, context=prompt IDs+max-tokens. Model, max-tokens and IDs are required unless a supported profile supplies max-tokens; explicit CLI flags override profile defaults. --ids must be last. See altra generate --help.
+Generate defaults: scalar, one thread, context=prompt IDs+max-tokens. Model, max-tokens and one input source are required unless a supported profile supplies max-tokens; explicit CLI flags override profile defaults. --ids must be last. Text input defaults to text output; ID input defaults to IDs. See altra generate --help.
 Serve-local requires a model, explicit port (0=ephemeral), connection cap 1..1024, and ALTRA_HTTP_TOKEN (64 lowercase hex characters). No default listener or cloud fallback.
 """
 }
@@ -695,18 +710,24 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             std.sys.Stdio.write_out(readiness_text())?
             return 0
         }
+        if args[0]=="feature-flags" && args.len()==1 {std.sys.Stdio.write_out(altra.feature_flags.json())?;return 0}
         if args[0]=="support-matrix" && args.len()==1 {std.sys.Stdio.write_out(altra.support_contract.json())?;return 0}
         if (args[0]=="capabilities" || args[0]=="--capabilities") && args.len()==1 {std.sys.Stdio.write_out(altra.unified.capabilities())?;return 0}
         if args[0]=="format-policy" && args.len()==1 {std.sys.Stdio.write_out(altra.format_policy.json())?;return 0}
         if args[0]=="catalog-generate" && args.len()>=5{
             if !altra.cli_help.catalog_shape(args[3..args.len()]){std.sys.Stdio.eprintln("Invalid catalog generation options. Use altra catalog-generate --help; catalog supplies model and SHA.") ;return 2}
-            let .Some(r)=altra.model_catalog.reference_for_admission(args[1],args[2]) else{return 2}
+            let .Some(r)=if altra.managed_catalog.selected(args[1]){altra.managed_catalog.reference_for_admission(args[1],args[2])}else{altra.model_catalog.reference_for_admission(args[1],args[2])} else{return 2}
             let flags=Vec.with_capacity<str>(args.len()+1)
             flags.push("--model");flags.push(r.path.clone());flags.push("--sha256");flags.push(r.sha256.clone())
             for a in args[3..args.len()]{flags.push(a.clone())}
             let .Some(cfg)=altra.unified.parse(flags) else{return 2}
             return altra.unified.generate(cfg)?
         }
+        if args[0]=="catalog-managed-init"||args[0]=="catalog-import"||args[0]=="catalog-copy"||args[0]=="catalog-export"||args[0]=="catalog-remove"||args[0]=="catalog-release-history"||args[0]=="catalog-reclaim"||args[0]=="catalog-history"||args[0]=="catalog-rollback"{return altra.managed_catalog.run(args[0],args[1..args.len()])?}
+        if (args[0]=="catalog-list"||args[0]=="catalog-show")&&args.len()>=2&&altra.managed_catalog.selected(args[1]){return altra.managed_catalog.run(args[0],args[1..args.len()])?}
+        if args[0]=="catalog-official-fit"&&args.len()==2{return altra.catalog_discovery.official_report(args[1])?}
+        if args[0]=="catalog-discover"&&(args.len()==3||args.len()==4){return altra.catalog_discovery.discover(args[1],args[2],if args.len()==4{.Some(args[3].clone())}else{.None})?}
+        if args[0]=="catalog-cache"&&args.len()==7{return altra.catalog_discovery.cache(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="catalog-official"||args[0]=="catalog-init"||args[0]=="catalog-add-reference"||args[0]=="catalog-list"||args[0]=="catalog-show"{return altra.model_catalog.run(args[0],args[1..args.len()])?}
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
         if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
@@ -763,8 +784,14 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="config-save" && args.len()==3{return altra.profile_store.save_preset(args[1],args[2])?}
         if args[0]=="config-show" && args.len()==2{return altra.profile_store.show(args[1])?}
         if args[0]=="config-clone" && args.len()==3{return altra.profile_store.clone_profile(args[1],args[2])?}
+        if args[0]=="preset-catalog"&&args.len()==1{std.sys.Stdio.write_out(altra.config_file.catalog())?;return 0}
         if args[0]=="config-example" && args.len()==2{let .Some(p)=altra.config_file.preset(args[1]) else{return 2}; std.sys.Stdio.write_out(p)?;return 0}
         if args[0]=="generate" {
+            if altra.generate_input.requested(args[1..args.len()]){
+                let code=altra.generate_input.run(args[1..args.len()])?
+                if code!=0{std.sys.Stdio.eprintln("Generation input or output refused. Check model, UTF-8, size and supported mode.")}
+                return code
+            }
             if !altra.cli_help.generate_shape(args[1..args.len()]){std.sys.Stdio.eprintln("Invalid generate option, missing value, duplicate, or profile position. See altra generate --help; --ids must be last.");return 2}
             let .Some(expanded)=altra.profile_registry.expand(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid or unreadable ALTRA profile. Check its path, revision and format; see altra generate --help.");return 2}
             let .Some(cfg)=altra.unified.parse(expanded) else{std.sys.Stdio.eprintln("Invalid generate arguments. See altra generate --help for required model, max-tokens, token IDs and limits. Only explicit CPU modes are accepted.");return 2}

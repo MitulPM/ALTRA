@@ -22,14 +22,14 @@ pub fn parse(text:str)->Option<Profile> {
         if parts.len()!=2{return .None}
         let k=parts[0].trim();let v=parts[1].trim()
         if k=="mode"&&p.mode.is_none() {
-            if v!="scalar"&&v!="fast"&&v!="fused"&&v!="q8a"&&v!="compat"&&v!="q8zen4"{return .None}
+            if !altra.feature_flags.valid_mode(v){return .None}
             p.mode=.Some(v.clone())
         }else{
             let .Some(value):Option<u64>=try std.num.parse_u64(v) else{return .None}
             if value==0{return .None}
-            if k=="context"&&p.context.is_none()&&value<=8192{p.context=.Some(value)}
-            else if k=="threads"&&p.threads.is_none()&&value<=64{p.threads=.Some(value)}
-            else if k=="max-tokens"&&p.steps.is_none()&&value<=8192{p.steps=.Some(value)}
+            if k=="context"&&p.context.is_none()&&altra.feature_flags.number_allowed("--context",value){p.context=.Some(value)}
+            else if k=="threads"&&p.threads.is_none()&&altra.feature_flags.number_allowed("--threads",value){p.threads=.Some(value)}
+            else if k=="max-tokens"&&p.steps.is_none()&&altra.feature_flags.number_allowed("--max-tokens",value){p.steps=.Some(value)}
             else{return .None}
         }
     }
@@ -79,9 +79,40 @@ pub fn preset(name:str)->Option<str>{
     match name {
       "exact"=>.Some("ALTRA_PROFILE_V1\nmode=scalar\nthreads=1\n"),
       "fast"=>.Some("ALTRA_PROFILE_V1\nmode=fast\nthreads=4\n"),
-      "quiet"=>.Some("ALTRA_PROFILE_V1\nmode=scalar\nthreads=1\ncontext=128\n"),
+      "quiet"|"battery"=>.Some("ALTRA_PROFILE_V1\nmode=scalar\nthreads=1\ncontext=128\n"),
+      "balanced"=>.Some("ALTRA_PROFILE_V1\nmode=fast\nthreads=1\n"),
+      "max-performance"=>.Some("ALTRA_PROFILE_V1\nmode=fast\nthreads=4\n"),
+      "low-memory"=>.Some("ALTRA_PROFILE_V1\nmode=scalar\nthreads=1\ncontext=64\n"),
+      "manual"=>.Some("ALTRA_PROFILE_V1\n"),
       _=>.None
     }
+}
+pub fn catalog()->str{
+    let names=["balanced","max-performance","quiet","battery","exact","low-memory","manual","fast"]
+    let out="{\"schema\":1,\"scope\":\"explicit-cpu-presets\",\"automatic_selection\":false,\"profiles\":["
+    for i in 0..names.len(){
+        let name=names[i]
+        let .Some(raw)=preset(name) else{continue}
+        let note=match name{
+            "balanced"=>"Explicit fast CPU arithmetic, one worker; no automatic fallback",
+            "max-performance"|"fast"=>"Four requested workers, fast CPU arithmetic; single-worker model routes refuse unless explicitly overridden",
+            "quiet"|"battery"=>"One worker, context128; resource cap only, not measured battery or acoustic improvement",
+            "exact"=>"Scalar one worker; no inference of comparator parity",
+            "low-memory"=>"Scalar one worker, context64; weights unchanged and model-specific fit required",
+            _=>"No saved overrides; supply explicit settings or ordinary defaults"
+        }
+        if i!=0{out.push(",")}
+        out.push("{\"name\":${std.json.encode(name)},\"profile\":${std.json.encode(raw)},\"effect\":${std.json.encode(note)},\"performance_certified\":false}")
+    }
+    out.push("]}\n")
+    out
+}
+test "all six preset categories plus legacy alias are native valid canonical profiles"{
+    for name in ["balanced","max-performance","quiet","battery","exact","low-memory","manual","fast"]{
+        let .Some(v)=preset(name) else{assert false;return}
+        assert parse(v).is_some()
+    }
+    assert preset("automatic-unreviewed").is_none()
 }
 test "profile rejects executable settings invalid duplicates and unknown schema"{
     assert parse("ALTRA_PROFILE_V2\nthreads=1").is_none()

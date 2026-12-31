@@ -32,6 +32,11 @@ pub fn run(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_only:bool
 pub fn run_verified(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_only:bool,expected:Option<str>)->u8
     needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
     fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError} {
+    run_formatted(path,capacity,steps,rawmode,raw,score_only,expected,.Ids)?
+}
+pub fn run_formatted(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_only:bool,expected:Option<str>,format:altra.generation_output.Format)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+    fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError} {
     if raw.len()==0 || raw.len()>8192 || capacity==0 || capacity>8192 || steps>8192 ||
         raw.len()>capacity || (!score_only && (steps==0 || steps-1>capacity-raw.len())){return 2}
     let .Some(m)=mode(rawmode) else{return 2}
@@ -63,12 +68,15 @@ pub fn run_verified(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_
         for i in 0..logits.len(){std.sys.Stdio.write_out("$i ${logits[i]}\n")?}
         return 0
     }
+    let emitted=Vec.new<u64>()
+    let ended=false
     for i in 0..steps {
         if altra.cancel.inspect(w,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"decode",i)}
         let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
-        std.sys.Stdio.write_out("$next\n")?
-        if next==eos || i+1==steps{break}
+        altra.generation_output.emit(mut emitted,next,format)?
+        if next==eos{ended=true;break}
+        if i+1==steps{break}
         logits=altra.llama_dense.step(mut r,next)?
     }
-    0
+    altra.generation_output.finish(path,expected,emitted,format,ended)?
 }
