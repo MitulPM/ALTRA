@@ -60,3 +60,10 @@ unavailable result and exit 2; it never makes an unverified reservation
 or admits a model. Real Mac/Windows runtime behavior must be established
 before the ordinary model admission path consumes these observations.
 The new macOS ARM64 hosted probe is intentionally not a platform support gate.
+
+The [actual macOS 15 ARM64 hosted run](https://github.com/MitulPM/ALTRA/actions/runs/52915533225)
+completed successfully at fifth-sprint commit a58b79df. The source checked,
+linked and executed the memory probe; native total equaled system
+`hw.memsize`, and available and admission bounds were consistent. This is
+actual native OS execution, but not model admission, inference, packaging,
+GPU or a general macOS support claim. Windows remains IR-only.

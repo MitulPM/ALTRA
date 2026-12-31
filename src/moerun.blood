@@ -324,6 +324,14 @@ priv fn norm(fd:std.os.Fd,t:Span,x:[f32],file_len:u64,mut b:Budget) -> Vec<f32>
     y
 }
 
+priv fn norm_policy(fd:std.os.Fd,t:Span,x:[f32],file_len:u64,mut b:Budget,compat:bool) -> Vec<f32>
+    needs {std.sys.Fs} fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.lfm.LfmError} {
+    let w=norm_weights(fd,t,file_len,mut b)?
+    if compat {return altra.lfm.rms_compat(x,w)?}
+    let .Ok(y)=altra.model.rms_norm(x,w,0.00001) else {fail RunError.NonFinite}
+    y
+}
+
 // Split by whole contiguous quantized rows. Tied language-model head is much
 // larger than a range cap; no need to map or allocate its full weights.
 priv fn multiply(fd:std.os.Fd,t:Span,x:[f32],file_len:u64,mut b:Budget,workers:u64) -> Vec<f32>
@@ -346,6 +354,24 @@ priv fn multiply(fd:std.os.Fd,t:Span,x:[f32],file_len:u64,mut b:Budget,workers:u
     }
     out
 }
+priv fn multiply_policy(fd:std.os.Fd,t:Span,x:[f32],file_len:u64,mut b:Budget,workers:u64,compat:bool) -> Vec<f32>
+    needs {std.sys.Fs,std.tasks.Tasks} fails {RunError,std.sys.IoError,altra.cpu.CpuError} {
+    if !compat {return multiply(fd,t,x,file_len,mut b,workers)?}
+    if t.code!=8 {fail RunError.Shape}
+    if x.len()!=t.cols {fail RunError.Shape}
+    let rb=row_len(t.cols,t.code)?
+    if rb>b.max_range {fail RunError.BudgetRefused}
+    let count=b.max_range/rb
+    let out=Vec.filled<f32>(t.rows,0.0)
+    let row:u64=0
+    while row<t.rows {
+        let nr=std.num.min(count,t.rows-row)
+        let raw=read(fd,t.offset+row*rb,nr*rb,file_len,mut b)?
+        altra.tiny_quant.matvec_q8_0_activations_lanes(raw,x,mut out[row..row+nr])?
+        row+=nr
+    }
+    out
+}
 priv fn embedding(fd:std.os.Fd,t:Span,token:u64,file_len:u64,mut b:Budget) -> Vec<f32>
     needs {std.sys.Fs} fails {RunError,std.sys.IoError,altra.cpu.CpuError} {
     if token>=t.rows {fail RunError.InvalidToken}
@@ -364,6 +390,67 @@ priv fn rotate(mut x:[f32],weights:[f32],pos:u64,head_dim:u64,theta:f64) fails {
         for d in 0..head_dim {x[start+d]=r[d]}
     }
 }
+// Explicit pinned Zen4 arithmetic, not an ISA or acceleration claim.
+priv fn rotate_compat(mut x:[f32],weights:[f32],pos:u64,head:u64,theta:f64) fails {RunError,altra.lfm.LfmError} {
+    if head!=64 || weights.len()!=head || x.len()%head!=0 {fail RunError.Shape}
+    let factor=std.f64.pow(theta.to_f32().to_f64(),(-2.0/head.to_f32()).to_f64()).to_f32()
+    for h in 0..x.len()/head {
+        let at=h*head
+        let n=altra.lfm.rms_compat(x[at..at+head],weights)?
+        let angle=pos.to_f32()
+        for j in 0..head/2 {
+            let cos=std.f32.cos(angle)
+            let sin=std.f32.sin(angle)
+            let a=n[j];let b=n[j+head/2]
+            x[at+j]=altra.llama_dense.fma32(a,cos,-b*sin)
+            x[at+j+head/2]=altra.llama_dense.fma32(a,sin,b*cos)
+            angle*=factor
+        }
+    }
+}
+priv fn gqa_compat(q:[f32],k:[f32],v:[f32],qh:u64,kh:u64,dim:u64)->Vec<f32> fails {RunError} {
+    if dim!=64 || qh==0 || kh==0 || qh%kh!=0 || q.len()!=qh*dim ||
+        k.len()==0 || k.len()!=v.len() || k.len()%(kh*dim)!=0 {fail RunError.Shape}
+    let width=kh*dim
+    let count=k.len()/width
+    let out=Vec.filled<f32>(q.len(),0.0)
+    for h in 0..qh {
+        let q0=h*dim
+        let k0=(h/(qh/kh))*dim
+        let logits=Vec.filled<f32>(count,0.0)
+        for t in 0..count {
+            let at=t*width+k0
+            let .Ok(r)=try altra.llama_dense.dot_zen4(q[q0..q0+dim],k[at..at+dim]) else {fail RunError.NonFinite}
+            logits[t]=r*(1.0/std.f32.sqrt(dim.to_f32()))
+        }
+        let .Ok(w)=try altra.llama_dense.softmax_zen4(logits) else {fail RunError.NonFinite}
+        let accum=Vec.filled<f32>(dim*64,0.0)
+        for t in 0..count {
+            for j in 0..dim {
+                let idx=j*64+t%64
+                accum[idx]=altra.llama_dense.fma32(w[t],v[t*width+k0+j],accum[idx])
+            }
+        }
+        for j in 0..dim {out[q0+j]=altra.llama_dense.reduce_tree(mut accum[j*64..j*64+64])}
+    }
+    out
+}
+priv fn shortconv_compat(bcx:[f32],taps:[f32],old:[f32],recent:[f32])->altra.lfm.ShortConv fails {RunError} {
+    let n=old.len()
+    if n==0 || recent.len()!=n || bcx.len()!=3*n || taps.len()!=3*n {fail RunError.Shape}
+    let next=Vec.filled<f32>(n,0.0)
+    let out=Vec.filled<f32>(n,0.0)
+    for d in 0..n {
+        next[d]=bcx[d]*bcx[2*n+d]
+        let sum=old[d]*taps[3*d]
+        sum=altra.llama_dense.fma32(recent[d],taps[3*d+1],sum)
+        sum=altra.llama_dense.fma32(next[d],taps[3*d+2],sum)
+        out[d]=bcx[n+d]*sum
+        if !std.f32.is_finite(next[d]) || !std.f32.is_finite(out[d]){fail RunError.NonFinite}
+    }
+    altra.lfm.ShortConv{gated:move out,pending:move next}
+}
+
 priv fn silu(x:f32) -> f32 {
     if x>=0.0 { x/(1.0+std.f32.exp(-x)) }
     else { let e=std.f32.exp(x);x*e/(1.0+e) }
@@ -380,8 +467,25 @@ pub fn step(program:Program,mut state:State,token:u64,max_range:u64,max_total:u6
     let b=Budget{used:0,max_range:max_range,max_total:max_total,largest:0}
     execute(program.fd,program.observed,program.graph,mut state,token,workers,need_logits,mut b)?
 }
+priv fn step_compat(program:Program,mut state:State,token:u64,max_range:u64,max_total:u64,
+    workers:u64,need_logits:bool) -> StepResult
+    needs {std.sys.Fs,std.tasks.Tasks}
+    fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError} {
+    if !program.verified {fail RunError.UnverifiedModel}
+    if std.sys.Fs.stat_fd(program.fd)?!=program.observed {fail RunError.FileChanged}
+    if max_range==0 || max_range>16*1024*1024 || max_total==0 ||
+       max_total>2*1024*1024*1024 || workers!=0 {fail RunError.BudgetRefused}
+    let b=Budget{used:0,max_range:max_range,max_total:max_total,largest:0}
+    execute_policy(program.fd,program.observed,program.graph,mut state,token,workers,need_logits,mut b,true)?
+}
 priv fn execute(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:State,token:u64,
     workers:u64,need_logits:bool,mut b:Budget) -> StepResult
+    needs {std.sys.Fs,std.tasks.Tasks}
+    fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError} {
+    execute_policy(fd,observed,g,mut state,token,workers,need_logits,mut b,false)?
+}
+priv fn execute_policy(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:State,token:u64,
+    workers:u64,need_logits:bool,mut b:Budget,compat:bool) -> StepResult
     needs {std.sys.Fs,std.tasks.Tasks}
     fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError} {
     let p=g.profile
@@ -397,43 +501,42 @@ priv fn execute(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:State,token
     for i in 0..g.layers.len() {
         if std.tasks.scope_cancelled() {fail altra.cpu.CpuError.Cancelled}
         let lp=g.layers[i]
-        let z=norm(fd,lp.norm,x,observed.len,mut b)?
+        let z=norm_policy(fd,lp.norm,x,observed.len,mut b,compat)?
         if lp.core is .A(a) {
-            let q=multiply(fd,a.q,z,observed.len,mut b,workers)?
-            let k=multiply(fd,a.k,z,observed.len,mut b,workers)?
-            let v=multiply(fd,a.v,z,observed.len,mut b,workers)?
+            let q=multiply_policy(fd,a.q,z,observed.len,mut b,workers,compat)?
+            let k=multiply_policy(fd,a.k,z,observed.len,mut b,workers,compat)?
+            let v=multiply_policy(fd,a.v,z,observed.len,mut b,workers,compat)?
             let qw=norm_weights(fd,a.qnorm,observed.len,mut b)?
             let kw=norm_weights(fd,a.knorm,observed.len,mut b)?
-            rotate(mut q,qw,pos,head_dim,p.rope)?
-            rotate(mut k,kw,pos,head_dim,p.rope)?
+            if compat {rotate_compat(mut q,qw,pos,head_dim,p.rope)?;rotate_compat(mut k,kw,pos,head_dim,p.rope)?} else {rotate(mut q,qw,pos,head_dim,p.rope)?;rotate(mut k,kw,pos,head_dim,p.rope)?}
             let base=a.index*state.capacity*width
             let at=base+pos*width
             for d in 0..width {state.keys[at+d]=k[d];state.values[at+d]=v[d]}
-            let aout=altra.lfm.gqa(q,state.keys[base..at+width],state.values[base..at+width],p.heads,p.kvheads,head_dim)?
-            let o=multiply(fd,a.out,aout,observed.len,mut b,workers)?
+            let aout=if compat {gqa_compat(q,state.keys[base..at+width],state.values[base..at+width],p.heads,p.kvheads,head_dim)?} else {altra.lfm.gqa(q,state.keys[base..at+width],state.values[base..at+width],p.heads,p.kvheads,head_dim)?}
+            let o=multiply_policy(fd,a.out,aout,observed.len,mut b,workers,compat)?
             for d in 0..p.hidden {x[d]+=o[d]}
         } else {
             let .C(c)=lp.core else {fail RunError.Shape}
-            let bcx=multiply(fd,c.input,z,observed.len,mut b,workers)?
+            let bcx=multiply_policy(fd,c.input,z,observed.len,mut b,workers,compat)?
             let taps=norm_weights(fd,c.taps,observed.len,mut b)?
             let base=i*2*p.hidden
-            let conv=altra.lfm.shortconv(bcx,taps,state.conv[base..base+p.hidden],state.conv[base+p.hidden..base+2*p.hidden])?
-            let o=multiply(fd,c.out,conv.gated,observed.len,mut b,workers)?
+            let conv=if compat {shortconv_compat(bcx,taps,state.conv[base..base+p.hidden],state.conv[base+p.hidden..base+2*p.hidden])?} else {altra.lfm.shortconv(bcx,taps,state.conv[base..base+p.hidden],state.conv[base+p.hidden..base+2*p.hidden])?}
+            let o=multiply_policy(fd,c.out,conv.gated,observed.len,mut b,workers,compat)?
             for d in 0..p.hidden {x[d]+=o[d];next_conv[i*p.hidden+d]=conv.pending[d]}
         }
         match lp.ffn {
             .D(d) => {
-                let y=norm(fd,d.norm,x,observed.len,mut b)?
-                let gate=multiply(fd,d.gate,y,observed.len,mut b,workers)?
-                let up=multiply(fd,d.up,y,observed.len,mut b,workers)?
-                for j in 0..gate.len() {gate[j]=silu(gate[j])*up[j]}
-                let down=multiply(fd,d.down,gate,observed.len,mut b,workers)?
+                let y=norm_policy(fd,d.norm,x,observed.len,mut b,compat)?
+                let gate=multiply_policy(fd,d.gate,y,observed.len,mut b,workers,compat)?
+                let up=multiply_policy(fd,d.up,y,observed.len,mut b,workers,compat)?
+                for j in 0..gate.len() {gate[j]=if compat {gate[j]/(1.0+altra.llama_dense.exp_zen4(-gate[j]))*up[j]} else {silu(gate[j])*up[j]}}
+                let down=multiply_policy(fd,d.down,gate,observed.len,mut b,workers,compat)?
                 for j in 0..p.hidden {x[j]+=down[j]}
             }
             .M(m) => {
                 if b.used>=b.max_total {fail RunError.BudgetRefused}
                 let allowance=std.num.min(b.max_total-b.used,256*1024*1024)
-                let routed=altra.moe.forward_layer_fd(fd,m,x,b.max_range,allowance)?
+                let routed=if compat {altra.moe.forward_layer_fd_compat(fd,m,x,b.max_range,allowance)?} else {altra.moe.forward_layer_fd(fd,m,x,b.max_range,allowance)?}
                 b.used+=routed.bytes_read
                 if routed.largest_range>b.largest {b.largest=routed.largest_range}
                 for id in routed.route.ids {routes.push(id)}
@@ -444,8 +547,8 @@ priv fn execute(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:State,token
     for val in x {if !std.f32.is_finite(val){fail RunError.NonFinite}}
     let logits=Vec.new<f32>()
     if need_logits {
-        let last=norm(fd,g.norm,x,observed.len,mut b)?
-        logits=multiply(fd,g.output,last,observed.len,mut b,workers)?
+        let last=norm_policy(fd,g.norm,x,observed.len,mut b,compat)?
+        logits=multiply_policy(fd,g.output,last,observed.len,mut b,workers,compat)?
         for val in logits {if !std.f32.is_finite(val){fail RunError.NonFinite}}
     }
     if std.tasks.scope_cancelled() {fail altra.cpu.CpuError.Cancelled}
@@ -647,6 +750,41 @@ pub fn generate(program:Program,prompt:[u64],steps:u64,max_range:u64,max_total:u
     for i in 0..steps {
         let .Ok(next)=altra.model.greedy_argmax(logits) else {fail RunError.NonFinite}
         let r=step(program,mut s,next,max_range,max_total,workers,next!=7 && i+1<steps)?
+        read_bytes+=r.bytes_read
+        largest=std.num.max(largest,r.largest_range)
+        route_count+=r.routed_experts.len()
+        emitted.push(next)
+        logits=move r.logits
+        if next==7 {break}
+    }
+    Generation {emitted:move emitted,committed:s.position,bytes_read:read_bytes,
+                largest_range:largest,routed_count:route_count}
+}
+
+pub fn generate_compat(program:Program,prompt:[u64],steps:u64,max_range:u64,max_total:u64,
+    workers:u64,max_state_bytes:u64) -> Generation
+    needs {std.sys.Fs,std.tasks.Tasks}
+    fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError} {
+    if prompt.len()==0 || steps==0 || steps>4096 || prompt.len()>4096 || prompt.len()+steps>4096 {
+        fail RunError.ContextFull
+    }
+    for token in prompt {if token>=65536 {fail RunError.InvalidToken}}
+    let s=state_new(program,prompt.len()+steps,max_state_bytes)?
+    let logits=Vec.new<f32>()
+    let read_bytes:u64=0
+    let largest:u64=0
+    let route_count:u64=0
+    for i in 0..prompt.len() {
+        let r=step_compat(program,mut s,prompt[i],max_range,max_total,workers,i+1==prompt.len())?
+        read_bytes+=r.bytes_read
+        largest=std.num.max(largest,r.largest_range)
+        route_count+=r.routed_experts.len()
+        logits=move r.logits
+    }
+    let emitted=Vec.with_capacity<u64>(steps)
+    for i in 0..steps {
+        let .Ok(next)=altra.model.greedy_argmax(logits) else {fail RunError.NonFinite}
+        let r=step_compat(program,mut s,next,max_range,max_total,workers,next!=7 && i+1<steps)?
         read_bytes+=r.bytes_read
         largest=std.num.max(largest,r.largest_range)
         route_count+=r.routed_experts.len()

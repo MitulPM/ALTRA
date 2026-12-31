@@ -75,11 +75,16 @@ priv fn sigmoid(x:f32) -> f32 {
 pub fn route(logits:[f32], bias:[f32], count:u64) -> Route fails {MoeError} {
     if logits.len()==0 || logits.len()>64 || logits.len()!=bias.len() ||
        count==0 || count>logits.len() { fail .Shape }
+    route_policy(logits,bias,count,false)?
+}
+
+priv fn route_policy(logits:[f32],bias:[f32],count:u64,compat:bool)->Route fails {MoeError} {
+    if logits.len()==0 || logits.len()>64 || logits.len()!=bias.len() || count==0 || count>logits.len(){fail .Shape}
     let probs=Vec.with_capacity<f32>(logits.len())
     let scores=Vec.with_capacity<f32>(logits.len())
     for i in 0..logits.len() {
         if !std.f32.is_finite(logits[i]) || !std.f32.is_finite(bias[i]) {fail .NonFinite}
-        let prob=sigmoid(logits[i])
+        let prob=if compat {1.0/(1.0+std.f32.exp(-logits[i]))} else {sigmoid(logits[i])}
         let score=prob+bias[i]
         if !std.f32.is_finite(score) {fail .NonFinite}
         probs.push(prob)
@@ -89,6 +94,7 @@ pub fn route(logits:[f32], bias:[f32], count:u64) -> Route fails {MoeError} {
     let weights=Vec.with_capacity<f32>(count)
     let selected=Vec.filled<bool>(logits.len(),false)
     let sum:f32=0.0
+    let sum64:f64=0.0
     for _ in 0..count {
         let best=std.u64.MAX
         for i in 0..scores.len() {
@@ -98,11 +104,11 @@ pub fn route(logits:[f32], bias:[f32], count:u64) -> Route fails {MoeError} {
         selected[best]=true
         ids.push(best)
         weights.push(probs[best])
-        sum+=probs[best]
+        if compat {sum64+=probs[best].to_f64()}else{sum+=probs[best]}
     }
     // Explicit deterministic lowest-index tie-break is the reference rule.
     // Exact llama.cpp equal-score tie behavior remains unqualified on real weights.
-    let denom=if sum<0.00006103515625 {0.00006103515625} else {sum}
+    let denom=std.num.max(if compat {sum64.to_f32()} else {sum},0.00006103515625f32)
     for i in 0..weights.len() {weights[i]/=denom}
     Route {ids:move ids,weights:move weights}
 }
@@ -392,32 +398,56 @@ priv fn multiply_file(fd:std.os.Fd,t:ExpertSpan,input:[f32],file_len:u64,
     out
 }
 
+priv fn multiply_file_policy(fd:std.os.Fd,t:ExpertSpan,input:[f32],file_len:u64,mut budget:ReadBudget,compat:bool)
+    ->Vec<f32> needs {std.sys.Fs} fails {MoeError,std.sys.IoError,altra.cpu.CpuError} {
+    if !compat {return multiply_file(fd,t,input,file_len,mut budget)?}
+    if input.len()!=t.cols {fail MoeError.Shape}
+    let bytes=read_weights(fd,t,file_len,mut budget)?
+    let out=Vec.filled<f32>(t.rows,0.0)
+    if t.ggml_type==8 {
+        altra.tiny_quant.matvec_q8_0_activations_lanes(bytes,input,mut out)?
+    } else if t.ggml_type==0 {
+        let row=Vec.filled<f32>(t.cols,0.0)
+        for i in 0..t.rows {
+            altra.cpu.decode_f32_row(bytes[i*t.cols*4..(i+1)*t.cols*4],mut row)?
+            let .Ok(v)=try altra.llama_dense.dot_zen4(row,input) else {fail MoeError.Shape}
+            out[i]=v
+        }
+    } else {fail .Unsupported}
+    out
+}
 priv fn forward_ranges(fd:std.os.Fd,layer:Layer,x:[f32],file_len:u64,
     mut budget:ReadBudget) -> ResultLayer
+    needs {std.sys.Fs} fails {MoeError,std.sys.IoError,altra.cpu.CpuError} {
+    forward_ranges_policy(fd,layer,x,file_len,mut budget,false)?
+}
+
+priv fn forward_ranges_policy(fd:std.os.Fd,layer:Layer,x:[f32],file_len:u64,
+    mut budget:ReadBudget,compat:bool) -> ResultLayer
     needs {std.sys.Fs} fails {MoeError,std.sys.IoError,altra.cpu.CpuError} {
     let c=layer.config
     if x.len()!=c.hidden {fail MoeError.Shape}
     let w=Vec.filled<f32>(c.hidden,0.0)
     let raw_norm=read_weights(fd,layer.norm,file_len,mut budget)?
     altra.cpu.decode_f32_row(raw_norm,mut w)?
-    let .Ok(z)=altra.model.rms_norm(x,w,0.00001) else {fail .NonFinite}
-    let logits=multiply_file(fd,layer.gate,z,file_len,mut budget)?
+    let z=if compat {let .Ok(r)=try altra.lfm.rms_compat(x,w) else {fail .NonFinite};r} else {let .Ok(r)=altra.model.rms_norm(x,w,0.00001) else {fail .NonFinite};r}
+    let logits=multiply_file_policy(fd,layer.gate,z,file_len,mut budget,compat)?
     let bias=Vec.filled<f32>(c.experts,0.0)
     let raw_bias=read_weights(fd,layer.bias,file_len,mut budget)?
     altra.cpu.decode_f32_row(raw_bias,mut bias)?
-    let selected=route(logits,bias,c.topk)?
+    let selected=route_policy(logits,bias,c.topk,compat)?
     let out=Vec.filled<f32>(c.hidden,0.0)
     for i in 0..selected.ids.len() {
         let spans=selected_spans(layer,selected.ids[i])?
         // Each function returns projected activation, not raw matrix bytes;
         // the weight range allocation ends before the next projection begins.
-        let gate=multiply_file(fd,spans[0],z,file_len,mut budget)?
-        let up=multiply_file(fd,spans[2],z,file_len,mut budget)?
+        let gate=multiply_file_policy(fd,spans[0],z,file_len,mut budget,compat)?
+        let up=multiply_file_policy(fd,spans[2],z,file_len,mut budget,compat)?
         for j in 0..c.intermediate {
-            gate[j]=gate[j]*sigmoid(gate[j])*up[j]
+            gate[j]=if compat {(gate[j]/(1.0+altra.llama_dense.exp_zen4(-gate[j])))*up[j]} else {gate[j]*sigmoid(gate[j])*up[j]}
             if !std.f32.is_finite(gate[j]) {fail .NonFinite}
         }
-        let down=multiply_file(fd,spans[1],gate,file_len,mut budget)?
+        let down=multiply_file_policy(fd,spans[1],gate,file_len,mut budget,compat)?
         for d in 0..c.hidden {
             out[d]+=selected.weights[i]*down[d]
             if !std.f32.is_finite(out[d]) {fail .NonFinite}
@@ -443,6 +473,25 @@ pub fn forward_file(fd:std.os.Fd,layer:u64,x:[f32],
     let .Ok(h)=altra.gguf.inspect_header(bytes,before.len) else {fail .InvalidFile}
     let l=load_layer(bytes,h,before.len,layer)?
     let result=forward_ranges(fd,l,x,before.len,mut budget)?
+    let after=std.sys.Fs.stat_fd(fd)?
+    if after!=before {fail .FileChanged}
+    FileResult {route:move result.route,output:move result.output,bytes_read:budget.total,largest_range:budget.largest}
+}
+
+pub fn forward_file_compat(fd:std.os.Fd,layer:u64,x:[f32],
+    header_cap:u64,max_range:u64,max_total:u64) -> FileResult
+    needs {std.sys.Fs} fails {MoeError,std.sys.IoError,altra.cpu.CpuError} {
+    let before=std.sys.Fs.stat_fd(fd)?
+    if before.kind!=.File || before.len==0 {fail .InvalidFile}
+    if header_cap==0 || header_cap>16*1024*1024 ||
+       max_range==0 || max_range>16*1024*1024 || max_total==0 ||
+       max_total>256*1024*1024 {fail .BudgetRefused}
+    let budget=ReadBudget {total:0,largest:0,max_range:max_range,max_total:max_total}
+    let header_len=std.num.min(header_cap,before.len)
+    let bytes=read_range(fd,0,header_len,before.len,mut budget)?
+    let .Ok(h)=altra.gguf.inspect_header(bytes,before.len) else {fail .InvalidFile}
+    let l=load_layer(bytes,h,before.len,layer)?
+    let result=forward_ranges_policy(fd,l,x,before.len,mut budget,true)?
     let after=std.sys.Fs.stat_fd(fd)?
     if after!=before {fail .FileChanged}
     FileResult {route:move result.route,output:move result.output,bytes_read:budget.total,largest_range:budget.largest}
@@ -517,6 +566,18 @@ pub fn forward_layer_fd(fd:std.os.Fd,layer:Layer,x:[f32],max_range:u64,max_total
        max_total==0 || max_total>256*1024*1024 {fail .BudgetRefused}
     let budget=ReadBudget {total:0,largest:0,max_range:max_range,max_total:max_total}
     let result=forward_ranges(fd,layer,x,before.len,mut budget)?
+    if std.sys.Fs.stat_fd(fd)?!=before {fail .FileChanged}
+    FileResult {route:move result.route,output:move result.output,bytes_read:budget.total,largest_range:budget.largest}
+}
+
+pub fn forward_layer_fd_compat(fd:std.os.Fd,layer:Layer,x:[f32],max_range:u64,max_total:u64)
+    -> FileResult needs {std.sys.Fs} fails {MoeError,std.sys.IoError,altra.cpu.CpuError} {
+    let before=std.sys.Fs.stat_fd(fd)?
+    if before.kind!=.File || before.len==0 {fail .InvalidFile}
+    if max_range==0 || max_range>16*1024*1024 ||
+       max_total==0 || max_total>256*1024*1024 {fail .BudgetRefused}
+    let budget=ReadBudget {total:0,largest:0,max_range:max_range,max_total:max_total}
+    let result=forward_ranges_policy(fd,layer,x,before.len,mut budget,true)?
     if std.sys.Fs.stat_fd(fd)?!=before {fail .FileChanged}
     FileResult {route:move result.route,output:move result.output,bytes_read:budget.total,largest_range:budget.largest}
 }
@@ -1095,4 +1156,15 @@ pub fn forward_layer_runtime(fd:std.os.Fd,layer:Layer,x:[f32],scope:u64,layer_id
     let planner=altra.moe_placement.new(mode,false,0)
     forward_layer_runtime_planned(fd,layer,x,scope,layer_id,token,phase,source,mut runtime,mut gpu,
         mut planner,max_range,max_total)?
+}
+
+
+// Expected selected IDs and weights independently calculated using the
+// pinned comparator's scalar expf sigmoid, float64 sum and float32 division.
+test "LFM2-MoE explicit comparator selected sigmoid weights" {
+    let selected=route_policy([-0.75f32,0.125,-3.0,2.5,0.7,-1.3],
+        [0.2f32,-0.5,0.3,-0.8,0.1,0.08],4,true)?
+    assert selected.ids==[4u64,0,2,5]
+    let expected=[0x3f08c779u32,0x3e835869,0x3d1b549f,0x3e2f5c1d]
+    for i in 0..4 {assert std.f32.to_bits(selected.weights[i])==expected[i]}
 }

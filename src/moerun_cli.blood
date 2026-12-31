@@ -26,6 +26,30 @@ pub fn run_ids(path:str,steps:u64,ids:[str]) -> u8
     0
 }
 
+pub fn run_compat_ids(path:str,steps:u64,ids:[str]) -> u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process}
+    fails {std.sys.IoError,altra.moerun.RunError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError} {
+    if steps==0 || steps>4096 || ids.len()==0 || ids.len()>4096 || ids.len()+steps>4096 {return 2}
+    let prompt=Vec.with_capacity<u64>(ids.len())
+    for id in ids {
+        let n=std.num.parse_u64(id) ?? std.u64.MAX
+        if n>=65536 {return 2}
+        prompt.push(n)
+    }
+    let available=altra.host.discover().available_ram_upper_bound_bytes ?? 0
+    if available<512*1024*1024 {
+        std.sys.Stdio.eprintln("Refusing LFM2-MoE run: 512 MiB workspace + headroom not available.")
+        return 2
+    }
+    std.sys.Stdio.eprintln("Experimental pinned Zen4 CPU arithmetic. Verifying complete official LFM2-8B-A1B Q8_0 SHA256; no full mmap.")
+    let p=altra.moerun.open_verified(path,16*1024*1024)?
+    defer {altra.moerun.close(move p)}
+    let result=altra.moerun.generate_compat(p,prompt,steps,16*1024*1024,2*1024*1024*1024,0,128*1024*1024)?
+    std.sys.Stdio.eprintln("Committed=${result.committed}; selected-span bytes=${result.bytes_read}; largest range=${result.largest_range}; routed expert count=${result.routed_count}")
+    for id in result.emitted {std.sys.Stdio.write_out("${id}\n")?}
+    0
+}
+
 pub fn run_text(path:str,steps:u64,prompt:str) -> u8
     needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process}
     fails {std.sys.IoError,altra.moerun.RunError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError} {

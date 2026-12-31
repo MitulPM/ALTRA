@@ -54,14 +54,14 @@ jobs:
             'https://huggingface.co/LiquidAI/LFM2-8B-A1B-GGUF/resolve/145e98524a2ed11d35a45e0080febcee063749b6/LFM2-8B-A1B-Q8_0.gguf' -o "$model"
           test "$(stat -c %s "$model")" = 8868428480
           echo "3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20  $model" | sha256sum -c -
-      - name: Actual full model and narrow comparator observation
+      - name: Actual full model and explicit comparator-mode observation
         shell: bash
         run: |
           set -euo pipefail
           model="$RUNNER_TEMP/LFM2-8B-A1B-Q8_0.gguf"
           bin="$RUNNER_TEMP/altra"
           "$bin" inspect-moe "$model"
-          "$bin" moe-run-ids "$model" 3 1 | tee "$RUNNER_TEMP/moe-tokens.txt"
+          "$bin" moe-run-ids-compat "$model" 3 1 | tee "$RUNNER_TEMP/moe-tokens.txt"
           test "$(wc -l < "$RUNNER_TEMP/moe-tokens.txt")" -gt 0
           curl --fail --location --proto '=https' --tlsv1.2 --retry 2 \
             'https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz' -o "$RUNNER_TEMP/llama.tar.gz"
@@ -70,7 +70,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/comparator"
           server=$(find "$RUNNER_TEMP/comparator" -type f -name llama-server -print -quit)
           test -x "$server"
-          python3 tests/qualify_model_matrix.py --profile lfm2-moe-q8 --smoke-repeats 1 \
+          python3 tests/qualify_model_matrix.py --profile lfm2-moe-q8 --arithmetic x86-q8-moe-comparator --smoke-repeats 1 \
             --timeout 180 --altra "$bin" --server "$server" --model "$model" --output "$RUNNER_TEMP/moe-comparator.json" || status=$?
           python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(json.dumps({"status":d["status"],"summary":d["summary"],"comparisons":[{"case_id":r["case_id"],"phase":r["phase"],"quality":r["quality"],"altra":r.get("altra",{}).get("tokens"),"llama":r.get("llama",{}).get("tokens")} for r in d["pairs"]]},indent=2))' "$RUNNER_TEMP/moe-comparator.json"
           # Smoke is explicitly not a 5-pair quality gate or a timing verdict.

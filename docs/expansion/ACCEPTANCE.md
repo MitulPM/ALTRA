@@ -21,7 +21,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C03-R3 | PARTIAL | Existing LFM MoE/shortconv/GQA and general dense Llama GQA/RoPE/SwiGLU; broader encoder, sparse/MLA/SSM family coverage incomplete. |
 | C03-R4 | PARTIAL | Exact selected dense/LFM roles plus native Llama tied/explicit output and GQA; broader numerical semantics incomplete. |
 | C03-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C03-R6 | PARTIAL | Official pinned actual SmolLM experimental intake with retained mismatch; generic source-linked family intake policy incomplete. |
+| C03-R6 | PARTIAL | Official pinned actual SmolLM 135M intake with exact narrow q8zen4 comparator and actual official full MoE execution; broad family qualification policy incomplete. |
 | C04-R1 | PARTIAL | Native catalog of four exact public artifact identities, local path/hash reference and model-info; no network acquisition or current availability claim. |
 | C04-R2 | PARTIAL | Native SHA verification and official manifest list; network download/resume/auth/disk reserve not implemented. |
 | C04-R3 | PARTIAL | Native reference-only private catalog add/list/show and digest-bound alias generation; copy/export/remove/refcounts and revision rollback incomplete. |
@@ -58,12 +58,12 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C09-R4 | PARTIAL | existing explicit checkpoint/restore and page constraints; shift/sliding and full range missing. |
 | C09-R5 | PARTIAL | existing revision-bound snapshot/recovery with no default persistence; audited encryption/retention open. |
 | C09-R6 | PARTIAL | existing local restart parity, exact cache identity; full context lattice unqualified. |
-| C10-R1 | PARTIAL | Actual Linux x64 and ARM64 CPU reference/native CI; Windows and macOS target IR only, no link/runtime acceptance. |
+| C10-R1 | PARTIAL | Actual Linux x64 and ARM64 CPU reference/native CI; actual macOS ARM64 memory probe link/runtime, Windows IR only; non-Linux inference/runtime acceptance missing. |
 | C10-R2 | PARTIAL | Linux explicit generic CPU build tested on capable host and optimized default remains; older CPUs/ISA runtime dispatch ladder not fully validated. |
 | C10-R3 | PARTIAL | Linux ARM Features and existing procfs quota/memory observations; other platform values explicitly unavailable, NUMA/heterogeneous incomplete. |
 | C10-R4 | PARTIAL | explicit thread request/clamp; separate phases/priority/affinity options incomplete. |
-| C10-R5 | PARTIAL | Native retained-FD SHA and target-guarded Mac/Win host memory observer probe with exact ABI IR; actual foreign OS observations and production admission remain unqualified. |
-| C10-R6 | PARTIAL | Actual Linux x64 and ARM64 CPU reference generation, installed package and shared/static C ABI; Windows/macOS target IR only, older ISA and full matrix incomplete. |
+| C10-R5 | PARTIAL | Native retained-FD SHA and target-guarded Mac/Win host memory observer probe with exact ABI IR; actual macOS ARM64 native memory observation passed; Windows observation and non-Linux production admission remain unqualified. |
+| C10-R6 | PARTIAL | Actual Linux x64 and ARM64 CPU reference generation, installed package and shared/static C ABI; macOS ARM64 probe-only runtime, Windows target IR only; older ISA and full matrix incomplete. |
 | C11-R1 | PARTIAL | OpenCL native source only, no physical device; all other backends unimplemented. |
 | C11-R2 | PARTIAL | existing topology/CPU refusal and probe; real heterogeneous qualification open. |
 | C11-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |

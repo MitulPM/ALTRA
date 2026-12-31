@@ -40,6 +40,22 @@ class MatrixTest(unittest.TestCase):
             matrix.resolve_command(p,"lfm25-dense-q8","strict",2,"x86-q8-activation-lanes")
         with self.assertRaises(ValueError):
             matrix.resolve_command(p,"lfm25-dense-q8","best_supported",1,"x86-q8-activation-lanes")
+    def test_moe_comparator_registered_only_for_strict_single_worker(self):
+        original=BASE.read_bytes()
+        p,h=matrix.load_profile(BASE,"lfm2-moe-q8")
+        default=matrix.resolve_command(p,"lfm2-moe-q8","strict",1,"manifest")
+        alternate=matrix.run(Path("/missing/bin"),Path("/missing/server"),Path("/missing/model"),p,h,
+                             "lfm2-moe-q8","strict",1,5,False,10,"x86-q8-moe-comparator")
+        self.assertEqual(default,"moe-run-ids")
+        self.assertEqual(alternate["effective_altra_command"],"moe-run-ids-compat")
+        self.assertEqual(alternate["manifest_altra_command"],default)
+        self.assertEqual(alternate["status"],"blocked_model_missing")
+        self.assertFalse(alternate["summary"]["quality_gate_passed"])
+        for profile,track,workers in [("lfm2-moe-q8","strict",2),("lfm2-moe-q8","best_supported",1),("lfm25-dense-q8","strict",1)]:
+            candidate,_=matrix.load_profile(BASE,profile)
+            with self.assertRaises(ValueError):
+                matrix.resolve_command(candidate,profile,track,workers,"x86-q8-moe-comparator")
+        self.assertEqual(BASE.read_bytes(),original)
     def test_alternate_arithmetic_rejects_unregistered_cells_before_io(self):
         for profile,track,workers in [
             ("lfm25-dense-q8","strict",1),("lfm2-moe-q8","strict",1),

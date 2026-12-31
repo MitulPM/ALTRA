@@ -24,11 +24,12 @@ import socket
 import signal
 from qualify_llama_server import identity,pinned_files,port_number,request,ENV,CAPTURE_LIMIT
 
-ARITHMETIC_MODES=("manifest","x86-q8-activation","x86-q8-activation-lanes")
+ARITHMETIC_MODES=("manifest","x86-q8-activation","x86-q8-activation-lanes","x86-q8-moe-comparator")
 # An explicit native arithmetic variant, not a modification to the frozen manifest.
 # Restrict the registered alternate to cells exercised on the actual comparator.
 ALTERNATE_COMMANDS={("stories15m-q8","strict","x86-q8-activation"):"run-ids-q8a",
-                    ("lfm25-dense-q8","strict","x86-q8-activation-lanes"):"lfm-run-ids-compat"}
+                    ("lfm25-dense-q8","strict","x86-q8-activation-lanes"):"lfm-run-ids-compat",
+                    ("lfm2-moe-q8","strict","x86-q8-moe-comparator"):"moe-run-ids-compat"}
 PROFILE_COMMANDS={"stories15m-q8":("run-ids-fast",None,32000,2),
                   "lfm25-dense-q8":("lfm-run-ids-fast","lfm-run-ids-fused",128000,124900),
                   "lfm2-moe-q8":("moe-run-ids",None,65536,7)}
@@ -275,7 +276,7 @@ def main():
     parser.add_argument("--model",type=Path,required=True)
     parser.add_argument("--track",choices=("strict","best_supported"),default="strict")
     parser.add_argument("--arithmetic",choices=ARITHMETIC_MODES,default="manifest",
-                        help="Select registered ALTRA arithmetic; x86-q8-activation for strict TinyStories; x86-q8-activation-lanes for strict LFM dense")
+                        help="Select registered ALTRA arithmetic; x86-q8-activation for strict TinyStories; x86-q8-activation-lanes for strict LFM dense; x86-q8-moe-comparator for strict LFM MoE")
     parser.add_argument("--workers",type=int,default=1)
     parser.add_argument("--repeats",type=int,default=5)
     parser.add_argument("--smoke-repeats",type=int)
