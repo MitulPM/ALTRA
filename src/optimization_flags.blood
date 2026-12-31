@@ -1,6 +1,6 @@
 namespace altra.optimization_flags
 priv fn control(k:str)->bool{
-    let keys:Vec<str>=["--ctx-size","--batch-size","--ubatch-size","--kv-type-k","--kv-type-v","--activation-type","--kv-offload","--flash-attn","--rope-scaling","--context-shift","--spec-type","--draft-model","--draft-sha256","--draft-depth","--draft-device","--draft-kv","--draft-confidence-bp","--seed","--strict","--deadline","--power-profile","--thermal-limit","--profile","--trace","--no-cache"];keys.contains(k)
+    let keys:Vec<str>=["--ctx-size","--batch-size","--ubatch-size","--kv-type-k","--kv-type-v","--activation-type","--kv-offload","--flash-attn","--rope-scaling","--context-shift","--context-keep","--context-shift-drop","--spec-type","--draft-model","--draft-sha256","--draft-depth","--draft-device","--draft-kv","--draft-confidence-bp","--seed","--strict","--deadline","--power-profile","--thermal-limit","--profile","--trace","--no-cache"];keys.contains(k)
 }
 pub fn requested(raw:[str])->bool{
     let i:u64=0
@@ -92,7 +92,7 @@ priv fn thermal_ok(limit:u64)->bool needs {std.sys.Fs,std.sys.Clock,altra.host.M
 pub fn run(raw:[str])->u8
  needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
  fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
-    let rest=Vec.new<str>();let seen=Vec.new<str>();let spec="off";let draft="";let dsha="";let depth:u64=0;let device="cpu";let kv="f32";let conf:u64=0;let seed:u64=0;let strict=true;let deadline:u64=120000;let thermal:u64=0;let trace=false;let ram=std.u64.MAX;let batch:u64=1;let ubatch:u64=1
+    let rest=Vec.new<str>();let seen=Vec.new<str>();let spec="off";let draft="";let dsha="";let depth:u64=0;let device="cpu";let kv="f32";let conf:u64=0;let seed:u64=0;let strict=true;let deadline:u64=120000;let thermal:u64=0;let trace=false;let ram=std.u64.MAX;let batch:u64=1;let ubatch:u64=1;let shift=false;let keep:Option<u64>=.None;let drop:Option<u64>=.None
     let i:u64=0
     if raw.len()>=4&&(raw[0]=="--profile"||raw[0]=="--named-profile"){rest.push("--named-profile");for k in 1..4{rest.push(raw[k].clone())};i=4}
     else if raw.len()>=2&&raw[0]=="--config"{rest.push(raw[0].clone());rest.push(raw[1].clone());i=2}
@@ -105,7 +105,9 @@ pub fn run(raw:[str])->u8
             rest.push(match k{"--ctx-size"=>"--context","--kv-type-k"=>"--k-precision","--kv-type-v"=>"--v-precision",_=>"--rope"});rest.push(v.clone())
         }else if k=="--batch-size"||k=="--ubatch-size"{let n=std.num.parse_u64(v)??0;if n==0||n>16{return reject("batch-size-1-to-16")};if k=="--batch-size"{batch=n}else{ubatch=n}}
         else if k=="--activation-type"{if v!="f32"{return reject("only-f32-activation")}}
-        else if k=="--kv-offload"||k=="--flash-attn"||k=="--context-shift"{if v!="false"{return reject("physical-or-context-optimization-unqualified")}}
+        else if k=="--kv-offload"||k=="--flash-attn"{if v!="false"{return reject("physical-optimization-unqualified")}}
+        else if k=="--context-shift"{if v!="true"&&v!="false"{return reject("context-shift-boolean")};shift=v=="true"}
+        else if k=="--context-keep"||k=="--context-shift-drop"{let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return reject("context-shift-count")};if n>127||k=="--context-shift-drop"&&n==0{return reject("context-shift-count")};if k=="--context-keep"{keep=.Some(n)}else{drop=.Some(n)}}
         else if k=="--spec-type"{if v!="off"&&v!="lookup"&&v!="separate"{return reject("spec-type-unqualified")};spec=v.clone()}
         else if k=="--draft-model"{draft=v.clone()}
         else if k=="--draft-sha256"{dsha=v.clone()}
@@ -129,6 +131,16 @@ pub fn run(raw:[str])->u8
     if device!="cpu"||kv!="f32"||(spec=="off"&&depth!=0)||(spec!="off"&&depth==0)||(spec!="separate"&&(draft!=""||dsha!=""||conf!=0))||(spec=="separate"&&(draft==""||!altra.local_artifact.valid_sha(dsha)||thermal!=0)){return reject("incompatible-draft-controls")}
     if !thermal_ok(thermal){return reject("thermal-limit-unobserved-or-exceeded")}
     if altra.generate_input.requested(rest)||!altra.cli_help.generate_shape(rest){return reject("raw-id-scope")}
+    if shift{
+        let .Some(k)=keep else{return reject("context-keep-required")}
+        let .Some(d)=drop else{return reject("context-shift-drop-required")}
+        if spec!="off"||batch!=1||ubatch!=1||!strict{return reject("context-shift-incompatible-controls")}
+        let .Some(c)=shift_config(rest) else{return reject("explicit-context-shift-generation")}
+        if c.mode!=.Scalar||altra.unified.alternate_policy(c){return reject("context-shift-incompatible-precision")}
+        std.sys.Stdio.eprintln("ALTRA optimization-state {\"spec_type\":\"off\",\"strict\":true,\"seed\":$seed,\"seed_effect\":\"greedy-independent\",\"deadline_ms\":$deadline,\"deadline_scope\":\"native-inference-safe-boundary\",\"power_profile\":\"inherit\",\"thermal_limit_millideg_c\":$thermal,\"persistent_cache\":false,\"trace\":$trace,\"batch_size\":1,\"ubatch_size\":1,\"kv_offload\":false,\"flash_attention\":false,\"context_shift\":true,\"context_shift_policy\":\"anchored-oldest-eviction-exact-reprefill\",\"fallback\":false}")
+        return shift_run(c,k,d,trace,deadline*1000000,thermal,ram)?
+    }
+    if keep.is_some()||drop.is_some(){return reject("context-shift-not-enabled")}
     let .Some(expanded)=altra.profile_registry.expand(rest) else{return reject("profile")}
     let .Some(c)=altra.unified.parse(expanded) else{return reject("invalid-generation")}
     if c.expected_sha!=.Some(altra.openai_subset.official_sha())||c.workers!=1||c.context>128||c.steps>32{return reject("exact-Tiny-single-worker-scope")}

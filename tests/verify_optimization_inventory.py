@@ -9,7 +9,7 @@ def run(*args,code=0):
  assert r.returncode==code,(args[:5],r.returncode,r.stderr[-1500:]);return r
 schema=json.loads(run('feature-flags').stdout);flags={(x['command'],x['flag']):x for x in schema['flags']}
 assert len(flags)==len(schema['flags'])
-types={'--ctx-size':'integer','--batch-size':'integer','--ubatch-size':'integer','--kv-type-k':'enum','--kv-type-v':'enum','--activation-type':'enum','--kv-offload':'boolean','--flash-attn':'boolean','--rope-scaling':'enum','--context-shift':'boolean','--spec-type':'enum','--draft-model':'path','--draft-sha256':'sha256','--draft-depth':'integer','--draft-device':'enum','--draft-kv':'enum','--draft-confidence-bp':'integer','--seed':'integer','--strict':'boolean','--deadline':'integer','--power-profile':'enum','--thermal-limit':'integer','--profile':'structured','--trace':'boolean','--no-cache':'boolean'}
+types={'--ctx-size':'integer','--batch-size':'integer','--ubatch-size':'integer','--kv-type-k':'enum','--kv-type-v':'enum','--activation-type':'enum','--kv-offload':'boolean','--flash-attn':'boolean','--rope-scaling':'enum','--context-shift':'boolean','--context-keep':'integer','--context-shift-drop':'integer','--spec-type':'enum','--draft-model':'path','--draft-sha256':'sha256','--draft-depth':'integer','--draft-device':'enum','--draft-kv':'enum','--draft-confidence-bp':'integer','--seed':'integer','--strict':'boolean','--deadline':'integer','--power-profile':'enum','--thermal-limit':'integer','--profile':'structured','--trace':'boolean','--no-cache':'boolean'}
 help=run('generate','--help').stdout.decode()
 for name,typ in types.items():
  row=flags['generate',name];assert row['value_type']==typ and name in help and row['active'] is None and row['requested'] is None and row['effective'] is None

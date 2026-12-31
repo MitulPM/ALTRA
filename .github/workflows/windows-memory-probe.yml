@@ -2,7 +2,7 @@ name: Experimental Windows x64 native CPU qualification
 on:
   push:
     branches: [develop]
-    paths: [.github/workflows/windows-memory-probe.yml, src/host_platform_cpu.blood, tests/verify_desktop_cpu_topology.py]
+    paths: [.github/workflows/windows-memory-probe.yml, src/host_platform_cpu.blood, src/host_windows_affinity.blood, tests/verify_desktop_cpu_topology.py, tests/verify_windows_affinity.py]
   workflow_dispatch:
 permissions:
   contents: read
@@ -72,6 +72,8 @@ jobs:
           if ($diag.host.target_os -ne "windows" -or $diag.opencl.execution_tested -ne $false) { throw "Invalid capability observation" }
           python tests/verify_desktop_cpu_topology.py --binary $bin --output (Join-Path $env:RUNNER_TEMP "desktop-cpu-topology.json")
           if ($LASTEXITCODE -ne 0) { throw "Independent desktop CPU topology observation failed" }
+          python tests/verify_windows_affinity.py --binary $bin --output (Join-Path $env:RUNNER_TEMP "win-affinity.json")
+          if ($LASTEXITCODE -ne 0) { throw "Independent Windows hard affinity observation failed" }
           $model = Join-Path $env:RUNNER_TEMP "stories15M-q8_0.gguf"
           curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o $model
           if ($LASTEXITCODE -ne 0) { throw "Official model download failed" }

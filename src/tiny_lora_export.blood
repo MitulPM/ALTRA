@@ -1,0 +1,172 @@
+namespace altra.tiny_lora
+
+// Explicit local-only translation and merge of the exact supported F32 head.
+priv const EXPORT_CAP:u64=96*1024*1024
+priv const BASE_RIGHTS:str="MIT-original-author;GGUF-wrapper-license-not-declared"
+priv fn license_ok(s:str)->bool{s=="MIT"||s=="Apache-2.0"||s=="BSD-2-Clause"||s=="BSD-3-Clause"||s=="CC0-1.0"}
+priv fn valid_adapter_metadata(n:std.json.DocNode)->bool{
+    if fields(n,["schema","base_sha256","target","rank","alpha"]){return true}
+    if !fields(n,["schema","base_sha256","target","rank","alpha","source_adapter_sha256","source_config_sha256","adapter_license"]){return false}
+    let .Some(a)=stxt(n,"source_adapter_sha256") else{return false};let .Some(c)=stxt(n,"source_config_sha256") else{return false};let .Some(l)=stxt(n,"adapter_license") else{return false}
+    altra.local_artifact.valid_sha(a)&&altra.local_artifact.valid_sha(c)&&license_ok(l)
+}
+priv fn aligned(n:u64,a:u64)->u64{if n%a==0{n}else{n+(a-n%a)}}
+priv fn wire(mut b:std.bytes.Bytes,s:str){b.push_u64_le(s.len());b.push_str(s)}
+priv fn metadata(mut b:std.bytes.Bytes,k:str,v:str){wire(mut b,k);b.push_u32_le(8);wire(mut b,v)}
+priv struct Published{sha:str,bytes:u64,durable:bool,clean:bool}
+priv fn publish(path:str,data:[u8],sources:[str],hashes:[str],max:u64)->Option<Published>
+ needs {std.sys.Fs,std.sys.Process} {
+    if max==0||max>EXPORT_CAP||data.len()>max||sources.len()!=hashes.len()||!altra.model_catalog.plain_ancestors(path){return .None}
+    let .Some(parent)=std.path.parent_view(path) else{return .None}
+    let .Some(anchor)=altra.model_catalog.private_dir(parent) else{return .None}
+    match (try std.sys.Fs.lstat(path)){.Ok(_)=>return .None,.Err(e)=>{if e.kind!=.NotFound{return .None}}}
+    if (altra.model_fetch.disk_available(parent)??0)<data.len()+64*1024*1024{return .None}
+    for i in 0..sources.len(){if path==sources[i]||!altra.model_catalog.plain_ancestors(sources[i]){return .None}}
+    let .Ok(temp)=try std.sys.AtomicFile.create(path,384) else{return .None}
+    let (tp,fd)=std.sys.AtomicFile.into_parts(move temp)
+    defer{std.sys.Fs.close_quiet(move fd);let _:Option<()>=try std.sys.Fs.remove_os(tp)}
+    if (try std.sys.Fs.write_all(fd,data)).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return .None}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len!=data.len()||st.mode&63!=0{return .None}
+    let expected=std.enc.hex_str(std.crypto.sha256(data))
+    let .Ok(check_fd)=try std.sys.Fs.open_os(tp,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move check_fd)}
+    if (try std.sys.Fs.stat_fd(check_fd))!=.Ok(st){return .None}
+    let .Some(actual)=altra.local_artifact.digest_fd(check_fd,st) else{return .None}
+    if std.enc.hex_str(actual)!=expected{return .None}
+    for i in 0..sources.len(){
+        let .Some(f)=altra.local_artifact.fingerprint(sources[i]) else{return .None}
+        if f.sha256!=hashes[i]||!altra.model_catalog.plain_ancestors(sources[i]){return .None}
+    }
+    let .Some(now)=altra.model_catalog.private_dir(parent) else{return .None}
+    if !altra.model_catalog.same_dir(anchor,now)||!altra.model_catalog.plain_ancestors(path)||(try std.sys.Fs.stat_os(tp))!=.Ok(st){return .None}
+    if (try std.sys.Fs.link_os(tp,std.path.OsPath.from_str(path))).is_err(){return .None}
+    let clean=(try std.sys.Fs.remove_os(tp)).is_ok()
+    let durable=(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))).is_ok()
+    .Some(Published{sha:expected,bytes:data.len(),durable,clean})
+}
+priv struct Conversion{bytes:Vec<u8>,license:str,rank:u64,alpha:u64}
+priv fn translate(path:str,sha:str,config:str,csha:str)->Option<Conversion> needs {std.sys.Fs}{
+    let .Some(raw)=read_pin(path,sha,2*1024*1024) else{return .None}
+    let .Some(cfg)=read_pin(config,csha,16*1024) else{return .None}
+    let .Ok(doc)=try std.json.Doc.parse_bytes_with(cfg,std.json.ParseOptions{max_depth:8,surrogates:.Reject}) else{return .None}
+    let n=doc.root()
+    if !fields(n,["schema","peft_type","task_type","base_sha256","target_modules","r","lora_alpha","bias","fan_in_fan_out","use_rslora","use_dora","adapter_license"])||uint(n,"schema")!=.Some(1)||stxt(n,"peft_type")!=.Some("LORA")||stxt(n,"task_type")!=.Some("CAUSAL_LM")||stxt(n,"base_sha256")!=.Some(BASE)||stxt(n,"bias")!=.Some("none"){return .None}
+    for k in ["fan_in_fan_out","use_rslora","use_dora"]{let .Some(v)=n.get(k) else{return .None};if v.as_bool()!=.Some(false){return .None}}
+    let .Some(t)=n.get("target_modules") else{return .None}
+    if !t.is_array()||t.len()!=1{return .None}
+    let .Some(v)=t.at(0) else{return .None};if v.as_str()!=.Some("lm_head"){return .None}
+    let .Some(rank)=uint(n,"r") else{return .None};let .Some(alpha)=uint(n,"lora_alpha") else{return .None};let .Some(license)=stxt(n,"adapter_license") else{return .None}
+    if rank==0||rank>MAX_RANK||alpha==0||alpha>16||!license_ok(license){return .None}
+    let .Ok(info)=altra.safetensors.inspect_header(raw,raw.len()) else{return .None}
+    if info.tensors.len()!=2||info.metadata_count!=1{return .None}
+    let .Ok(hdoc)=try std.json.Doc.parse_bytes_with(raw[8..info.data_offset],std.json.ParseOptions{max_depth:8,surrogates:.Reject}) else{return .None}
+    let .Some(hmeta)=hdoc.root().get("__metadata__") else{return .None}
+    if !fields(hmeta,["format"])||stxt(hmeta,"format")!=.Some("pt"){return .None}
+    let a=Vec.new<u8>();let b=Vec.new<u8>()
+    for t in info.tensors{
+        if t.dtype!="F32"||t.shape.len()!=2{return .None}
+        let source=raw[info.data_offset+t.begin..info.data_offset+t.end]
+        let vals=Vec.filled<f32>((t.end-t.begin)/4,0.0)
+        if (try altra.cpu.decode_f32_row(source,mut vals)).is_err(){return .None}
+        for v in vals{if !std.f32.is_finite(v)||std.f32.abs(v)>16.0{return .None}}
+        if t.name=="base_model.model.lm_head.lora_A.weight"&&t.shape[0]==rank&&t.shape[1]==COLS{a=source.to_vec()}
+        else if t.name=="base_model.model.lm_head.lora_B.weight"&&t.shape[0]==ROWS&&t.shape[1]==rank{b=source.to_vec()}
+        else{return .None}
+    }
+    if a.len()!=rank*COLS*4||b.len()!=ROWS*rank*4{return .None}
+    let head="{\"__metadata__\":{\"schema\":\"altra-lora-v1\",\"base_sha256\":\"$BASE\",\"target\":\"output.weight\",\"rank\":\"$rank\",\"alpha\":\"$alpha\",\"source_adapter_sha256\":\"$sha\",\"source_config_sha256\":\"$csha\",\"adapter_license\":${std.json.encode(license)}},\"output.lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[$rank,$COLS],\"data_offsets\":[0,${a.len()}]},\"output.lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[$ROWS,$rank],\"data_offsets\":[${a.len()},${a.len()+b.len()}]}}"
+    let out=std.bytes.Bytes.new();out.push_u64_le(aligned(head.len(),8));out.push_str(head)
+    for _ in head.len()..aligned(head.len(),8){out.push_byte(32)}
+    out.push_bytes(a);out.push_bytes(b)
+    let bytes=std.bytes.Bytes.into_vec(move out)
+    if altra.safetensors.inspect_header(bytes,bytes.len()).is_err(){return .None}
+    .Some(Conversion{bytes:move bytes,license:license,rank,alpha})
+}
+pub fn convert_run(path:str,sha:str,config:str,csha:str,output:str,max:u64)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+    if !output.ends_with(".safetensors"){return 2}
+    let .Some(c)=translate(path,sha,config,csha) else{return 2}
+    let .Some(p)=publish(output,c.bytes,[path.clone(),config.clone()],[sha.clone(),csha.clone()],max) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"conversion\":\"bounded-peft-style-f32-lm-head-to-altra\",\"source_adapter_sha256\":\"$sha\",\"source_config_sha256\":\"$csha\",\"base_sha256\":\"$BASE\",\"adapter_license\":${std.json.encode(c.license)},\"output_sha256\":${std.json.encode(p.sha)},\"bytes\":${p.bytes},\"rank\":${c.rank},\"alpha\":${c.alpha},\"payload_preserved\":true,\"directory_synced\":${p.durable},\"temp_clean\":${p.clean}}\n")?
+    if p.durable&&p.clean{0}else{2}
+}
+priv struct Placement{offset:u64,code:u32,size:u64}
+priv fn merged(raw:[u8],a:Adapter,license:str)->Option<Vec<u8>>{
+    let .Ok(h)=altra.gguf.inspect(raw) else{return .None}
+    if (try altra.reference.validate_model(raw,h)).is_err()||h.big_endian||h.version!=3{return .None}
+    let p=Vec.new<Placement>();let offset:u64=0;let found=false
+    for t in h.tensors{
+        offset=aligned(offset,h.alignment)
+        let code=t.type_code;let size=t.byte_len
+        if t.name=="output.weight"{
+            if found||t.type_code!=8||t.dims!=[COLS,ROWS]{return .None}
+            found=true;code=0;size=ROWS*COLS*4
+        }
+        p.push(Placement{offset,code,size});offset+=size
+    }
+    if !found{return .None}
+    let count:u64=6
+    for m in h.metadata{if m.key.starts_with("altra.lora."){return .None};if m.key!="general.file_type"{count+=1}}
+    let out=std.bytes.Bytes.with_capacity(raw.len()+ROWS*COLS*4)
+    out.push_str("GGUF");out.push_u32_le(h.version);out.push_u64_le(h.tensor_count);out.push_u64_le(count)
+    for m in h.metadata{if m.key!="general.file_type"{wire(mut out,m.key);out.push_u32_le(m.type_code);out.push_bytes(raw[m.value_offset..m.value_offset+m.value_len])}}
+    metadata(mut out,"altra.lora.base_sha256",BASE);metadata(mut out,"altra.lora.adapter_sha256",a.sha);metadata(mut out,"altra.lora.scale_bp","${a.scale}");metadata(mut out,"altra.lora.adapter_license",license);metadata(mut out,"altra.lora.base_license",BASE_RIGHTS);metadata(mut out,"altra.lora.merge","output-head-f32-from-q8-v1")
+    for i in 0..h.tensors.len(){let t=h.tensors[i];let x=p[i];wire(mut out,t.name);out.push_u32_le(t.dims.len().to_u32());for n in t.dims{out.push_u64_le(n)};out.push_u32_le(x.code);out.push_u64_le(x.offset)}
+    while out.len()%h.alignment!=0{out.push_byte(0)}
+    let start=out.len();let factor=a.alpha.to_f64()/a.rank.to_f64()*(a.scale.to_f64()/10000.0)
+    for i in 0..h.tensors.len(){
+        let t=h.tensors[i];let x=p[i]
+        while out.len()-start<x.offset{out.push_byte(0)}
+        if t.name=="output.weight"{
+            let stride:u64=9*34;let row=Vec.filled<f32>(COLS,0.0)
+            for r in 0..ROWS{
+                if std.tasks.scope_cancelled(){return .None}
+                let at=t.offset+r*stride
+                if (try altra.cpu.decode_q8_0_row(raw[at..at+stride],mut row)).is_err(){return .None}
+                for j in 0..COLS{
+                    let delta:f64=0.0;for k in 0..a.rank{delta+=a.b[r*a.rank+k].to_f64()*a.a[k*COLS+j].to_f64()}
+                    let v=(row[j].to_f64()+factor*delta).to_f32()
+                    if !std.f32.is_finite(v){return .None};out.push_u32_le(std.f32.to_bits(v))
+                }
+            }
+        }else{out.push_bytes(raw[t.offset..t.offset+t.byte_len])}
+        if out.len()-start!=x.offset+x.size{return .None}
+    }
+    while (out.len()-start)%h.alignment!=0{out.push_byte(0)}
+    let bytes=std.bytes.Bytes.into_vec(move out)
+    if bytes.len()>EXPORT_CAP{return .None}
+    let .Ok(check)=altra.gguf.inspect(bytes) else{return .None}
+    if check.tensor_count!=h.tensor_count||check.metadata_count!=count||(try altra.reference.validate_model(bytes,check)).is_err(){return .None}
+    for i in 0..h.tensors.len(){let t=h.tensors[i];let n=check.tensors[i];if n.name!=t.name||n.dims!=t.dims||n.type_code!=p[i].code||n.byte_len!=p[i].size{return .None};if t.name!="output.weight"&&raw[t.offset..t.offset+t.byte_len]!=bytes[n.offset..n.offset+n.byte_len]{return .None}}
+    .Some(move bytes)
+}
+pub fn merge_run(path:str,sha:str,adapter_path:str,asha:str,scale:u64,license:str,output:str,max:u64)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+    if sha!=BASE||max<ROWS*COLS*4||max>EXPORT_CAP||!license_ok(license)||!output.ends_with(".gguf")||altra.split_inspect.split_name(output).is_some(){return 2}
+    let .Some(a)=adapter(adapter_path,asha,scale) else{return 2}
+    let .Some(araw)=read_pin(adapter_path,asha,2*1024*1024) else{return 2}
+    let .Ok(m)=altra.safetensors.inspect_header(araw,araw.len()) else{return 2}
+    if m.metadata_count==8{
+        let .Ok(d)=try std.json.Doc.parse_bytes_with(araw[8..m.data_offset],std.json.ParseOptions{max_depth:8,surrogates:.Reject}) else{return 2}
+        let .Some(n)=d.root().get("__metadata__") else{return 2};if stxt(n,"adapter_license")!=.Some(license.clone()){return 2}
+    }
+    let .Some(raw)=read_pin(path,sha,32*1024*1024) else{return 2}
+    let .Some(result)=merged(raw,a,license) else{return 2}
+    let .Some(p)=publish(output,result,[path.clone(),adapter_path.clone()],[sha.clone(),asha.clone()],max) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"base_sha256\":\"$sha\",\"adapter_sha256\":\"$asha\",\"scale_bp\":$scale,\"adapter_license\":${std.json.encode(license)},\"base_license_status\":${std.json.encode(BASE_RIGHTS)},\"output_sha256\":${std.json.encode(p.sha)},\"output_bytes\":${p.bytes},\"changed_tensors\":1,\"preserved_tensors\":56,\"output_dtype\":\"F32\",\"local_derivative_only\":true,\"directory_synced\":${p.durable},\"temp_clean\":${p.clean}}\n")?
+    if p.durable&&p.clean{0}else{2}
+}
+pub fn merged_score(path:str,sha:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    if args.len()==0||args.len()>MAX_IDS{return 2}
+    let ids=Vec.new<u64>();for arg in args{let .Some(id):Option<u64>=try std.num.parse_u64(arg) else{return 2};if id>=ROWS{return 2};ids.push(id)}
+    let .Some(raw)=read_pin(path,sha,EXPORT_CAP) else{return 2}
+    let .Ok(h)=altra.gguf.inspect(raw) else{return 2}
+    if altra.gguf.metadata_string(raw,h,"altra.lora.base_sha256")!=.Ok(BASE)||altra.gguf.metadata_string(raw,h,"altra.lora.merge")!=.Ok("output-head-f32-from-q8-v1"){return 2}
+    altra.reference.validate_model(raw,h)?
+    let state=altra.reference.state_new();let trace:Option<altra.reference.TraceStep>=.None
+    for id in ids{trace=.Some(altra.reference.step_trace_scalar(raw,h,mut state,id)?)}
+    let .Some(t)=trace else{return 2}
+    let .Some(out)=bytes(t.logits) else{return 2}
+    let .Some(hidden)=bytes(t.activations[7]) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"sha256\":\"$sha\",\"greedy_id\":${altra.reference.greedy(t.logits)?},\"logits_f32le_hex\":${std.json.encode(std.enc.hex_str(out))},\"final_activation_f32le_hex\":${std.json.encode(std.enc.hex_str(hidden))}}\n")?
+    0
+}

@@ -37,6 +37,8 @@ pub fn command_help(help:str,verb:str)->Option<str>{
         out.push("No implicit listener, model or connection budget. Use port 0 for an ephemeral loopback port; connections must be 1..1024. ALTRA_HTTP_TOKEN must be an explicit random 64-character lowercase hex secret. Check model digest and support matrix. No cloud fallback.\n")
     }else if verb=="serve-local-tokenizer"{
         out.push("Metadata-only exact dense LFM2.5/SmolLM official artifact. Supply its trusted SHA-256, loopback port 0..65535 and cap 1..1024. ALTRA_HTTP_TOKEN mandatory. Full file SHA streamed before listening; header-only tokenizer, no model mapping/inference. See docs/openapi-tokenizer-v1.json.\n")
+    }else if verb=="serve-local-prefix-stream"{
+        out.push("Exact Tiny scalar raw-ID SSE, two private owner slots and three distinct ALTRA_PREFIX_* bearer keys; explicit session/request/prompt/ack prefix resume within one running process, TTL120s. Native prefill reuse and token replay; no persistent partial state or general agent compatibility. See docs/openapi-prefix-stream-v1.json.\n")
     }else if verb=="serve-local-prefix"{
         out.push("Explicit opt-in Tiny scalar raw-token prefix KV cache, two independent owner tokens and admin env token (ALTRA_PREFIX_ADMIN_TOKEN, ALTRA_PREFIX_USER_A_TOKEN, ALTRA_PREFIX_USER_B_TOKEN). One bounded owner/session prefix slot each, exact token-prefix continuation, real KV/logits reuse and owner eviction. See docs/openapi-prefix-v1.json.\n")
     }else if verb=="llama-rope-run"||verb=="llama-rope-score"{
@@ -97,7 +99,7 @@ pub fn server_values_ok(args:[str])->bool{
         let .Some(cap):Option<u64>=try std.num.parse_u64(args[4]) else{return false}
         return port<=65535&&cap>=1&&cap<=1024
     }
-    if k=="serve-local-prefix"{
+    if k=="serve-local-prefix"||k=="serve-local-prefix-stream"{
         if args.len()!=6||args[1].len()==0||args[1].starts_with("-")||!altra.model_catalog.valid_alias(args[2])||!altra.local_artifact.valid_sha(args[3]){return false}
         let .Some(port):Option<u64>=try std.num.parse_u64(args[4]) else{return false}
         let .Some(cap):Option<u64>=try std.num.parse_u64(args[5]) else{return false}

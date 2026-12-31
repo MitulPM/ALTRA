@@ -60,6 +60,7 @@ Usage:
   altra serve-local-qwen-api-context <official Qwen2.5 Q8_0.gguf> <port> <connections> <context> <max-prompt> <max-output>
   altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain Chat, Responses and Messages sync/SSE subsets)
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
+  altra serve-local-prefix-stream <catalog-dir> <alias> <tiny-sha> <port> <max-connections>
   altra serve-local-prefix <catalog-dir> <alias> <tiny-sha> <port> <max-connections>
   altra serve-local-queue-tiny-batch <catalog-dir> <alias> <sha> <port> <max-connections> <queue-capacity> <queue-wait-ms>
   altra serve-local-queue <catalog-dir> <alias> <sha> <port> <max-connections> <queue-capacity> <queue-wait-ms>
@@ -146,6 +147,9 @@ Usage:
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
   altra unigram-tokenize <tokenizer.json> <SHA> <plain|single> <text>
   altra serve-local-minilm <official-bundle-dir> <model-SHA> <port> <connections>
+  altra tiny-lora-convert <PEFT-style.safetensors> <SHA> <owner-config.json> <SHA> <new.safetensors> <max-bytes>
+  altra tiny-lora-merge <exact Tiny> <base-SHA> <adapter> <adapter-SHA> <scale-bp> <adapter-license> <new.gguf> <max-bytes> allow-local-derivative
+  altra tiny-lora-merged-score <merged.gguf> <SHA> <IDs...>
   altra tiny-lora-run <exact Tiny model> <base-SHA> <owner-request.json> <request-SHA>
   altra mcp-diagnostics <model.gguf> <SHA> <max-bytes> <model|model-and-runtime>
   altra minilm-rerank <official-bundle-dir> <model-SHA> <query> <candidate-text...>
@@ -928,6 +932,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-q8a" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_mode(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,.X86Q8Activation)?}}
         if args[0]=="serve-local-tokenizer"&&args.len()==5{return altra.http_cli.run_metadata(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
+        if args[0]=="serve-local-prefix-stream"&&args.len()==6{return provide {std.os.Libc}{altra.http_cli.run_prefix_stream(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0)?}}
         if args[0]=="serve-local-prefix"&&args.len()==6{return altra.http_cli.run_prefix_server(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0)?}
         if args[0]=="serve-local-durable-queue"&&args.len()==12{return altra.http_cli.run_durable_queue(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,args[11])?}
         if args[0]=="serve-local-multi-queue"&&args.len()==11{return altra.http_cli.run_multi_queue(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0)?}
@@ -1065,6 +1070,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
         if args[0]=="unigram-tokenize"&&args.len()==5{return altra.unigram.run(args[1],args[2],args[3],args[4])?}
         if args[0]=="serve-local-minilm"&&args.len()==5{return altra.http_cli.run_minilm_http(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
+        if args[0]=="tiny-lora-convert"&&args.len()==7{let .Some(n):Option<u64>=try std.num.parse_u64(args[6]) else{return 2};return altra.tiny_lora.convert_run(args[1],args[2],args[3],args[4],args[5],n)?}
+        if args[0]=="tiny-lora-merge"&&args.len()==10&&args[9]=="allow-local-derivative"{let .Some(scale):Option<u64>=try std.num.parse_u64(args[5]) else{return 2};let .Some(n):Option<u64>=try std.num.parse_u64(args[8]) else{return 2};return altra.tiny_lora.merge_run(args[1],args[2],args[3],args[4],scale,args[6],args[7],n)?}
+        if args[0]=="tiny-lora-merged-score"&&args.len()>=4{return altra.tiny_lora.merged_score(args[1],args[2],args[3..args.len()])?}
         if args[0]=="tiny-lora-run"&&args.len()==5{return altra.tiny_lora.run(args[1],args[2],args[3],args[4])?}
         if args[0]=="mcp-diagnostics"&&args.len()==5{let .Some(n):Option<u64>=try std.num.parse_u64(args[3]) else{return 2};return altra.mcp_diagnostics.run(args[1],args[2],n,args[4])?}
         if args[0]=="minilm-rerank"&&args.len()>=4{return altra.minilm_encoder.rerank(args[1],args[2],args[3],args[4..args.len()])?}

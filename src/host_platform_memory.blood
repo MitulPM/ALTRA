@@ -17,6 +17,10 @@ namespace altra.host
 // Exact ABI: int sysctlbyname(const char*, void*, size_t*, void*, size_t).
 // The aligned u64 output buffer supports exact 4-byte and 8-byte results on
 // the supported little-endian macOS x64/AArch64 targets. newp is actual NULL.
+// Win32 pseudo handles are opaque 64-bit pointer slots; never closed or
+// dereferenced. Only GetCurrentProcess/GetCurrentThread provide them.
+@repr(transparent) @derive(Copy)
+priv struct WinCpuHandle {priv raw:u64}
 pub shareable extern service MemoryIo {
     fn mac_query(name:std.ffi.CStr,@ptr mut out:[u64],mut size:std.ffi.CSize,newp:Option<std.ffi.Ptr<u8>>,newlen:std.ffi.CSize)->i32 = "sysctlbyname"
     fn win_query(@ptr mut out:[u64])->i32 = "GlobalMemoryStatusEx"
@@ -30,6 +34,16 @@ pub shareable extern service MemoryIo {
     fn win_feature(feature:u32)->i32 = "IsProcessorFeaturePresent"
     @target(os:"windows")
     fn win_numa_highest(mut value:u32)->i32 = "GetNumaHighestNodeNumber"
+    @target(os:"windows")
+    fn win_current_process()->Option<WinCpuHandle> = "GetCurrentProcess"
+    @target(os:"windows")
+    fn win_current_thread()->Option<WinCpuHandle> = "GetCurrentThread"
+    @target(os:"windows")
+    fn win_process_mask(handle:WinCpuHandle,mut process:u64,mut system:u64)->i32 = "GetProcessAffinityMask"
+    @target(os:"windows")
+    fn win_process_groups(handle:WinCpuHandle,mut count:u16,@ptr mut groups:[u16])->i32 = "GetProcessGroupAffinity"
+    @target(os:"windows")
+    fn win_thread_group(handle:WinCpuHandle,@ptr mut out:[u64])->i32 = "GetThreadGroupAffinity"
 }
 
 // MEMORYSTATUSEX: two DWORDs followed by seven DWORDLONGs; 64 bytes,

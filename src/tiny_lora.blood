@@ -31,10 +31,10 @@ priv fn adapter(path:str,sha:str,scale:u64)->Option<Adapter> needs {std.sys.Fs}{
     if scale>20000{return .None}
     let .Some(raw)=read_pin(path,sha,2*1024*1024) else{return .None}
     let .Ok(m)=altra.safetensors.inspect_header(raw,raw.len()) else{return .None}
-    if m.tensors.len()!=2||m.metadata_count!=5{return .None}
+    if m.tensors.len()!=2||(m.metadata_count!=5&&m.metadata_count!=8){return .None}
     let .Ok(doc)=try std.json.Doc.parse_bytes_with(raw[8..m.data_offset],std.json.ParseOptions{max_depth:8,surrogates:.Reject}) else{return .None}
     let .Some(meta)=doc.root().get("__metadata__") else{return .None}
-    if !fields(meta,["schema","base_sha256","target","rank","alpha"])||stxt(meta,"schema")!=.Some("altra-lora-v1")||stxt(meta,"base_sha256")!=.Some(BASE)||stxt(meta,"target")!=.Some("output.weight"){return .None}
+    if !valid_adapter_metadata(meta)||stxt(meta,"schema")!=.Some("altra-lora-v1")||stxt(meta,"base_sha256")!=.Some(BASE)||stxt(meta,"target")!=.Some("output.weight"){return .None}
     let .Some(rank_text)=stxt(meta,"rank") else{return .None};let .Some(alpha_text)=stxt(meta,"alpha") else{return .None}
     let .Some(rank):Option<u64>=try std.num.parse_u64(rank_text) else{return .None};let .Some(alpha):Option<u64>=try std.num.parse_u64(alpha_text) else{return .None}
     if rank==0||rank>MAX_RANK||alpha==0||alpha>16||rank_text!="$rank"||alpha_text!="$alpha"{return .None}

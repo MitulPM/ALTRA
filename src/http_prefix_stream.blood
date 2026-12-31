@@ -1,0 +1,190 @@
+namespace altra.http_cli
+
+// Explicit Tiny raw-ID SSE reconnect profile. Owner/session/request, exact
+// prompt and acknowledgement prefix are all bound; no arbitrary state import.
+priv const PARTIAL_TTL_NS:u64=120000000000
+priv struct PartialRequest{base:PrefixReq,id:str,ack:Option<Vec<u64>>}
+priv struct PartialSlot{scope:str,session:str,id:str,prompt:Vec<u64>,steps:u64,expires:u64,state:altra.reference.State,logits:Vec<f32>,input_at:u64,generated:Vec<u64>,fed:u64,prefill:Option<PrefixEntry>,reused:u64,computed:u64,finished:bool,eos:bool,terminal_sent:bool}
+
+// Translate only this profile's exact routes into the existing strict prefix
+// header parser. Retain original byte offsets for the request payload.
+priv fn partial_parse(bytes:[u8],port:u64,auth:JobAuth)->PrefixParse{
+    if bytes.len()>altra.local_http.REQUEST_LIMIT{return .Reject{status:413}}
+    let end:Option<u64>=.None
+    if bytes.len()>=4{for i in 0..bytes.len()-3{if bytes[i]==13&&bytes[i+1]==10&&bytes[i+2]==13&&bytes[i+3]==10{end=.Some(i);break}}}
+    let .Some(at)=end else{return if bytes.len()>=altra.local_http.HEAD_LIMIT{.Reject{status:431}}else{.Incomplete}}
+    if at+4>altra.local_http.HEAD_LIMIT{return .Reject{status:431}}
+    let first:u64=0;for i in 0..at+1{if bytes[i]==13&&bytes[i+1]==10{first=i;break}}
+    if first==0{return .Reject{status:400}}
+    let .Ok(line)=try std.bytes.to_str_ascii(bytes[0..first]) else{return .Reject{status:400}}
+    let mapped=match line{
+        "GET /health HTTP/1.1"=>"GET /health HTTP/1.1",
+        "GET /altra/v1/prefix-stream/status HTTP/1.1"=>"GET /altra/v1/prefix/status HTTP/1.1",
+        "POST /altra/v1/prefix-stream/generate HTTP/1.1"=>"POST /altra/v1/prefix/generate HTTP/1.1",
+        "POST /altra/v1/prefix-stream/evict HTTP/1.1"=>"POST /altra/v1/prefix/evict HTTP/1.1",
+        "POST /altra/v1/prefix-stream/stop HTTP/1.1"=>"POST /altra/v1/prefix/stop HTTP/1.1",
+        _=>"GET /not-a-route HTTP/1.1"
+    }
+    let wire=std.bytes.Bytes.new();wire.push_str(mapped);wire.push_bytes(bytes[first..bytes.len()])
+    match prefix_parse(wire.view_of(),port,auth){
+        .Incomplete=>.Incomplete,.Reject{status}=>.Reject{status:status},
+        .Ready{info}=>.Ready{info:PrefixHead{op:info.op,owner:info.owner,head:altra.local_http.Head{route:info.head.route,body_at:at+4,body_len:info.head.body_len}}}
+    }
+}
+priv fn partial_receive(fd:std.os.Fd,port:u64,auth:JobAuth)->PrefixIncoming needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let deadline=std.perf.now_ns()+READ_NS;let poll=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:4},std.sys.Interest.of(.Readable))?
+    let bytes=std.bytes.Bytes.with_capacity(altra.local_http.HEAD_LIMIT)
+    while true{
+        if std.perf.now_ns()>=deadline{return .Reject{status:408}}
+        match partial_parse(bytes.view_of(),port,auth){
+            .Reject{status}=>return .Reject{status:status},
+            .Ready{info}=>{if bytes.len()==info.head.body_at+info.head.body_len{return .Request{op:info.op,r:Received{head:info.head,data:move bytes},owner:info.owner}}},
+            .Incomplete=>{}
+        }
+        if bytes.len()>=altra.local_http.REQUEST_LIMIT{return .Reject{status:413}}
+        if !until(mut poll,deadline,false)?{return .Reject{status:408}}
+        let n=std.sys.Net.recv_upto(fd,mut bytes,std.num.min(4096,altra.local_http.REQUEST_LIMIT-bytes.len()))?;if n==0{return .Closed}
+    };.Closed
+}
+priv fn partial_request(r:Received)->Option<PartialRequest>{
+    let bytes=r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len]
+    let stream=std.json.Cursor.new(bytes);let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .None}
+    let session:Option<str>=.None;let id:Option<str>=.None;let alias:Option<str>=.None;let sha:Option<str>=.None;let ids:Option<Vec<u64>>=.None;let ack:Option<Vec<u64>>=.None;let steps:Option<u64>=.None
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .None};let .Some(f)=next else{break};let key=try std.json.Field.key_str(f)
+        if key==.Ok("session_id")&&session.is_none(){let .Ok(x)=try std.json.Cursor.as_str(f.value) else{return .None};if !altra.local_artifact.valid_sha(x){return .None};session=.Some(x)}
+        else if key==.Ok("request_id")&&id.is_none(){let .Ok(x)=try std.json.Cursor.as_str(f.value) else{return .None};if !altra.local_artifact.valid_sha(x){return .None};id=.Some(x)}
+        else if key==.Ok("alias")&&alias.is_none(){let .Ok(x)=try std.json.Cursor.as_str(f.value) else{return .None};if !altra.model_catalog.valid_alias(x){return .None};alias=.Some(x)}
+        else if key==.Ok("sha256")&&sha.is_none(){let .Ok(x)=try std.json.Cursor.as_str(f.value) else{return .None};if !altra.local_artifact.valid_sha(x){return .None};sha=.Some(x)}
+        else if (key==.Ok("input_ids")&&ids.is_none())||(key==.Ok("acknowledged_ids")&&ack.is_none()){
+            let is_input=key==.Ok("input_ids");let v=f.value;if (try std.json.Cursor.kind(v))!=.Ok(.Array){return .None}
+            let a=Vec.new<u64>();let limit=if is_input{64u64}else{16u64}
+            while true{let .Ok(n)=try std.json.Cursor.next_elem(mut v) else{return .None};let .Some(e)=n else{break};let .Ok(x)=try std.json.Cursor.as_u64(e) else{return .None};if x>=32000||a.len()>=limit{return .None};a.push(x)}
+            if is_input{if a.len()==0{return .None};ids=.Some(move a)}else{ack=.Some(move a)}
+        }else if key==.Ok("max_tokens")&&steps.is_none(){let .Ok(n)=try std.json.Cursor.as_u64(f.value) else{return .None};if n==0||n>16{return .None};steps=.Some(n)}else{return .None}
+    }
+    let .Some(s)=session else{return .None};let .Some(q)=id else{return .None};let .Some(a)=alias else{return .None};let .Some(h)=sha else{return .None};let .Some(i)=ids else{return .None};let .Some(n)=steps else{return .None}
+    .Some(PartialRequest{base:PrefixReq{session:s,alias:a,sha:h,ids:i,steps:n},id:q,ack:ack})
+}
+priv fn partial_match(s:PartialSlot,r:PartialRequest,scope:str)->bool{
+    if s.scope!=scope||s.session!=r.base.session||s.id!=r.id||s.prompt!=r.base.ids||s.steps!=r.base.steps{return false}
+    let .Some(a)=r.ack else{return false}
+    if a.len()>s.generated.len(){return false};for i in 0..a.len(){if a[i]!=s.generated[i]{return false}};true
+}
+priv fn partial_new(r:PartialRequest,scope:str,old:Option<PartialSlot>,expires:u64)->PartialSlot{
+    let reuse:u64=0;let state=altra.reference.state_new();let logits=Vec.new<f32>()
+    if old is .Some(prior){if prior.finished&&prior.terminal_sent{if prior.prefill is .Some(e){
+        reuse=prefix_length(e,scope,r.base.ids);if reuse>0{state=copy_state(e.state);logits=e.logits.clone()}
+    }}}
+    PartialSlot{scope:scope.clone(),session:r.base.session.clone(),id:r.id.clone(),prompt:r.base.ids.clone(),steps:r.base.steps,expires:expires,state:state,logits:logits,input_at:reuse,generated:[],fed:0,prefill:.None,reused:reuse,computed:0,finished:false,eos:false,terminal_sent:false}
+}
+priv fn partial_status(p:Pinned,s:Option<PartialSlot>,admin:bool,now:u64)->altra.local_http.Reply{
+    let payload="null"
+    if !admin{if s is .Some(x){let remaining=if x.expires>now{(x.expires-now)/1000000}else{0};payload="{\"request_id\":${std.json.encode(x.id)},\"session_id\":${std.json.encode(x.session)},\"scope_sha256\":${std.json.encode(x.scope)},\"prompt_tokens\":${x.prompt.len()},\"prefill_reused_tokens\":${x.reused},\"prefill_computed_tokens\":${x.computed},\"decode_graph_steps\":${x.fed},\"generated_tokens\":${x.generated.len()},\"finished\":${x.finished},\"terminal_sent\":${x.terminal_sent},\"expires_in_ms\":$remaining}"}}
+    altra.local_http.Reply{status:200,json:"{\"schema\":1,\"profile\":\"tiny-prefix-resume-sse-v1\",\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"scope\":${std.json.encode(if admin{"admin"}else{"owner"})},\"retained\":$payload,\"max_owner_slots\":1,\"max_total_slots\":2,\"ttl_ms\":120000,\"persistent\":false,\"raw_ids_only\":true,\"backend\":\"cpu-scalar\",\"network_fallback\":false}"}
+}
+priv fn partial_event(s:PartialSlot,i:u64)->str{"data: {\"type\":\"token\",\"request_id\":${std.json.encode(s.id)},\"index\":$i,\"token_id\":${s.generated[i]}}\n\n"}
+priv fn partial_finish(s:PartialSlot)->str{"data: {\"type\":\"complete\",\"request_id\":${std.json.encode(s.id)},\"output_tokens\":${s.generated.len()},\"finish_reason\":${std.json.encode(if s.eos{"eos"}else{"length"})}}\n\n"}
+// Result true means retain exact state, including on peer disconnect. False
+// means native state cannot be trusted and must be evicted (no done marker).
+priv fn partial_stream(fd:std.os.Fd,r:Resident,p:Pinned,identity:PrefixIdentity,mut s:PartialSlot,ack:u64)->bool
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Process,altra.host.MemoryIo,std.os.Libc} fails {std.sys.IoError}{
+    let deadline=std.num.min(s.expires,std.perf.now_ns()+INFER_NS)
+    std.sys.Net.set_nonblocking(fd,true)?;let poll=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable).with(.Writable))?
+    if !valid_resident(r,p){return false}
+    if !stream_write(fd,mut poll,altra.openai_sse.headers(),deadline){return true}
+    // Acknowledgements refer only to exact retained sampled IDs. Replay from
+    // acknowledged count, never assume a successful local send was received.
+    for i in ack..s.generated.len(){if !valid_resident(r,p){return false};if !stream_write(fd,mut poll,partial_event(s,i),deadline){return true}}
+    match r{
+        .Qwen{program:_}=>{return false},
+        .Tiny{model,header}=>{
+            let bytes=altra.session.view_of(model)
+            while s.input_at<s.prompt.len(){
+                if !valid_resident(r,p){return false};if !peer_ok(mut poll)||std.perf.now_ns()>=deadline{return true}
+                let .Some(x):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut s.state,s.prompt[s.input_at],.F32Scalar) else{return false}
+                s.logits=move x;s.input_at+=1;s.computed+=1
+            }
+            if s.prefill.is_none(){s.prefill=.Some(PrefixEntry{scope:s.scope.clone(),ids:s.prompt.clone(),state:copy_state(s.state),logits:s.logits.clone()})}
+            while !s.finished{
+                if !valid_resident(r,p){return false};if !peer_ok(mut poll)||std.perf.now_ns()>=deadline{return true}
+                if s.fed<s.generated.len(){
+                    let .Some(x):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut s.state,s.generated[s.fed],.F32Scalar) else{return false}
+                    s.logits=move x;s.fed+=1
+                }
+                if !valid_resident(r,p){return false};if !peer_ok(mut poll)||std.perf.now_ns()>=deadline{return true}
+                let .Some(n):Option<u64>=try altra.reference.greedy(s.logits) else{return false}
+                let i=s.generated.len();s.generated.push(n)
+                if n==2||s.generated.len()==s.steps{s.finished=true;s.eos=n==2}
+                if !valid_resident(r,p){return false};if !stream_write(fd,mut poll,partial_event(s,i),deadline){return true}
+            }
+        }
+    }
+    if !valid_resident(r,p)||!prefix_same(identity){return false}
+    if !stream_write(fd,mut poll,partial_finish(s),deadline){return true}
+    if !stream_write(fd,mut poll,"data: [DONE]\n\n",deadline){return true}
+    s.terminal_sent=true;true
+}
+pub fn run_prefix_stream(dir:str,alias:str,sha:str,port_arg:u64,maximum:u64)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,altra.host.MemoryIo,std.os.Libc} fails {std.sys.IoError}{
+    if port_arg>65535||maximum==0||maximum>1024||sha!=altra.openai_subset.official_sha(){return 2}
+    let .Some(admin)=std.sys.Env.var("ALTRA_PREFIX_ADMIN_TOKEN") else{return 2};let .Some(a)=std.sys.Env.var("ALTRA_PREFIX_USER_A_TOKEN") else{return 2};let .Some(b)=std.sys.Env.var("ALTRA_PREFIX_USER_B_TOKEN") else{return 2}
+    if !altra.local_http.valid_token(admin)||!altra.local_http.valid_token(a)||!altra.local_http.valid_token(b)||admin==a||admin==b||a==b{return 2}
+    let auth=JobAuth{admin:admin,a:a,b:b};let .Some(p)=pin(dir,alias) else{return 2}
+    if p.sha!=sha||p.family!=.Tiny||!router_target_current(p)||(altra.host.discover().available_ram_upper_bound_bytes??0)<p.bytes+320*1024*1024{return 2}
+    let .Some(binary)=altra.calibration_certificate.self_digest() else{return 2};let .Some(hardware)=altra.calibration_certificate.current_identity() else{return 2};let identity=PrefixIdentity{model:sha.clone(),binary:binary,hardware:hardware}
+    let .Some(r)=acquire(p) else{return 2};defer{let _=release(move r)}
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port_arg.to_u16()),std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None})?
+    defer{std.sys.Net.close_quiet(move listener)};std.sys.Process.ignore_sigpipe();std.sys.Net.set_nonblocking(listener,true)?;let port=std.sys.Net.local_port(listener)?.to_u64()
+    std.sys.Stdio.eprintln("ALTRA private resumable Tiny SSE listening at http://127.0.0.1:$port; bearer required.")
+    let slots:Vec<Option<PartialSlot>>=[.None,.None];let now=std.perf.now_ns();let starts:Vec<u64>=[now,now,now];let rates:Vec<u64>=[0u64,0,0];let count:u64=0
+    while count<maximum{
+        let poll=std.sys.Poll.open()?;defer{let _=try std.sys.Poll.close(mut poll)};std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))?
+        if !until(mut poll,std.perf.now_ns()+IDLE_NS,false)?{break}
+        let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{continue};defer{std.sys.Net.close_quiet(move client)};count+=1
+        match (try partial_receive(client,port,auth)){
+            .Ok(.Reject{status:code})=>{let _=try respond(client,altra.local_http.error(code))},
+            .Ok(.Request{op,r:received,owner})=>{
+                if !valid_resident(r,p)||!prefix_same(identity){slots[0]=.None;slots[1]=.None;let _=try respond(client,altra.local_http.error(503));return 2}
+                let t=std.perf.now_ns();for i in 0..2{if slots[i] is .Some(s){if s.expires<=t{slots[i]=.None}}}
+                if t-starts[owner]>=1000000000{starts[owner]=t;rates[owner]=0};if rates[owner]>=64{let _=try respond(client,queue_error(429,"rate_limit"));continue};rates[owner]+=1
+                if op==.Stop{if owner!=2{let _=try respond(client,scope_error());continue};if !body_empty(received){let _=try respond(client,altra.local_http.error(400));continue};slots[0]=.None;slots[1]=.None;let _=try respond(client,partial_status(p,.None,true,t));return 0}
+                if op==.Health||op==.Status{let reply=if owner==2{partial_status(p,.None,true,t)}else{partial_status(p,slots[owner],false,t)};let _=try respond(client,reply);continue}
+                if op==.Evict{if owner==2{let _=try respond(client,scope_error());continue};if !body_empty(received){let _=try respond(client,altra.local_http.error(400));continue};slots[owner]=.None;let _=try respond(client,partial_status(p,.None,false,t));continue}
+                if op!=.Generate{let _=try respond(client,altra.local_http.error(404));continue}
+                if owner==2{let _=try respond(client,scope_error());continue}
+                let .Some(req)=partial_request(received) else{let _=try respond(client,altra.local_http.error(400));continue}
+                if req.base.alias!=p.alias||req.base.sha!=p.sha{let _=try respond(client,altra.local_http.error(400));continue}
+                let scope=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("${prefix_scope(identity,owner,req.base.session)}|raw-sse-v1")))
+                if (altra.host.discover().available_ram_upper_bound_bytes??0)<288*1024*1024{let _=try respond(client,altra.local_http.error(503));continue}
+                let ack:u64=0
+                if req.ack is .Some(ids){
+                    let .Some(s)=slots[owner] else{let _=try respond(client,altra.local_http.error(404));continue}
+                    if !partial_match(s,req,scope){let _=try respond(client,queue_error(400,"resume_identity_or_ack_mismatch"));continue};ack=ids.len()
+                }else{
+                    if slots[owner] is .Some(s){if !s.finished||!s.terminal_sent||s.id==req.id{let _=try respond(client,queue_error(400,"resume_or_evict_existing_request"));continue}}
+                    slots[owner]=.Some(partial_new(req,scope,slots[owner],t+PARTIAL_TTL_NS))
+                }
+                let .Some(s)=slots[owner].clone() else{let _=try respond(client,altra.local_http.error(500));continue}
+                let keep=try partial_stream(client,r,p,identity,mut s,ack)
+                if keep==.Ok(true)&&s.expires>std.perf.now_ns(){slots[owner]=.Some(s)}else{slots[owner]=.None}
+                if !valid_resident(r,p)||!prefix_same(identity){slots[0]=.None;slots[1]=.None;return 2}
+            },_=>{}
+        }
+    };0
+}
+
+test "partial stream exact owner scope request prompt and acknowledged prefix binding"{
+    let req=PartialRequest{base:PrefixReq{session:"session",alias:"tiny",sha:"sha",ids:[1u64,2],steps:4},id:"request",ack:.None}
+    let slot=partial_new(req,"owner-a",.None,100)
+    slot.generated=[3u64,4]
+    req.ack=.Some([3u64]);assert partial_match(slot,req,"owner-a")&&!partial_match(slot,req,"owner-b")
+    req.ack=.Some([3u64,7]);assert !partial_match(slot,req,"owner-a")
+    req.ack=.Some([3u64,4,5]);assert !partial_match(slot,req,"owner-a")
+    req.ack=.Some([]);req.base.ids=[1u64,9];assert !partial_match(slot,req,"owner-a")
+}

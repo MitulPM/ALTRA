@@ -1,0 +1,111 @@
+namespace altra.optimization_flags
+
+// Explicit lossy-history route only. The ordinary parser still requires
+// full prompt+output context. Validate a fresh initial one-output request
+// by that parser, then admit the separately bounded explicit output limit.
+priv fn shift_config(raw:[str])->Option<altra.unified.Config>{
+    if raw.len()==0||raw[0]=="--config"||raw[0]=="--profile"||raw[0]=="--named-profile"||raw[0]=="--env"{return .None}
+    let args=Vec.new<str>();let steps:u64=0;let has_context=false
+    let i:u64=0
+    while i<raw.len(){
+        let k=raw[i]
+        if k=="--ids"{for j in i..raw.len(){args.push(raw[j].clone())};break}
+        if i+1>=raw.len(){return .None}
+        let v=raw[i+1];i+=2
+        args.push(k.clone())
+        if k=="--max-tokens"{steps=std.num.parse_u64(v)??0;args.push("1")}
+        else{if k=="--context"{has_context=true};args.push(v.clone())}
+    }
+    if !has_context||steps==0||steps>32{return .None}
+    let .Some(c)=altra.unified.parse(args) else{return .None}
+    c.steps=steps
+    .Some(move c)
+}
+priv fn retained_history(ids:[u64],keep:u64,drop:u64)->Option<Vec<u64>>{
+    if drop==0||keep>=ids.len()||drop>=ids.len()-keep{return .None}
+    let out=Vec.with_capacity<u64>(ids.len()-drop)
+    for i in 0..keep{out.push(ids[i])}
+    for i in keep+drop..ids.len(){out.push(ids[i])}
+    .Some(move out)
+}
+priv fn shift_hash(ids:[u64])->str{
+    let b=std.bytes.Bytes.with_capacity(ids.len()*8+64)
+    b.push_str("ALTRA-CONTEXT-SHIFT-IDS-U64-LE-V1");b.push_u64_le(ids.len())
+    for id in ids{b.push_u64_le(id)}
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+priv fn shift_run(c:altra.unified.Config,keep:u64,drop:u64,trace:bool,deadline:u64,thermal:u64,ram:u64)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    if c.expected_sha!=.Some(altra.openai_subset.official_sha())||c.workers!=1||c.mode!=.Scalar||altra.unified.alternate_policy(c)||c.steps==0||c.steps>32||c.context<2||c.context>128||c.ids.len()==0||c.ids.len()>=c.context||keep>c.ids.len()||keep>=c.context||drop==0||drop>=c.context-keep{return reject("explicit-context-shift-policy")}
+    for id in c.ids{if id>=32000{return reject("token-id")}}
+    let .Ok(st)=try std.sys.Fs.lstat(c.model) else{return reject("model-stat")}
+    if st.kind!=.File||st.len!=26671328{return reject("exact-Tiny-size")}
+    let .Some(f)=altra.unified.fit(.Tiny,st.len,c.context) else{return 2}
+    // In-flight re-prefill retains previous initialized state until complete.
+    // Additional bounded telemetry, history and hash scratch provision.
+    let extra=6*128*288*8+1024*1024
+    let total=f.total_bytes+extra
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return reject("shift-memory-cap-before-model-content-io")}
+    let .Some(h)=altra.unified.read_header(c.model) else{return 2};if h.family!=.Tiny||h.size!=st.len{return 2}
+    let map=altra.session.open(c.model,st.len,f.state_bytes+f.workspace_bytes+extra)?
+    defer{let _:Option<()>=try altra.session.close(move map)}
+    let .Some(sha)=altra.session.digest(map) else{return 2};if std.enc.hex_str(sha)!=altra.openai_subset.official_sha(){return 2}
+    let bytes=altra.session.view_of(map);let .Ok(header)=altra.gguf.inspect(bytes) else{return 2};altra.reference.validate_model(bytes,header)?
+    let w=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move w)};let start=std.sys.Clock.now()
+    let state=altra.reference.state_new();let logits=Vec.new<f32>();let history=c.ids.clone();let output=Vec.new<u64>();let events=Vec.new<str>();let total_dropped:u64=0;let total_replayed:u64=0
+    let anchor_hash=shift_hash(c.ids[0..keep])
+    for id in c.ids{
+        if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"context-shift-initial-prefill",0)}
+        if !thermal_ok(thermal){return reject("thermal-limit-unobserved-or-exceeded")}
+        logits=altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar)?
+    }
+    for i in 0..c.steps{
+        if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"context-shift-decode",output.len())}
+        if !thermal_ok(thermal)||!altra.session.unchanged(map){return reject("shift-runtime-policy")}
+        if state.position!=history.len()||history.len()>c.context||shift_hash(history[0..keep])!=anchor_hash{return reject("shift-state-invariant")}
+        let id=altra.reference.greedy(logits)?;output.push(id)
+        if id==2||i+1==c.steps{break}
+        // The just chosen output is based on the existing context. Only if
+        // we need to process it for further decoding and the window is full,
+        // apply the explicit lossy eviction then rebuild retained positions.
+        if history.len()==c.context{
+            let prior_state=altra.reference.batch_state_sha(state);let prior_logits=altra.reference.batch_logits_sha(logits);let prior_ids=shift_hash(history)
+            let .Some(retained)=retained_history(history,keep,drop) else{return reject("retention-invariant")}
+            if retained.len()!=history.len()-drop||shift_hash(retained[0..keep])!=anchor_hash{return reject("anchor-lost")}
+            let next=altra.reference.state_new();let replay_logits=Vec.new<f32>()
+            for token in retained{
+                if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"context-shift-reprefill",output.len())}
+                if !thermal_ok(thermal)||!altra.session.unchanged(map){return reject("shift-runtime-policy")}
+                replay_logits=altra.reference.step_mode(bytes,header,mut next,token,.F32Scalar)?
+            }
+            if next.position!=retained.len()||!altra.session.unchanged(map)||altra.reference.batch_state_sha(state)!=prior_state{return reject("replay-commit-invariant")}
+            if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"context-shift-reprefill",output.len())}
+            let receipt="{\"type\":\"context_shift\",\"after_output_count\":${output.len()},\"prior_positions\":${history.len()},\"retained_positions\":${retained.len()},\"anchored_prefix_tokens\":$keep,\"evicted_tokens\":$drop,\"replayed_tokens\":${next.position},\"retained_positions_reset\":true,\"prior_ids_sha256\":${std.json.encode(prior_ids)},\"retained_ids_sha256\":${std.json.encode(shift_hash(retained))},\"prior_state_sha256\":${std.json.encode(prior_state)},\"prior_logits_sha256\":${std.json.encode(prior_logits)},\"replayed_state_sha256\":${std.json.encode(altra.reference.batch_state_sha(next))},\"replayed_logits_sha256\":${std.json.encode(altra.reference.batch_logits_sha(replay_logits))},\"anchor_preserved\":true}"
+            total_dropped+=drop;total_replayed+=retained.len();events.push(receipt)
+            state=move next;history=move retained
+        }
+        if history.len()>=c.context{return reject("shift-window-full")}
+        logits=altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar)?
+        history.push(id)
+    }
+    if state.position!=history.len()||!altra.session.unchanged(map)||shift_hash(history[0..keep])!=anchor_hash{return reject("shift-final-invariant")}
+    let acc=altra.session.accounting(map)?;if acc.ledger.ready.host+f.headroom_bytes!=total{return reject("shift-lease-accounting")}
+    let rows="[";for i in 0..events.len(){if i!=0{rows.push(",")};rows.push(events[i])};rows.push("]")
+    let finish="{\"schema\":1,\"type\":\"context_shift_finish\",\"policy\":\"anchored-oldest-eviction-exact-reprefill\",\"model_sha256\":${std.json.encode(altra.openai_subset.official_sha())},\"window_tokens\":${c.context},\"anchored_prefix_tokens\":$keep,\"eviction_tokens_per_shift\":$drop,\"anchor_sha256\":${std.json.encode(anchor_hash)},\"shift_count\":${events.len()},\"evicted_tokens\":$total_dropped,\"replayed_tokens\":$total_replayed,\"input_tokens\":${c.ids.len()},\"output_tokens\":${output.len()},\"final_context_positions\":${state.position},\"final_context_ids_sha256\":${std.json.encode(shift_hash(history))},\"events\":$rows,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"admitted_total_bytes\":$total,\"full_context_equivalence_claimed\":false,\"lossy_history_explicitly_authorized\":true,\"position_policy\":\"recomputed-from-zero\",\"persistent_cache\":false,\"fallback\":false}"
+    if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"context-shift-finish",output.len())}
+    if !thermal_ok(thermal)||!altra.session.unchanged(map){return reject("shift-runtime-policy")}
+    // Atomic final success only; trace remains buffered until complete.
+    std.sys.Stdio.eprintln("ALTRA context-shift-state $finish")
+    if trace{for e in events{std.sys.Stdio.write_out("$e\n")?};std.sys.Stdio.write_out("{\"type\":\"context_shift_output\",\"token_ids\":${ids_json(output)},\"finish_reason\":${std.json.encode(if output[output.len()-1]==2{"eos"}else{"length"})}}\n")?}
+    else{let out="";for i in 0..output.len(){if i>0{out.push(" ")};out.push("${output[i]}")};out.push("\n");std.sys.Stdio.write_out(out)?}
+    0
+}
+
+test "explicit anchored history eviction never drops protected prefix"{
+    let .Some(r)=retained_history([1u64,2,3,4,5],2,2) else{assert false;return}
+    assert r==[1u64,2,5]
+    assert retained_history([1u64,2,3],2,1).is_none()
+    assert retained_history([1u64,2,3],0,0).is_none()
+    let .Some(z)=retained_history([1u64,2,3,4],0,2) else{assert false;return};assert z==[3u64,4]
+}
