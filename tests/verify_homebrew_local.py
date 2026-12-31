@@ -75,7 +75,7 @@ def verify(a):
         root=Path(tmp);cache=root/"brew-cache";logs=root/"brew-logs";owner=root/"owner-data";owner.mkdir()
         sentinel=owner/"retain.txt";sentinel.write_bytes(b"retain exact owner data")
         env={k:v for k,v in os.environ.items() if k in ("HOME","USER","LOGNAME","SHELL","TMPDIR","PATH","LANG","LC_ALL","CI","GITHUB_ACTIONS","RUNNER_OS","RUNNER_TEMP")}
-        env.update({"HOMEBREW_NO_AUTO_UPDATE":"1","HOMEBREW_NO_ANALYTICS":"1","HOMEBREW_NO_INSTALL_CLEANUP":"1",
+        env.update({"HOMEBREW_NO_AUTO_UPDATE":"1","HOMEBREW_NO_INSTALL_FROM_API":"1","HOMEBREW_NO_ANALYTICS":"1","HOMEBREW_NO_INSTALL_CLEANUP":"1",
                     "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK":"1","HOMEBREW_NO_INSTALL_UPGRADE":"1","HOMEBREW_CACHE":str(cache),"HOMEBREW_LOGS":str(logs)})
         version=text([BREW,"--version"],env).splitlines()[0]
         prefix=Path(text([BREW,"--prefix"],env)).resolve();cellar=Path(text([BREW,"--cellar"],env)).resolve()
@@ -101,14 +101,31 @@ def verify(a):
             assert contents["bin/altra"]==binsha
             assert set(contents)=={"bin/altra","LICENSE","NOTICE","IMPLEMENTATION.md","SOURCE-SHA256SUMS","BUILD-METADATA.json","SHA256SUMS",
                 "licenses/llama.cpp-MIT.txt","licenses/BLOOD-MIT.txt","licenses/BLOOD-THIRD-PARTY-NOTICES.md","licenses/BLOOD-UNICODE-LICENSE.txt","licenses/Arm-Optimized-Routines-LICENSE.txt"}
-        rb=root/(NAME+".rb")
+        # Modern Homebrew resolves formulas only via a tap, even for local files.
+        # Create an exact disposable Git tap with no remote/network and remove
+        # just this tap after the package transaction.
+        tap="altra-local/proof";fq=f"{tap}/{NAME}"
+        before_taps=text([BREW,"tap"],env).splitlines();assert tap not in before_taps
+        taprepo=root/"homebrew-proof";(taprepo/"Formula").mkdir(parents=True)
+        rb=taprepo/"Formula"/(NAME+".rb")
+        git=["/usr/bin/git","-C",taprepo,"-c","user.name=ALTRA proof","-c","user.email=proof@example.invalid","-c","core.hooksPath=/dev/null"]
+        call([*git,"init"],env)
+        def commit_formula():
+            call([*git,"add","Formula"],env);call([*git,"commit","-m","Local formula proof"],env)
         formula(rb,archive,"0"*64)
-        bad=call([BREW,"install","--formula","--build-from-source",rb],env,success=False)
-        assert bad.returncode!=0 and "SHA256 mismatch" in (bad.stdout+bad.stderr).decode(errors="replace"),(bad.returncode,(bad.stdout+bad.stderr).decode(errors="replace")[-1200:])
-        assert not keg_root.exists() and sha(archive)==archsha
-        formula(rb,archive,archsha)
+        commit_formula()
         try:
-            call([BREW,"install","--formula","--build-from-source",rb],env,timeout=180)
+            call([BREW,"tap",tap,taprepo.as_uri()],env)
+            installed_tap=Path(text([BREW,"--repository",tap],env));assert installed_tap.is_dir()
+            installed_rb=installed_tap/"Formula"/(NAME+".rb");assert installed_rb.read_bytes()==rb.read_bytes()
+            bad=call([BREW,"install","--formula","--build-from-source",fq],env,success=False)
+            assert bad.returncode!=0 and "SHA256 mismatch" in (bad.stdout+bad.stderr).decode(errors="replace"),(bad.returncode,(bad.stdout+bad.stderr).decode(errors="replace")[-1200:])
+            assert not keg_root.exists() and sha(archive)==archsha
+            formula(rb,archive,archsha)
+            commit_formula()
+            call(["/usr/bin/git","-C",installed_tap,"pull","--ff-only"],env)
+            assert installed_rb.read_bytes()==rb.read_bytes()
+            call([BREW,"install","--formula","--build-from-source",fq],env,timeout=180)
             actual_inventory=text([BREW,"list","--formula","--versions"],env).splitlines()
             assert set(actual_inventory)-set(before_inventory)=={NAME+" 0.0.1"} and set(before_inventory).issubset(actual_inventory)
             dirs=list(keg_root.iterdir());assert len(dirs)==1 and dirs[0].name=="0.0.1"
@@ -124,19 +141,21 @@ def verify(a):
             assert text([exe,"version"],native)=="ALTRA 0.0.1 (development build)"
             doctor=json.loads(text([exe,"doctor","--json","--model",a.model],native));assert doctor["build"]["sha256"]==binsha and doctor["model"]["artifact"]["sha256"]==SHA and not doctor["model"]["loaded"]
             ids=list(map(int,call([exe,"run-ids",a.model,"8","1","9038","2501"],native,timeout=120).stdout.split()));assert ids==IDS
-            call([BREW,"test","--force",rb],env)
+            call([BREW,"test","--force",fq],env)
             receipt_sha=sha(receipt)
             runtime_floor=macho_floor(exe,native)
         finally:
             # Only the newly created exact name on this disposable runner.
-            if keg_root.exists():call([BREW,"uninstall","--formula",rb],env)
+            if keg_root.exists():call([BREW,"uninstall","--formula",fq],env)
+            if tap in text([BREW,"tap"],env).splitlines():call([BREW,"untap",tap],env)
+        assert text([BREW,"tap"],env).splitlines()==before_taps
         assert not keg_root.exists() and not opt_link.exists() and not opt_link.is_symlink()
         assert text([BREW,"list","--formula","--versions"],env).splitlines()==before_inventory
         assert (global_link.is_symlink(),os.readlink(global_link) if global_link.is_symlink() else None,sha(global_link) if global_link.is_file() else None)==before_global
         assert {p:sha(p) for p in original}==original and sentinel.read_bytes()==b"retain exact owner data" and list(owner.iterdir())==[sentinel]
         return {"schema":1,"kind":"actual-local-homebrew-keg","passed":True,"brew_version":version,"runner":"GitHub-hosted macOS ARM64","binary_sha256":binsha,
                 "archive_sha256":archsha,"model_sha256":SHA,"runtime_floor":runtime_floor,"install_receipt_sha256":receipt_sha,"native_ids":ids,"archive_checksum_mismatch_refused":True,
-                "formula_test_passed":True,"actual_brew_install":True,"actual_brew_uninstall":True,"prior_formula_inventory_unchanged":True,
+                "private_local_git_tap":True,"prior_tap_inventory_restored":True,"formula_test_passed":True,"actual_brew_install":True,"actual_brew_uninstall":True,"prior_formula_inventory_unchanged":True,
                 "original_model_and_binary_unchanged":True,"owner_data_unchanged":True,"global_link_unchanged":True,"no_bundled_model":True,
                 "sudo_used":False,"public_tap":False,"signed_release":False,"published":False,"older_macos_qualified":False}
 if __name__=="__main__":

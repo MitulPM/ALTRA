@@ -52,7 +52,8 @@ jobs:
           docker info --format '{{.CgroupVersion}}' | grep -x 2
           # Never run outside this private finite container; no host cgroup writes,
           # no privileged mode, no network, no swap, only disposable output writable.
-          docker run --rm --platform linux/amd64 --network none --cgroupns private \
+          test -O "$td/evidence" && test -w "$td/evidence"
+          docker run --rm --platform linux/amd64 --network none --cgroupns private --user "$(id -u):$(id -g)" \
             --memory 2g --memory-swap 2g --pids-limit 128 --read-only \
             --cap-drop ALL --security-opt no-new-privileges \
             --tmpfs /tmp:rw,nosuid,nodev,size=32m \

@@ -90,7 +90,7 @@ def verify(a):
         assert sha(a.binary)==receipt["binary_sha256"] and sha(a.tiny)==SHA and sha(package)==receipt["archive_sha256"]
         result.update(actual_pacman_install=True,actual_pacman_uninstall=True,pacman_database_baseline_restored=True,actual_file_conflict_refused=True,
                       wrong_independent_archive_sha_refused=True,official_image=IMAGE,image_id=IMAGE_ID,image_version=labels["org.opencontainers.image.version"],
-                      pacman_version=vals["ALTRA_PACMAN_VERSION"],local_siglevel_observed=vals["ALTRA_LOCAL_SIGLEVEL"],
+                      pacman_version=vals["ALTRA_PACMAN_VERSION"],local_siglevel_observed=vals["ALTRA_LOCAL_SIGLEVEL"],noextract_observed=vals["ALTRA_PACMAN_NOEXTRACT"],
                       glibc_package=vals["ALTRA_GLIBC_PACKAGE"],glibc_runtime=vals["ALTRA_GLIBC_RUNTIME"],actual_native_unprivileged_ids=ids,
                       model_sha256=SHA,model_and_binary_unchanged=True,container_network="none",host_mounts_read_only=True,no_signature_policy_override=True,
                       no_public_aur=True,no_sudo=True,owner_environment_modified=False,cachyos_actual_host_qualified=False,older_kernel_or_isa_qualified=False)

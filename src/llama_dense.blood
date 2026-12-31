@@ -388,6 +388,7 @@ priv struct State {
     priv mode:Mode
     priv comparator_swiglu:bool
     priv comparator_avx2:bool
+    priv grouped_attention:bool
     priv avx2_fault_stage:u64
     priv rope_factor:u64
     priv kv:altra.kv.Store
@@ -405,7 +406,7 @@ priv fn state_for_precision(g:Graph,identity:[u8;32],capacity:u64,mode:Mode,kt:a
     if (mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4) && !g.q8_only{fail Error.UnsupportedEncoding}
     if mode==.Q8Zen4 && g.dims.head_dim!=64 && !g.qwen3{fail Error.UnsupportedMetadata}
     let store=altra.kv.new_typed(g.dims.layers,g.dims.kv_heads*g.dims.head_dim,capacity,kt,vt)?
-    State{identity:identity,mode:mode,comparator_swiglu:false,comparator_avx2:false,avx2_fault_stage:0,rope_factor:g.rope_factor,kv:move store,position:0,capacity:capacity,valid:true}
+    State{identity:identity,mode:mode,comparator_swiglu:false,comparator_avx2:false,grouped_attention:false,avx2_fault_stage:0,rope_factor:g.rope_factor,kv:move store,position:0,capacity:capacity,valid:true}
 }
 priv fn position(s:State)->u64 {s.position}
 priv fn resident_state_bytes(s:State)->u64 {altra.kv.resident_bytes(s.kv)}
@@ -417,6 +418,17 @@ pub fn start(move p:Program,mode:Mode)->Runtime needs {std.sys.Fs} fails {Error,
     errdefer {let _:Option<()>=try close(move p)}
     let state=state_for(p.graph,p.identity,p.capacity,mode)?
     Runtime{program:move p,state:move state}
+}
+pub fn start_qwen_grouped_attention(move p:Program)->Runtime needs {std.sys.Fs} fails {Error,altra.kv.Error,altra.policy.AdmissionError}{
+    errdefer {let _:Option<()>=try close(move p)}
+    if !qwen_program_unchanged(p)||p.capacity>2048||p.graph.rope_factor!=1||altra.session.accounting(p.model)?.workspace_reserved<p.fit.workspace_bytes+p.capacity*32{fail .UnsupportedMetadata}
+    let state=state_for(p.graph,p.identity,p.capacity,.Q8Compat)?
+    state.grouped_attention=true
+    Runtime{program:move p,state:move state}
+}
+pub fn qwen_grouped_attention_digest(r:Runtime)->Option<str> needs {std.sys.Fs}{
+    if !qwen_program_unchanged(r.program)||r.state.capacity>2048||r.state.mode!=.Q8Compat||r.state.comparator_swiglu||r.state.comparator_avx2{return .None}
+    .Some(altra.kv.raw_payload_digest(r.state.kv))
 }
 // Explicit CPU arithmetic experiment for the exact published Qwen2 Q8
 // artifact, never the default q8zen4 path, never persistent state.
@@ -598,6 +610,41 @@ priv fn attention(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions)->
             }else{
                 let val=altra.kv.value_part_decoded(store,layer,at,k0,d.head_dim)?
                 for j in 0..d.head_dim{out[q0+j]+=w[at]*val[j]}
+            }
+        }
+    }
+    for x in out{if !std.f32.is_finite(x){fail Error.NonFinite}}
+    out
+}
+// Exact q8compat F32 attention: reuse a borrowed K/V row across seven
+// query heads. Each dot, softmax and output reduction remains in its original
+// scalar order. The grouped slab is explicitly reserved by the opt-in caller.
+priv fn attention_grouped_qwen(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions)->Vec<f32> fails {Error,altra.kv.Error}{
+    if d.heads!=14||d.kv_heads!=2||d.head_dim!=64||q.len()!=896||pos>=2048||altra.kv.key_precision(store)!=.F32||altra.kv.value_precision(store)!=.F32{fail Error.Shape}
+    let n=pos+1
+    let weights=Vec.filled<f32>(7*n,0.0)
+    let out=Vec.filled<f32>(q.len(),0.0)
+    let scale=std.f32.sqrt(d.head_dim.to_f32())
+    for g in 0..2{
+        let k0=g*64
+        for at in 0..n{
+            let key=altra.kv.key(store,layer,at)?
+            for h in 0..7{
+                let q0=(g*7+h)*64
+                let dot:f32=0.0
+                for j in 0..64{dot+=q[q0+j]*key[k0+j]}
+                weights[h*n+at]=dot/scale
+            }
+        }
+        for h in 0..7{
+            let .Ok(w)=altra.model.softmax(weights[h*n..(h+1)*n]) else{fail Error.NonFinite}
+            for at in 0..n{weights[h*n+at]=w[at]}
+        }
+        for at in 0..n{
+            let val=altra.kv.value(store,layer,at)?
+            for h in 0..7{
+                let q0=(g*7+h)*64
+                for j in 0..64{out[q0+j]+=weights[h*n+at]*val[k0+j]}
             }
         }
     }
@@ -845,7 +892,7 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
         if g.rope_factor!=1{rotate_linear(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if state.mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"q-rope",q);avx2_trace_tensor(mut trace,i,"k-rope",k)}
         altra.kv.write(mut state.kv,i,pos,k,v)?
-        let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage,mut trace,trace_on)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention(q,state.kv,i,pos,g.dims)?}
+        let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage,mut trace,trace_on)?}else if state.grouped_attention {attention_grouped_qwen(q,state.kv,i,pos,g.dims)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention(q,state.kv,i,pos,g.dims)?}
         let ao=multiply(data,g.layers[i].out,a,state.mode)?
         if trace_on{avx2_trace_tensor(mut trace,i,"attn-out",ao)}
         for j in 0..x.len(){x[j]+=ao[j]}
@@ -1273,7 +1320,7 @@ pub fn kv_precision_compare(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precisio
         if n==p.graph.dims.eos||i+1==steps{break}
         if i==0{
             let copy=altra.kv.copy_prefix_as(typed.kv,typed.position,p.capacity,kt,vt)?
-            let cached=State{identity:typed.identity,mode:typed.mode,comparator_swiglu:typed.comparator_swiglu,comparator_avx2:typed.comparator_avx2,avx2_fault_stage:typed.avx2_fault_stage,rope_factor:typed.rope_factor,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
+            let cached=State{identity:typed.identity,mode:typed.mode,comparator_swiglu:typed.comparator_swiglu,comparator_avx2:typed.comparator_avx2,grouped_attention:typed.grouped_attention,avx2_fault_stage:typed.avx2_fault_stage,rope_factor:typed.rope_factor,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
             let bad=typed.identity
             bad[0]=bad[0]^1
             let denied:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,bad,mut cached,n)

@@ -1,0 +1,81 @@
+// Native ALTRA deterministic weighted IQ3_S coordinate fit, independently
+// derived from the public GGML IQ3_S wire layout (llama.cpp b13368, MIT;
+// docs/licenses/llama.cpp-MIT.txt). Not an upstream quantize_chunk port.
+// The existing pinned 512-point magnitude grid defines the wire format.
+namespace altra.quant_iq3s_encode
+pub fn supported(code:u32)->bool{code==21}
+priv fn finite(x:f64)->f64 fails {altra.cpu.CpuError}{if !std.f64.is_finite(x){fail .NonFiniteScale};x}
+priv fn vb(g:u64,j:u64)->u64{(g>>(8*j))&255}
+priv fn pick(x:[f32],w:[f32],d:f64)->u64 fails {altra.cpu.CpuError}{
+    let costs=Vec.filled<f64>(32,0.0)
+    for j in 0..4{
+        let v=std.f32.abs(x[j]).to_f64();let weight=w[j].to_f64()
+        for i in 0..8{let e=v-d*(2*i+1).to_f64();costs[8*j+i]=finite(weight*e*e)?}
+    }
+    let best:u64=0;let distance: f64=std.f64.MAX
+    for i in 0..512{
+        let g=altra.quant_codebook.iq3s_grid(i)
+        let e=costs[(vb(g,0)-1)/2]+costs[8+(vb(g,1)-1)/2]+costs[16+(vb(g,2)-1)/2]+costs[24+(vb(g,3)-1)/2]
+        if e<distance{best=i;distance=e}
+    }
+    best
+}
+priv fn fit_group(x:[f32],w:[f32])->f64 fails {altra.cpu.CpuError}{
+    let peak:f64=0.0
+    for v in x{peak=std.num.max(peak,std.f32.abs(v).to_f64())}
+    if peak==0.0{return 0.0}
+    // One scale fit uses exact weighted grid nearest search at a bounded
+    // starting scale, then analytically minimizes weighted residual for the
+    // chosen codes. Final packing repeats exact search at stored FP16 scale.
+    let init=peak/13.0;let xy:f64=0.0;let yy:f64=0.0
+    for j in 0..8{
+        let g=altra.quant_codebook.iq3s_grid(pick(x[j*4..j*4+4],w[j*4..j*4+4],init)?)
+        for k in 0..4{let q=vb(g,k).to_f64();let v=std.f32.abs(x[j*4+k]).to_f64();let wt=w[j*4+k].to_f64();xy=finite(xy+wt*q*v)?;yy=finite(yy+wt*q*q)?}
+    }
+    if yy<=0.0{fail .NonFiniteScale}
+    finite(xy/yy)?
+}
+pub fn encode(x:[f32],weights:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
+    if x.len()!=256||out.len()!=110||(weights.len()!=0&&weights.len()!=256){fail .Shape}
+    let w=Vec.filled<f32>(256,1.0)
+    for i in 0..256{
+        if !std.f32.is_finite(x[i]){fail .NonFiniteInput}
+        if weights.len()!=0{
+            if !std.f32.is_finite(weights[i])||weights[i]<=0.0||weights[i]>8192.0{fail .NonFiniteInput}
+            w[i]=weights[i]
+        }
+    }
+    let scales=Vec.filled<f64>(8,0.0);let largest:f64=0.0
+    for g in 0..8{scales[g]=fit_group(x[g*32..g*32+32],w[g*32..g*32+32])?;largest=std.num.max(largest,scales[g])}
+    let bits=altra.quant_encode.fp16_bits((largest/31.0).to_f32())?
+    let d=altra.cpu.decode_f16(bits)?.to_f64()
+    let packed=Vec.filled<u8>(110,0);packed[0]=(bits&255).to_u8();packed[1]=(bits>>8).to_u8()
+    for g in 0..8{
+        // Use the *actual stored* binary16 base. Nearest odd scale, stable
+        // lowest coefficient tie rule, bounded 0..15 wire nibble.
+        let k:u64=0;let dist=std.f64.MAX
+        for s in 0..16{let e=std.f64.abs(scales[g]-d*(2*s+1).to_f64());if e<dist{k=s;dist=e}}
+        packed[106+g/2]|=k.to_u8()<<(if g%2==0{0u8}else{4u8})
+        let scale=d*(2*k+1).to_f64()
+        for j in 0..8{
+            let at=g*32+j*4
+            let idx=pick(x[at..at+4],w[at..at+4],scale)?
+            packed[2+g*8+j]=(idx&255).to_u8();packed[66+g]|=((idx>>8).to_u8())<<j.to_u8()
+            for m in 0..4{let i=at+m;if x[i]<0.0{packed[74+i/8]|=1u8<<(i%8).to_u8()}}
+        }
+    }
+    for i in 0..110{out[i]=packed[i]}
+}
+pub fn encode_weighted_row(x:[f32],weights:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
+    if x.len()==0||x.len()%256!=0||weights.len()!=x.len()||out.len()!=x.len()/256*110{fail .Shape}
+    for i in 0..x.len()/256{encode(x[i*256..(i+1)*256],weights[i*256..(i+1)*256],mut out[i*110..(i+1)*110])?}
+}
+test "native IQ3_S zero block and invalid input refuse without partial output"{
+    let x=Vec.filled<f32>(256,0.0);let out=Vec.filled<u8>(110,9)
+    encode(x,[],mut out)?
+    for b in out{assert b==0}
+    assert (try encode(x,[1.0],mut out)).is_err()
+    let bad=Vec.filled<f32>(256,1.0);bad[12]=0.0
+    assert (try encode(x,bad,mut out)).is_err()
+    for b in out{assert b==0}
+}

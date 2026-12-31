@@ -13,6 +13,9 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1.18_amd64.deb": ("5bb397f66063efa349f6fd5cb3b68cd96f29edd0994e4ba5115cf0859a716bf0","QEMU GPL-2.0 upstream; bundled distro components separately licensed, not redistributed","optional hosted rootless emulated ISA qualification only"),
+    # Official pinned source license: https://github.com/openai/codex/blob/rust-v0.180.0/LICENSE
+    "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-unknown-linux-musl.tar.gz": ("5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008","Apache-2.0 upstream source; bundled third-party notices not independently qualified","optional isolated named-host reference test only"),
     # Upstream pinned tag license: https://github.com/anomalyco/opencode/blob/v2.7.0/LICENSE
     "https://github.com/anomalyco/opencode/releases/download/v2.7.0/opencode-linux-x64.tar.gz": ("da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60","MIT upstream source; bundled third-party notices not independently qualified","optional isolated named-host reference test only"),
     "https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/model.safetensors": ("cf1e4e2d420c664973037c3c73125d7a8fc69952495093ef8f50596f8943a433","Apache-2.0; no bundled weights","qualification weight"),
@@ -143,6 +146,11 @@ def reviewed_fedora_oci(root):
         if not re.search(r"(?m)^\s*python3\s+tests/verify_rpm_local\.py\s+--source\s",(root/workflow).read_text()):
             raise ValueError("Review changed hosted Fedora RPM qualification invocation")
     return FEDORA_OCI.copy()
+# Same exact official image bytes, independently verified harness invocation.
+CODEX_OCI = {**OPENCODE_OCI,
+    "scope":"optional hosted disposable nonroot network-none Codex named-host qualification only; not a bundled runtime",
+    "script":"tests/verify_codex_docker.py","workflows":[".github/workflows/codex-docker-qualification.yml"],
+}
 def reviewed_oci_images(root):
     path=root/ARCH_OCI["script"]
     source=ast.parse(path.read_text(encoding="utf-8"),filename=str(path))
@@ -174,7 +182,22 @@ def reviewed_oci_images(root):
     for workflow in OPENCODE_OCI["workflows"]:
         if not re.search(r"(?m)^\s*python3\s+tests/verify_opencode_docker\.py\s+--inputs\s",(root/workflow).read_text()):
             raise ValueError("Review changed hosted OpenCode Docker qualification invocation")
-    return [ARCH_OCI.copy(),OPENCODE_OCI.copy(),reviewed_fedora_oci(root)]
+    path=root/CODEX_OCI["script"]
+    source=ast.parse(path.read_text(encoding="utf-8"),filename=str(path))
+    constants={}
+    for node in source.body:
+        if isinstance(node,ast.Assign):
+            for target in node.targets:
+                if isinstance(target,ast.Name) and target.id in ("IMAGE","IMAGE_ID"):
+                    if target.id in constants or not isinstance(node.value,ast.Constant) or not isinstance(node.value.value,str):
+                        raise ValueError("Review changed official Codex qualification OCI pin")
+                    constants[target.id]=node.value.value
+    if constants!={"IMAGE":CODEX_OCI["image"],"IMAGE_ID":"sha256:"+CODEX_OCI["config_sha256"]}:
+        raise ValueError("Review changed official Codex qualification OCI pin")
+    for workflow in CODEX_OCI["workflows"]:
+        if not re.search(r"(?m)^\s*python3\s+tests/verify_codex_docker\.py\s+--inputs\s",(root/workflow).read_text()):
+            raise ValueError("Review changed hosted Codex Docker qualification invocation")
+    return [ARCH_OCI.copy(),OPENCODE_OCI.copy(),reviewed_fedora_oci(root),CODEX_OCI.copy()]
 
 def inventory(root):
     root = pathlib.Path(root)
@@ -231,7 +254,7 @@ def inventory(root):
                 raise ValueError("Unreviewed or floating action: "+action)
             actions.setdefault(action,[]).append(rel)
         for u in sorted(set(URL.findall(s))):
-            if "/releases/download/" not in u and "/resolve/" not in u and not u.startswith("https://raw.githubusercontent.com/"):
+            if "/releases/download/" not in u and "/resolve/" not in u and not u.startswith("https://raw.githubusercontent.com/") and not u.startswith("https://archive.ubuntu.com/ubuntu/pool/"):
                 continue
             if u not in ARTIFACTS: raise ValueError("Unreviewed workflow artifact: "+u)
             digest, _, _ = ARTIFACTS[u]

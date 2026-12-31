@@ -1,0 +1,78 @@
+name: Controlled Linux x86 ISA emulation qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/x86-isa-emulation.yml', 'tests/verify_process_isa.py', 'tests/reference/process_cpuid.c']
+permissions:
+  contents: read
+concurrency:
+  group: x86-isa-emulation-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  linux-x64-qemu-user:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned BLOOD and official rootless QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          toolchain="$RUNNER_TEMP/blood"
+          mkdir "$toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$toolchain"
+          echo "$toolchain" >> "$GITHUB_PATH"
+          "$toolchain/blood" --version
+          "$BLOOD_CC" --version
+          # Official Ubuntu Noble-updates package: https://packages.ubuntu.com/noble-updates/amd64/qemu-user-static/download
+          # No installation, maintainer scripts, root QEMU or binfmt registration.
+          pkg="$RUNNER_TEMP/qemu.deb"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1.18_amd64.deb' -o "$pkg"
+          test "$(stat -c %s "$pkg")" = 14709858
+          echo "5bb397f66063efa349f6fd5cb3b68cd96f29edd0994e4ba5115cf0859a716bf0  $pkg" | sha256sum -c -
+          test "$(dpkg-deb -f "$pkg" Version)" = '1:8.2.2+ds-0ubuntu1.18'
+          test "$(dpkg-deb -f "$pkg" Architecture)" = amd64
+          dpkg-deb -x "$pkg" "$RUNNER_TEMP/qemu"
+          "$RUNNER_TEMP/qemu/usr/bin/qemu-x86_64-static" --version
+      - name: Native generic and optimized candidates, independent CPUID witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_CPU=generic blood build --target linux-x64 -o "$RUNNER_TEMP/altra-generic"
+          env -u BLOOD_CPU blood build --target linux-x64 -o "$RUNNER_TEMP/altra-optimized"
+          cc -O2 -march=x86-64 -mno-avx -mno-avx2 -mno-fma tests/reference/process_cpuid.c -o "$RUNNER_TEMP/cpuid-probe"
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | sha256sum -c -
+      - name: Actual controlled old-CPU execution and unsupported ISA refusal
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_process_isa.py \
+            --binary "$RUNNER_TEMP/altra-generic" --optimized "$RUNNER_TEMP/altra-optimized" \
+            --probe "$RUNNER_TEMP/cpuid-probe" --model "$RUNNER_TEMP/stories15M-q8_0.gguf" \
+            --qemu "$RUNNER_TEMP/qemu/usr/bin/qemu-x86_64-static" --package "$RUNNER_TEMP/qemu.deb" \
+            --output "$RUNNER_TEMP/isa-emulation.json"
+      - name: Preserve actual results including mismatches
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-x64-isa-emulation-evidence
+          path: ${{ runner.temp }}/isa-emulation.json
+          if-no-files-found: warn

@@ -1,0 +1,88 @@
+namespace altra.mac_snapshot
+
+// Explicit, small, descriptor-backed unlinked snapshot. No same-process
+// protection, Linux seals, or hostile same-UID task inspection promise.
+// The original file is never mapped or written. The copy has no pathname
+// before any weight bytes are written and only a read-only descriptor remains
+// when the real kernel read map is made.
+priv const SIZE:u64=26671328
+priv const CHUNK:u64=1024*1024
+priv fn same_inode(a:std.sys.Stat,b:std.sys.Stat)->bool{
+    a.kind==.File&&b.kind==.File&&a.file_id().is_some()&&a.dev==b.dev&&a.inode==b.inode&&a.inode_hi==b.inode_hi
+}
+priv fn copy_unlinked(path:str)->(std.os.Fd,std.os.Fd) needs {std.sys.Fs,std.sys.Env}
+    fails {std.sys.IoError,altra.policy.AdmissionError}{
+    let source=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move source)}
+    let st=std.sys.Fs.stat_fd(source)?
+    if st.kind!=.File||st.len!=SIZE||st.file_id().is_none()||(try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
+    let dir=std.test.TempDir.with_prefix("altra-mac-snapshot")?
+    defer{std.test.TempDir.close_quiet(move dir)}
+    let ds=std.sys.Fs.lstat(std.test.TempDir.path(dir))?
+    if ds.kind!=.Dir||ds.mode&511!=448{fail .Stale}
+    let temp=std.sys.AtomicFile.create(std.test.TempDir.join(dir,"snapshot")?,384)?
+    let (name,writer)=std.sys.AtomicFile.into_parts(move temp)
+    errdefer{std.sys.Fs.close_quiet(move writer)}
+    let removed=false
+    defer{if !removed{let _:Option<()>=try std.sys.Fs.remove_os(name)}}
+    let before=std.sys.Fs.stat_fd(writer)?
+    let reader=std.sys.Fs.open_os(name,.ReadNonBlockNoFollow)?
+    errdefer{std.sys.Fs.close_quiet(move reader)}
+    if before.kind!=.File||before.mode&511!=384||before.nlink!=1||before.len!=0||
+       std.sys.Fs.stat_fd(reader)?!=before||std.sys.Fs.stat_os(name)?!=before{fail .Stale}
+    std.sys.Fs.remove_os(name)?
+    removed=true
+    let unlinked=std.sys.Fs.stat_fd(reader)?
+    if !same_inode(before,unlinked)||unlinked.nlink!=0||unlinked.len!=0{fail .Stale}
+    let at:u64=0
+    while at<SIZE{
+        if std.tasks.scope_cancelled(){fail .Stale}
+        let count=std.num.min(SIZE-at,CHUNK)
+        let bytes=std.sys.Fs.read_exact_at(source,at,count)?
+        if bytes.len()!=count||std.sys.Fs.write_at(writer,at,bytes)?!=count{fail .Stale}
+        at+=count
+    }
+    if (try std.sys.Fs.stat_fd(source))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
+    let done=std.sys.Fs.stat_fd(reader)?
+    if !same_inode(before,done)||done.nlink!=0||done.len!=SIZE||done!=std.sys.Fs.stat_fd(writer)?{fail .Stale}
+    // Return uniquely owned descriptors so the caller checks writer close.
+    (move reader,move writer)
+}
+pub linear struct Snapshot {
+    priv map:std.ReadMap
+    priv ledger:altra.policy.Ledger
+    priv lease:altra.policy.LeaseId
+    priv ticket:altra.policy.Ticket
+    pub admitted_bytes:u64
+}
+pub fn open(path:str,expected:str,workspace:u64)->Snapshot
+    needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.os.Libc,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError}{
+    if std.os.target()!=.MacOs||expected!=altra.openai_subset.official_sha(){fail .Stale}
+    let available=altra.host.discover().available_ram_upper_bound_bytes??0
+    let budget=altra.policy.Budget{topology:.Discrete,capacity:altra.policy.Bytes{host:available,device:0,pinned:0},headroom:altra.policy.Bytes{host:256*1024*1024,device:0,pinned:0},mandatory_min:altra.policy.zero_bytes()}
+    let ledger=altra.policy.ledger_new(move budget,2,2)?
+    let total=altra.policy.add_checked(altra.policy.add_checked(SIZE*2,CHUNK)?,workspace)?
+    let lease=altra.policy.reserve(mut ledger,altra.policy.Bytes{host:total,device:0,pinned:0},.Mandatory)?
+    let (fd,writer)=copy_unlinked(path)?
+    defer{std.sys.Fs.close_quiet(move fd)}
+    std.sys.Fs.close(move writer)?
+    let .Ok(flags)=try std.os.Libc.fcntl(fd.borrow().raw_fd(),3,0) else{fail .Stale}
+    if flags&3!=0{fail .Stale}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.nlink!=0||st.len!=SIZE{fail .Stale}
+    let map=std.sys.Fs.mmap_ro_fd(fd)?
+    errdefer{let _=try std.ReadMap.close(move map)}
+    if map.len()!=SIZE||std.enc.hex_str(std.crypto.sha256(map.view_of()))!=expected||std.sys.Fs.stat_fd(fd)?!=st{fail .Stale}
+    altra.policy.mark_allocated(mut ledger,lease)?
+    altra.policy.mark_ready(mut ledger,lease)?
+    let ticket=altra.policy.retain_read(mut ledger,lease)?
+    Snapshot{map:move map,ledger:move ledger,lease,ticket,admitted_bytes:total}
+}
+pub fn view_of(s:Snapshot)->[u8] from {s}{s.map.view_of()}
+pub fn close(move s:Snapshot) needs {std.sys.Fs} fails {std.os.Errno,altra.policy.AdmissionError}{
+    let Snapshot{map,ledger,lease,ticket,admitted_bytes:_}=move s
+    std.ReadMap.close(move map)?
+    altra.policy.release_read(mut ledger,ticket)?
+    altra.policy.retire(mut ledger,lease)?
+}

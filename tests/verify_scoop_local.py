@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hosted-only disposable Scoop install, without public bucket or PATH changes."""
-import argparse, hashlib, json, os, platform, re, stat, struct, subprocess, sys, tempfile, zipfile
+import argparse, shutil, hashlib, json, os, platform, re, stat, struct, subprocess, sys, tempfile, zipfile
 from pathlib import Path, PurePosixPath
 SCOOP_COMMIT="b588a06e41d920d2123ec70aee682bae14935939"
 SCOOP_REPO="https://github.com/ScoopInstaller/Scoop.git"
@@ -138,7 +138,8 @@ def verify(a):
         call([*git,"-C",src,"checkout","--detach","FETCH_HEAD"],env)
         checkout_head=txt(call([*git,"-C",src,"rev-parse","HEAD"],env));assert checkout_head==SCOOP_COMMIT
         checkout_subject=txt(call([*git,"-C",src,"show","-s","--format=%s","HEAD"],env));assert checkout_subject==SCOOP_SUBJECT
-        (scoop/"config.json").write_text(json.dumps({"root_path":str(scoop),"global_path":str(root/"global"),"cache_path":str(scoop/"cache"),
+        config_dir=root/"config"/"scoop";config_dir.mkdir()
+        (config_dir/"config.json").write_text(json.dumps({"root_path":str(scoop),"global_path":str(root/"global"),"cache_path":str(scoop/"cache"),
              "aria2_enabled":False,"use_external_7zip":False,"use_sqlite_cache":False,"no_junction":True,"show_manifest":False}),encoding="utf-8")
         prefix=["pwsh","-NoLogo","-NoProfile","-NonInteractive","-File",str(src/"bin"/"scoop.ps1")]
         def manager(*args,success=True,timeout=180):return call([*prefix,*args],env,success=success,timeout=timeout,cwd=root)
@@ -157,12 +158,23 @@ def verify(a):
                 contents[rel]=hashlib.sha256(z.read(item)).hexdigest()
         assert set(contents)==FILES and contents["bin/altra.exe"]==binary_sha
         md=root/(NAME+".json");bad=root/(BAD+".json")
-        manifest(bad,archive,"0"*64)
+        bad_manifest=manifest(bad,archive,"0"*64)
+        # Exact pinned Scoop core cache_path: app#version#sha256(url)[:7].zip.
+        # Seed only the known local archive, retaining Scoop's real hash check.
+        def seed_cache(name,record):
+            url=record["architecture"]["64bit"]["url"]
+            cache=scoop/"cache"/f"{name}#{VERSION}#{hashlib.sha256(url.encode('utf-8')).hexdigest()[:7]}.zip"
+            assert not cache.exists();shutil.copyfile(archive,cache);assert sha(cache)==archsha
+            return cache
+        bad_cache=seed_cache(BAD,bad_manifest)
         refusal=manager("install",bad,"--no-update-scoop","--independent","--arch","64bit",success=False)
-        assert refusal.returncode!=0 and "hash check failed" in (refusal.stdout+refusal.stderr).decode(errors="replace").lower()
+        refusal_log=(refusal.stdout+refusal.stderr).decode(errors="replace").lower()
+        assert refusal.returncode!=0 and "hash check failed" in refusal_log and archsha in refusal_log and "0"*64 in refusal_log,(refusal.returncode,refusal_log[-3000:])
+        assert not bad_cache.exists() # pinned downloader deletes rejected cached file
         assert not (scoop/"apps"/BAD/VERSION/"install.json").exists() and not (scoop/"apps"/BAD/VERSION/"bin"/"altra.exe").exists()
         assert sha(archive)==archsha
         wanted=manifest(md,archive,archsha)
+        seed_cache(NAME,wanted)
         app=scoop/"apps"/NAME;assert not app.exists()
         try:
             manager("install",md,"--no-update-scoop","--independent","--arch","64bit")

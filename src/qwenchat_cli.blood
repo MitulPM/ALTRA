@@ -1,7 +1,7 @@
 namespace altra.qwenchat_cli
 
 pub fn usage()->str{
-    "qwen-chat-render <model.gguf> <generate|complete> <role> <message>...\nqwen-chat-tokenize <model.gguf> <generate|complete> <role> <message>...\nqwen-chat <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu|q8zen4-measure|q8zen4-prefill|q8compat-measure|q8compat-prefill> <role> <message>...\nqwen-chat-ids <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu|q8zen4-measure|q8zen4-prefill|q8compat-measure|q8compat-prefill> <role> <message>..."
+    "qwen-chat-render <model.gguf> <generate|complete> <role> <message>...\nqwen-chat-tokenize <model.gguf> <generate|complete> <role> <message>...\nqwen-chat <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu|q8zen4-measure|q8zen4-prefill|q8compat-measure|q8compat-prefill|q8compat-attention-reference|q8compat-attention-grouped> <role> <message>...\nqwen-chat-ids <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu|q8zen4-measure|q8zen4-prefill|q8compat-measure|q8compat-prefill|q8compat-attention-reference|q8compat-attention-grouped> <role> <message>..."
 }
 priv fn messages(raw:[str])->Option<Vec<altra.lfmtokenizer.ChatMessage>>{
     if raw.len()==0 || raw.len()%2!=0 || raw.len()>512{return .None}
@@ -56,10 +56,13 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
     if capacity==0 || capacity>altra.kv.MAX_CONTEXT || steps==0 || steps>=capacity{return 2}
     let .Some(msgs)=messages(raw) else{return 2}
     let serial=rawmode=="q8serial-swiglu"
-    let prefill_only=rawmode=="q8zen4-prefill"||rawmode=="q8compat-prefill"
+    let grouped=rawmode=="q8compat-attention-grouped"
+    let attention_measured=grouped||rawmode=="q8compat-attention-reference"
+    let prefill_only=attention_measured||rawmode=="q8zen4-prefill"||rawmode=="q8compat-prefill"
     let measured=prefill_only||rawmode=="q8zen4-measure"||rawmode=="q8compat-measure"
-    let compat_measured=rawmode=="q8compat-prefill"||rawmode=="q8compat-measure"
-    if (serial||measured)&&capacity>384{return 2}
+    let compat_measured=attention_measured||rawmode=="q8compat-prefill"||rawmode=="q8compat-measure"
+    if attention_measured&&capacity>2048{return 2}
+    if !attention_measured&&(serial||measured)&&capacity>384{return 2}
     let .Some(m)=execution_mode(if compat_measured{"q8compat"}else if serial||measured{"q8zen4"}else{rawmode}) else{return 2}
     let .Some(prepared)=altra.prompt_inspect.chat(path,msgs,true,.Qwen2Experimental) else{
         std.sys.Stdio.eprintln("Chat prompt pre-admission refused: model/template/role/control literal. No weights mapped.")
@@ -74,7 +77,7 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
     let start=std.sys.Clock.now()
     if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"loading",0)}
     let f=altra.llama_dense.preflight(path,capacity)?
-    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes)?
+    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes+(if grouped{capacity*32}else{0}))?
     let p=altra.llama_dense.compile(move map,capacity)?
     // Load the tokenizer + exact template from the same retained model
     // mapping that the generic Llama runtime consumes, not a second path.
@@ -99,7 +102,7 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
         return 2
     }
     let digest=std.enc.hex_32(altra.llama_dense.model_sha256(p))
-    let r=if serial{altra.llama_dense.start_qwen_serial_swiglu(move p)?}else{altra.llama_dense.start(move p,m)?}
+    let r=if serial{altra.llama_dense.start_qwen_serial_swiglu(move p)?}else if grouped{altra.llama_dense.start_qwen_grouped_attention(move p)?}else{altra.llama_dense.start(move p,m)?}
     defer {let closed:Option<()>=try altra.llama_dense.runtime_close(move r);if closed.is_none(){std.sys.Stdio.eprintln("Qwen2 chat runtime close failed.")}}
     std.sys.Stdio.eprintln("Qwen2 chat template_sha=${altra.lfmtokenizer.qwen_chat_template_sha()} model_sha=$digest prompt_tokens=${ids.len()} context=$capacity mode=$rawmode")
     let logits=Vec.new<f32>()
@@ -116,7 +119,7 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
         let raw_logits=std.bytes.Bytes.with_capacity(logits.len()*4)
         for v in logits{raw_logits.push_u32_le(std.f32.to_bits(v))}
         let first_digest=std.enc.hex_str(std.crypto.sha256(raw_logits.view_of()))
-        let .Some(kv_digest)=altra.llama_dense.qwen_prefill_state_digest(r) else{return 2}
+        let .Some(kv_digest)=if attention_measured{altra.llama_dense.qwen_grouped_attention_digest(r)}else{altra.llama_dense.qwen_prefill_state_digest(r)} else{return 2}
         std.sys.Stdio.eprintln("Qwen2 prefill_ns=${first_ready-prefill_begin} first_logits_f32le_sha256=$first_digest kv_raw_sha256=$kv_digest nonterminal_logits_skipped=${if prefill_only{ids.len()-1}else{0}}")
     }
     let out=Vec.with_capacity<u64>(steps)

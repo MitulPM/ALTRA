@@ -45,6 +45,7 @@ Usage:
   altra importance-save <absolute model> <trusted SHA> <new .altra-imatrix> <raw calibration IDs...>
   altra importance-merge <new .altra-imatrix> <matrix A> <SHA A> <matrix B> <SHA B>
   altra importance-show <matrix> <trusted matrix SHA>
+  altra quantize-iq3s-importance <absolute input> <new output> <trusted model SHA> allow-lossy 21 <matrix> <trusted matrix SHA>
   altra quantize-iq4-importance <absolute input> <new output> <trusted model SHA> allow-lossy <20|23> <matrix> <trusted matrix SHA>
   altra quantize-importance-matrix <absolute input> <new output> <trusted model SHA> allow-lossy <matrix> <trusted matrix SHA>
   altra importance-measure <absolute model> <trusted SHA> <raw calibration IDs...>
@@ -141,6 +142,7 @@ Usage:
   altra sandbox-generate --model <absolute path> --sha256 <digest> --max-tokens <N> --threads 1 --ids <IDs>
   altra sandbox-probe <absolute disposable readable file>
   altra cpu-topology
+  altra process-isa-check <baseline|sse4|avx|avx2|v3>
   altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19> <backend:cpu> <device:cpu> <generate raw-ID options...>
   altra host-memory-probe
   altra host-session-proof
@@ -349,6 +351,7 @@ Usage:
   altra lfm-run-ids-cancellable <model> <steps> <scalar|fast> <deadline-ms> <IDs...>
   altra sealed-qwen-run <exact Qwen2 model> <trusted SHA> <context> <steps> <IDs...>  # explicit Linux 1 GiB cap
   altra windows-guarded-run <absolute local Tiny GGUF> <trusted SHA> <steps> <verification-hold-ms 0..5000> <IDs...>
+  altra mac-snapshot-run <local Tiny GGUF> <trusted SHA> <steps> <verification-hold-ms 0..5000> <IDs...>  # macOS explicit unlinked read-only copy
   altra sealed-run <TinyStories model> <trusted SHA> <steps> <IDs...>  # Linux explicit <=64 MiB anonymous immutable snapshot
   altra run-ids <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra run <TinyStories Q8_0.gguf> <steps> <prompt>
@@ -527,6 +530,26 @@ priv fn windows_guarded_run(path:str,sha:str,steps:u64,hold:u64,raw:[str])->u8
     let .Some(after)=altra.session.digest(m) else{return 2}
     if std.enc.hex_str(after)!=sha||!altra.session.guarded_share_matches(g,m){return 2}
     let out="{\"schema\":1,\"sha256\":${std.json.encode(sha)},\"artifact_bytes\":${bytes.len()},\"share_read_only\":true,\"deny_write_delete_handle_live\":true,\"mapped_file_identity_exact\":true,\"immutable_snapshot\":false,\"source_modified_by_engine\":false,\"token_ids\":["
+    for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")}
+    out.push("]}\n");std.sys.Stdio.write_out(out)?;0
+}
+
+priv fn mac_snapshot_run(path:str,sha:str,steps:u64,hold:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Clock,std.os.Libc,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if std.os.target()!=.MacOs||sha!=altra.openai_subset.official_sha()||steps==0||steps>128||hold>5000||raw.len()==0||raw.len()+steps>129{return 2}
+    let tokens=Vec.with_capacity<u64>(raw.len())
+    for id in raw{let n=std.num.parse_u64(id)??std.u64.MAX;if n>=32000{return 2};tokens.push(n)}
+    let model=altra.mac_snapshot.open(path,sha,16*1024*1024)?
+    defer{let _:Option<()>=try altra.mac_snapshot.close(move model)}
+    let bytes=altra.mac_snapshot.view_of(model)
+    let .Ok(header)=altra.gguf.inspect(bytes) else{return 2}
+    altra.reference.validate_model(bytes,header)?
+    std.sys.Stdio.eprintln("ALTRA macOS unlinked snapshot ready; exact SHA, no named backing or writable descriptor.")
+    if hold>0{std.sys.Clock.sleep(std.time.nanos(hold*1000000))}
+    let ids=generate_mode(bytes,header,tokens,steps,.F32Scalar)?
+    if std.enc.hex_str(std.crypto.sha256(bytes))!=sha{return 2}
+    let out="{\"schema\":1,\"sha256\":\"${sha}\",\"artifact_bytes\":${bytes.len()},\"admitted_bytes\":${model.admitted_bytes},\"unlinked_before_copy\":true,\"source_independent_read_only_mapping\":true,\"writable_descriptor_closed_before_map\":true,\"kernel_seals\":false,\"same_process_admin_protection_claimed\":false,\"source_modified_by_engine\":false,\"token_ids\":["
     for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")}
     out.push("]}\n");std.sys.Stdio.write_out(out)?;0
 }
@@ -1057,6 +1080,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
         if args[0]=="sandbox-generate"&&args.len()>1{provide {altra.process_sandbox.Filter}{return altra.process_sandbox.generate(args[1..args.len()])?}}
         if args[0]=="sandbox-probe"&&args.len()==2{provide {altra.process_sandbox.Filter,std.os.Libc}{return altra.process_sandbox.probe(args[1])?}}
+        if args[0]=="process-isa-check"&&args.len()==2{provide {altra.process_isa.IsaIo}{return altra.process_isa.run(args[1])?}}
         if args[0]=="cpu-topology"&&args.len()==1{return altra.cpu_topology.run_observe()?}
         if args[0]=="cpu-policy-run"&&args.len()>=8{provide {altra.cpu_priority.PriorityIo}{return altra.cpu_topology.run_policy(args[1..args.len()])?}}
         if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
@@ -1389,6 +1413,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="importance-save"{return altra.llama_dense_cli.importance_save(args[1..args.len()])?}
         if args[0]=="importance-merge"{return altra.importance_store.run_merge(args[1..args.len()])?}
         if args[0]=="importance-show"{return altra.llama_dense_cli.importance_show(args[1..args.len()])?}
+        if args[0]=="quantize-iq3s-importance"{return altra.llama_dense_cli.importance_iq3s(args[1..args.len()])?}
         if args[0]=="quantize-iq4-importance"{return altra.llama_dense_cli.importance_iq4(args[1..args.len()])?}
         if args[0]=="quantize-importance-matrix"{return altra.llama_dense_cli.importance_reuse(args[1..args.len()])?}
         if args[0]=="importance-measure"{return altra.llama_dense_cli.importance_measure(args[1..args.len()])?}
@@ -1425,6 +1450,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="windows-guarded-run"&&args.len()>=6{
             return provide {altra.session.WinShare}{windows_guarded_run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??99999,args[5..args.len()])?}
         }
+        if args[0]=="mac-snapshot-run"&&args.len()>=6{return provide {std.os.Libc}{mac_snapshot_run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??99999,args[5..args.len()])?}}
         if args[0]=="sealed-run"&&args.len()>=5{
             return provide {altra.session.Seals,std.os.Libc}{sealed_reference_run(args[1],args[2],std.num.parse_u64(args[3])??0,args[4..args.len()])?}
         }

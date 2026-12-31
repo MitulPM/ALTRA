@@ -49,7 +49,7 @@ priv struct RequantPlan {
     recipe_sha256:str
 }
 pub fn requant_target(code:u32)->bool {
-    code==2||code==3||code==6||code==7||code==8||code==10||code==11||code==12||code==13||code==14||code==20||code==23
+    code==2||code==3||code==6||code==7||code==8||code==10||code==11||code==12||code==13||code==14||code==20||code==21||code==23
 }
 priv fn source_type(code:u32)->bool{code==0||code==1||code==30||code==8}
 priv fn eligible(t:altra.gguf.TensorDesc,target:u32)->bool{
@@ -58,7 +58,7 @@ priv fn eligible(t:altra.gguf.TensorDesc,target:u32)->bool{
     if !source_type(t.type_code)||t.dims.len()!=2||t.dims[0]>REQUANT_COLS||
        !t.name.ends_with(".weight")||t.name.contains("norm")||t.name.contains("embd")||
        t.name.contains("embed")||t.name.contains("bias"){return false}
-    if altra.quant_iq4_encode.supported(target){
+    if altra.quant_iq4_encode.supported(target)||altra.quant_iq3s_encode.supported(target){
         if t.type_code!=8||t.dims!=[768u64,288]{return false}
         let allowed=false;for i in 0..6{if t.name=="blk.$i.ffn_down.weight"{allowed=true}}
         if !allowed{return false}
@@ -266,6 +266,7 @@ priv fn encode_source_row(src:[u8],source:u32,target:u32,weights:[f32],mut row:[
     for i in 0..row.len()/layout.elements{altra.quant_formats.decode_block(source,src[i*layout.bytes..(i+1)*layout.bytes],mut row[i*layout.elements..(i+1)*layout.elements])?}
     if weights.len()==0{altra.quant_encode.encode_row(target,row,mut packed)?}
     else if altra.quant_iq4_encode.supported(target){altra.quant_iq4_encode.encode_weighted_row(target,row,weights,mut packed)?}
+    else if altra.quant_iq3s_encode.supported(target){altra.quant_iq3s_encode.encode_weighted_row(row,weights,mut packed)?}
     else{
         if target!=12||weights.len()!=row.len()||row.len()%256!=0||packed.len()!=row.len()/256*144{fail altra.cpu.CpuError.Shape}
         for i in 0..row.len()/256{

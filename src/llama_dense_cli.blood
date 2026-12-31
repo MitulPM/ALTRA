@@ -220,3 +220,16 @@ pub fn importance_iq4(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {st
     std.sys.Stdio.write_out("{\"schema\":1,\"recipe\":\"ALTRA-IQ4-IMATRIX-v1\",\"target_code\":$c,\"input_sha256\":${std.json.encode(r.input_sha256)},\"output_sha256\":${std.json.encode(r.sha256)},\"output_bytes\":${r.output_bytes},\"importance_sha256\":${std.json.encode(p.sha256)},\"calibration_matrix_sha256\":${std.json.encode(args[6])},\"recipe_sha256\":${std.json.encode(r.recipe_sha256)},\"samples\":${p.samples},\"changed_tensors\":${r.changed_tensors},\"preserved_tensors\":${r.preserved_tensors},\"durable\":${r.durable},\"temp_clean\":${r.temp_clean},\"output_verified\":true,\"quality_validated\":false,\"origin_attestation\":false}\n")?
     0
 }
+
+pub fn importance_iq3s(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=7||args[3]!="allow-lossy"||args[0]==args[1]||args[2]!=altra.openai_subset.official_sha(){return 2}
+    let c=std.num.parse_u64(args[4])??0
+    if c!=21{return 2}
+    let .Some(m)=altra.importance_store.read(args[5],args[6]) else{return 2}
+    if m.source!=args[2]||m.layers!=6||m.cols!=768{return 2}
+    let .Some(p)=altra.importance_store.profile(m,args[6]) else{return 2}
+    p.iq_code=c.to_u32()
+    let .Some(r):Option<altra.gguf_merge.RequantResult>=try altra.gguf_merge.requantize_importance(args[0],args[1],args[2],p) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"recipe\":\"ALTRA-IQ3S-WEIGHTED-COORDINATE-v1\",\"target_code\":$c,\"input_sha256\":${std.json.encode(r.input_sha256)},\"output_sha256\":${std.json.encode(r.sha256)},\"output_bytes\":${r.output_bytes},\"importance_sha256\":${std.json.encode(p.sha256)},\"calibration_matrix_sha256\":${std.json.encode(args[6])},\"recipe_sha256\":${std.json.encode(r.recipe_sha256)},\"samples\":${p.samples},\"changed_tensors\":${r.changed_tensors},\"preserved_tensors\":${r.preserved_tensors},\"durable\":${r.durable},\"temp_clean\":${r.temp_clean},\"output_verified\":true,\"quality_validated\":false,\"origin_attestation\":false}\n")?
+    0
+}

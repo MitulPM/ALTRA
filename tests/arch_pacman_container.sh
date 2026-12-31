@@ -3,7 +3,7 @@
 set -euo pipefail
 pkg=/proof/package.pkg.tar.gz
 name=altra-local-dev-proof
-doc=/usr/share/doc/$name
+doc=/usr/share/$name
 test "$(id -u)" -eq 0
 test -f /.dockerenv
 grep -q '^ID=arch$' /etc/os-release
@@ -12,6 +12,7 @@ if pacman -Q "$name"; then exit 2; fi
 # No trust-policy changes. The unmodified official distribution policy
 # must independently permit this explicit local unsigned development file.
 echo "ALTRA_LOCAL_SIGLEVEL=$(pacman-conf LocalFileSigLevel | tr '\n' ' ')"
+echo "ALTRA_PACMAN_NOEXTRACT=$(pacman-conf NoExtract | tr '\n' ' ')"
 echo "ALTRA_PACMAN_VERSION=$(pacman -Q pacman)"
 echo "ALTRA_GLIBC_PACKAGE=$(pacman -Q glibc)"
 echo "ALTRA_GLIBC_RUNTIME=$(getconf GNU_LIBC_VERSION)"
@@ -43,6 +44,7 @@ echo "ALTRA_FILE_CONFLICT_REFUSED=true"
 pacman -U --noconfirm "$pkg"
 pacman -Q "$name"
 pacman -Qk "$name"
+test -f "$doc/SHA256SUMS"
 (cd / && sha256sum --check --strict "$doc/SHA256SUMS")
 test "$(sha256sum /usr/bin/altra | cut -d' ' -f1)" = "$ALTRA_BINARY_SHA"
 test "$(pacman -Qoq /usr/bin/altra)" = "$name"

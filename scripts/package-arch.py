@@ -3,7 +3,7 @@
 import argparse,gzip,hashlib,importlib.util,io,json,os,platform,stat,subprocess,sys,tarfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-NAME="altra-local-dev-proof";VER="0.0.1.dev-1";ARCH="x86_64";DOC=f"usr/share/doc/{NAME}"
+NAME="altra-local-dev-proof";VER="0.0.1.dev-1";ARCH="x86_64";DOC=f"usr/share/{NAME}"
 def sha(b):return hashlib.sha256(b).hexdigest()
 def require(ok,msg):
     if not ok:raise ValueError(msg)

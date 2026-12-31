@@ -1,0 +1,105 @@
+namespace altra.process_isa
+// Linux x86-64 process-visible feature observation via glibc's documented
+// sys/platform/x86.h API (GLIBC_2.33). Do not substitute /proc/cpuinfo:
+// user-mode emulation and glibc active feature masks can differ.
+@repr(transparent) @derive(Copy)
+priv struct Handle {priv raw:u64}
+pub extern service IsaIo{
+    @target(os:"linux")
+    fn open_self(path:Option<std.ffi.Ptr<u8>>,flags:i32)->Option<Handle>="dlopen"
+    @target(os:"linux")
+    fn sym(handle:Handle,name:std.ffi.CStr)->Option<Handle>="dlsym"
+    @target(os:"linux")
+    fn close(handle:Handle)->i32="dlclose"
+    @indirect fn cpuid_leaf(function:u64,index:u32)->Option<std.ffi.Ptr<u8>>
+    @target(os:"linux")
+    fn copy(@ptr mut dest:[u32],source:std.ffi.Ptr<u8>,bytes:std.ffi.CSize)->Option<std.ffi.Ptr<u8>>="memcpy"
+}
+priv struct Feature{name:str,leaf:u64,reg:u64,bit:u64,require_active:bool}
+priv fn feature(name:str,leaf:u64,reg:u64,bit:u64,active:bool)->Feature{Feature{name:name.clone(),leaf,reg,bit,require_active:active}}
+priv fn features()->Vec<Feature>{
+    [
+        feature("fpu",0,3,0,false),feature("cx8",0,3,8,false),feature("cmov",0,3,15,false),
+        feature("mmx",0,3,23,false),feature("fxsr",0,3,24,false),feature("sse",0,3,25,true),feature("sse2",0,3,26,true),
+        feature("syscall",2,3,11,false),feature("lm",2,3,29,false),
+        feature("sse3",0,2,0,true),feature("ssse3",0,2,9,true),feature("cx16",0,2,13,false),
+        feature("sse4_1",0,2,19,true),feature("sse4_2",0,2,20,true),feature("popcnt",0,2,23,true),
+        feature("xsave",0,2,26,true),feature("osxsave",0,2,27,true),feature("avx",0,2,28,true),
+        feature("fma",0,2,12,true),feature("f16c",0,2,29,true),feature("avx2",1,1,5,true),
+        feature("bmi1",1,1,3,true),feature("bmi2",1,1,8,true),feature("movbe",0,2,22,true),
+        feature("lahf_lm",2,2,0,false),feature("lzcnt",2,2,5,true)
+    ]
+}
+priv fn needed(profile:str)->Option<Vec<str>>{
+    let all=Vec.new<str>()
+    if profile!="baseline"&&profile!="sse4"&&profile!="avx"&&profile!="avx2"&&profile!="v3"{return .None}
+    for x in ["fpu","cx8","cmov","mmx","fxsr","sse","sse2","syscall","lm"]{all.push(x.clone())}
+    if profile=="baseline"{return .Some(all)}
+    for x in ["sse3","ssse3","cx16","sse4_1","sse4_2","popcnt"]{all.push(x.clone())}
+    if profile=="sse4"{return .Some(all)}
+    for x in ["xsave","osxsave","avx"]{all.push(x.clone())}
+    if profile=="avx"{return .Some(all)}
+    all.push("avx2")
+    if profile=="avx2"{return .Some(all)}
+    for x in ["fma","f16c","bmi1","bmi2","movbe","lahf_lm","lzcnt"]{all.push(x.clone())}
+    .Some(all)
+}
+priv fn json_strings(xs:[str])->str{
+    let out="["
+    for i in 0..xs.len(){if i>0{out.push(",")};out.push(std.json.encode(xs[i]))}
+    out.push("]");out
+}
+priv fn read_leaves()->Option<Vec<Vec<u32>>> needs {IsaIo}{
+    if !std.os.linux()||std.os.host_cpu()!=.X86_64{return .None}
+    // Only the already loaded process symbol; no searching arbitrary shared
+    // libraries or user input. The ABI copies exactly three fixed 32-byte
+    // public glibc structures, never exposing raw pointers or register IDs.
+    let .Some(handle)=IsaIo.open_self(.None,2) else{return .None}
+    defer{let _=IsaIo.close(handle)}
+    let .Some(fn_handle)=IsaIo.sym(handle,c"__x86_get_cpuid_feature_leaf") else{return .None}
+    let leaves=Vec.new<Vec<u32>>()
+    for i in 0..3{
+        let .Some(source)=IsaIo.cpuid_leaf(fn_handle.raw,i.to_u32()) else{return .None}
+        let values=Vec.filled<u32>(8,0)
+        if IsaIo.copy(mut values,source,std.ffi.CSize.from_u64(32)).is_none(){return .None}
+        leaves.push(values)
+    }
+    .Some(leaves)
+}
+priv fn report(leaves:[Vec<u32>],profile:str)->Option<(str,bool)>{
+    let .Some(wanted)=needed(profile) else{return .None}
+    if leaves.len()!=3{return .None}
+    for row in leaves{if row.len()!=8{return .None}}
+    let present=Vec.new<str>();let active=Vec.new<str>();let usable=Vec.new<str>()
+    for f in features(){
+        let bit=1u32<<f.bit.to_u32()
+        let yes=(leaves[f.leaf][f.reg]&bit)!=0
+        let enabled=(leaves[f.leaf][f.reg+4]&bit)!=0
+        if yes{present.push(f.name.clone())}
+        if enabled{active.push(f.name.clone())}
+        if yes&&(!f.require_active||enabled){usable.push(f.name.clone())}
+    }
+    let missing=Vec.new<str>()
+    for name in wanted{if !usable.contains(name){missing.push(name.clone())}}
+    let allowed=missing.len()==0
+    .Some(("{\"schema\":1,\"scope\":\"glibc-process-cpuid-active-features\",\"available\":true,\"requested_profile\":${std.json.encode(profile)},\"present_features\":${json_strings(present)},\"glibc_active_features\":${json_strings(active)},\"usable_features\":${json_strings(usable)},\"missing_features\":${json_strings(missing)},\"admitted\":$allowed,\"model_mapped\":false,\"kernel_procfs_used\":false,\"physical_execution_qualified\":false,\"optimized_binary_startup_guard\":false}",allowed))
+}
+pub fn run(profile:str)->u8 needs {IsaIo,std.sys.Stdio} fails {std.sys.IoError}{
+    if needed(profile).is_none(){return 2}
+    if read_leaves() is .Some(leaves){
+        if report(leaves,profile) is .Some(pair){
+            std.sys.Stdio.write_out("${pair.0}\n")?
+            return if pair.1{0}else{2}
+        }
+    }
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"glibc-process-cpuid-active-features\",\"available\":false,\"requested_profile\":${std.json.encode(profile)},\"present_features\":null,\"glibc_active_features\":null,\"usable_features\":null,\"missing_features\":null,\"admitted\":false,\"model_mapped\":false,\"kernel_procfs_used\":false,\"physical_execution_qualified\":false,\"optimized_binary_startup_guard\":false}\n")?
+    2
+}
+test "process ISA guard cannot infer active AVX from advertised CPUID"{
+    let a=Vec.filled<u32>(8,0xffffffff);let b=Vec.filled<u32>(8,0xffffffff);let c=Vec.filled<u32>(8,0xffffffff)
+    assert report([a.clone(),b.clone(),c.clone()],"v3") is .Some(_)
+    a[6]=a[6]^(1u32<<28)
+    let .Some(pair)=report([a.clone(),b.clone(),c.clone()],"avx") else{assert false;return}
+    assert !pair.1&&pair.0.contains("missing_features\":[\"avx\"]")
+    assert report([a.clone(),b.clone(),c.clone()],"bad").is_none()
+}

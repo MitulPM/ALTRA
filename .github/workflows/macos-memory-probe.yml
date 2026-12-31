@@ -2,7 +2,7 @@ name: Experimental macOS ARM64 native CPU qualification
 on:
   push:
     branches: [develop]
-    paths: [.github/workflows/macos-memory-probe.yml, src/host_platform_cpu.blood, tests/verify_desktop_cpu_topology.py, tests/verify_installed_platform_smoke.py, tests/verify_homebrew_local.py, scripts/package-portable.py]
+    paths: [.github/workflows/macos-memory-probe.yml, src/host_platform_cpu.blood, src/mac_snapshot.blood, tests/verify_macos_snapshot.py, tests/verify_desktop_cpu_topology.py, tests/verify_installed_platform_smoke.py, tests/verify_homebrew_local.py, scripts/package-portable.py]
   workflow_dispatch:
 permissions:
   contents: read
@@ -66,6 +66,7 @@ jobs:
           "$bin" run-ids "$model" 8 1 9038 2501 > "$RUNNER_TEMP/tokens"
           printf '%s\n' 263 931 29892 727 471 263 2217 7826 > "$RUNNER_TEMP/expected"
           cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"
+          python3 tests/verify_macos_snapshot.py "$bin" "$model" --output "$RUNNER_TEMP/mac-snapshot.json"
           python3 tests/verify_portable_package.py --packager scripts/package-portable.py --binary "$bin" --model "$model" --output "$RUNNER_TEMP/portable.json"
           python3 tests/verify_portable_installer.py "$bin" "$model"
           python3 tests/verify_installed_platform_smoke.py --binary "$bin" --tiny "$model" --output "$RUNNER_TEMP/installed-platform-smoke.json"
@@ -116,7 +117,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: local-homebrew-receipt
-          path: ${{ runner.temp }}/homebrew-local.json
+          path: |
+            ${{ runner.temp }}/homebrew-local.json
+            ${{ runner.temp }}/mac-snapshot.json
           if-no-files-found: warn
           retention-days: 7
 # Model admission/CPU reference and specific session/host proofs only; not full platform or GPU qualification.
