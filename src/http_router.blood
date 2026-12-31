@@ -3,10 +3,10 @@ namespace altra.http_cli
 // Two independently pinned local model profiles, one actual resident slot.
 // No changes to the fixed alias, OpenAI, metadata or 12-route catalog server.
 @derive(Copy,Eq)
-priv enum RouterOp{Health,Status,Models,Select,Generate,Unload,Stop,Other}
+priv enum RouterOp{Health,Status,Models,Select,Generate,Unload,Stop,Ui,UiFit,UiPresets,UiLogs,Other}
 @derive(Copy,Eq)
 priv enum RouterRole{Legacy,Admin,Inference}
-priv struct RouterAuth{admin:str,inference:Option<str>,window_ms:u64,admin_limit:u64,inference_limit:u64}
+priv struct RouterAuth{admin:str,inference:Option<str>,window_ms:u64,admin_limit:u64,inference_limit:u64,ui:bool}
 priv struct RouterBudget{admin_start:u64,admin_used:u64,inference_start:u64,inference_used:u64}
 priv fn scoped_allowed(role:RouterRole,op:RouterOp)->bool{
     if role==.Legacy{return true}
@@ -52,13 +52,17 @@ priv fn parse_router(bytes:[u8],port:u64,auth:RouterAuth)->RouterParse{
         "POST /altra/v1/router/generate HTTP/1.1"=>.Generate,
         "POST /altra/v1/router/unload HTTP/1.1"=>.Unload,
         "POST /altra/v1/router/stop HTTP/1.1"=>.Stop,
+        "GET /ui HTTP/1.1"=>if auth.ui{.Ui}else{.Other},
+        "GET /ui/fit HTTP/1.1"=>if auth.ui{.UiFit}else{.Other},
+        "GET /ui/presets HTTP/1.1"=>if auth.ui{.UiPresets}else{.Other},
+        "GET /ui/logs HTTP/1.1"=>if auth.ui{.UiLogs}else{.Other},
         _=>.Other
     }
     let mapped=if op==.Select||op==.Generate||op==.Unload||op==.Stop{"POST /altra/v1/generate HTTP/1.1"}
-        else if op==.Status||op==.Models{"GET /health HTTP/1.1"}else{line.clone()}
+        else if op==.Status||op==.Models||op==.Ui||op==.UiFit||op==.UiPresets||op==.UiLogs{"GET /health HTTP/1.1"}else{line.clone()}
     let transformed=std.bytes.Bytes.new()
     transformed.push_str(mapped);transformed.push_bytes(bytes[first..bytes.len()])
-    let result=altra.local_http.parse_head(transformed.view_of(),port,auth.admin)
+    let result=if auth.ui{altra.local_http.parse_head_ui(transformed.view_of(),port,auth.admin,op==.Ui)}else{altra.local_http.parse_head(transformed.view_of(),port,auth.admin)}
     let role:RouterRole=if auth.inference.is_some(){.Admin}else{.Legacy}
     if result is .Reject{status:401}{
         if auth.inference is .Some(key){
@@ -207,8 +211,23 @@ priv fn routed_generate(fd:std.os.Fd,r:Resident,p:Pinned,req:RouteRequest)->altr
         }
     }
 }
+// The UI is a view on the same router, never another model runtime.
+priv fn respond_router_ui(fd:std.os.Fd)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let html="<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>ALTRA · Local model router</title><style>\n:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101117;color:#f2f4f8}body{max-width:960px;margin:3rem auto;padding:0 1rem}h1{font-size:2.5rem;letter-spacing:-.05em;margin-bottom:.5rem}p{color:#aeb7c6;line-height:1.45}.panel{background:#181b23;border:1px solid #343b49;border-radius:16px;padding:1.5rem;margin:1rem 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1rem}label{display:block;margin:.5rem 0}input,button,select{font:inherit;border-radius:8px;border:1px solid #677286;padding:.65rem;background:#202531;color:#eef4fb}input{width: min(100%,32rem);box-sizing:border-box}button{cursor:pointer;margin:.25rem .2rem .25rem 0;min-height:44px}button.primary{color:#101117;background:#add9ff;border-color:#add9ff;font-weight:700}button:disabled{opacity:.45;cursor:not-allowed}:focus-visible{outline:3px solid #add9ff;outline-offset:3px}code{overflow-wrap:anywhere}dd{margin:.2rem 0 1rem;color:#eef4fb}dt{color:#aeb7c6}#state{font-size:1.5rem;font-weight:700}ol{max-height:16rem;overflow:auto;padding-left:1.4rem}small{color:#aeb7c6}\n\nselect,pre{font:inherit}select{padding:.7rem;background:#202531;color:#eef4fb;border:1px solid #677286;border-radius:8px;max-width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere}.model-choice{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}\n</style></head><body><header><p>ALTRA / LOCAL RUNTIME</p><h1>Model console</h1><p>Choose one of the two models approved at launch. Switching releases the current model before loading another.</p></header><main>\n<section class=\"panel\" aria-label=\"Local authorization\"><h2>Connect</h2><form id=\"connect\"><label for=\"token\">Local bearer token</label><input id=\"token\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\" required><button class=\"primary\" type=\"submit\">Connect</button><button id=\"disconnect\" type=\"button\">Disconnect</button></form><small>Only held in tab memory; not saved to browser storage or URL.</small><p id=\"notice\" role=\"status\" aria-live=\"polite\">Disconnected</p></section>\n<section class=\"panel\" aria-label=\"Approved models\"><h2>Approved models</h2><label for=\"choice\">Model to load</label><div class=\"model-choice\"><select id=\"choice\" disabled><option value=\"\">Choose model</option></select><button id=\"load\" class=\"primary\" disabled>Select / load</button><button id=\"unload\" disabled>Unload</button></div><p>Choose only an identity approved at launch. A changed model is refused; no automatic replacement.</p><dl><dt>Proposed model SHA-256</dt><dd><code id=\"choice-sha\">—</code></dd><dt>Fit preview</dt><dd id=\"fit\">—</dd></dl></section>\n<section class=\"panel\" aria-label=\"Runtime state\"><h2>Runtime state</h2><div class=\"grid\"><dl><dt>Status</dt><dd id=\"state\">Not connected</dd><dt>Selected alias</dt><dd id=\"alias\">—</dd><dt>Current exact SHA-256</dt><dd><code id=\"sha\">—</code></dd></dl><dl><dt>Resident models</dt><dd id=\"resident\">—</dd><dt>Mapped model</dt><dd id=\"mapping\">—</dd><dt>Workspace</dt><dd id=\"workspace\">—</dd></dl></div><p>A fit preview is not a reservation. To recover after a refusal, repair the catalog reference outside this console, then explicitly select the intended model again.</p><button id=\"refresh\" disabled>Refresh</button><button id=\"copy\" disabled>Copy API URL</button><button id=\"stop\" disabled>Stop server</button><p><code id=\"url\"></code></p></section>\n<section class=\"panel\" aria-label=\"Native operational logs\"><h2>Runtime history</h2><p>Last 32 server-side operational events; process-local and redacted.</p><ol id=\"server-log\"></ol></section>\n<section class=\"panel\" aria-label=\"CPU presets\"><h2>CPU preset reference</h2><p>Inspect a native preset. This router uses fixed model-specific settings; presets are not automatically applied or saved.</p><label for=\"preset\">Preset</label><select id=\"preset\" disabled><option value=\"\">Choose preset</option></select><p id=\"preset-effect\">—</p><pre id=\"preset-profile\">—</pre><button id=\"copy-preset\" disabled>Copy preset configuration</button></section></main>\n<script>\"use strict\";\nconst by=id=>document.getElementById(id);\nlet token=\"\",busy=false,state=\"\",profiles=[],fits=[],presets=[];\nconst base=\"/altra/v1/router/\";\nby(\"url\").textContent=location.origin+base.slice(0,-1);\nconst note=t=>by(\"notice\").textContent=t;\nconst size=v=>v===null?\"Unknown\":typeof v===\"number\"?(v/1048576).toFixed(1)+\" MiB\":\"—\";\nfunction selected(){return profiles.find(p=>p.alias===by(\"choice\").value)}\nfunction chosenPreset(){return presets.find(p=>p.name===by(\"preset\").value)}\nfunction enable(){const connected=!!token&&!busy;for(const id of [\"disconnect\",\"refresh\",\"copy\",\"stop\"])by(id).disabled=!connected;by(\"choice\").disabled=!connected||!profiles.length;by(\"load\").disabled=!connected||!selected()||[\"loading\",\"switching\",\"unloading\"].includes(state);by(\"unload\").disabled=!connected||state!==\"ready\";by(\"preset\").disabled=!connected||!presets.length;by(\"copy-preset\").disabled=!connected||!chosenPreset();}\nfunction reset(){token=\"\";state=\"\";profiles=[];fits=[];presets=[];by(\"token\").value=\"\";by(\"choice\").replaceChildren(new Option(\"Choose model\",\"\"));by(\"preset\").replaceChildren(new Option(\"Choose preset\",\"\"));for(const id of [\"alias\",\"sha\",\"resident\",\"mapping\",\"workspace\",\"choice-sha\",\"fit\",\"preset-effect\",\"preset-profile\"])by(id).textContent=\"—\";by(\"server-log\").replaceChildren();by(\"state\").textContent=\"Not connected\";note(\"Disconnected\");enable();}\nasync function api(path,data){let r;try{r=await fetch(location.origin+path,{method:data===undefined?\"GET\":\"POST\",headers:data===undefined?{Authorization:\"Bearer \"+token}:{Authorization:\"Bearer \"+token,\"Content-Type\":\"application/json\"},body:data===undefined?undefined:JSON.stringify(data),credentials:\"omit\",cache:\"no-store\",redirect:\"error\",signal:AbortSignal.timeout(55000)});}catch(e){throw new Error(\"Local request unavailable\");}if(r.status===401){reset();throw new Error(\"Authorization refused\");}let j;try{j=await r.json();}catch(e){throw new Error(\"Invalid local response\");}return {status:r.status,data:j};}\nfunction showChoice(){const p=selected();by(\"choice-sha\").textContent=p?p.sha256:\"—\";const f=p?fits.find(v=>v.alias===p.alias&&v.sha256===p.sha256):null;const x=f&&f.status===200?f.fit:null;by(\"fit\").textContent=x?(x.fits===null?\"Unknown\":x.fits?\"Fits observed budget\":\"Below required budget\")+\" · \"+size(x.required_bytes)+\" required / \"+size(x.available_bytes)+\" available\":\"Unavailable\";enable();}\nfunction showPreset(){const p=chosenPreset();by(\"preset-profile\").textContent=p?p.profile:\"—\";by(\"preset-effect\").textContent=p?p.effect:\"—\";enable();}\nfunction show(j){if(typeof j.status!==\"string\")return;state=j.status;by(\"state\").textContent=state;by(\"alias\").textContent=j.selected_alias||\"—\";by(\"sha\").textContent=j.selected_sha256||\"—\";by(\"resident\").textContent=j.resident_models===null?\"Unknown\":String(j.resident_models);by(\"mapping\").textContent=size(j.mapped_model_bytes);by(\"workspace\").textContent=size(j.workspace_reserved_bytes);const prior=by(\"choice\").value;profiles=j.profiles||[];by(\"choice\").replaceChildren(new Option(\"Choose model\",\"\"));for(const p of profiles)by(\"choice\").append(new Option(p.alias+\" · \"+size(p.bytes),p.alias));if(profiles.some(p=>p.alias===prior))by(\"choice\").value=prior;else if(profiles.some(p=>p.alias===j.selected_alias))by(\"choice\").value=j.selected_alias;showChoice();}\nasync function refresh(){const r=await api(base+\"status\");if(r.status!==200&&r.status!==503)throw new Error(\"Status refused (\"+r.status+\")\");show(r.data);const f=await api(\"/ui/fit\");fits=f.status===200?f.data.profiles:[];showChoice();const l=await api(\"/ui/logs\");by(\"server-log\").replaceChildren();if(l.status===200)for(const e of l.data.events.slice().reverse()){const li=document.createElement(\"li\");li.textContent=\"#\"+e.sequence+\" · \"+e.event;by(\"server-log\").append(li);}const p=await api(\"/ui/presets\");const prev=by(\"preset\").value;presets=p.status===200?p.data.profiles:[];by(\"preset\").replaceChildren(new Option(\"Choose preset\",\"\"));for(const v of presets)by(\"preset\").append(new Option(v.name,v.name));if(presets.some(v=>v.name===prev))by(\"preset\").value=prev;showPreset();note(\"Connected · \"+state);}\nasync function action(fn){if(busy)return;busy=true;enable();try{await fn();}catch(e){note(e.message);}finally{busy=false;enable();}}\nasync function copyText(t){try{await navigator.clipboard.writeText(t);note(\"Copied\");}catch(e){note(\"Select the displayed text to copy it.\");}}\nby(\"connect\").addEventListener(\"submit\",e=>{e.preventDefault();if(busy)return;token=by(\"token\").value;by(\"token\").value=\"\";action(refresh);});\nby(\"disconnect\").addEventListener(\"click\",reset);by(\"choice\").addEventListener(\"change\",showChoice);by(\"preset\").addEventListener(\"change\",showPreset);\nby(\"refresh\").addEventListener(\"click\",()=>action(refresh));\nby(\"copy\").addEventListener(\"click\",()=>action(()=>copyText(by(\"url\").textContent)));\nby(\"copy-preset\").addEventListener(\"click\",()=>action(()=>copyText(chosenPreset().profile)));\nby(\"load\").addEventListener(\"click\",()=>action(async()=>{const p=selected();if(!p)return;const r=await api(base+\"select\",{alias:p.alias,sha256:p.sha256});if(r.status===200)show(r.data);await refresh();if(r.status!==200)note(\"Selection refused (HTTP \"+r.status+\")\");}));\nby(\"unload\").addEventListener(\"click\",()=>action(async()=>{const r=await api(base+\"unload\",{});if(r.status===200)show(r.data);await refresh();if(r.status!==200)note(\"Unload refused (HTTP \"+r.status+\")\");}));\nby(\"stop\").addEventListener(\"click\",()=>action(async()=>{const r=await api(base+\"stop\",{});if(r.status===200){reset();note(\"Server stopped\");}else note(\"Stop refused (HTTP \"+r.status+\")\");}));\nenable();\n</script></body></html>\n"
+    respond_ui_page(fd,html,"XNaqzDEAN0gIm7uN6QUCRMF0S9nlu6NZHntrquRZwwY=")?
+}
+priv fn router_ui_fit(models:[Pinned])->altra.local_http.Reply needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    let out="{\"schema\":1,\"profiles\":["
+    for i in 0..models.len(){
+        if i>0{out.push(",")}
+        let p=models[i]
+        let r=fit_preview(p)
+        out.push("{\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"status\":${r.status},\"fit\":${if r.status==200{r.json}else{"null"}}}")
+    }
+    out.push("]}");altra.local_http.Reply{status:200,json:out}
+}
 priv struct RouterCycle{count:u64,dispatches:u64,next:Option<u64>,reason:str,stop:bool}
-priv fn router_loaded(listener:std.os.Fd,port:u64,auth:RouterAuth,mut budget:RouterBudget,models:[Pinned],selected:u64,r:Resident,s:RouterState,ttl:u64,start:u64,maximum:u64)->RouterCycle
+priv fn router_loaded(listener:std.os.Fd,port:u64,auth:RouterAuth,mut budget:RouterBudget,models:[Pinned],selected:u64,r:Resident,s:RouterState,ttl:u64,start:u64,maximum:u64,mut log:UiLog)->RouterCycle
  needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,altra.host.MemoryIo,std.sys.Stdio}{
     let p=models[selected]
     let count=start
@@ -229,6 +248,11 @@ priv fn router_loaded(listener:std.os.Fd,port:u64,auth:RouterAuth,mut budget:Rou
             .Ok(.Request{op,value,role})=>{
                 if !router_rate(auth,mut budget,role,std.perf.now_ns()){let _=try respond(client,rate_error());continue}
                 if !scoped_allowed(role,op){let _=try respond(client,scope_error());continue}
+                if op==.Ui{let _=try respond_router_ui(client);continue}
+                if op==.UiFit{let _=try respond(client,router_ui_fit(models));continue}
+                if op==.UiPresets{let _=try respond(client,ui_preset_reply());continue}
+                if op==.UiLogs{let _=try respond(client,ui_log_reply(ui_log_wire(log)));continue}
+
                 let now=RouterState{loads:s.loads,releases:s.releases,dispatches:dispatches,last_released:s.last_released,reason:s.reason.clone()}
                 if !valid_resident(r,p)||std.perf.now_ns()>=due{
                     let _=try respond(client,router_status(models,.Some(selected),"unloading",now,0,ttl,503))
@@ -257,7 +281,7 @@ priv fn router_loaded(listener:std.os.Fd,port:u64,auth:RouterAuth,mut budget:Rou
                         else{
                             dispatches+=1
                             let result=routed_generate(client,r,p,v)
-                            if result.status==200{last=std.perf.now_ns()}
+                            if result.status==200{last=std.perf.now_ns();ui_log_record(mut log,auth.ui,.GenerationComplete)}else{ui_log_record(mut log,auth.ui,.GenerationRefused)}
                             result
                         }
                     }else{altra.local_http.error(400)}
@@ -274,7 +298,14 @@ pub fn run_local_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port
  needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,altra.host.MemoryIo} fails {std.sys.IoError}{
     let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2}
     if !altra.local_http.valid_token(secret){return 2}
-    let auth=RouterAuth{admin:secret,inference:.None,window_ms:0,admin_limit:0,inference_limit:0}
+    let auth=RouterAuth{admin:secret,inference:.None,window_ms:0,admin_limit:0,inference_limit:0,ui:false}
+    run_router(dir,alias_a,sha_a,alias_b,sha_b,port_arg,maximum,ttl,auth)?
+}
+pub fn run_local_router_ui(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port_arg:u64,maximum:u64,ttl:u64)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,altra.host.MemoryIo} fails {std.sys.IoError}{
+    let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2}
+    if !altra.local_http.valid_token(secret){return 2}
+    let auth=RouterAuth{admin:secret,inference:.None,window_ms:0,admin_limit:0,inference_limit:0,ui:true}
     run_router(dir,alias_a,sha_a,alias_b,sha_b,port_arg,maximum,ttl,auth)?
 }
 pub fn run_scoped_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port_arg:u64,maximum:u64,ttl:u64,window_ms:u64,admin_limit:u64,inference_limit:u64)->u8
@@ -282,7 +313,7 @@ pub fn run_scoped_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,por
     let .Some(admin)=std.sys.Env.var("ALTRA_ROUTER_ADMIN_TOKEN") else{return 2}
     let .Some(inference)=std.sys.Env.var("ALTRA_ROUTER_INFERENCE_TOKEN") else{return 2}
     if !altra.local_http.valid_token(admin)||!altra.local_http.valid_token(inference)||admin==inference||window_ms<1000||window_ms>60000||admin_limit==0||admin_limit>1024||inference_limit==0||inference_limit>1024{return 2}
-    let auth=RouterAuth{admin:admin,inference:.Some(inference),window_ms:window_ms,admin_limit:admin_limit,inference_limit:inference_limit}
+    let auth=RouterAuth{admin:admin,inference:.Some(inference),window_ms:window_ms,admin_limit:admin_limit,inference_limit:inference_limit,ui:false}
     run_router(dir,alias_a,sha_a,alias_b,sha_b,port_arg,maximum,ttl,auth)?
 }
 priv fn run_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port_arg:u64,maximum:u64,ttl:u64,auth:RouterAuth)->u8
@@ -305,24 +336,26 @@ priv fn run_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port_arg:
     let count:u64=0
     let state="unselected"
     let s=RouterState{loads:0,releases:0,dispatches:0,last_released:.None,reason:"startup"}
+    let log=ui_log_new();ui_log_record(mut log,auth.ui,.Started)
     while count<maximum{
         if pending is .Some(i){
             pending=.None
             selected=.Some(i)
+            ui_log_record(mut log,auth.ui,.LoadStarted)
             // No previous resident handle survives this boundary.
             let resident=acquire(models[i])
             match move resident{
                 .Some(r)=>{
-                    s.loads+=1;s.reason="load-complete"
-                    let cycle=router_loaded(listener,port,auth,mut budget,models,i,r,s,ttl,count,maximum)
+                    s.loads+=1;s.reason="load-complete";ui_log_record(mut log,auth.ui,.LoadComplete)
+                    let cycle=router_loaded(listener,port,auth,mut budget,models,i,r,s,ttl,count,maximum,mut log)
                     if !release(move r){return 2}
-                    s.releases+=1;s.last_released=.Some(i);s.dispatches=cycle.dispatches;s.reason=cycle.reason.clone()
+                    s.releases+=1;s.last_released=.Some(i);s.dispatches=cycle.dispatches;s.reason=cycle.reason.clone();ui_log_record(mut log,auth.ui,.Released)
                     count=cycle.count
                     if cycle.stop{return 0}
                     state=if cycle.reason=="stale-source"||cycle.reason=="listener-fault"{"faulted"}else{"unloaded"}
                     pending=cycle.next
                 },
-                .None=>{state="faulted";s.reason="load-refused"}
+                .None=>{state="faulted";s.reason="load-refused";ui_log_record(mut log,auth.ui,.LoadRefused)}
             }
             continue
         }
@@ -338,6 +371,11 @@ priv fn run_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port_arg:
             .Ok(.Request{op,value,role})=>{
                 if !router_rate(auth,mut budget,role,std.perf.now_ns()){let _=try respond(client,rate_error());continue}
                 if !scoped_allowed(role,op){let _=try respond(client,scope_error());continue}
+                if op==.Ui{let _=try respond_router_ui(client);continue}
+                if op==.UiFit{let _=try respond(client,router_ui_fit(models));continue}
+                if op==.UiPresets{let _=try respond(client,ui_preset_reply());continue}
+                if op==.UiLogs{let _=try respond(client,ui_log_reply(ui_log_wire(log)));continue}
+
                 if op==.Stop{
                     if !body_empty(value){let _=try respond(client,altra.local_http.error(400));continue}
                     let _=try respond(client,router_status(models,selected,state,s,0,ttl,200));return 0
@@ -370,7 +408,7 @@ priv fn run_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port_arg:
 test "router explicit endpoints strict auth and framing"{
     let k="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     let r="POST /altra/v1/router/select HTTP/1.1\r\nHost: 127.0.0.1:1234\r\nAuthorization: Bearer $k\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
-    let auth=RouterAuth{admin:k.clone(),inference:.None,window_ms:0,admin_limit:0,inference_limit:0}
+    let auth=RouterAuth{admin:k.clone(),inference:.None,window_ms:0,admin_limit:0,inference_limit:0,ui:false}
     assert parse_router(std.bytes.of_str(r),1234,auth) is .Ready{info:x}&&x.op==.Select&&x.head.body_at+2==r.len()
     assert parse_router(std.bytes.of_str(r.replace(k,"bad")),1234,auth) is .Reject{status:401}
 }
@@ -378,7 +416,7 @@ test "router explicit endpoints strict auth and framing"{
 test "scoped router rate windows and disjoint privileges are per key"{
     let a="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     let b="abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-    let auth=RouterAuth{admin:a.clone(),inference:.Some(b.clone()),window_ms:1000,admin_limit:1,inference_limit:2}
+    let auth=RouterAuth{admin:a.clone(),inference:.Some(b.clone()),window_ms:1000,admin_limit:1,inference_limit:2,ui:false}
     let budget=RouterBudget{admin_start:0,admin_used:0,inference_start:0,inference_used:0}
     assert router_rate(auth,mut budget,.Admin,1)
     assert !router_rate(auth,mut budget,.Admin,2)
@@ -389,4 +427,21 @@ test "scoped router rate windows and disjoint privileges are per key"{
     assert !scoped_allowed(.Inference,.Select)&&!scoped_allowed(.Admin,.Generate)
     assert scoped_allowed(.Inference,.Generate)&&scoped_allowed(.Admin,.Select)
     assert scoped_allowed(.Legacy,.Generate)&&scoped_allowed(.Legacy,.Select)
+}
+
+test "router browser shell is explicit, no data without bearer and exact origin"{
+    let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let legacy=RouterAuth{admin:key.clone(),inference:.None,window_ms:0,admin_limit:0,inference_limit:0,ui:false}
+    let ui=RouterAuth{admin:key.clone(),inference:.None,window_ms:0,admin_limit:0,inference_limit:0,ui:true}
+    let shell="GET /ui HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n\r\n"
+    assert parse_router(std.bytes.of_str(shell),1234,ui) is .Ready{info:h}&&h.op==.Ui
+    assert parse_router(std.bytes.of_str(shell),1234,legacy) is .Reject{status:401}
+    for route in ["fit","presets","logs"]{
+        let unauth=shell.replace("/ui HTTP","/ui/$route HTTP")
+        assert parse_router(std.bytes.of_str(unauth),1234,ui) is .Reject{status:401}
+        let auth=unauth.replace("\r\n\r\n","\r\nAuthorization: Bearer $key\r\n\r\n")
+        assert parse_router(std.bytes.of_str(auth),1234,ui) is .Ready{info:x}&&(x.op==.UiFit||x.op==.UiPresets||x.op==.UiLogs)
+        let foreign=auth.replace("\r\n\r\n","\r\nOrigin: https://outside.test\r\n\r\n")
+        assert parse_router(std.bytes.of_str(foreign),1234,ui) is .Reject{status:403}
+    }
 }

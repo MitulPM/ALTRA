@@ -265,7 +265,12 @@ pub fn importance_iq13(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {s
 pub fn ud_import(path:str,expected:str,capacity:u64,steps:u64,raw:[str],audit:bool)->u8
     needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
     fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.cpu.CpuError,altra.kv.Error}{
-    if expected!=altra.llama_dense.qwen3_ud_sha()||capacity==0||capacity>128||(!audit&&(steps==0||steps>8||raw.len()==0||raw.len()>capacity||steps>capacity-raw.len())){return 2}
+    ud_candidate(path,expected,capacity,steps,raw,audit,false,false)?
+}
+pub fn ud_candidate(path:str,expected:str,capacity:u64,steps:u64,raw:[str],audit:bool,q8k:bool,score:bool)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
+    fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.cpu.CpuError,altra.kv.Error}{
+    if expected!=altra.llama_dense.qwen3_ud_sha()||capacity==0||capacity>128||(!audit&&(raw.len()==0||raw.len()>capacity||(!score&&(steps==0||steps>8||steps>capacity-raw.len())))){return 2}
     let ids=Vec.new<u64>()
     for v in raw{let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return 2};if n>=151936{return 2};ids.push(n)}
     let fit=altra.llama_dense.preflight_verified_ud(path,expected,capacity)?
@@ -278,10 +283,14 @@ pub fn ud_import(path:str,expected:str,capacity:u64,steps:u64,raw:[str],audit:bo
         return 0
     }
     let eos=altra.llama_dense.shape(p).eos
-    let r=altra.llama_dense.start(move p,.Scalar)?
+    let r=if q8k{altra.llama_dense.start_ud_q8k(move p)?}else{altra.llama_dense.start(move p,.Scalar)?}
     defer{let _:Option<()>=try altra.llama_dense.runtime_close(move r)}
     let logits=Vec.new<f32>()
     for t in ids{logits=altra.llama_dense.step(mut r,t)?}
+    if score{
+        if !altra.llama_dense.ud_runtime_current(r){return 2}
+        for i in 0..logits.len(){std.sys.Stdio.write_out("$i ${logits[i]}\n")?};return 0
+    }
     let emitted=Vec.new<u64>()
     for i in 0..steps{
         let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}

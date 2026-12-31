@@ -71,6 +71,7 @@ Usage:
   altra serve-local-multi-queue <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <queue-capacity-a> <queue-capacity-b> <queue-wait-ms>
   altra serve-local-durable-queue <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <queue-capacity-a> <queue-capacity-b> <queue-wait-ms> <private-history-dir>
   altra serve-local-router-scoped <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms> <rate-window-ms> <admin-limit> <inference-limit>
+  altra serve-local-router-ui <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms>
   altra serve-local-router <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms>
   altra serve-local-catalog-ui <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
@@ -320,6 +321,9 @@ Usage:
   altra verify-split <first shard.gguf>
   altra inspect-safetensors <model.safetensors>
   altra inspect-hf-import <absolute local bundle directory> <absolute manifest JSON> <expected manifest SHA> <max total bytes>
+  altra awq-inspect <publisher header prefix> <publisher config>
+  altra awq-sample <header prefix> <config> <packed range> <scale range> <new partial.gguf>
+  altra awq-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
   altra gptq-inspect <publisher header prefix> <publisher config>
   altra gptq-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
   altra gptq-sample <header prefix> <config> <packed range> <scale range> <new partial.gguf>
@@ -337,11 +341,13 @@ Usage:
   altra llama-help
   altra lfm-role-audit <official-model.gguf> <trusted SHA>
   altra moe-role-audit <official-model.gguf> <trusted SHA>
+  altra qwen3-ud-score-ids <exact published UD GGUF> <SHA> <context 1..128> <scalar|q8k-generic> <IDs...>
+  altra qwen3-ud-run-ids-q8k <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
   altra qwen3-ud-role-audit <exact published UD GGUF> <SHA> <context 1..128>
   altra qwen3-ud-run-ids <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
   altra llama-role-audit <model.gguf> <trusted SHA> <context>
   altra numerical-generate <exact-Tiny> <sha> <context> <steps> <strict|bounded> <scalar|fast|q8a> <K:f32|f16|bf16> <V:f32|f16|bf16> <off|manual|auto> <logit-error-micro> <KV-error-micro> <IDs...>
-  altra generate --spec-type off|lookup|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32|f16|bf16 --draft-context <tokens> --draft-threads 1|2 --draft-quant q8-tokenizer-exact|q8-header-exact|q4k-converted-ffn-down --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
+  altra generate --spec-type off|lookup|lookup-suffix|lookup-repeat|lookup-adaptive|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32|f16|bf16 --draft-context <tokens> --draft-threads 1|2 --draft-quant q8-tokenizer-exact|q8-header-exact|q4k-converted-ffn-down --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
   altra tiny-draft-convert <exact Tiny> <target-SHA> <new.draft.gguf>
   altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1|2 f32|f16|bf16 q8-header-exact|q8-tokenizer-exact|q4k-converted-ffn-down <ram-bytes> refuse <IDs...>
   altra llama-model-probe <model.gguf> <context>
@@ -1032,6 +1038,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local-queue-tiny-batch"&&args.len()==8{return altra.http_cli.run_dynamic_queue(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0)?}
         if args[0]=="serve-local-queue"&&args.len()==8{return altra.http_cli.run_job_queue(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0)?}
         if args[0]=="serve-local-router-scoped"&&args.len()==12{return altra.http_cli.run_scoped_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,std.num.parse_u64(args[11])??0)?}
+        if args[0]=="serve-local-router-ui"&&args.len()==9{return altra.http_cli.run_local_router_ui(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0)?}
         if args[0]=="serve-local-router"&&args.len()==9{return altra.http_cli.run_local_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0)?}
         if (args[0]=="serve-local-catalog"||args[0]=="serve-local-catalog-ui")&&(args.len()==7||args.len()==8){return altra.http_cli.run_catalog_lifecycle(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,args[6],if args.len()==8{.Some(args[7].clone())}else{.None},args[0]=="serve-local-catalog-ui")?}
         if args[0]=="serve-local-qwen" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
@@ -1449,6 +1456,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="lfm-role-audit"&&args.len()==3{return altra.lfm.role_audit(args[1],args[2])?}
         if args[0]=="moe-role-audit"&&args.len()==3{return altra.moerun.role_audit(args[1],args[2])?}
         if args[0]=="qwen3-ud-role-audit"&&args.len()==4{return altra.llama_dense_cli.ud_import(args[1],args[2],std.num.parse_u64(args[3])??0,0,[],true)?}
+        if args[0]=="qwen3-ud-score-ids"&&args.len()>=6&&(args[4]=="scalar"||args[4]=="q8k-generic"){return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,0,args[5..args.len()],false,args[4]=="q8k-generic",true)?}
+        if args[0]=="qwen3-ud-run-ids-q8k"&&args.len()>=6{return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false,true,false)?}
         if args[0]=="qwen3-ud-run-ids"&&args.len()>=6{return altra.llama_dense_cli.ud_import(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false)?}
         if args[0]=="llama-role-audit"&&args.len()==4{return altra.llama_dense_cli.role_audit(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="numerical-generate"{return altra.llama_dense.numerical_policy(args[1..args.len()])?}
@@ -1457,6 +1466,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
         if args[0]=="llama-model-probe" && args.len()==3{return altra.llama_dense_cli.probe(args[1],std.num.parse_u64(args[2])??0)?}
+        if args[0]=="awq-inspect"{return altra.hf_import.awq_inspect(args[1..args.len()])?}
+        if args[0]=="awq-sample"{return altra.hf_import.awq_sample(args[1..args.len()])?}
+        if args[0]=="awq-project"{return altra.hf_import.awq_project(args[1..args.len()])?}
         if args[0]=="gptq-inspect"{return altra.hf_import.gptq_inspect(args[1..args.len()])?}
         if args[0]=="gptq-project"{return altra.hf_import.gptq_project(args[1..args.len()])?}
         if args[0]=="gptq-sample"{return altra.hf_import.gptq_sample(args[1..args.len()])?}

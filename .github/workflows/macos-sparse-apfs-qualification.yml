@@ -1,0 +1,45 @@
+name: macOS installed sparse APFS offset qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: [.github/workflows/macos-sparse-apfs-qualification.yml, tests/verify_macos_sparse_apfs.py, tests/verify_installed_platform_smoke.py]
+permissions:
+  contents: read
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pin official compiler and Tiny model
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          toolchain="$RUNNER_TEMP/blood-macos-apfs"
+          mkdir "$toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz -o "$RUNNER_TEMP/blood-apfs.tar.gz"
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  $RUNNER_TEMP/blood-apfs.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood-apfs.tar.gz" -C "$toolchain"
+          "$toolchain/blood" build -o "$RUNNER_TEMP/altra-apfs"
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | shasum -a 256 -c -
+      - name: Actual native installed >4 GiB offset on verified sparse macOS volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_macos_sparse_apfs.py --binary "$RUNNER_TEMP/altra-apfs" --tiny "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/macos-sparse-apfs.json"
+      - name: Retain actual receipt even on held filesystem or cleanup
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-sparse-apfs-receipt
+          path: ${{ runner.temp }}/macos-sparse-apfs.json
+          if-no-files-found: warn
+          retention-days: 7

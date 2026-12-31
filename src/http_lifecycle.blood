@@ -4,7 +4,7 @@ namespace altra.http_cli
 // bounded HTTP parser, socket deadlines and native generation routines;
 // no changes to the ordinary static Tiny/Qwen/MoE route contracts.
 @derive(Copy,Eq)
-priv enum LifeOp{Health,Models,Status,Props,OpenAIModels,Capabilities,Load,Unload,Pause,Resume,CacheClear,Drain,Stop,Generate,Ui,UiFit,Other}
+priv enum LifeOp{Health,Models,Status,Props,OpenAIModels,Capabilities,Load,Unload,Pause,Resume,CacheClear,Drain,Stop,Generate,Ui,UiFit,UiPresets,UiLogs,Other}
 priv struct LifeHead{op:LifeOp,head:altra.local_http.Head}
 priv enum LifeParse{Incomplete,Reject{status:u64},Ready{info:LifeHead}}
 priv enum LifeIncoming{Closed,Reject{status:u64},Request{op:LifeOp,value:Received}}
@@ -36,11 +36,13 @@ priv fn parse_life_ui(bytes:[u8],port:u64,token:str,ui:bool)->LifeParse{
         "POST /altra/v1/generate HTTP/1.1"=>.Generate,
         "GET /ui HTTP/1.1"=>if ui{.Ui}else{.Other},
         "GET /ui/fit HTTP/1.1"=>if ui{.UiFit}else{.Other},
+        "GET /ui/presets HTTP/1.1"=>if ui{.UiPresets}else{.Other},
+        "GET /ui/logs HTTP/1.1"=>if ui{.UiLogs}else{.Other},
         _=>.Other
     }
     // Only the fixed control routes are mapped for the existing strict
     // header authentication/framing rules. Preserve original body offsets.
-    let mapped=if op==.Load||op==.Unload||op==.Pause||op==.Resume||op==.CacheClear||op==.Drain||op==.Stop{"POST /altra/v1/generate HTTP/1.1"}else if op==.Status||op==.Props||op==.Ui||op==.UiFit{"GET /health HTTP/1.1"}else{line.clone()}
+    let mapped=if op==.Load||op==.Unload||op==.Pause||op==.Resume||op==.CacheClear||op==.Drain||op==.Stop{"POST /altra/v1/generate HTTP/1.1"}else if op==.Status||op==.Props||op==.Ui||op==.UiFit||op==.UiPresets||op==.UiLogs{"GET /health HTTP/1.1"}else{line.clone()}
     let transformed=std.bytes.Bytes.new()
     transformed.push_str(mapped);transformed.push_bytes(bytes[first..bytes.len()])
     match if ui{altra.local_http.parse_head_ui(transformed.view_of(),port,token,op==.Ui)}else{altra.local_http.parse_head(transformed.view_of(),port,token)}{
@@ -75,8 +77,11 @@ priv fn body_empty(r:Received)->bool{
 }
 
 priv fn respond_life_ui(fd:std.os.Fd)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
-    let html="<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>ALTRA · Local model console</title><style>\n:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101117;color:#f2f4f8}body{max-width:960px;margin:3rem auto;padding:0 1rem}h1{font-size:2.5rem;letter-spacing:-.05em;margin-bottom:.5rem}p{color:#aeb7c6;line-height:1.45}.panel{background:#181b23;border:1px solid #343b49;border-radius:16px;padding:1.5rem;margin:1rem 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1rem}label{display:block;margin:.5rem 0}input,button{font:inherit;border-radius:8px;border:1px solid #677286;padding:.65rem;background:#202531;color:#eef4fb}input{width: min(100%,32rem);box-sizing:border-box}button{cursor:pointer;margin:.25rem .2rem .25rem 0;min-height:44px}button.primary{color:#101117;background:#add9ff;border-color:#add9ff;font-weight:700}button:disabled{opacity:.45;cursor:not-allowed}:focus-visible{outline:3px solid #add9ff;outline-offset:3px}code{overflow-wrap:anywhere}dd{margin:.2rem 0 1rem;color:#eef4fb}dt{color:#aeb7c6}#state{font-size:1.5rem;font-weight:700}ol{max-height:16rem;overflow:auto;padding-left:1.4rem}small{color:#aeb7c6}\n</style></head><body><header><p>ALTRA / LOCAL RUNTIME</p><h1>Model console</h1><p>One selected, pinned model. Control its actual local lifecycle without a cloud service.</p></header><main>\n<section class=\"panel\" aria-label=\"Local authorization\"><h2>Connect</h2><form id=\"connect\"><label for=\"token\">Local bearer token</label><input id=\"token\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\" required><button class=\"primary\" type=\"submit\">Connect</button><button id=\"disconnect\" type=\"button\">Disconnect</button></form><small>Use the token that started this server. It is held only in this tab's memory and never stored in the URL or browser storage.</small><p id=\"notice\" role=\"status\" aria-live=\"polite\">Disconnected</p></section>\n<section class=\"panel\" aria-label=\"Selected model\"><h2>Selected model</h2><div class=\"grid\"><dl><dt>Runtime state</dt><dd id=\"state\">Not connected</dd><dt>Catalog alias</dt><dd id=\"alias\">—</dd><dt>Exact model SHA-256</dt><dd><code id=\"sha\">—</code></dd></dl><dl><dt>Resident model mapping</dt><dd id=\"mapping\">—</dd><dt>Reserved workspace</dt><dd id=\"workspace\">—</dd><dt>Live fit preview (fresh load)</dt><dd id=\"fit\">—</dd></dl></div><p>Selected at server launch. No model substitution. A fit preview is not a reservation or proof of successful load.</p><button id=\"refresh\" disabled>Refresh</button><button id=\"copy\" disabled>Copy API URL</button><p><code id=\"url\"></code></p></section>\n<section class=\"panel\" aria-label=\"Lifecycle controls\"><h2>Lifecycle</h2><div id=\"controls\"><button data-op=\"load\" class=\"primary\" disabled>Load</button><button data-op=\"unload\" disabled>Unload</button><button data-op=\"pause\" disabled>Pause</button><button data-op=\"resume\" disabled>Resume / recover</button><button data-op=\"cache-clear\" disabled>Clear cache</button><button data-op=\"drain\" disabled>Drain</button><button data-op=\"stop\" disabled>Stop</button></div><p>Controls reflect the latest refresh. A request may be refused if the model state changed. Stop requires drain; a drained server cannot resume. Recovery of a changed artifact requires repairing its pinned reference outside this console.</p></section>\n<section class=\"panel\" aria-label=\"Session activity\"><h2>Session activity</h2><p>Only this tab's recent actions and observed runtime transitions; not persistent server logs.</p><ol id=\"log\" aria-live=\"polite\"></ol></section></main>\n<script>\"use strict\";\nconst by=id=>document.getElementById(id);\nlet token=\"\",busy=false,state=\"\";\nconst ops=Array.from(document.querySelectorAll(\"[data-op]\"));\nby(\"url\").textContent=location.origin+\"/altra/v1\";\nconst notice=t=>by(\"notice\").textContent=t;\nconst log=t=>{const li=document.createElement(\"li\");li.textContent=new Date().toLocaleTimeString()+\" · \"+t;by(\"log\").prepend(li);while(by(\"log\").children.length>30)by(\"log\").lastChild.remove();};\nconst size=v=>v===null?\"Unknown\":typeof v===\"number\"?(v/1048576).toFixed(1)+\" MiB\":\"—\";\nfunction enable(){const connected=!!token&&!busy;by(\"disconnect\").disabled=busy;by(\"refresh\").disabled=!connected;by(\"copy\").disabled=!connected;for(const b of ops){const op=b.dataset.op;const allowed=op===\"load\"?[\"unloaded\",\"faulted\"].includes(state):op===\"unload\"?[\"ready\",\"paused\"].includes(state):op===\"pause\"?[\"ready\",\"unloaded\",\"faulted\"].includes(state):op===\"resume\"?[\"paused\",\"paused-unloaded\",\"faulted\"].includes(state):op===\"stop\"?state===\"drained\":op===\"drain\"?state!==\"drained\":op===\"cache-clear\"?state!==\"drained\":false;b.disabled=!connected||!allowed;}}\nfunction reset(){token=\"\";state=\"\";by(\"token\").value=\"\";for(const id of [\"alias\",\"sha\",\"mapping\",\"workspace\",\"fit\"])by(id).textContent=\"—\";by(\"state\").textContent=\"Not connected\";by(\"log\").replaceChildren();notice(\"Disconnected\");enable();}\nasync function api(path,post=false){let r;try{r=await fetch(location.origin+path,{method:post?\"POST\":\"GET\",headers:post?{Authorization:\"Bearer \"+token,\"Content-Type\":\"application/json\"}:{Authorization:\"Bearer \"+token},body:post?\"{}\":undefined,credentials:\"omit\",cache:\"no-store\",redirect:\"error\",signal:AbortSignal.timeout(35000)});}catch(e){throw new Error(\"Local request unavailable\");}if(r.status===401){reset();throw new Error(\"Authorization refused\");}let j;try{j=await r.json();}catch(e){throw new Error(\"Invalid local response\");}return {status:r.status,data:j};}\nfunction show(j){if(typeof j.status!==\"string\")return;state=j.status;by(\"state\").textContent=state;by(\"alias\").textContent=j.catalog_alias||\"—\";by(\"sha\").textContent=j.expected_model_sha256||\"—\";by(\"mapping\").textContent=size(j.mapped_model_bytes);by(\"workspace\").textContent=size(j.workspace_reserved_bytes);log(state+\" · \"+(j.last_transition||\"status\"));}\nasync function refresh(){const r=await api(\"/altra/v1/lifecycle/status\");if(r.status!==200)throw new Error(\"Status refused (\"+r.status+\")\");show(r.data);const f=await api(\"/ui/fit\");if(f.status===200){const x=f.data;by(\"fit\").textContent=(x.fits===null?\"Unknown\":x.fits?\"Fits observed budget\":\"Below required budget\")+\" · \"+size(x.required_bytes)+\" required / \"+size(x.available_bytes)+\" available\";}else by(\"fit\").textContent=\"Unavailable\";notice(\"Connected · \"+state);}\nasync function action(fn){if(busy)return;busy=true;enable();try{await fn();}catch(e){notice(e.message);}finally{busy=false;enable();}}\nby(\"connect\").addEventListener(\"submit\",e=>{e.preventDefault();if(busy)return;token=by(\"token\").value;by(\"token\").value=\"\";action(refresh);});\nby(\"disconnect\").addEventListener(\"click\",reset);\nby(\"refresh\").addEventListener(\"click\",()=>action(refresh));\nby(\"copy\").addEventListener(\"click\",()=>action(async()=>{try{await navigator.clipboard.writeText(by(\"url\").textContent);notice(\"Local API URL copied\");}catch(e){notice(\"Select the displayed API URL to copy it.\");}}));\nfor(const b of ops)b.addEventListener(\"click\",()=>action(async()=>{const op=b.dataset.op;const r=await api(\"/altra/v1/lifecycle/\"+op,true);log(op+\" · HTTP \"+r.status);show(r.data);if(op===\"stop\"&&r.status===200){reset();notice(\"Server stopped\");return;}await refresh();if(r.status!==200)notice(op+\" refused (HTTP \"+r.status+\")\");}));\n</script></body></html>\n"
-    let head="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'sha256-ctwkFVFiIM8Xw+NoZJYrZaTMgxsC/ej0+iKs6Q2L/UE='; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n"
+    let html="<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>ALTRA · Local model console</title><style>\n:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#101117;color:#f2f4f8}body{max-width:960px;margin:3rem auto;padding:0 1rem}h1{font-size:2.5rem;letter-spacing:-.05em;margin-bottom:.5rem}p{color:#aeb7c6;line-height:1.45}.panel{background:#181b23;border:1px solid #343b49;border-radius:16px;padding:1.5rem;margin:1rem 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1rem}label{display:block;margin:.5rem 0}input,button,select{font:inherit;border-radius:8px;border:1px solid #677286;padding:.65rem;background:#202531;color:#eef4fb}input{width: min(100%,32rem);box-sizing:border-box}button{cursor:pointer;margin:.25rem .2rem .25rem 0;min-height:44px}button.primary{color:#101117;background:#add9ff;border-color:#add9ff;font-weight:700}button:disabled{opacity:.45;cursor:not-allowed}:focus-visible{outline:3px solid #add9ff;outline-offset:3px}code{overflow-wrap:anywhere}dd{margin:.2rem 0 1rem;color:#eef4fb}dt{color:#aeb7c6}#state{font-size:1.5rem;font-weight:700}ol{max-height:16rem;overflow:auto;padding-left:1.4rem}small{color:#aeb7c6}\n</style></head><body><header><p>ALTRA / LOCAL RUNTIME</p><h1>Model console</h1><p>One selected, pinned model. Control its actual local lifecycle without a cloud service.</p></header><main>\n<section class=\"panel\" aria-label=\"Local authorization\"><h2>Connect</h2><form id=\"connect\"><label for=\"token\">Local bearer token</label><input id=\"token\" type=\"password\" autocomplete=\"off\" spellcheck=\"false\" required><button class=\"primary\" type=\"submit\">Connect</button><button id=\"disconnect\" type=\"button\">Disconnect</button></form><small>Use the token that started this server. It is held only in this tab's memory and never stored in the URL or browser storage.</small><p id=\"notice\" role=\"status\" aria-live=\"polite\">Disconnected</p></section>\n<section class=\"panel\" aria-label=\"Selected model\"><h2>Selected model</h2><div class=\"grid\"><dl><dt>Runtime state</dt><dd id=\"state\">Not connected</dd><dt>Catalog alias</dt><dd id=\"alias\">—</dd><dt>Exact model SHA-256</dt><dd><code id=\"sha\">—</code></dd></dl><dl><dt>Resident model mapping</dt><dd id=\"mapping\">—</dd><dt>Reserved workspace</dt><dd id=\"workspace\">—</dd><dt>Live fit preview (fresh load)</dt><dd id=\"fit\">—</dd></dl></div><p>Selected at server launch. No model substitution. A fit preview is not a reservation or proof of successful load.</p><button id=\"refresh\" disabled>Refresh</button><button id=\"copy\" disabled>Copy API URL</button><p><code id=\"url\"></code></p></section>\n<section class=\"panel\" aria-label=\"Lifecycle controls\"><h2>Lifecycle</h2><div id=\"controls\"><button data-op=\"load\" class=\"primary\" disabled>Load</button><button data-op=\"unload\" disabled>Unload</button><button data-op=\"pause\" disabled>Pause</button><button data-op=\"resume\" disabled>Resume / recover</button><button data-op=\"cache-clear\" disabled>Clear cache</button><button data-op=\"drain\" disabled>Drain</button><button data-op=\"stop\" disabled>Stop</button></div><p>Controls reflect the latest refresh. A request may be refused if the model state changed. Stop requires drain; a drained server cannot resume. Recovery of a changed artifact requires repairing its pinned reference outside this console.</p></section>\n<section class=\"panel\" aria-label=\"Session activity\"><h2>Session activity</h2><p>Only this tab's recent actions and observed runtime transitions; not persistent server logs.</p><ol id=\"log\" aria-live=\"polite\"></ol></section>\n<section class=\"panel\" aria-label=\"Native operational logs\"><h2>Runtime history</h2><p>Recent server-side lifecycle outcomes, including actions outside this tab. Held only while this server runs (32 entries); no private paths, input/output or credentials.</p><ol id=\"server-log\"></ol></section>\n<section class=\"panel\" aria-label=\"CPU presets\"><h2>CPU preset reference</h2><p>Choose a native preset to inspect its exact configuration. This server remains on its launch-selected execution settings; nothing is automatically applied or saved.</p><label for=\"preset\">Preset</label><select id=\"preset\" disabled><option value=\"\">Choose preset</option></select><p id=\"preset-effect\">—</p><pre id=\"preset-profile\">—</pre><button id=\"copy-preset\" disabled>Copy preset configuration</button></section></main>\n<script>\"use strict\";\nconst by=id=>document.getElementById(id);\nlet token=\"\",busy=false,state=\"\",presets=[];\nconst ops=Array.from(document.querySelectorAll(\"[data-op]\"));\nby(\"url\").textContent=location.origin+\"/altra/v1\";\nconst notice=t=>by(\"notice\").textContent=t;\nconst log=t=>{const li=document.createElement(\"li\");li.textContent=new Date().toLocaleTimeString()+\" · \"+t;by(\"log\").prepend(li);while(by(\"log\").children.length>30)by(\"log\").lastChild.remove();};\nconst size=v=>v===null?\"Unknown\":typeof v===\"number\"?(v/1048576).toFixed(1)+\" MiB\":\"—\";\nfunction enable(){const connected=!!token&&!busy;by(\"disconnect\").disabled=busy;by(\"refresh\").disabled=!connected;by(\"copy\").disabled=!connected;by(\"preset\").disabled=!connected||!presets.length;by(\"copy-preset\").disabled=!connected||!presets.some(p=>p.name===by(\"preset\").value);for(const b of ops){const op=b.dataset.op;const allowed=op===\"load\"?[\"unloaded\",\"faulted\"].includes(state):op===\"unload\"?[\"ready\",\"paused\"].includes(state):op===\"pause\"?[\"ready\",\"unloaded\",\"faulted\"].includes(state):op===\"resume\"?[\"paused\",\"paused-unloaded\",\"faulted\"].includes(state):op===\"stop\"?state===\"drained\":op===\"drain\"?state!==\"drained\":op===\"cache-clear\"?state!==\"drained\":false;b.disabled=!connected||!allowed;}}\nfunction reset(){token=\"\";state=\"\";by(\"token\").value=\"\";for(const id of [\"alias\",\"sha\",\"mapping\",\"workspace\",\"fit\"])by(id).textContent=\"—\";by(\"state\").textContent=\"Not connected\";by(\"log\").replaceChildren();by(\"server-log\").replaceChildren();presets=[];by(\"preset\").replaceChildren(new Option(\"Choose preset\",\"\"));by(\"preset-profile\").textContent=\"—\";by(\"preset-effect\").textContent=\"—\";notice(\"Disconnected\");enable();}\nasync function api(path,post=false){let r;try{r=await fetch(location.origin+path,{method:post?\"POST\":\"GET\",headers:post?{Authorization:\"Bearer \"+token,\"Content-Type\":\"application/json\"}:{Authorization:\"Bearer \"+token},body:post?\"{}\":undefined,credentials:\"omit\",cache:\"no-store\",redirect:\"error\",signal:AbortSignal.timeout(35000)});}catch(e){throw new Error(\"Local request unavailable\");}if(r.status===401){reset();throw new Error(\"Authorization refused\");}let j;try{j=await r.json();}catch(e){throw new Error(\"Invalid local response\");}return {status:r.status,data:j};}\nfunction show(j){if(typeof j.status!==\"string\")return;state=j.status;by(\"state\").textContent=state;by(\"alias\").textContent=j.catalog_alias||\"—\";by(\"sha\").textContent=j.expected_model_sha256||\"—\";by(\"mapping\").textContent=size(j.mapped_model_bytes);by(\"workspace\").textContent=size(j.workspace_reserved_bytes);log(state+\" · \"+(j.last_transition||\"status\"));}\nasync function refresh(){const r=await api(\"/altra/v1/lifecycle/status\");if(r.status!==200)throw new Error(\"Status refused (\"+r.status+\")\");show(r.data);const f=await api(\"/ui/fit\");if(f.status===200){const x=f.data;by(\"fit\").textContent=(x.fits===null?\"Unknown\":x.fits?\"Fits observed budget\":\"Below required budget\")+\" · \"+size(x.required_bytes)+\" required / \"+size(x.available_bytes)+\" available\";}else by(\"fit\").textContent=\"Unavailable\";const l=await api(\"/ui/logs\");if(l.status===200){const rows=l.data.events;by(\"server-log\").replaceChildren();for(const e of rows.slice().reverse()){const li=document.createElement(\"li\");li.textContent=\"#\"+e.sequence+\" · \"+e.event;by(\"server-log\").append(li);}}else by(\"server-log\").replaceChildren();const p=await api(\"/ui/presets\");if(p.status===200){const selected=by(\"preset\").value;presets=p.data.profiles;by(\"preset\").replaceChildren(new Option(\"Choose preset\",\"\"));for(const item of presets)by(\"preset\").append(new Option(item.name,item.name));if(presets.some(v=>v.name===selected))by(\"preset\").value=selected;showPreset();}else{presets=[];by(\"preset\").replaceChildren(new Option(\"Choose preset\",\"\"));showPreset();}notice(\"Connected · \"+state);}\nasync function action(fn){if(busy)return;busy=true;enable();try{await fn();}catch(e){notice(e.message);}finally{busy=false;enable();}}\nby(\"connect\").addEventListener(\"submit\",e=>{e.preventDefault();if(busy)return;token=by(\"token\").value;by(\"token\").value=\"\";action(refresh);});\nby(\"disconnect\").addEventListener(\"click\",reset);\nby(\"refresh\").addEventListener(\"click\",()=>action(refresh));\nfunction showPreset(){const item=presets.find(p=>p.name===by(\"preset\").value);by(\"preset-profile\").textContent=item?item.profile:\"—\";by(\"preset-effect\").textContent=item?item.effect:\"—\";enable();}\nby(\"preset\").addEventListener(\"change\",showPreset);\nby(\"copy-preset\").addEventListener(\"click\",()=>action(async()=>{const item=presets.find(p=>p.name===by(\"preset\").value);if(!item)return;try{await navigator.clipboard.writeText(item.profile);notice(\"Preset configuration copied\");}catch(e){notice(\"Select the displayed preset configuration to copy it.\");}}));\nby(\"copy\").addEventListener(\"click\",()=>action(async()=>{try{await navigator.clipboard.writeText(by(\"url\").textContent);notice(\"Local API URL copied\");}catch(e){notice(\"Select the displayed API URL to copy it.\");}}));\nfor(const b of ops)b.addEventListener(\"click\",()=>action(async()=>{const op=b.dataset.op;const r=await api(\"/altra/v1/lifecycle/\"+op,true);log(op+\" · HTTP \"+r.status);show(r.data);if(op===\"stop\"&&r.status===200){reset();notice(\"Server stopped\");return;}await refresh();if(r.status!==200)notice(op+\" refused (HTTP \"+r.status+\")\");}));\n</script></body></html>\n"
+    respond_ui_page(fd,html,"TsOVXATXWkoB8zG4MU888a+aYs/z12biGujcKD7YSog=")?
+}
+priv fn respond_ui_page(fd:std.os.Fd,html:str,digest:str)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let head="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'sha256-$digest'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n"
     let body=std.bytes.Bytes.new();body.push_str(head);body.push_str(html)
     std.sys.Net.set_nonblocking(fd,true)?
     let poll=std.sys.Poll.open()?;defer{let _=try std.sys.Poll.close(mut poll)}
@@ -189,6 +194,38 @@ priv fn raw_ids(fd:std.os.Fd,r:Resident,p:Pinned,req:altra.local_http.Generation
         }
     }
 }
+// UI-only read-only bounded native process activity, not a filesystem log
+// or arbitrary stderr capture. Only closed event types and sequence numbers;
+// no user text, prompts, responses, model paths, aliases, tokens or headers.
+@derive(Copy,Eq)
+priv enum UiEventKind{Started,LoadStarted,LoadComplete,LoadRefused,Released,Paused,Resumed,Drained,GenerationComplete,GenerationRefused}
+@derive(Copy)
+priv struct UiEvent{seq:u64,kind:UiEventKind}
+priv struct UiLog{next:u64,events:Vec<UiEvent>}
+priv fn ui_log_new()->UiLog{UiLog{next:1,events:[]}}
+priv fn ui_log_record(mut log:UiLog,enabled:bool,kind:UiEventKind){
+    if !enabled||log.next==std.u64.MAX{return}
+    if log.events.len()==32{let _:Option<UiEvent>=try log.events.remove(0)}
+    log.events.push(UiEvent{seq:log.next,kind:kind});log.next+=1
+}
+priv fn ui_event_name(kind:UiEventKind)->str{match kind{
+    .Started=>"Server started",.LoadStarted=>"Load started",.LoadComplete=>"Load completed",.LoadRefused=>"Load refused",
+    .Released=>"Model released",.Paused=>"Paused",.Resumed=>"Resumed",.Drained=>"Drained",
+    .GenerationComplete=>"Generation completed",.GenerationRefused=>"Generation refused"
+}}
+priv fn ui_log_wire(log:UiLog)->str{
+    let out="{\"schema\":1,\"scope\":\"native-process-lifecycle\",\"persistent\":false,\"limit\":32,\"events\":["
+    for i in 0..log.events.len(){
+        if i>0{out.push(",")}
+        let e=log.events[i]
+        out.push("{\"sequence\":${e.seq},\"event\":${std.json.encode(ui_event_name(e.kind))}}")
+    }
+    out.push("]}");out
+}
+priv fn ui_preset_reply()->altra.local_http.Reply{
+    altra.local_http.Reply{status:200,json:altra.config_file.catalog()}
+}
+priv fn ui_log_reply(wire:str)->altra.local_http.Reply{altra.local_http.Reply{status:200,json:wire.clone()}}
 priv struct LifeState{loads:u64,releases:u64,last_bytes:u64,last_workspace:u64,dispatches:u64,reason:str}
 priv fn status(p:Pinned,state:str,s:LifeState,workspace_bytes:u64,ttl:u64,code:u64)->altra.local_http.Reply{
     let ready=state=="ready"
@@ -214,7 +251,7 @@ priv fn model_status(op:LifeOp,p:Pinned,state:str,s:LifeState,workspace_bytes:u6
 priv fn cache_clear()->altra.local_http.Reply{
     altra.local_http.Reply{status:200,json:"{\"schema\":1,\"result\":\"no-persistent-cache\",\"cleared_entries\":0,\"cleared_bytes\":0,\"persistent_kv\":false,\"resident_mapping_released\":false}"}
 }
-priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeState,ttl:u64,cap:u64,done:std.sync.WaitFlag,drain:std.sync.WaitFlag,registered:u64,ui:bool)->u64
+priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeState,ttl:u64,cap:u64,done:std.sync.WaitFlag,drain:std.sync.WaitFlag,registered:u64,ui:bool,log_wire:str)->u64
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
     let count:u64=0
     let .Ok(poll)=try std.sys.Poll.open() else{return count}
@@ -229,6 +266,8 @@ priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeSta
         if incoming is .Ok(.Request{op,value}){
             if op==.Ui{let _=try respond_life_ui(client);count+=1;continue}
             if op==.UiFit{let _=try respond(client,altra.local_http.error(503));count+=1;continue}
+            if op==.UiPresets{let _=try respond(client,ui_preset_reply());count+=1;continue}
+            if op==.UiLogs{let _=try respond(client,ui_log_reply(log_wire));count+=1;continue}
             if op==.Drain&&body_empty(value){std.sync.WaitFlag.notify_all(drain)}
             let phase=if std.sync.WaitFlag.is_set(drain){"draining"}else{"loading"}
             let reply=if op==.Props||op==.OpenAIModels{model_status(op,p,phase,s,0,ttl,registered)}
@@ -244,7 +283,7 @@ priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeSta
     count
 }
 priv struct Cycle{completed:u64,dispatches:u64,reason:str}
-priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s:LifeState,ttl:u64,completed:u64,maximum:u64,registered:u64,ui:bool)->Cycle
+priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s:LifeState,ttl:u64,completed:u64,maximum:u64,registered:u64,ui:bool,mut log:UiLog)->Cycle
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,altra.host.MemoryIo,std.sys.Stdio}{
     let count=completed
     let dispatches=s.dispatches
@@ -266,6 +305,8 @@ priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s
             .Ok(.Request{op,value})=>{
                 if op==.Ui{let _=try respond_life_ui(client);continue}
                 if op==.UiFit{let _=try respond(client,fit_preview(p));continue}
+                if op==.UiPresets{let _=try respond(client,ui_preset_reply());continue}
+                if op==.UiLogs{let _=try respond(client,ui_log_reply(ui_log_wire(log)));continue}
                 if !valid_resident(r,p){
                     let _=try respond(client,if op==.Props||op==.OpenAIModels{model_status(op,p,"unloading",s,0,ttl,registered)}else{status(p,"unloading",s,0,ttl,503)})
                     return Cycle{completed:count,dispatches:dispatches,reason:if paused{"paused-stale-source"}else{"stale-source"}}
@@ -289,8 +330,8 @@ priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s
                 }
                 if op==.Pause||op==.Resume{
                     if !body_empty(value){let _=try respond(client,altra.local_http.error(400));continue}
-                    if op==.Pause&&!paused{paused=true;reason="owner-pause";last=std.perf.now_ns()}
-                    if op==.Resume&&paused{paused=false;reason="owner-resume";last=std.perf.now_ns()}
+                    if op==.Pause&&!paused{paused=true;reason="owner-pause";last=std.perf.now_ns();ui_log_record(mut log,ui,.Paused)}
+                    if op==.Resume&&paused{paused=false;reason="owner-resume";last=std.perf.now_ns();ui_log_record(mut log,ui,.Resumed)}
                     let now=LifeState{loads:s.loads,releases:s.releases,last_bytes:s.last_bytes,last_workspace:s.last_workspace,dispatches:dispatches,reason:reason.clone()}
                     let _=try respond(client,status(p,if paused{"paused"}else{"ready"},now,workspace(r),ttl,200))
                     continue
@@ -307,7 +348,7 @@ priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s
                     else if parsed is .Ok(req){
                         dispatches+=1
                         let a=raw_ids(client,r,p,req)
-                        if a.status==200{last=std.perf.now_ns()}
+                        if a.status==200{last=std.perf.now_ns();ui_log_record(mut log,ui,.GenerationComplete)}else{ui_log_record(mut log,ui,.GenerationRefused)}
                         a
                     }else{altra.local_http.error(400)}
                 }else if op==.Health||op==.Status||op==.Models||op==.Capabilities||(op==.Load&&body_empty(value)){
@@ -341,12 +382,15 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
     let s=LifeState{loads:0,releases:0,last_bytes:0,last_workspace:0,dispatches:0,reason:"startup"}
     let state="unloaded"
     let drained=false
+    let log=ui_log_new();ui_log_record(mut log,ui,.Started)
     while count<maximum{
         if pending{
+            ui_log_record(mut log,ui,.LoadStarted)
+            let log_wire=ui_log_wire(log)
             let done=std.sync.WaitFlag.new()
             let drain=std.sync.WaitFlag.new()
             let result=scope {
-                let task=fork{loading_health(listener,port,secret,p,s,ttl,maximum-count,done,drain,registered,ui)}
+                let task=fork{loading_health(listener,port,secret,p,s,ttl,maximum-count,done,drain,registered,ui,log_wire)}
                 let resident=acquire(p)
                 std.sync.WaitFlag.notify_all(done)
                 let served=std.tasks.Task.join_ok(move task)
@@ -360,17 +404,18 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
             pending=false
             match move resident{
               .Some(r)=>{
-                s.loads+=1;s.reason="load-complete"
+                s.loads+=1;s.reason="load-complete";ui_log_record(mut log,ui,.LoadComplete)
                 let ws=workspace(r)
-                let cycle=if drain_requested{Cycle{completed:count,dispatches:s.dispatches,reason:"owner-drain-during-load"}}else{loaded_loop(listener,port,secret,p,r,s,ttl,count,maximum,registered,ui)}
+                let cycle=if drain_requested{Cycle{completed:count,dispatches:s.dispatches,reason:"owner-drain-during-load"}}else{loaded_loop(listener,port,secret,p,r,s,ttl,count,maximum,registered,ui,mut log)}
                 count=cycle.completed
                 s.dispatches=cycle.dispatches
                 if !release(move r){return 2}
-                s.releases+=1;s.last_bytes=p.bytes;s.last_workspace=ws;s.reason=cycle.reason.clone()
+                s.releases+=1;s.last_bytes=p.bytes;s.last_workspace=ws;s.reason=cycle.reason.clone();ui_log_record(mut log,ui,.Released)
                 drained=cycle.reason=="owner-drain"||cycle.reason=="owner-drain-during-load"
+                if drained{ui_log_record(mut log,ui,.Drained)}
                 state=if drained{"drained"}else if cycle.reason=="paused-idle-ttl"||cycle.reason=="paused-explicit-unload"||cycle.reason=="paused-stale-source"||cycle.reason=="paused-listener-fault"{"paused-unloaded"}else if cycle.reason=="stale-source"||cycle.reason=="listener-fault"{"faulted"}else{"unloaded"}
               },
-              .None=>{drained=drain_requested;state=if drained{"drained"}else if state=="paused-unloaded"{"paused-unloaded"}else{"faulted"};s.reason=if drained{"owner-drain-load-refused"}else{"load-refused"}}
+              .None=>{ui_log_record(mut log,ui,.LoadRefused);drained=drain_requested;if drained{ui_log_record(mut log,ui,.Drained)};state=if drained{"drained"}else if state=="paused-unloaded"{"paused-unloaded"}else{"faulted"};s.reason=if drained{"owner-drain-load-refused"}else{"load-refused"}}
             }
             continue
         }
@@ -386,6 +431,8 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
             .Ok(.Request{op,value})=>{
                 if op==.Ui{let _=try respond_life_ui(client);continue}
                 if op==.UiFit{let _=try respond(client,fit_preview(p));continue}
+                if op==.UiPresets{let _=try respond(client,ui_preset_reply());continue}
+                if op==.UiLogs{let _=try respond(client,ui_log_reply(ui_log_wire(log)));continue}
                 if op==.Props||op==.OpenAIModels{
                     let _=try respond(client,model_status(op,p,state,s,0,ttl,registered))
                     continue
@@ -393,7 +440,7 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
                 if op==.Generate&&wrong_alias(p,value){let _=try respond(client,altra.local_http.error(404));continue}
                 if op==.Drain{
                     if body_empty(value){
-                        if !drained{drained=true;state="drained";s.reason="owner-drain"}
+                        if !drained{drained=true;state="drained";s.reason="owner-drain";ui_log_record(mut log,ui,.Drained)}
                         let _=try respond(client,status(p,"drained",s,0,ttl,200))
                     }else{let _=try respond(client,altra.local_http.error(400))}
                     continue
@@ -410,12 +457,12 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
                     if drained{let _=try respond(client,status(p,"drained",s,0,ttl,503));continue}
                     if op==.CacheClear{let _=try respond(client,cache_clear());continue}
                     if op==.Pause{
-                        if state!="paused-unloaded"{state="paused-unloaded";s.reason="owner-pause"}
+                        if state!="paused-unloaded"{state="paused-unloaded";s.reason="owner-pause";ui_log_record(mut log,ui,.Paused)}
                         let _=try respond(client,status(p,state,s,0,ttl,200))
                         continue
                     }
                     if current(p){
-                        pending=true;s.reason="owner-resume"
+                        pending=true;s.reason="owner-resume";ui_log_record(mut log,ui,.Resumed)
                         let _=try respond(client,status(p,"loading",s,0,ttl,200))
                     }else{let _=try respond(client,status(p,state,s,0,ttl,503))}
                     continue
@@ -478,9 +525,29 @@ test "catalog UI public shell only, exact origin and bearer mandatory"{
     assert parse_life(std.bytes.of_str(nav),1234,k) is .Reject{status:401}
     let fit=nav.replace("/ui HTTP","/ui/fit HTTP")
     assert parse_life_ui(std.bytes.of_str(fit),1234,k,true) is .Reject{status:401}
+    for route in ["/ui/presets","/ui/logs"]{
+        let unauth=nav.replace("/ui HTTP","$route HTTP")
+        assert parse_life_ui(std.bytes.of_str(unauth),1234,k,true) is .Reject{status:401}
+        let auth=unauth.replace("\r\n\r\n","\r\nAuthorization: Bearer $k\r\n\r\n")
+        let parsed=parse_life_ui(std.bytes.of_str(auth),1234,k,true)
+        assert parsed is .Ready{info:h}&&(h.op==.UiPresets||h.op==.UiLogs)
+        let foreign=auth.replace("\r\n\r\n","\r\nOrigin: https://outside.test\r\n\r\n")
+        assert parse_life_ui(std.bytes.of_str(foreign),1234,k,true) is .Reject{status:403}
+    }
+
     let post="POST /altra/v1/lifecycle/load HTTP/1.1\r\nHost: 127.0.0.1:1234\r\nOrigin: http://127.0.0.1:1234\r\nAuthorization: Bearer $k\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
     assert parse_life_ui(std.bytes.of_str(post),1234,k,true) is .Ready{info:l}&&l.op==.Load
     assert parse_life(std.bytes.of_str(post),1234,k) is .Reject{status:403}
     assert parse_life_ui(std.bytes.of_str(post.replace("Origin: http://127.0.0.1:1234","Origin: https://outside.test")),1234,k,true) is .Reject{status:403}
     assert parse_life_ui(std.bytes.of_str(post.replace(k,"bad")),1234,k,true) is .Reject{status:401}
+}
+
+test "UI log native ring bounds and closed event names, disabled route no collection"{
+    let log=ui_log_new()
+    ui_log_record(mut log,false,.Started)
+    assert log.events.len()==0&&log.next==1
+    for i in 0..40{ui_log_record(mut log,true,if i%2==0{.Paused}else{.Resumed})}
+    assert log.events.len()==32&&log.events[0].seq==9&&log.events[31].seq==40
+    let wire=ui_log_wire(log)
+    assert wire.contains("Paused")&&wire.contains("Resumed")&&!wire.contains("Server started")
 }

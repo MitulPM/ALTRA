@@ -13,6 +13,8 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-AWQ/resolve/db09cd27ead7fee40cdee309693cf83601b9c899/config.json": ("bd20ae34a91eb38230b870d39f56677d1cda1e8b6688ad627e6efb6ca9f44090","Apache-2.0 publisher model card","qualification metadata only"),
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-AWQ/resolve/db09cd27ead7fee40cdee309693cf83601b9c899/model.safetensors": ("c50d807b7bed7ff314308972e0f4bcf4e5a70bc60ad88fc7df53940831ed0c1b","Apache-2.0; no bundled weights","optional hosted exact AWQ projection dequant qualification"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/config.json": ("91e75496c27fe4281b892ef56467a7153b1e7c285651081466ff1e3c8fa431a5","Apache-2.0 publisher model card","qualification metadata only"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/model.safetensors": ("44a35e86a46fe9735e3d8bc85a3c015a6d5d51dbf9917f907b18593dbe8bac3a","Apache-2.0; no bundled weights","optional hosted exact GPTQ projection dequant qualification"),
     "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/233b3855f89029f46416b3e8fe5970c79b2ad25d/Qwen3-0.6B-UD-Q4_K_XL.gguf": ("b9c5cabd4572a8baa0025d40692f92c6bc16f1898f425438be292fb625b246f0","Apache-2.0 publisher model card; no bundled weights","optional hosted exact publisher UD artifact import and native raw inference; not official recipe generation"),

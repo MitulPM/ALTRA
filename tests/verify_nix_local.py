@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pinned Nix OCI local derivation and actual relocated ELF package lifecycle."""
-import argparse,hashlib,importlib.util,json,os,platform,shutil,struct,subprocess,tarfile,tempfile
+import argparse,hashlib,importlib.util,json,os,platform,re,shutil,struct,subprocess,tarfile,tempfile
 from pathlib import Path
 NIX_IMAGE="docker.io/nixos/nix@sha256:0d27df6117ca4a3d8cf24ff931746dcaa0f3a3f1da7daab07e5599df34b30a6a"
 NIX_IMAGE_ID="sha256:9da8148e56d81375583fafb555e400c0a2b8bb5e6f1b861d9a8102de6bcf46c6"
@@ -48,6 +48,60 @@ def prepare(a,proof):
     inputs={p.relative_to(proof).as_posix():sha(p) for p in proof.rglob("*") if p.is_file()}
     (proof/"INPUT-SHA256SUMS").write_text("".join(f"{v}  {k}\n" for k,v in sorted(inputs.items())))
     return dict(binary_sha256=binary_sha,source_file_count=count,dependency_inventory_sha256=hashlib.sha256(lock).hexdigest(),elf=floor,payload_hashes=inputs,code_section_hashes=sections(a.binary))
+def nix_cleanup_script(out):
+    # Store-path identity is drawn from the actual pinned private derivation.
+    # No shell interpolation of arbitrary path or external refs is permitted.
+    assert re.fullmatch(r"/nix/store/[0-9a-df-np-sv-z]{32}-altra-local-dev-proof-0[.]0[.]1",out)
+    return f'''set -euo pipefail
+test -f /.dockerenv
+test "$(id -u)" = 0
+test "$(nix --version)" = 'nix (Nix) 2.36.1'
+export NIX_CONFIG=$'substituters =\\nfallback = false'
+test "$(cat /tmp/altra-out)" = "{out}"
+profile=/tmp/altra-private-profile
+old_env=$(readlink -f "$profile")
+[[ "$old_env" =~ ^/nix/store/[0-9a-df-np-sv-z]{{32}}-user-environment$ ]]
+nix-store --query --references "$old_env" | grep -Fx "{out}"
+old_manifest=$(nix-store --query --references "$old_env" | grep -E '^/nix/store/[0-9a-df-np-sv-z]{{32}}-env-manifest[.]nix$')
+[[ "$old_manifest" =~ ^/nix/store/[0-9a-df-np-sv-z]{{32}}-env-manifest[.]nix$ ]]
+test -f "$old_manifest"
+nix-store --query --references "$old_manifest" | grep -Fx "{out}"
+nix-env --profile "$profile" --uninstall altra-local-dev-proof
+test ! -e "$profile/bin/altra"
+nix-env --profile "$profile" --delete-generations old
+new_env=$(readlink -f "$profile")
+[[ "$new_env" =~ ^/nix/store/[0-9a-df-np-sv-z]{{32}}-user-environment$ ]]
+test "$old_env" != "$new_env"
+test -d "$new_env"
+echo "ALTRA_CURRENT_ENV=$new_env"
+# Referrers must be checked after each individual deletion; batch delete has
+# no guaranteed reverse-reference ordering. Self refs are harmless. Any
+# other reference/root is a refusal, never a reason to force deletion.
+delete_exact() {{
+    local path="$1" roots refs
+    test "$path" != "$new_env"
+    test "$path" = "$old_env" || test "$path" = "$old_manifest" || test "$path" = "{out}"
+    test -e "$path"
+    roots=$(nix-store --query --roots "$path")
+    refs=$(nix-store --query --referrers "$path")
+    printf 'ALTRA_CHECK_PATH=%s\nALTRA_ROOTS_BEGIN\n%s\nALTRA_ROOTS_END\nALTRA_REFERRERS_BEGIN\n%s\nALTRA_REFERRERS_END\n' "$path" "$roots" "$refs"
+    test -z "$roots"
+    while IFS= read -r ref; do
+        test -z "$ref" || test "$ref" = "$path"
+    done <<<"$refs"
+    # Preserve normal liveness checks. Existing per-command keep-outputs
+    # false policy does not alter the container/global configuration.
+    nix-store --option keep-outputs false --delete "$path"
+    test ! -e "$path"
+    echo "ALTRA_DELETED=$path"
+}}
+delete_exact "$old_env"
+delete_exact "$old_manifest"
+delete_exact "{out}"
+test -d "$new_env"
+test "$(readlink -f "$profile")" = "$new_env"
+test ! -e "$profile/bin/altra"
+'''
 def verify(a):
     assert platform.system()=="Linux" and platform.machine()=="x86_64"
     if not a.static_only:
@@ -84,33 +138,19 @@ def verify(a):
             doctor=json.loads(native("doctor","--json","--model","/model.gguf"));assert doctor["build"]["sha256"]==new_sha and doctor["model"]["artifact"]["sha256"]==MODEL and not doctor["model"]["loaded"]
             ids=list(map(int,native("run-ids","/model.gguf","8","1","9038","2501").split()));assert ids==IDS
             # Only this exact generated profile/generations/output, never global GC.
-            cleanup=f'''set -eu
-export NIX_CONFIG=$'substituters =\\nfallback = false'
-old_env=$(readlink -f /tmp/altra-private-profile)
-case "$old_env" in /nix/store/*-user-environment) ;; *) exit 2;; esac
-nix-store --query --references "$old_env" | grep -Fx "{out}"
-old_manifest=$(nix-store --query --references "$old_env" | grep -E '^/nix/store/[a-z0-9]+-env-manifest[.]nix$')
-test -f "$old_manifest"
-nix-store --query --references "$old_manifest" | grep -Fx "{out}"
-nix-env --profile /tmp/altra-private-profile --uninstall altra-local-dev-proof
-test ! -e /tmp/altra-private-profile/bin/altra
-nix-env --profile /tmp/altra-private-profile --delete-generations old
-new_env=$(readlink -f /tmp/altra-private-profile)
-test "$old_env" != "$new_env"
-# Removed old profile generation is no longer rooted but its store
-# environment still references the package. Delete only the generated
-# old environment, exact environment manifest and package, never unrelated store contents.
-nix-store --query --roots "{out}"
-nix-store --query --referrers "{out}"
-nix-store --option keep-outputs false --delete "$old_env" "$old_manifest" "{out}"
-test ! -e "$old_manifest"
-test ! -e "$old_env"
-test ! -e "{out}"
-'''
-            docker("exec",container,bash,"-c",cleanup)
+            cleanup=nix_cleanup_script(out)
+            # Capture exact observed roots/referrers and each successful
+            # deletion, including a failed refusal, before container removal.
+            applied=subprocess.run(["docker","exec",container,bash,"-c",cleanup],env=env,capture_output=True,timeout=300)
+            cleanup_log={"exit":applied.returncode,"stdout":applied.stdout.decode(errors="replace"),"stderr":applied.stderr.decode(errors="replace")}
+            if applied.returncode:
+                failure={**result,"actual_nix_derivation":True,"actual_nix_install":True,"native_ids":ids,"actual_exact_store_output_deleted":False,"cleanup":cleanup_log,"passed":False}
+                with a.output.open("x") as f:json.dump(failure,f,indent=2);f.write("\n")
+                raise AssertionError(("exact cleanup refused",cleanup_log))
+            assert cleanup_log["stdout"].count("ALTRA_DELETED=")==3
         finally:docker("rm","-f",container)
         assert sha(a.binary)==meta["binary_sha256"] and sha(a.tiny)==MODEL
-        result.update(actual_nix_derivation=True,actual_nix_install=True,actual_nix_uninstall=True,actual_exact_store_output_deleted=True,old_private_profile_environment_deleted=True,old_private_profile_manifest_deleted=True,
+        result.update(cleanup=cleanup_log,actual_nix_derivation=True,actual_nix_install=True,actual_nix_uninstall=True,actual_exact_store_output_deleted=True,old_private_profile_environment_deleted=True,old_private_profile_manifest_deleted=True,
                       original_binary_sha256=meta["binary_sha256"],relocated_binary_sha256=new_sha,code_sections_unchanged=True,
                       native_ids=ids,image=NIX_IMAGE,image_id=NIX_IMAGE_ID,loader=vals["ALTRA_LOADER"],libc_runtime=vals["ALTRA_LIBC"],
                       no_nixpkgs=True,network_none=True,no_public_cache=True,no_owner_store_or_profile=True,

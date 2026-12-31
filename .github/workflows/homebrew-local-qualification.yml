@@ -1,0 +1,60 @@
+name: Isolated macOS ARM64 Homebrew local qualification
+on:
+  push:
+    branches: [develop]
+    paths: [.github/workflows/homebrew-local-qualification.yml, tests/verify_homebrew_local.py, tests/verify_homebrew_cleanup.py, scripts/package-portable.py]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: homebrew-local-qualification-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  homebrew-arm64:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pin official BLOOD ARM64 macOS compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          toolchain="$RUNNER_TEMP/blood-macos"
+          mkdir "$toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz \
+            -o "$RUNNER_TEMP/blood-macos.tar.gz"
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  $RUNNER_TEMP/blood-macos.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood-macos.tar.gz" -C "$toolchain"
+          echo "$toolchain" >> "$GITHUB_PATH"
+          "$toolchain/blood" --version
+          clang --version
+      - name: Clean-runner exact native package inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_JOBS=1 blood check
+          BLOOD_JOBS=1 blood build -o "$RUNNER_TEMP/altra"
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | shasum -a 256 -c -
+          "$RUNNER_TEMP/altra" host-memory-probe
+      - name: Exact disposable Homebrew install, admitted generation and cleanup
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_homebrew_cleanup.py
+          python3 tests/verify_homebrew_local.py --packager scripts/package-portable.py --binary "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/homebrew-local.json"
+      - name: Preserve successful or negative exact Homebrew receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: local-homebrew-receipt
+          path: ${{ runner.temp }}/homebrew-local.json
+          if-no-files-found: warn
+          retention-days: 7

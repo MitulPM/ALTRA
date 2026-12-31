@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hosted, isolated official OpenCode qualification. No local sandbox fallback."""
-import errno,hashlib,http.client,http.server,json,os,re,secrets,select,socket,subprocess,sys,tempfile,threading
+import errno,hashlib,http.client,http.server,json,os,re,secrets,socket,subprocess,sys,tempfile,threading,time
 from pathlib import Path
 MODEL='qwen25-pinned-q8';QSHA='ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e'
 def sha(p):return hashlib.file_digest(Path(p).open('rb'),'sha256').hexdigest()
@@ -64,6 +64,87 @@ def actual_prompt_count(B,Q,flat,env):
     if not ids or not all(x.isdigit() for x in ids):return {'available':False,'reason':'invalid_native_token_output'}
     return {'available':True,'rendered_prompt_tokens':len(ids),'native_profile_prompt_limit':736,'native_profile_context':768,'native_profile_output_limit':32,'native_profile_message_bytes':2048}
 
+# Drain both native pipes continuously. Only fixed categories, bounded counts
+# and digests leave this observer; arbitrary stderr/stdout is never retained.
+_READY=re.compile(rb'ALTRA native local HTTP ready at http://127\.0\.0\.1:(\d{1,5}); bearer required; capped serial sessions\.\Z')
+_NATIVE_MARKERS={
+    b'Qwen configured context/prompt/output limits invalid; no listener.':'context_limits_refused',
+    b'Qwen configured context exceeds observed host admission budget; no listener.':'host_admission_refused',
+    b'Qwen model admission refused: check host/cgroup/process address-space budget; no listener.':'model_admission_refused',
+    b'Qwen chat requires exact admitted tokenizer and workspace; refusing startup.':'tokenizer_admission_refused',
+}
+_SSE_REASONS={b'complete',b'eos',b'length',b'cancelled',b'role-write-refused',b'write-refused',b'finish-write-refused',b'headers-write-refused',b'peer-unavailable',b'generation-failed',b'unsupported-control',b'decode-failed',b'invalid-utf8',b'incomplete-utf8',b'prefill-refused',b'deadline',b'output-refused',b'model-changed',b'control-token',b'client-disconnected',b'utf8-refused',b'graph-refused'}
+_ERROR_MARKERS={b'out of memory':'allocation_failure',b'cannot allocate memory':'allocation_failure',b'allocation failed':'allocation_failure',b'bad_alloc':'allocation_failure',b'panic':'runtime_panic',b'assertion':'runtime_assertion',b'ioerror':'io_error',b'admissionerror':'admission_error',b'cpuerror':'cpu_error',b'referenceerror':'reference_error',b'segmentation fault':'segfault_text',b'illegal instruction':'illegal_instruction_text',b'broken pipe':'broken_pipe',b'timedout':'timeout_text',b'permission denied':'permission_text',b'bad_tensor':'tensor_error',b'unsupportedshape':'shape_error'}
+class NativePipe:
+    def __init__(self,pipe,stderr=False):
+        self.pipe=pipe;self.stderr=stderr;self.lock=threading.Lock();self.hash=hashlib.sha256();self.total=0;self.lines=0;self.overlong=0;self.categories={};self.ready=threading.Event();self.eof=threading.Event();self.port=None;self.error=False
+        self.thread=threading.Thread(target=self.drain,daemon=True);self.thread.start()
+    def classify(self,line,truncated):
+        self.lines+=1
+        if truncated:self.overlong+=1;category='overlong_line'
+        elif not self.stderr:category='stdout_line'
+        else:
+            m=_READY.fullmatch(line)
+            if m and 0<int(m[1])<=65535:
+                category='native_ready'
+                if self.port is None:self.port=int(m[1]);self.ready.set()
+            elif line in _NATIVE_MARKERS:category=_NATIVE_MARKERS[line]
+            elif line.startswith(b'ALTRA SSE result='):
+                reason=line[len(b'ALTRA SSE result='):].split(b' ',1)[0];category='sse_'+reason.decode('ascii') if reason in _SSE_REASONS else 'sse_other'
+            else:
+                lower=line.lower();category=next((v for k,v in _ERROR_MARKERS.items() if k in lower),'unclassified')
+        self.categories[category]=self.categories.get(category,0)+1
+    def drain(self):
+        pending=bytearray();long=False
+        try:
+            while True:
+                raw=os.read(self.pipe.fileno(),4096)
+                if not raw:break
+                with self.lock:
+                    self.hash.update(raw);self.total+=len(raw)
+                    parts=raw.split(b'\n')
+                    for i,part in enumerate(parts):
+                        if len(pending)+len(part)>2048:long=True
+                        if not long:pending.extend(part)
+                        if i+1<len(parts):self.classify(bytes(pending).rstrip(b'\r'),long);pending.clear();long=False
+            with self.lock:
+                if pending or long:self.classify(bytes(pending).rstrip(b'\r'),long)
+        except OSError:
+            with self.lock:self.error=True
+        finally:self.eof.set()
+    def summary(self):
+        with self.lock:return {'sha256':self.hash.hexdigest(),'observed_bytes':self.total,'observed_lines':self.lines,'overlong_lines':self.overlong,'fixed_category_counts':dict(self.categories),'eof':self.eof.is_set(),'read_error':self.error,'raw_content_retained':False}
+    def join(self):self.thread.join(timeout=3)
+
+def native_memory():
+    out={}
+    for f in ('memory.current','memory.peak','memory.max','pids.current','pids.max'):
+        try:v=Path('/sys/fs/cgroup',f).read_bytes()[:64].strip();out[f]=int(v) if v.isdigit() else None
+        except (OSError,ValueError):out[f]=None
+    keys={'low','high','max','oom','oom_kill','oom_group_kill'};events={k:None for k in sorted(keys)}
+    try:
+        for line in Path('/sys/fs/cgroup/memory.events').read_bytes()[:4096].splitlines():
+            k,v=line.split();name=k.decode('ascii')
+            if name in keys and v.isdigit():events[name]=int(v)
+    except (OSError,ValueError,UnicodeError):pass
+    out['memory.events']=events;return out
+
+def native_snapshot(process,stderr,stdout):
+    rc=process.poll();values={k:None for k in ('VmRSS','VmHWM','VmSize','Threads')}
+    try:
+        for line in Path(f'/proc/{process.pid}/status').read_bytes()[:16384].splitlines():
+            key,_,raw=line.partition(b':');k=key.decode('ascii');v=raw.split()
+            if k in values and v and v[0].isdigit():values[k]=int(v[0])
+    except (OSError,ValueError,UnicodeError):pass
+    return {'running':rc is None,'exit_code':rc if rc is not None and rc>=0 else None,'terminating_signal':-rc if rc is not None and rc<0 else None,'process_status_kib_except_threads':values,'stderr':stderr.summary(),'stdout':stdout.summary(),'cgroup':native_memory()}
+
+def native_ready(process,stderr,timeout=90):
+    until=time.monotonic()+timeout
+    while time.monotonic()<until:
+        if stderr.ready.wait(.05):return stderr.port
+        if process.poll() is not None or stderr.eof.is_set():break
+    return None
+
 def run():
     base={'schema':1,'official_release':'v2.7.0','official_archive_sha256':'da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60','official_archive_bytes':131118988,'actual_agent_started':False,'native_requests':0,'named_host_accepted':False,'cloud_fallback':False,'real_credentials_used':False}
     try:base['isolation']=preflight()
@@ -74,11 +155,13 @@ def run():
     version=subprocess.run([str(A),'--version'],env=baseenv,stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
     base['official_binary_version_exit']=version.returncode;base['official_binary_version_stdout_sha256']=digest(version.stdout)
     if version.returncode or b'2.7.0' not in version.stdout+version.stderr:return {**base,'status':'blocked_official_binary_version'}
-    p=subprocess.Popen([str(B),'serve-local-qwen-api-context',str(Q),'0','24','768','736','32'],env={**baseenv,'ALTRA_HTTP_TOKEN':key},stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-    calls=[];answers=[];proxy=None;thread=None
+    native_initial_cgroup=native_memory()
+    p=subprocess.Popen([str(B),'serve-local-qwen-api-context',str(Q),'0','24','768','736','32'],env={**baseenv,'ALTRA_HTTP_TOKEN':key},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    stderr=NativePipe(p.stderr,stderr=True);stdout=NativePipe(p.stdout)
+    calls=[];answers=[];proxy=None;thread=None;result=None
     try:
-        assert select.select([p.stderr],[],[],90)[0];line=p.stderr.readline().decode();m=re.search(r'http://127\.0\.0\.1:(\d+)',line);assert m and key not in line
-        native=int(m[1])
+        native=native_ready(p,stderr)
+        if native is None:raise RuntimeError('native_listener_not_ready')
         class Guard(http.server.BaseHTTPRequestHandler):
             def log_message(self,*args):pass
             def do_GET(self):self.send_error(403)
@@ -97,6 +180,7 @@ def run():
                 if req.get('model')!=MODEL or req.get('tools'):
                     calls.append({**row,'guard_refusal':True,'reason':'model_or_tool_declarations'});self.send_error(422);return
                 c=http.client.HTTPConnection('127.0.0.1',native,timeout=130)
+                row['native_forward_attempted']=True;forward_started=time.monotonic()
                 try:
                     # Raw actual wrapper payload is forwarded unchanged.
                     c.request('POST',self.path,body=raw,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
@@ -125,8 +209,14 @@ def run():
                         if r.status==200:
                             txt=j['choices'][0]['message']['content'];answers.append(txt);row.update(answer_matches=txt.strip()=='7',usage=j['usage'])
                         else:row['native_error_code']=j.get('error',{}).get('code')
-                    calls.append(row)
-                except Exception as e:calls.append({**row,'transport_error':type(e).__name__})
+                    row['native_forward_elapsed_seconds']=time.monotonic()-forward_started;calls.append(row)
+                except Exception as e:
+                    # Observe before cleanup: do not confuse intentional final
+                    # SIGTERM with an unexpected listener disconnect/death.
+                    if isinstance(e,(http.client.RemoteDisconnected,ConnectionResetError,BrokenPipeError)) and p.poll() is None:
+                        try:p.wait(timeout=.25)
+                        except subprocess.TimeoutExpired:pass
+                    calls.append({**row,'transport_error':type(e).__name__,'native_forward_elapsed_seconds':time.monotonic()-forward_started,'native_process_at_transport_error':native_snapshot(p,stderr,stdout)})
                 finally:c.close()
         proxy=http.server.ThreadingHTTPServer(('127.0.0.1',0),Guard);port=proxy.server_address[1];thread=threading.Thread(target=proxy.serve_forever,daemon=True);thread.start()
         fixture=Path('/work/example.txt');fixture.write_text('ALTRA_CANARY=7\n');fixture.chmod(0o444);before=sha(fixture)
@@ -147,11 +237,25 @@ def run():
         native_count=sum(bool(x.get('native')) for x in calls);native_ok=sum(bool(x.get('native_status')==200) for x in calls)
         unchanged=sha(fixture)==before;tool_event=any('tool' in e.lower() for e in events)
         accepted=rc==0 and native_ok==1 and all(0<x.get('usage',{}).get('completion_tokens',0)<=32 and x.get('usage',{}).get('prompt_tokens')==x.get('native_prompt_diagnostic',{}).get('rendered_prompt_tokens') for x in calls if x.get('native_status')==200) and len(answers)==1 and answers[0].strip()=='7' and unchanged and not tool_event and all(x.get('native') or (x.get('guard_refusal') and x.get('reason')=='model_or_tool_declarations' and x.get('actual_model')==MODEL and x.get('tool_declarations')) for x in calls)
-        return {**base,'status':'accepted_read_only_named_host' if accepted else 'observed_named_host_not_accepted','named_host_accepted':accepted,'native_requests':native_count,'native_successes':native_ok,'native_calls':calls,'agent_exit':rc,'agent_event_types':events,'agent_stdout_sha256':digest(out),'agent_stderr_sha256':digest(err),'fixture_unchanged':unchanged,'tool_event_observed':tool_event,'actual_answer_match':len(answers)==1 and answers[0].strip()=='7'}
+        result={**base,'status':'accepted_read_only_named_host' if accepted else 'observed_named_host_not_accepted','named_host_accepted':accepted,'native_requests':native_count,'native_successes':native_ok,'native_calls':calls,'agent_exit':rc,'agent_event_types':events,'agent_stdout_sha256':digest(out),'agent_stderr_sha256':digest(err),'fixture_unchanged':unchanged,'tool_event_observed':tool_event,'actual_answer_match':len(answers)==1 and answers[0].strip()=='7'}
+    except Exception as e:
+        result={**base,'status':'blocked_native_listener_or_harness','named_host_accepted':False,'failure_type':type(e).__name__,'native_calls':calls}
     finally:
         if proxy:proxy.shutdown();proxy.server_close()
         if thread:thread.join(timeout=5)
-        p.terminate()
-        try:p.communicate(timeout=15)
-        except subprocess.TimeoutExpired:p.kill();p.communicate()
+        before_cleanup=native_snapshot(p,stderr,stdout);cleanup='already_exited'
+        if p.poll() is None:
+            cleanup='terminate'
+            try:p.terminate()
+            except ProcessLookupError:pass
+            try:p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                cleanup='kill_after_terminate_timeout';p.kill();p.wait(timeout=5)
+        stderr.join();stdout.join()
+        final=native_snapshot(p,stderr,stdout)
+        if result is not None:
+            events_before=native_initial_cgroup['memory.events'];events_after=final['cgroup']['memory.events']
+            delta={k:events_after[k]-v if v is not None and events_after[k] is not None and events_after[k]>=v else None for k,v in events_before.items()}
+            result['native_process_diagnostics']={'before_start_cgroup':native_initial_cgroup,'before_cleanup':before_cleanup,'cleanup_action':cleanup,'after_cleanup':final,'cgroup_memory_event_delta':delta,'forward_attempts':sum(bool(x.get('native_forward_attempted')) for x in calls),'raw_native_output_retained':False}
+    return result
 if __name__=='__main__':print(json.dumps(run(),indent=2))

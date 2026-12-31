@@ -2,7 +2,7 @@ name: Experimental macOS ARM64 native CPU qualification
 on:
   push:
     branches: [develop]
-    paths: [.github/workflows/macos-memory-probe.yml, src/host_platform_cpu.blood, src/mac_snapshot.blood, tests/verify_macos_snapshot.py, tests/verify_desktop_cpu_topology.py, tests/verify_installed_platform_smoke.py, tests/verify_homebrew_local.py, scripts/package-portable.py]
+    paths: [.github/workflows/macos-memory-probe.yml, src/host_platform_cpu.blood, src/mac_snapshot.blood, tests/verify_macos_snapshot.py, tests/verify_desktop_cpu_topology.py, tests/verify_installed_platform_smoke.py, scripts/package-portable.py]
   workflow_dispatch:
 permissions:
   contents: read
@@ -71,11 +71,6 @@ jobs:
           python3 tests/verify_portable_installer.py "$bin" "$model"
           python3 tests/verify_installed_platform_smoke.py --binary "$bin" --tiny "$model" --output "$RUNNER_TEMP/installed-platform-smoke.json"
           "$bin" host-memory-probe
-      - name: Actual disposable Homebrew local candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 tests/verify_homebrew_local.py --packager scripts/package-portable.py --binary "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/homebrew-local.json"
       - name: Installed session regression and direct native host tests
         shell: bash
         run: |
@@ -112,13 +107,12 @@ jobs:
           )
           blood test "${host_tests[@]}" --engine native | tee "$RUNNER_TEMP/host-tests.txt"
           grep -E 'picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0' "$RUNNER_TEMP/host-tests.txt"
-      - name: Retain local Homebrew receipt only
+      - name: Retain native macOS snapshot only
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: local-homebrew-receipt
+          name: native-macos-snapshot
           path: |
-            ${{ runner.temp }}/homebrew-local.json
             ${{ runner.temp }}/mac-snapshot.json
           if-no-files-found: warn
           retention-days: 7

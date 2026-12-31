@@ -12,15 +12,40 @@ pub fn requested(raw:[str])->bool{
 }
 priv fn reject(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Optimization policy refused: $reason; no fallback.");2}
 priv fn ids_json(ids:[u64])->str{let out="[";for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")};out.push("]");out}
-priv fn lookup(history:[u64],depth:u64)->Vec<u64>{
+priv fn suffix(history:[u64],depth:u64,max_match:u64)->Vec<u64>{
     if history.len()<2||depth==0{return []}
-    let limit=std.num.min(4,history.len()-1)
+    let limit=std.num.min(max_match,history.len()-1)
     for k in 0..limit{
         let n=limit-k;let tail=history.len()-n;let pos=tail
         while pos>0{pos-=1;if history[pos..pos+n]==history[tail..history.len()]{
             let end=std.num.min(tail,pos+n+depth);if end>pos+n{return history[pos+n..end].to_vec()}
         }}
     };[]
+}
+// Exact bounded repeat continuation; two complete matching terminal periods
+// are required. Proposal may overlap history, but target tokens never do.
+priv fn repeat(history:[u64],depth:u64)->Vec<u64>{
+    if depth==0{return []}
+    for period in 1..std.num.min(8,history.len()/2)+1{
+        let end=history.len();let begin=end-period
+        if history[begin-period..begin]!=history[begin..end]{continue}
+        let result=Vec.new<u64>();for i in 0..depth{result.push(history[begin+i%period])};return result
+    };[]
+}
+priv fn propose(history:[u64],spec:str,depth:u64)->Vec<u64>{
+    if spec=="lookup-repeat"{return repeat(history,depth)}
+    if spec=="lookup-suffix"||spec=="lookup-adaptive"{return suffix(history,depth,16)}
+    if spec=="lookup"{return suffix(history,depth,4)};[]
+}
+test "explicit lookup modes are bounded and deterministic" {
+    let ids:Vec<u64>=[1,2,3,4,5,9,1,2,3,4,5]
+    assert propose(ids,"lookup-suffix",4)==[9]
+    assert propose(ids,"lookup-repeat",4).len()==0
+    assert propose([9,3,4,3,4],"lookup-repeat",4)==[3,4,3,4]
+    assert propose([1,1],"lookup-repeat",4)==[1,1,1,1]
+    assert propose([1],"lookup-repeat",4).len()==0
+    assert propose(ids,"off",4).len()==0
+    assert propose(ids,"lookup-adaptive",0).len()==0
 }
 priv fn target_run(c:altra.unified.Config,spec:str,depth:u64,trace:bool,deadline:u64,thermal:u64,ram:u64,batch:u64,ubatch:u64,batch_report:bool)->u8
  needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
@@ -58,8 +83,18 @@ priv fn target_run(c:altra.unified.Config,spec:str,depth:u64,trace:bool,deadline
     let prefill_logits=if batch_report{altra.reference.batch_logits_sha(logits)}else{""}
 
     let proposals:u64=0;let accepted:u64=0
+    let adaptive=spec=="lookup-adaptive";let controller=altra.speculate.create(.Adaptive,depth)
+    let pressure=false;let sampled:u64=0
     while committed.len()<c.steps{
-        let p=if spec=="lookup"{lookup(history,std.num.min(depth,c.steps-committed.len()))}else{Vec.new<u64>()};proposals+=p.len()
+        let before=std.perf.now_ns()
+        let candidate=propose(history,spec,std.num.min(depth,c.steps-committed.len()))
+        if adaptive&&(sampled==0||before-sampled>=1000000000){
+            let host=altra.host.discover()
+            pressure=(host.available_ram_upper_bound_bytes??0)<std.num.max(f.headroom_bytes,512*1024*1024)||host.on_ac==.Some(false)
+            sampled=before
+        }
+        let selected=if adaptive{altra.speculate.choose(mut controller,pressure,candidate.len(),candidate.len()>0)}else{candidate.len()}
+        let p=candidate[0..selected];proposals+=p.len()
         let n:u64=0;let window=Vec.new<u64>()
         for i in 0..std.num.max(1,p.len()){
             if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"optimization-decode",committed.len())}
@@ -70,6 +105,11 @@ priv fn target_run(c:altra.unified.Config,spec:str,depth:u64,trace:bool,deadline
             logits=altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar)?
             if !matches{break}
         };accepted+=n
+        if adaptive{
+            let elapsed=std.num.max(1,std.perf.now_ns()-before)
+            if !altra.speculate.observe(mut controller,selected,elapsed,window.len(),n){return reject("adaptive-accounting")}
+            if trace{std.sys.Stdio.write_out("{\"type\":\"adaptive_width\",\"candidate_width\":${candidate.len()},\"selected_width\":$selected,\"pressure\":$pressure,\"elapsed_ns\":$elapsed,\"candidate_ids\":${ids_json(candidate)}}\n")?}
+        }
         if trace{std.sys.Stdio.write_out("{\"type\":\"lookup_window\",\"proposed_ids\":${ids_json(p)},\"accepted_prefix\":$n,\"committed_ids\":${ids_json(window)}}\n")?}
         if committed[committed.len()-1]==2{break}
     }
@@ -108,7 +148,7 @@ pub fn run(raw:[str])->u8
         else if k=="--kv-offload"||k=="--flash-attn"{if v!="false"{return reject("physical-optimization-unqualified")}}
         else if k=="--context-shift"{if v!="true"&&v!="false"{return reject("context-shift-boolean")};shift=v=="true"}
         else if k=="--context-keep"||k=="--context-shift-drop"{let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return reject("context-shift-count")};if n>127||k=="--context-shift-drop"&&n==0{return reject("context-shift-count")};if k=="--context-keep"{keep=.Some(n)}else{drop=.Some(n)}}
-        else if k=="--spec-type"{if v!="off"&&v!="lookup"&&v!="separate"{return reject("spec-type-unqualified")};spec=v.clone()}
+        else if k=="--spec-type"{if v!="off"&&v!="lookup"&&v!="lookup-suffix"&&v!="lookup-repeat"&&v!="lookup-adaptive"&&v!="separate"{return reject("spec-type-unqualified")};spec=v.clone()}
         else if k=="--draft-model"{draft=v.clone()}
         else if k=="--draft-sha256"{dsha=v.clone()}
         else if k=="--draft-depth"{depth=std.num.parse_u64(v)??99;if depth>4{return reject("draft-depth")}}

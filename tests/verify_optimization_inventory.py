@@ -13,7 +13,7 @@ types={'--ctx-size':'integer','--batch-size':'integer','--ubatch-size':'integer'
 help=run('generate','--help').stdout.decode()
 for name,typ in types.items():
  row=flags['generate',name];assert row['value_type']==typ and name in help and row['active'] is None and row['requested'] is None and row['effective'] is None
-for flag,options in [('--spec-type',['off','lookup','separate']),('--draft-device',['cpu']),('--draft-quant',['q8-tokenizer-exact','q8-header-exact','q4k-converted-ffn-down']),('--draft-kv',['f32','f16','bf16']),('--kv-type-k',['f32','f16','bf16']),('--rope-scaling',['none','original']),('--power-profile',['inherit'])]:
+for flag,options in [('--spec-type',['off','lookup','lookup-suffix','lookup-repeat','lookup-adaptive','separate']),('--draft-device',['cpu']),('--draft-quant',['q8-tokenizer-exact','q8-header-exact','q4k-converted-ffn-down']),('--draft-kv',['f32','f16','bf16']),('--kv-type-k',['f32','f16','bf16']),('--rope-scaling',['none','original']),('--power-profile',['inherit'])]:
  assert flags['generate',flag]['enum_values']==options
 assert flags['generate','--deadline']['units']=='milliseconds' and flags['generate','--thermal-limit']['units']=='millidegrees-Celsius' and flags['generate','--draft-confidence-bp']['units']=='basis-points'
 for flag,default in [('--batch-size',1),('--strict',True),('--trace',False),('--no-cache',True),('--thermal-limit',0),('--seed',0)]:

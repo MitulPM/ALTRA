@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/catalog-ui-browser-qualification.yml
       - src/http_lifecycle.blood
+      - src/http_router.blood
+      - tests/verify_router_ui.py
       - src/local_http.blood
       - tests/verify_catalog_ui.py
       - tests/verify_catalog_ui_hosted.py
@@ -57,9 +59,23 @@ jobs:
           # Runner-provisioned official Chrome, actual binary version and SHA in receipt.
           # No browser download, sandbox bypass, credential or real workspace use.
           env -i HOME="$td/browser-home" PATH=/usr/bin:/bin LC_ALL=C.UTF-8             "$td/venv/bin/python" tests/verify_catalog_ui_hosted.py "$td/altra" "$td/tiny.gguf" /opt/google/chrome/chrome | tee "$td/receipt.json"
+      - name: Exact launch-approved two-model router in sandboxed browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-catalog-ui"
+          if ! python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["browser_accepted"] else 1)' "$td/receipt.json"; then
+            echo 'Router UI browser qualification held: prior sandboxed browser unavailable.'
+            exit 0
+          fi
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf -o "$td/qwen.gguf"
+          echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $td/qwen.gguf" | sha256sum -c -
+          env -i HOME="$td/browser-home" PATH=/usr/bin:/bin LC_ALL=C.UTF-8 "$td/venv/bin/python" tests/verify_router_ui.py "$td/altra" "$td/tiny.gguf" "$td/qwen.gguf" /opt/google/chrome/chrome | tee "$td/router-receipt.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: catalog-ui-browser-receipt
-          path: ${{ runner.temp }}/altra-catalog-ui/receipt.json
+          path: |
+            ${{ runner.temp }}/altra-catalog-ui/receipt.json
+            ${{ runner.temp }}/altra-catalog-ui/router-receipt.json
           retention-days: 7

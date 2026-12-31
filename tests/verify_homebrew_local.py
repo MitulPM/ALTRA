@@ -73,6 +73,53 @@ def checksum_refusal(returncode,output,archive_sha):
     return bool(re.search(r"reports different checksum:\s*"+("0"*64)+r"\b",output)
                 and re.search(r"sha-256 checksum of downloaded file:\s*"+archive_sha+r"\b",output))
 
+def native_admission_floor(model_bytes):
+    # Exact ordinary run-ids reservation in main.reference_run/session.open:
+    # mapped artifact + 16 MiB workspace + unchanged 256 MiB headroom.
+    return model_bytes+16*1024**2+256*1024**2
+def wait_native(exe,model,native,attempts,deadline_seconds=180):
+    floor=native_admission_floor(model.stat().st_size)
+    until=time.monotonic()+deadline_seconds
+    while True:
+        pressure=json.loads(text([exe,"host-memory-probe"],native))
+        assert pressure["status"]=="observed" and pressure["runtime_admitted"] is False and pressure["reservation_guaranteed"] is False
+        avail=pressure["admission_upper_bound_bytes"]
+        assert type(avail) is int and 0<=avail<=pressure["available_bytes"]<=pressure["total_bytes"]
+        if avail>=floor:
+            result=call([exe,"run-ids",model,"8","1","9038","2501"],native,timeout=120,success=False)
+            stderr=result.stderr.decode(errors="replace").strip()
+            attempt={"memory":pressure,"minimum_required_bytes":floor,"executed":True,"returncode":result.returncode,"stderr":stderr}
+            attempts.append(attempt);print(json.dumps({"homebrew_native_attempt":attempt}),flush=True)
+            if result.returncode==0:
+                ids=list(map(int,result.stdout.split()));assert ids==IDS;return ids
+            assert result.returncode==1 and stderr=="blood failure: altra.policy.AdmissionError" and not result.stdout,attempts
+        else:
+            attempt={"memory":pressure,"minimum_required_bytes":floor,"executed":False,"returncode":None,"reason":"observed-below-native-floor"}
+            attempts.append(attempt);print(json.dumps({"homebrew_native_attempt":attempt}),flush=True)
+        if time.monotonic()>=until:raise AssertionError("native memory admission remained held; no policy override")
+        time.sleep(min(10,max(0,until-time.monotonic())))
+def cleanup_owned(keg_root,opt_link,fq,tap,before_inventory,before_taps,binsha,env):
+    # No preexisting keg/opt/tap was permitted. Do not remove unfamiliar
+    # content, any other installed formula or untap while our keg remains.
+    expected=NAME+" 0.0.1"
+    current=text([BREW,"list","--formula","--versions"],env).splitlines()
+    assert set(before_inventory).issubset(current) and set(current)-set(before_inventory)<={expected}
+    taps=text([BREW,"tap"],env).splitlines()
+    assert set(before_taps).issubset(taps) and set(taps)-set(before_taps)<={tap}
+    if keg_root.exists():
+        assert not keg_root.is_symlink() and expected in current and tap in taps
+        dirs=list(keg_root.iterdir());assert len(dirs)==1 and dirs[0].name=="0.0.1" and not dirs[0].is_symlink()
+        exe=dirs[0]/"bin/altra";receipt=dirs[0]/"INSTALL_RECEIPT.json"
+        assert exe.is_file() and not exe.is_symlink() and sha(exe)==binsha and receipt.is_file()
+        # This exact name and tap were absent before, and no new formula
+        # except this one exists. No installed dependent was introduced.
+        # Skip expensive dependency discovery, never force or autoremoval.
+        call([BREW,"uninstall","--formula","--ignore-dependencies",fq],env,timeout=150)
+    assert not keg_root.exists() and not keg_root.is_symlink()
+    assert not opt_link.exists() and not opt_link.is_symlink()
+    assert text([BREW,"list","--formula","--versions"],env).splitlines()==before_inventory
+    if tap in taps:call([BREW,"untap",tap],env,timeout=90)
+    assert text([BREW,"tap"],env).splitlines()==before_taps
 def verify(a):
     # Do not invoke the user's own package manager or override trust policy.
     assert platform.system()=="Darwin" and platform.machine()=="arm64"
@@ -124,6 +171,7 @@ def verify(a):
             call([*git,"add","Formula"],env);call([*git,"commit","-m","Local formula proof"],env)
         formula(rb,archive,"0"*64)
         commit_formula()
+        attempts=[];primary_error=None;cleanup_error=None
         try:
             call([BREW,"tap",tap,taprepo.as_uri()],env)
             installed_tap=Path(text([BREW,"--repository",tap],env));assert installed_tap.is_dir()
@@ -151,30 +199,21 @@ def verify(a):
             native.update({"HOME":str(owner),"XDG_CACHE_HOME":str(owner)})
             assert text([exe,"version"],native)=="ALTRA 0.0.1 (development build)"
             doctor=json.loads(text([exe,"doctor","--json","--model",a.model],native));assert doctor["build"]["sha256"]==binsha and doctor["model"]["artifact"]["sha256"]==SHA and not doctor["model"]["loaded"]
-            # Hosted Mac memory pressure can change while Homebrew executes.
-            # Retry only the actual native AdmissionError (no policy override)
-            # and preserve real probes and errors for every attempt.
-            attempts=[]
-            for i in range(4):
-                pressure=json.loads(text([exe,"host-memory-probe"],native))
-                result=call([exe,"run-ids",a.model,"8","1","9038","2501"],native,timeout=120,success=False)
-                stderr=result.stderr.decode(errors="replace").strip()
-                attempts.append({"memory":pressure,"returncode":result.returncode,"stderr":stderr})
-                print(json.dumps({"homebrew_native_attempt":attempts[-1]}),flush=True)
-                if result.returncode==0:
-                    ids=list(map(int,result.stdout.split()));assert ids==IDS;break
-                assert result.returncode==1 and stderr=="blood failure: altra.policy.AdmissionError",attempts
-                if i<3:time.sleep(10)
-            else:raise AssertionError(("native admission held on all attempts",attempts))
+            ids=wait_native(exe,a.model,native,attempts)
             call([BREW,"test","--force",fq],env)
             receipt_sha=sha(receipt)
             runtime_floor=macho_floor(exe,native)
+        except Exception as exc:
+            primary_error=repr(exc)
         finally:
-            # Only the newly created exact name on this disposable runner.
-            try:
-                if keg_root.exists():call([BREW,"uninstall","--formula",fq],env,timeout=240)
-            finally:
-                if tap in text([BREW,"tap"],env).splitlines():call([BREW,"untap",tap],env,timeout=240)
+            try:cleanup_owned(keg_root,opt_link,fq,tap,before_inventory,before_taps,binsha,env)
+            except Exception as exc:cleanup_error=repr(exc)
+        if primary_error or cleanup_error:
+            # Preserve independent failure and cleanup receipts rather than
+            # masking initial admission with a later untap failure.
+            failed={"schema":1,"kind":"actual-local-homebrew-keg","passed":False,"binary_sha256":binsha,"model_sha256":SHA,"archive_sha256":archsha,"native_attempts":attempts,"primary_error":primary_error,"cleanup_error":cleanup_error,"cleanup_verified":cleanup_error is None}
+            with a.output.open("x") as f:json.dump(failed,f,indent=2);f.write("\n")
+            raise AssertionError((primary_error,cleanup_error))
         assert text([BREW,"tap"],env).splitlines()==before_taps
         assert not keg_root.exists() and not opt_link.exists() and not opt_link.is_symlink()
         assert text([BREW,"list","--formula","--versions"],env).splitlines()==before_inventory

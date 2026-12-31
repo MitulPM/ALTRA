@@ -346,3 +346,93 @@ test "extended quant exact row and block boundaries, reject retired enum and mal
     badnv[1]=128
     assert (try decode_block(40,badnv,mut sixtyfour)).is_err()
 }
+
+// Explicit Q8_K activation reference for the four observed UD weight codes.
+// Independent packed arithmetic; scalar 8-lane reduction (not AVX2/FMA).
+pub fn ud_q8k_matvec(code:u32,weights:[u8],input:[f32],mut output:[f32]) fails {altra.cpu.CpuError}{
+    if code!=12&&code!=13&&code!=14&&code!=23{fail .UnsupportedFormat}
+    let .Some(l)=layout(code) else{fail .UnsupportedFormat}
+    if input.len()==0||input.len()%256!=0||output.len()==0{fail .Shape}
+    let blocks=input.len()/256;let stride=blocks*l.bytes
+    if stride>std.u64.MAX/output.len()||weights.len()!=output.len()*stride{fail .Shape}
+    let packed=Vec.filled<u8>(blocks*292,0)
+    for block in 0..blocks{altra.quant_kencode.encode_block(15,input[block*256..(block+1)*256],mut packed[block*292..(block+1)*292])?}
+    for row in 0..output.len(){
+        let lanes=Vec.filled<f32>(8,0.0);let correction:f32=0.0
+        for block in 0..blocks{
+            let off=row*stride+block*l.bytes;let w=weights[off..off+l.bytes]
+            let q=packed[block*292..(block+1)*292];let dy=fp32(u32_at(q,0))?
+            if code==23{
+                let high=u16_at(w,2);let scale=half(w,0)?*dy
+                for group in 0..8{
+                    let factor=nibble(w[4+group/2],group%2!=0).to_i32()+16*((high>>(group*2).to_u16())&3).to_i32()-32
+                    let dot:i32=0
+                    for i in 0..32{let value=iq4(nibble(w[8+group*16+i%16],i>=16)).to_i32();dot+=value*signed(q[4+group*32+i])}
+                    correction+=(scale*factor.to_f32())*dot.to_f32()
+                }
+            }else{
+                let ints=Vec.filled<i32>(8,0);let min_sum:i32=0
+                for i in 0..256{
+                    let scale:i32=0;let value:i32=0;let qi=signed(q[4+i])
+                    if code==14{
+                        let h=i/128;let ch=(i%128)/32
+                        let lo=nibble(w[h*64+(ch%2)*32+i%32],ch>=2).to_i32()
+                        let hi=((w[128+h*32+i%32]>>(ch*2).to_u8())&3).to_i32()
+                        scale=signed(w[192+i/16]);value=lo+16*hi-32
+                    }else{
+                        let g=i/32;let at:u64=if code==13{48}else{16}
+                        value=nibble(w[at+(g/2)*32+i%32],g%2!=0).to_i32()
+                        if code==13{value+=16*((w[16+i%32]>>g.to_u8())&1).to_i32()}
+                        scale=kscale(w[4..16],g).to_i32();min_sum+=kmin(w[4..16],g).to_i32()*qi
+                    }
+                    ints[i%8]+=scale*value*qi
+                }
+                let factor=half(w,if code==14{208}else{0})?*dy
+                for i in 0..8{lanes[i]+=factor*ints[i].to_f32()}
+                if code!=14{correction-=(half(w,2)?*dy)*min_sum.to_f32()}
+            }
+        }
+        for v in lanes{correction+=v}
+        if !std.f32.is_finite(correction){fail .NonFiniteScale}
+        output[row]=correction
+    }
+}
+test "UD packed Q8K activation matvec validates row shape and numeric scope" {
+    let input=Vec.filled<f32>(256,0.0)
+    let output=Vec.filled<f32>(1,1.0)
+    for code in [12u32,13,14,23]{
+        let .Some(l)=layout(code) else{assert false;return}
+        let packed=Vec.filled<u8>(l.bytes,1)
+        ud_q8k_matvec(code,packed,input,mut output)?
+        assert output[0]==0.0
+        assert (try ud_q8k_matvec(code,packed,input[0..255],mut output)).is_err()
+    }
+    assert (try ud_q8k_matvec(8,[],input,mut output)).is_err()
+}
+
+test "UD packed Q8K activation exact nonzero constant wire examples" {
+    let x=Vec.filled<f32>(256,1.0);let y=Vec.filled<f32>(1,0.0)
+    for code in [12u32,13,14,23]{
+        let .Some(l)=layout(code) else{assert false;return}
+        let w=Vec.filled<u8>(l.bytes,0)
+        let expected:f32=256.0
+        if code==12||code==13{
+            w[1]=60
+            for i in 4..8{w[i]=1};for i in 12..16{w[i]=1}
+            let at:u64=if code==13{48}else{16}
+            for i in at..at+128{w[i]=34}
+            expected=512.0
+        }else if code==14{
+            w[209]=60
+            for i in 0..128{w[i]=17}
+            for i in 128..192{w[i]=170}
+            for i in 192..208{w[i]=1}
+        }else{
+            w[1]=60;w[2]=170;w[3]=170
+            for i in 4..8{w[i]=17}
+            for i in 8..136{w[i]=136}
+        }
+        ud_q8k_matvec(code,w,x,mut y)?
+        assert std.f32.abs(y[0]-expected)<0.001
+    }
+}
