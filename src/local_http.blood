@@ -1,0 +1,224 @@
+namespace altra.local_http
+
+// Deliberately narrow local HTTP/1.1, not OpenAI/Anthropic compatibility.
+// One request per connection; no chunking, upgrade, CORS or proxy support.
+// Authentication is mandatory for every endpoint. Startup fixed-model only.
+pub const HEAD_LIMIT:u64=8192
+pub const BODY_LIMIT:u64=8192
+pub const REQUEST_LIMIT:u64=16384
+pub const PROMPT_LIMIT:u64=64
+pub const GENERATION_LIMIT:u64=16
+
+@derive(Copy,Eq)
+pub enum Route { Health, Models, Capabilities, Generate }
+@derive(Copy)
+pub struct Head {
+    pub route:Route
+    pub body_at:u64
+    pub body_len:u64
+}
+pub enum Parse { Incomplete, Reject {status:u64}, Ready {head:Head} }
+
+pub fn valid_token(token:str)->bool {
+    // Require a 32-byte externally generated random secret as 64 lowercase
+    // hex chars; shape alone does not prove that the secret has entropy.
+    if token.len()!=64 {return false}
+    for i in 0..64 {
+        let c=token.byte(i)
+        if !((c>=48&&c<=57)||(c>=97&&c<=102)){return false}
+    }
+    true
+}
+priv fn auth_matches(header:str,token:str)->bool {
+    if header.len()!=71 || token.len()!=64 || header[0..7]!="Bearer " {return false}
+    let diff:u8=0
+    for i in 0..64 {diff|=header.byte(7+i)^token.byte(i)}
+    diff==0
+}
+priv fn valid_name(name:str)->bool {
+    if name.len()==0{return false}
+    for i in 0..name.len(){
+        let b=name.byte(i)
+        if !((b>=65&&b<=90)||(b>=97&&b<=122)||(b>=48&&b<=57)||b==45){return false}
+    }
+    true
+}
+priv fn clean_line(line:str)->bool {
+    for i in 0..line.len(){
+        let c=line.byte(i)
+        if c<32 || c>126{return false}
+    }
+    true
+}
+priv fn decimal(s:str)->Option<u64> {
+    if s.len()==0 || s.len()>20{return .None}
+    for i in 0..s.len(){if s.byte(i)<48 || s.byte(i)>57{return .None}}
+    try std.num.parse_u64(s)
+}
+priv fn header_at(bytes:[u8])->Option<u64>{
+    if bytes.len()<4{return .None}
+    for i in 0..bytes.len()-3{
+        if bytes[i]==13 && bytes[i+1]==10 && bytes[i+2]==13 && bytes[i+3]==10{return .Some(i)}
+    }
+    .None
+}
+
+pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
+    if bytes.len()>REQUEST_LIMIT{return .Reject{status:413}}
+    let .Some(at)=header_at(bytes) else {
+        return if bytes.len()>=HEAD_LIMIT{.Reject{status:431}}else{.Incomplete}
+    }
+    if at+4>HEAD_LIMIT{return .Reject{status:431}}
+    let .Ok(text)=try std.bytes.to_str_ascii(bytes[0..at]) else{return .Reject{status:400}}
+    let lines=text.split("\r\n")
+    if lines.len()==0 || lines.len()>64 || !clean_line(lines[0]) {return .Reject{status:400}}
+    let route:Option<Route>=match lines[0]{
+        "GET /health HTTP/1.1"=>.Some(.Health),
+        "GET /altra/v1/models HTTP/1.1"=>.Some(.Models),
+        "GET /altra/v1/capabilities HTTP/1.1"=>.Some(.Capabilities),
+        "POST /altra/v1/generate HTTP/1.1"=>.Some(.Generate),
+        _=>.None
+    }
+    let host_seen=false
+    let auth_seen=false
+    let authenticated=false
+    let length:Option<u64>=.None
+    let json_seen=false
+    for i in 1..lines.len(){
+        let line=lines[i]
+        if !clean_line(line){return .Reject{status:400}}
+        let .Some(colon):Option<u64>=try line.find(":") else{return .Reject{status:400}}
+        let raw_name=line[0..colon]
+        if !valid_name(raw_name){return .Reject{status:400}}
+        let name=std.text.lower(raw_name)
+        let value=line[colon+1..line.len()].trim()
+        if name=="host" {
+            if host_seen || (value!="127.0.0.1:${port}" && value!="localhost:${port}"){return .Reject{status:400}}
+            host_seen=true
+        }else if name=="authorization"{
+            if auth_seen{return .Reject{status:400}}
+            auth_seen=true
+            authenticated=auth_matches(value,token)
+        }else if name=="content-length"{
+            if length.is_some(){return .Reject{status:400}}
+            let .Some(n)=decimal(value) else{return .Reject{status:400}}
+            if n>BODY_LIMIT{return .Reject{status:413}}
+            length=.Some(n)
+        }else if name=="content-type"{
+            if json_seen || value!="application/json"{return .Reject{status:415}}
+            json_seen=true
+        }else if name=="transfer-encoding" || name=="expect" || name=="upgrade" || name=="content-encoding" || name=="proxy-connection"{
+            return .Reject{status:400}
+        }else if name=="origin" || name=="access-control-request-method" || name=="access-control-request-headers"{
+            return .Reject{status:403}
+        }
+    }
+    if !host_seen{return .Reject{status:400}}
+    if !auth_seen || !authenticated || !valid_token(token){return .Reject{status:401}}
+    let .Some(r)=route else{return .Reject{status:404}}
+    if r==.Generate {
+        if length.is_none(){return .Reject{status:411}}
+        if length==.Some(0){return .Reject{status:400}}
+        if !json_seen{return .Reject{status:415}}
+    }else if (length??0)!=0 {return .Reject{status:400}}
+    let n=length??0
+    if bytes.len()>at+4+n{return .Reject{status:400}}
+    .Ready{head:Head{route:r,body_at:at+4,body_len:n}}
+}
+
+pub struct Generation {
+    pub prompt:Vec<u64>
+    pub steps:u64
+}
+// Strict request object. Duplicate/unknown fields, trailing JSON and invalid
+// token IDs are refused; never silently coerce a request to valid.
+pub fn parse_generation(bytes:[u8])->Option<Generation>{
+    if bytes.len()==0 || bytes.len()>BODY_LIMIT{return .None}
+    let stream=std.json.Cursor.new(bytes)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None)){return .None}
+    let .Ok(kind)=try std.json.Cursor.kind(doc) else{return .None}
+    if !(kind is .Object){return .None}
+    let prompt:Option<Vec<u64>>=.None
+    let steps:Option<u64>=.None
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(field)=next else{break}
+        let key=try std.json.Field.key_str(field)
+        if key==.Ok("input_ids") && prompt.is_none(){
+            let value=field.value
+            let .Ok(array_kind)=try std.json.Cursor.kind(value) else{return .None}
+            if !(array_kind is .Array){return .None}
+            let ids=Vec.new<u64>()
+            while true {
+                let .Ok(elem)=try std.json.Cursor.next_elem(mut value) else{return .None}
+                let .Some(item)=elem else{break}
+                let .Ok(id)=try std.json.Cursor.as_u64(item) else{return .None}
+                if id>=32000 || ids.len()>=PROMPT_LIMIT{return .None}
+                ids.push(id)
+            }
+            if ids.len()==0{return .None}
+            prompt=.Some(move ids)
+        }else if key==.Ok("max_tokens") && steps.is_none(){
+            let .Ok(n)=try std.json.Cursor.as_u64(field.value) else{return .None}
+            if n==0 || n>GENERATION_LIMIT{return .None}
+            steps=.Some(n)
+        }else{return .None}
+    }
+    let .Some(ids)=prompt else{return .None}
+    let .Some(n)=steps else{return .None}
+    .Some(Generation{prompt:move ids,steps:n})
+}
+
+pub struct Reply {pub status:u64, pub json:str}
+pub fn error(status:u64)->Reply {
+    let message=match status {
+        400=>"invalid_request",401=>"unauthorized",403=>"forbidden_origin",404=>"not_found",
+        408=>"request_timeout",411=>"length_required",413=>"request_too_large",415=>"unsupported_media_type",
+        431=>"headers_too_large",503=>"model_unavailable",504=>"inference_deadline",_=>"generation_failed"
+    }
+    Reply{status:status,json:"{\"error\":\"${message}\"}"}
+}
+pub fn wire(reply:Reply)->std.bytes.Bytes {
+    let reason=match reply.status{
+        200=>"OK",400=>"Bad Request",401=>"Unauthorized",403=>"Forbidden",404=>"Not Found",
+        408=>"Request Timeout",411=>"Length Required",413=>"Content Too Large",415=>"Unsupported Media Type",
+        431=>"Request Header Fields Too Large",503=>"Service Unavailable",504=>"Gateway Timeout",_=>"Internal Server Error"
+    }
+    let extra=if reply.status==401{"WWW-Authenticate: Bearer\r\n"}else{""}
+    let text="HTTP/1.1 ${reply.status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${reply.json.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n${extra}\r\n${reply.json}"
+    let out=std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+test "local-http strict head authentication origin host and framing" {
+    let token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let get="GET /health HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAuthorization: Bearer ${token}\r\n"
+    assert parse_head(std.bytes.of_str(get).view_of(),8080,token) is .Incomplete
+    assert parse_head(std.bytes.of_str("${get}\r\n").view_of(),8080,token) is .Ready
+    assert parse_head(std.bytes.of_str("${get}Origin: https://evil.invalid\r\n\r\n").view_of(),8080,token) is .Reject{status:403}
+    assert parse_head(std.bytes.of_str("${get}Content-Length: 1\r\n\r\na").view_of(),8080,token) is .Reject{status:400}
+    assert parse_head(std.bytes.of_str("${get}Transfer-Encoding: chunked\r\n\r\n").view_of(),8080,token) is .Reject{status:400}
+    assert parse_head(std.bytes.of_str("${get}authorization: Bearer ${token}\r\n\r\n").view_of(),8080,token) is .Reject{status:400}
+    assert parse_head(std.bytes.of_str("GET /health HTTP/1.1\r\nHost: attacker.invalid:8080\r\nAuthorization: Bearer ${token}\r\n\r\n").view_of(),8080,token) is .Reject{status:400}
+    assert parse_head(std.bytes.of_str("GET /health HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n").view_of(),8080,token) is .Reject{status:401}
+}
+test "local-http content length strict bounded no pipelining" {
+    let token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let post="POST /altra/v1/generate HTTP/1.1\r\nHost: localhost:8080\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\n"
+    assert parse_head(std.bytes.of_str("${post}Content-Length: 2\r\n\r\n{}").view_of(),8080,token) is .Ready
+    assert parse_head(std.bytes.of_str("${post}\r\n").view_of(),8080,token) is .Reject{status:411}
+    assert parse_head(std.bytes.of_str("${post}Content-Length: +2\r\n\r\n").view_of(),8080,token) is .Reject{status:400}
+    assert parse_head(std.bytes.of_str("${post}Content-Length: 9999999999\r\n\r\n").view_of(),8080,token) is .Reject{status:413}
+    assert parse_head(std.bytes.of_str("${post}Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}").view_of(),8080,token) is .Reject{status:400}
+    assert parse_head(std.bytes.of_str("${post}Content-Length: 2\r\n\r\n{}GET").view_of(),8080,token) is .Reject{status:400}
+    assert parse_head(Vec.filled<u8>(HEAD_LIMIT,65),8080,token) is .Reject{status:431}
+}
+test "local-http JSON strict input IDs limits and duplicate fields" {
+    let .Some(ok)=parse_generation(std.bytes.of_str("{\"input_ids\":[9038,2501],\"max_tokens\":8}").view_of()) else{assert false;return}
+    assert ok.steps==8 && ok.prompt==[9038,2501]
+    for bad in ["{\"input_ids\":[1],\"max_tokens\":0}","{\"input_ids\":[32000],\"max_tokens\":1}","{\"input_ids\":[1],\"max_tokens\":1,\"extra\":0}","{\"input_ids\":[1],\"max_tokens\":1,\"max_tokens\":2}","{\"input_ids\":[1],\"max_tokens\":1}{}","{\"input_ids\":[-1],\"max_tokens\":1}","{\"input_ids\":[],\"max_tokens\":1}"]{
+        assert parse_generation(std.bytes.of_str(bad).view_of()).is_none()
+    }
+}

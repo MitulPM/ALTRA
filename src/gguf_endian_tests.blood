@@ -1,0 +1,59 @@
+namespace altra.gguf
+
+priv fn be_str(mut b:std.bytes.Bytes,s:str) {
+    b.push_u64_be(s.len());b.push_str(s)
+}
+priv fn be_key(mut b:std.bytes.Bytes,s:str,code:u32) {
+    be_str(mut b,s);b.push_u32_be(code)
+}
+priv fn be_fixture(version:u32)->Vec<u8> {
+    let b=std.bytes.Bytes.new()
+    b.push_str("GGUF");b.push_u32_be(version)
+    b.push_u64_be(1);b.push_u64_be(8)
+    be_key(mut b,"general.architecture",8);be_str(mut b,"llama")
+    be_key(mut b,"general.alignment",4);b.push_u32_be(32)
+    be_key(mut b,"test.uint",10);b.push_u64_be(4294967297)
+    be_key(mut b,"test.int",5);b.push_u32_be(4294967294)
+    be_key(mut b,"test.float",6);b.push_u32_be(1069547520) // +1.5
+    be_key(mut b,"test.strings",9);b.push_u32_be(8);b.push_u64_be(2);be_str(mut b,"世界");be_str(mut b,"a")
+    be_key(mut b,"test.floats",9);b.push_u32_be(6);b.push_u64_be(2);b.push_u32_be(1069547520);b.push_u32_be(3223322624) // -2.5
+    be_key(mut b,"test.ints",9);b.push_u32_be(5);b.push_u64_be(2);b.push_u32_be(4294967294);b.push_u32_be(257)
+    be_str(mut b,"token_embd.weight");b.push_u32_be(2);b.push_u64_be(32);b.push_u64_be(2);b.push_u32_be(8);b.push_u64_be(0)
+    while b.len()%32!=0 {b.push_byte(0)}
+    for _ in 0..68 {b.push_byte(0)}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "GGUF v3 BE portable inspection decodes typed metadata and never admits inference" {
+    let bytes=be_fixture(3)
+    let .Ok(h)=inspect_portable_header(bytes,bytes.len()) else {assert false;return}
+    assert h.version==3 && h.big_endian && h.tensor_count==1 && h.metadata_count==8
+    assert h.tensors[0].byte_len==68 && h.tensors[0].offset==bytes.len()-68
+    assert metadata_string(bytes,h,"general.architecture")==.Ok("llama")
+    assert metadata_uint(bytes,h,"test.uint")==.Ok(4294967297)
+    assert metadata_int(bytes,h,"test.int")==.Ok(-2)
+    assert metadata_float(bytes,h,"test.float")==.Ok(1.5)
+    let .Ok(strings)=metadata_strings(bytes,h,"test.strings") else {assert false;return}
+    assert strings[0]=="世界" && strings[1]=="a"
+    let .Ok(floats)=metadata_f32s(bytes,h,"test.floats") else {assert false;return}
+    assert floats[0]==1.5 && floats[1]==-2.5
+    let .Ok(ints)=metadata_i32s(bytes,h,"test.ints") else {assert false;return}
+    assert ints[0]==-2 && ints[1]==257
+    let .Ok(a)=metadata_array(bytes,h,"test.ints") else {assert false;return}
+    assert a.big_endian && a.count==2 && a.element_type==5
+    assert inspect(bytes) is .Err(.UnsupportedVersion)
+    assert inspect_header(bytes,bytes.len()) is .Err(.UnsupportedVersion)
+}
+
+test "GGUF BE legacy version, truncated header and truncated payload reject" {
+    let v2=be_fixture(2)
+    assert inspect_portable_header(v2,v2.len()) is .Err(.UnsupportedVersion)
+    let bytes=be_fixture(3)
+    assert inspect_portable_header(bytes,bytes.len()-1).is_err()
+    for i in 0..bytes.len()-68 {
+        assert inspect_portable_header(bytes[0..i],bytes.len()).is_err()
+    }
+    let bad=bytes.clone()
+    bad[0]=0
+    assert inspect_portable_header(bad,bad.len()) is .Err(.BadMagic)
+}

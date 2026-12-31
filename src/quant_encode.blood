@@ -1,0 +1,198 @@
+// Deterministic scalar packing of finite FP32 rows using the pinned GGML
+// 7b923e60a reference quantization conventions. No full model rewriting,
+// importance matrix, re-quantization, or runtime architecture claims.
+namespace altra.quant_encode
+
+pub fn can_encode(code:u32)->bool {
+    code==0||code==1||code==30||code==2||code==3||code==6||code==7||code==8||code==9
+}
+pub struct Estimate {
+    pub input_fp32_bytes:u64
+    pub output_bytes:u64
+    pub row_bytes:u64
+    pub rows:u64
+    pub elements_per_row:u64
+}
+// Pure overflow-checked dry-run. Exact payload sizes exclude container headers.
+pub fn estimate(code:u32,rows:u64,cols:u64)->Option<Estimate>{
+    if !can_encode(code)||rows==0||cols==0||cols>std.u64.MAX/4{return .None}
+    if rows>std.u64.MAX/(cols*4){return .None}
+    let .Some(stride)=altra.quant_formats.row_bytes(code,cols) else{return .None}
+    if rows>std.u64.MAX/stride{return .None}
+    .Some(Estimate{input_fp32_bytes:rows*cols*4,output_bytes:rows*stride,row_bytes:stride,rows:rows,elements_per_row:cols})
+}
+/// IEEE round-to-nearest, ties-to-even; refuse nonfinite input and output overflow.
+pub fn fp16_bits(x:f32)->u16 fails {altra.cpu.CpuError} {
+    if !std.f32.is_finite(x){fail .NonFiniteInput}
+    let bits=std.f32.to_bits(x)
+    let sign=(bits>>16)&32768
+    let e=(bits>>23)&255
+    let fraction=bits&8388607
+    if e<102{return sign.to_u16()}
+    if e>142{fail .NonFiniteScale}
+    let shift:u32=if e<113{126-e}else{13}
+    let fraction_with_hidden=if e<113{fraction|8388608}else{fraction}
+    let trunc=fraction_with_hidden>>shift
+    let rem=fraction_with_hidden&((1u32<<shift)-1)
+    let tie=1u32<<(shift-1)
+    let rounded=trunc+if rem>tie||(rem==tie&&(trunc&1)!=0){1}else{0}
+    let h=if e<113{rounded}else{(e-112)*1024+rounded}
+    if h>=31744{fail .NonFiniteScale}
+    (sign|h).to_u16()
+}
+pub fn bf16_bits(x:f32)->u16 fails {altra.cpu.CpuError} {
+    if !std.f32.is_finite(x){fail .NonFiniteInput}
+    let bits=std.f32.to_bits(x)
+    let upper=bits>>16
+    let lower=bits&65535
+    let result=upper+if lower>32768||(lower==32768&&(upper&1)!=0){1}else{0}
+    if (result&32640)==32640{fail .NonFiniteScale}
+    result.to_u16()
+}
+priv fn put_u16(mut out:[u8],offset:u64,val:u16) {
+    out[offset]=(val&255).to_u8();out[offset+1]=(val>>8).to_u8()
+}
+priv fn put_u32(mut out:[u8],offset:u64,val:u32) {
+    for i in 0..4{out[offset+i]=((val>>(i*8).to_u32())&255).to_u8()}
+}
+priv fn q8_round(value:f32)->i32 fails {altra.cpu.CpuError} {
+    if !std.f32.is_finite(value)||std.f32.abs(value)>128.0{fail .NonFiniteScale}
+    let mag=std.f32.abs(value)
+    let lo=std.f32.floor(mag)
+    let nearest=lo+if mag-lo>=0.5{1.0}else{0.0}
+    let r=nearest.to_i32()
+    if r>127{fail .NonFiniteScale}
+    if value<0.0{-r}else{r}
+}
+priv fn qn_round(value:f32,max_code:i32)->u8 fails {altra.cpu.CpuError} {
+    if !std.f32.is_finite(value)||value<0.0||value>max_code.to_f32()+2.0{fail .NonFiniteScale}
+    std.num.min(value.to_i32(),max_code).to_u8()
+}
+/// Native reference pack for one exact block. Caller must discard tentative
+/// output on failure. Unsupported encodings refuse; no implicit fallback.
+pub fn encode_block(code:u32,input:[f32],mut out:[u8]) fails {altra.cpu.CpuError} {
+    if !can_encode(code){fail .UnsupportedFormat}
+    let .Some(l)=altra.quant_formats.layout(code) else{fail .UnsupportedFormat}
+    if input.len()!=l.elements||out.len()!=l.bytes{fail .Shape}
+    for x in input{if !std.f32.is_finite(x){fail .NonFiniteInput}}
+    if code==0{put_u32(mut out,0,std.f32.to_bits(input[0]));return}
+    if code==1{put_u16(mut out,0,fp16_bits(input[0])?);return}
+    if code==30{put_u16(mut out,0,bf16_bits(input[0])?);return}
+    let largest:f32=0.0
+    let at_max:f32=0.0
+    let lo=input[0]
+    let hi=input[0]
+    for x in input{
+        if std.f32.abs(x)>largest{largest=std.f32.abs(x);at_max=x}
+        if x<lo{lo=x}
+        if x>hi{hi=x}
+    }
+    if code==8||code==9{
+        let scale=largest/127.0
+        let inverse=if scale!=0.0{1.0/scale}else{0.0}
+        let packed_scale=fp16_bits(scale)?
+        let offset:u64=if code==8{2}else{4}
+        let sum:i32=0
+        for i in 0..32 {
+            let q=q8_round(input[i]*inverse)?
+            out[offset+i]=(if q<0{q+256}else{q}).to_u8()
+            sum+=q
+        }
+        put_u16(mut out,0,packed_scale)
+        if code==9{put_u16(mut out,2,fp16_bits(sum.to_f32()*scale)?)}
+        return
+    }
+    let affine=code==3||code==7
+    let five=code==6||code==7
+    let max_code:i32=if five{31}else{15}
+    let center:f32=if five{16.0}else{8.0}
+    let scale=if affine{(hi-lo)/max_code.to_f32()}else{at_max/(-center)}
+    let inverse=if scale!=0.0{1.0/scale}else{0.0}
+    let d=fp16_bits(scale)?
+    let m=if affine{fp16_bits(lo)?}else{0}
+    let qoff:u64=if affine{4}else{2}
+    let payload=qoff+if five{4}else{0}
+    for k in 0..l.bytes{out[k]=0}
+    put_u16(mut out,0,d)
+    if affine{put_u16(mut out,2,m)}
+    let upper:u32=0
+    for i in 0..32{
+        let shifted=if affine{(input[i]-lo)*inverse+0.5}else{input[i]*inverse+center+0.5}
+        let q=qn_round(shifted,max_code)?
+        let byte=payload+i%16
+        out[byte]|=(q&15)<<(if i>=16{4u8}else{0u8})
+        if five{upper|=((q>>4).to_u32()&1)<<i.to_u32()}
+    }
+    if five{put_u32(mut out,qoff,upper)}
+}
+pub fn encode_row(code:u32,input:[f32],mut out:[u8]) fails {altra.cpu.CpuError} {
+    if !can_encode(code){fail .UnsupportedFormat}
+    let .Some(l)=altra.quant_formats.layout(code) else{fail .UnsupportedFormat}
+    let .Some(bytes)=altra.quant_formats.row_bytes(code,input.len()) else{fail .Shape}
+    if out.len()!=bytes{fail .Shape}
+    for i in 0..input.len()/l.elements {
+        encode_block(code,input[i*l.elements..(i+1)*l.elements],mut out[i*l.bytes..(i+1)*l.bytes])?
+    }
+}
+test "native quant encode scalar ties signed zero subnormal overflow" {
+    assert fp16_bits(std.f32.from_bits(2147483648))?==32768
+    assert fp16_bits(1.00048828125)?==15360
+    assert fp16_bits(1.00146484375)?==15362
+    assert fp16_bits(0.0000000298023223876953125)?==0
+    assert fp16_bits(0.0000000894069671630859375)?==2
+    assert fp16_bits(65504.0)?==31743
+    assert (try fp16_bits(65520.0)).is_err()
+    assert bf16_bits(std.f32.from_bits(1065385984))?==16256
+    assert bf16_bits(std.f32.from_bits(1065451520))?==16258
+    assert bf16_bits(std.f32.from_bits(2147483648))?==32768
+    assert (try bf16_bits(std.f32.from_bits(2139095039))).is_err()
+}
+test "native quant encode dry run and fail closed" {
+    let .Some(e)=estimate(6,2,64) else{assert false;return}
+    assert e.output_bytes==88&&e.input_fp32_bytes==512&&e.row_bytes==44
+    assert estimate(4,1,32).is_none()
+    assert estimate(8,1,31).is_none()
+    assert estimate(1,0,1).is_none()
+    assert estimate(0,2,std.u64.MAX).is_none()
+    let out=Vec.filled<u8>(34,0)
+    let x=Vec.filled<f32>(32,0.0)
+    assert (try encode_row(8,x,mut out[0..33])).is_err()
+    x[7]=std.f32.from_bits(2143289344)
+    assert (try encode_block(8,x,mut out)).is_err()
+    assert (try encode_block(13,x,mut out)).is_err()
+}
+// Out-of-process tooling entry points. Numeric GGML codes are exact;
+// no recipe aliases or artifact write/overwrite. Hex is little endian payload.
+pub fn estimate_cli(raw_code:str,raw_rows:str,raw_cols:str)->u8
+    needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let code=std.num.parse_u64(raw_code)??std.u64.MAX
+    let rows=std.num.parse_u64(raw_rows)??0
+    let cols=std.num.parse_u64(raw_cols)??0
+    if code>std.u32.MAX.to_u64(){return 2}
+    let .Some(e)=estimate(code.to_u32(),rows,cols) else{
+        std.sys.Stdio.eprintln("Unsupported encoding or invalid/overflow tensor dimensions.");return 2
+    }
+    std.sys.Stdio.write_out("{\"schema\":1,\"ggml_type\":${code},\"rows\":${rows},\"cols\":${cols},\"input_fp32_bytes\":${e.input_fp32_bytes},\"output_bytes\":${e.output_bytes},\"row_bytes\":${e.row_bytes},\"payload_only\":true}\n")?
+    0
+}
+pub fn encode_cli(raw_code:str,raw_values:[str])->u8
+    needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let code=std.num.parse_u64(raw_code)??std.u64.MAX
+    if code>std.u32.MAX.to_u64()||raw_values.len()>8192{return 2}
+    let .Some(e)=estimate(code.to_u32(),1,raw_values.len()) else{return 2}
+    let values=Vec.with_capacity<f32>(raw_values.len())
+    for item in raw_values{
+        let raw:Option<f64>=try std.num.parse_f64(item)
+        let .Some(n)=raw else{return 2}
+        let v=n.to_f32()
+        if !std.f32.is_finite(v){return 2}
+        values.push(v)
+    }
+    let out=Vec.filled<u8>(e.output_bytes,0)
+    if (try encode_row(code.to_u32(),values,mut out)).is_err(){
+        std.sys.Stdio.eprintln("Encoding refused (invalid input or nonfinite encoded value).");return 2
+    }
+    let hex=std.enc.hex_str(out)
+    std.sys.Stdio.write_out("{\"schema\":1,\"ggml_type\":${code},\"elements\":${values.len()},\"bytes\":${out.len()},\"payload_hex\":\"${hex}\",\"payload_only\":true}\n")?
+    0
+}

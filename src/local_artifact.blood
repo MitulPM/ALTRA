@@ -1,0 +1,48 @@
+namespace altra.local_artifact
+
+// Native streaming file SHA-256. O(1 MiB) buffer, immutable FD/path snapshot,
+// no subprocess, no model code execution. Expected hash must come from a
+// trusted manifest outside this function. Never accepts a missing hash.
+pub fn valid_sha(text:str)->bool{
+    if text.len()!=64{return false}
+    for i in 0..64{let b=text.byte(i);if !((b>=48&&b<=57)||(b>=97&&b<=102)){return false}}
+    true
+}
+pub struct Fingerprint {pub sha256:str,pub bytes:u64}
+pub fn fingerprint(path:str)->Option<Fingerprint> needs {std.sys.Fs} {
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0{return .None}
+    let sha=std.crypto.Sha256.new()
+    let pos:u64=0
+    while pos<st.len{
+        if std.tasks.scope_cancelled(){return .None}
+        let chunk=std.num.min(st.len-pos,1024*1024)
+        let .Ok(buf)=try std.sys.Fs.read_exact_at(fd,pos,chunk) else{return .None}
+        sha.update(buf)
+        pos+=chunk
+    }
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(Fingerprint{sha256:std.enc.hex_str(sha.finish()),bytes:st.len})
+}
+pub fn verify(path:str,expected:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !valid_sha(expected){std.sys.Stdio.eprintln("Expected a trusted lowercase SHA-256 digest.");return 2}
+    let .Some(result)=fingerprint(path) else{std.sys.Stdio.eprintln("Artifact read refused, cancelled or changed.");return 2}
+    let matches=result.sha256==expected
+    std.sys.Stdio.write_out("{\"schema\":1,\"sha256\":\"${result.sha256}\",\"bytes\":${result.bytes},\"expected_match\":${matches},\"runtime_validated\":false}\n")?
+    if matches{0}else{2}
+}
+test "native file fingerprint matches known digest and rejects invalid expected values"{
+    provide {std.sys.Host}{
+        let d=std.test.TempDir.new()?
+        defer{std.test.TempDir.close_quiet(move d)}
+        let path=d.join("artifact")?
+        std.sys.Fs.write(path,std.bytes.of_str("abc"))?
+        let .Some(f)=fingerprint(path) else{assert false;return}
+        assert f.sha256=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert f.bytes==3
+        assert valid_sha(f.sha256)
+        assert !valid_sha("bad")
+    }
+}

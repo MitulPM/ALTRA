@@ -1,0 +1,50 @@
+namespace altra.quant_cli
+
+pub fn formats()->str {
+    let out="{\"schema\":1,\"evidence\":\"scalar-row-oracle\",\"whole_model_support\":false,\"gpu_supported\":false,\"codes\":["
+    let first=true
+    for code in 0..144 {
+        if altra.quant_formats.layout(code.to_u32()) is .Some(l){
+            if !first{out.push(",")};first=false
+            out.push("{\"code\":${code},\"block_elements\":${l.elements},\"block_bytes\":${l.bytes}}")
+        }
+    }
+    out.push("]}\n")
+    out
+}
+pub fn row_probe(path:str,tensor:str,row:u64)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,altra.cpu.CpuError}{
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let before=std.sys.Fs.stat_fd(fd)?
+    if before.kind!=.File||before.len==0{return 2}
+    let prefix=std.sys.Fs.read_exact_at(fd,0,std.num.min(before.len,16*1024*1024))?
+    let .Ok(h)=altra.gguf.inspect_header(prefix,before.len) else{return 2}
+    for t in h.tensors{
+        if t.name!=tensor{continue}
+        if t.dims.len()!=2||t.dims[0]==0||t.dims[0]>32768||row>=t.dims[1]{return 2}
+        let .Some(n)=altra.quant_formats.row_bytes(t.type_code,t.dims[0]) else{return 2}
+        if n==0||row>std.u64.MAX/n||n>t.byte_len||row*n>t.byte_len-n{return 2}
+        let off=t.offset+row*n
+        if off>before.len||n>before.len-off{return 2}
+        let data=std.sys.Fs.read_exact_at(fd,off,n)?
+        let input=Vec.filled<f32>(t.dims[0],0.0)
+        for i in 0..input.len(){input[i]=((i%17).to_f32()-8.0)/8.0}
+        let out=[0.0f32]
+        altra.quant_formats.matvec(t.type_code,data,input,mut out)?
+        if (try std.sys.Fs.stat_fd(fd))!=.Ok(before)||(try std.sys.Fs.lstat(path))!=.Ok(before){return 2}
+        std.sys.Stdio.write_out("{\"schema\":1,\"evidence\":\"actual-packed-row-execution\",\"tensor\":${std.json.encode(tensor)},\"row\":${row},\"columns\":${t.dims[0]},\"type_code\":${t.type_code},\"bytes_read\":${n},\"scalar_dot\":${out[0]},\"whole_model_validated\":false}\n")?
+        return 0
+    }
+    2
+}
+test "parser and executable scalar layout agree for every row codec" {
+    let n:u64=0
+    for code in 0..144{
+        if altra.quant_formats.layout(code.to_u32()) is .Some(a){
+            let .Some(b)=altra.gguf.block_layout(code.to_u32()) else{assert false;return}
+            assert a.elements==b.elements&&a.bytes==b.bytes
+            n+=1
+        }
+    }
+    assert n==32
+}

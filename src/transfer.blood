@@ -521,3 +521,302 @@ pub fn cancel_pending_key(mut e:Executor,key:altra.policy.ExpertKey)->bool fails
     }
     false
 }
+// Experimental one-stage asynchronous read-ahead. Default executor remains
+// synchronous. Parent owns every queue/cache/ledger transition and the
+// original Source. A scoped worker borrows only its FD and preallocated
+// payload behind a mutex; no raw FD escape or detached/cancelled buffer use.
+@derive(Copy,Eq)
+pub enum OverlapMode {
+    NoWork
+    SerialDisabled
+    SerialNoPool
+    SerialBudgetRefused
+    WorkerJoined
+}
+@derive(Copy,Eq)
+pub struct OverlapSample {
+    pub mode:OverlapMode
+    pub io_start_ns:u64
+    pub io_end_ns:u64
+    pub work_start_ns:u64
+    pub work_end_ns:u64
+    pub interval_overlap_ns:u64
+    pub worker_claim_bytes:u64
+    pub discarded_for_deadline:bool
+}
+pub struct OverlapResult<T> {
+    pub outcome:ExecutionOutcome
+    pub sample:OverlapSample
+    pub work:T
+}
+@derive(Copy)
+priv struct WorkerRead {
+    report:ReadReport
+    started:u64
+    ended:u64
+}
+priv fn overlapped_read(fd:std.os.BorrowedFd,offset:u64,chunk:u64,digest:[u8;32],mut dest:[u8])->WorkerRead
+    needs {std.os.Libc,std.sys.Clock} {
+    let started=std.sys.Clock.now()
+    let actual:u64=0
+    let status:ReadStatus=.Exact
+    while actual<dest.len() {
+        if std.tasks.scope_cancelled(){status=.Cancelled;break}
+        let count=std.num.min(chunk,dest.len()-actual)
+        let result=try fd.pread(mut dest[actual..actual+count],offset+actual)
+        if result is .Ok(n) {
+            if n==0 {status=.ShortRead;break}
+            if n>count{status=.IoFailure;break}
+            actual+=n
+        } else {status=.IoFailure;break}
+    }
+    if status==.Exact&&std.tasks.scope_cancelled(){status=.Cancelled}
+    if status==.Exact&&std.crypto.sha256(dest)!=digest{status=.DigestMismatch}
+    if status!=.Exact{wipe(mut dest)}
+    WorkerRead{report:ReadReport{status,actual_bytes:actual},started,ended:std.sys.Clock.now()}
+}
+priv fn intersect(a:u64,b:u64,c:u64,d:u64)->u64 {
+    let start=std.num.max(a,c)
+    let end=std.num.min(b,d)
+    if end>start{end-start}else{0}
+}
+priv fn no_worker<T>(outcome:ExecutionOutcome,mode:OverlapMode,work:()->T from {})->OverlapResult<T>
+    needs {std.sys.Clock} {
+    let begin=std.sys.Clock.now()
+    let value=work()
+    let end=std.sys.Clock.now()
+    OverlapResult<T>{outcome,sample:OverlapSample{mode,io_start_ns:0,io_end_ns:0,work_start_ns:begin,
+        work_end_ns:end,interval_overlap_ns:0,worker_claim_bytes:0,discarded_for_deadline:false},work:move value}
+}
+priv fn serial_overlap<T>(mut e:Executor,source:Source,now_ns:u64,options:DispatchOptions,mode:OverlapMode,
+    work:()->T from {})->OverlapResult<T>
+    needs {std.sys.Fs,std.os.Libc,std.sys.Clock} fails {TransferError,altra.policy.AdmissionError} {
+    let start=std.sys.Clock.now()
+    let outcome=execute_next(mut e,source,now_ns,options)?
+    let end=std.sys.Clock.now()
+    let r=no_worker(outcome,mode,work)
+    r.sample.io_start_ns=start
+    r.sample.io_end_ns=end
+    r
+}
+pub fn overlap_worker_bytes()->u64 {9*1024*1024} // 8 MiB PoolTasks stack plus conservative control allowance.
+pub fn execute_next_overlapped<T>(mut e:Executor,source:Source,now_ns:u64,options:DispatchOptions,
+    enabled:bool,work:()->T from {})->OverlapResult<T>
+    needs {std.sys.Fs,std.os.Libc,std.sys.Clock,std.tasks.Tasks} fails {TransferError,altra.policy.AdmissionError} {
+    let dispatch_opts=DispatchOptions{allow_speculation:options.allow_speculation,
+        cancelled_before_io:options.cancelled_before_io||std.tasks.scope_cancelled()}
+    if !enabled{return serial_overlap(mut e,source,now_ns,dispatch_opts,.SerialDisabled,work)?}
+    if std.tasks.Tasks.width()<2{return serial_overlap(mut e,source,now_ns,dispatch_opts,.SerialNoPool,work)?}
+    let worker_bytes=overlap_worker_bytes()
+    let worker_claim=try altra.policy.reserve(mut e.ledger,altra.policy.Bytes{host:worker_bytes,device:0,pinned:0},.Optional)
+    let .Ok(worker)=worker_claim else{return serial_overlap(mut e,source,now_ns,dispatch_opts,.SerialBudgetRefused,work)?}
+    errdefer{let _retired:Option<()>=try altra.policy.retire(mut e.ledger,worker)}
+    let dispatch=altra.policy.queue_next(mut e.queue,now_ns,options.allow_speculation)?
+    match dispatch {
+        .Empty=>{
+            altra.policy.retire(mut e.ledger,worker)?
+            no_worker(.Idle,.NoWork,work)
+        }
+        .Expired(d)=>{
+            altra.policy.cache_retire(mut e.cache,mut e.ledger,d.publication)?
+            prune(mut e)
+            altra.policy.retire(mut e.ledger,worker)?
+            no_worker(.Expired(d.publication),.NoWork,work)
+        }
+        .Work(d)=>{
+            if dispatch_opts.cancelled_before_io||std.tasks.scope_cancelled(){
+                settle_unstarted(mut e,d)?
+                altra.policy.retire(mut e.ledger,worker)?
+                return no_worker(.Finished{publication:d.publication,report:ReadReport{status:.Cancelled,actual_bytes:0},cached:false},.NoWork,work)
+            }
+            let binding=try binding_index(e,d.publication)
+            let .Ok(i)=binding else {settle_unstarted(mut e,d)?;fail .MissingBinding}
+            if !range_fits(source,e.bindings[i].range,e.limits)||e.bindings[i].range.length!=d.bytes {
+                settle_unstarted(mut e,d)?
+                fail .BadRange
+            }
+            if !same_snapshot(source) {
+                settle_unstarted(mut e,d)?
+                altra.policy.retire(mut e.ledger,worker)?
+                return no_worker(.Finished{publication:d.publication,report:ReadReport{status:.ChangedSource,actual_bytes:0},cached:false},.NoWork,work)
+            }
+            let deadline=altra.policy.queue_deadline(e.queue,d.id)?
+            let buffer=std.sync.Mutex.new(Vec.filled<u8>(d.bytes,0))
+            let pending=try altra.policy.cache_begin_load(mut e.cache,mut e.ledger,d.publication)
+            let .Ok(fence)=pending else{
+                let _drop=std.sync.Mutex.into_inner(move buffer)
+                settle_unstarted(mut e,d)?
+                fail .WrongStage
+            }
+            let fd=source.fd.borrow()
+            let offset=e.bindings[i].range.offset
+            let digest=e.bindings[i].range.digest
+            let chunk=e.limits.chunk_bytes
+            let result=scope {
+                let task=fork {
+                    buffer.with {mut bytes=>overlapped_read(fd,offset,chunk,digest,mut bytes)}
+                }
+                let work_start=std.sys.Clock.now()
+                let value=work()
+                let work_end=std.sys.Clock.now()
+                let loaded=std.tasks.Task.join_ok(move task)
+                (loaded,work_start,work_end,move value,std.tasks.scope_cancelled())
+            }
+            let (loaded,work_start,work_end,value,cancelled)=move result
+            let data=std.sync.Mutex.into_inner(move buffer)
+            let read=loaded.report
+            // Do not publish even exact bytes if source changed or the caller
+            // cancelled during foreground work. Late speculation expires.
+            if cancelled||std.tasks.scope_cancelled(){
+                read=failed_read(mut data,.Cancelled,read.actual_bytes)
+            } else if !same_snapshot(source){
+                read=failed_read(mut data,.ChangedSource,read.actual_bytes)
+            }
+            let stale=d.priority==.Speculative&&std.sys.Clock.now()>=deadline
+            let cached=altra.policy.settle_cache_transfer(mut e.queue,mut e.cache,mut e.ledger,
+                altra.policy.TransferReceipt{id:d.id,publication:d.publication,actual_bytes:read.actual_bytes,
+                    success:read.status==.Exact&&!stale},fence)?
+            if cached{e.payloads.push(Payload{publication:d.publication,data:move data})}
+            prune(mut e)
+            altra.policy.retire(mut e.ledger,worker)?
+            OverlapResult<T>{outcome:.Finished{publication:d.publication,report:read,cached},
+                sample:OverlapSample{mode:.WorkerJoined,io_start_ns:loaded.started,io_end_ns:loaded.ended,
+                    work_start_ns:work_start,work_end_ns:work_end,
+                    interval_overlap_ns:intersect(loaded.started,loaded.ended,work_start,work_end),
+                    worker_claim_bytes:worker_bytes,discarded_for_deadline:stale},work:move value}
+        }
+    }
+}
+
+priv fn overlap_fixture(capacity:u64)->Executor fails {TransferError,altra.policy.AdmissionError}{
+    let budget=altra.policy.Budget{topology:.Discrete,
+        capacity:altra.policy.Bytes{host:capacity,device:0,pinned:0},
+        headroom:altra.policy.zero_bytes(),mandatory_min:altra.policy.zero_bytes()}
+    executor_new(7,move budget,4,5,10,5,2,10,1,5,limits_fixture())?
+}
+test "S12 one-stage worker joins and exact mandatory transfer retains checked cache authority"{
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks}{
+        let dir=std.test.TempDir.with_prefix("altra-overlap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("weights.bin")?
+        std.sys.Fs.write(path,std.bytes.of_str("abcdefghij"))?
+        let source=open_source(path,7,10)?
+        defer close_source(move source)
+        let e=overlap_fixture(overlap_worker_bytes()+20)?
+        assert enqueue(mut e,source,range_a(),hint(.Speculative),cost_fixture(2),0,1,true)? is .Queued(_)
+        assert enqueue(mut e,source,range_b(),hint(.Mandatory),cost_fixture(2),0,1,true)? is .Queued(_)
+        let result=execute_next_overlapped(mut e,source,10,dispatch_options(false),true){=> 11u64}?
+        assert result.work==11
+        if std.tasks.Tasks.width()>=2{assert result.sample.mode==.WorkerJoined&&result.sample.worker_claim_bytes==overlap_worker_bytes()}
+        let .Finished{publication:_,report,cached}=result.outcome else{assert false;return}
+        assert cached&&report.status==.Exact&&report.actual_bytes==4
+        let .Ready(b)=checkout(mut e,fixture_key(1))? else{assert false;return}
+        assert checkout_bytes(e,b)?==std.bytes.of_str("ghij")
+        release_checkout(mut e,b,.Decode,true)?
+        assert cache_bytes(e)?==9&&payload_bytes_owned(e)?==4
+        assert altra.policy.claimed(e.ledger,.Optional)?.host==9
+        assert queue_count(e)==1
+    }
+}
+test "S12 async budget refusal falls back to serial without extra allocation"{
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks}{
+        let dir=std.test.TempDir.with_prefix("altra-overlap-budget")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("weights.bin")?
+        std.sys.Fs.write(path,std.bytes.of_str("abcdefghij"))?
+        let source=open_source(path,7,10)?
+        defer close_source(move source)
+        let e=overlap_fixture(20)?
+        assert enqueue(mut e,source,range_a(),hint(.Mandatory),cost_fixture(2),0,1,true)? is .Queued(_)
+        let x=execute_next_overlapped(mut e,source,10,dispatch_options(false),true){=>77u64}?
+        assert x.sample.mode==.SerialBudgetRefused||x.sample.mode==.SerialNoPool
+        assert x.work==77&&x.sample.interval_overlap_ns==0&&x.sample.worker_claim_bytes==0
+        assert x.outcome is .Finished{cached:true,..}
+        assert altra.policy.claimed(e.ledger,.Optional)?.host==5
+    }
+}
+test "S12 async digest failure never publishes and releases held fence and extra claim"{
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks}{
+        let dir=std.test.TempDir.with_prefix("altra-overlap-digest")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("weights.bin")?
+        std.sys.Fs.write(path,std.bytes.of_str("abcdefghij"))?
+        let source=open_source(path,7,10)?
+        defer close_source(move source)
+        let e=overlap_fixture(overlap_worker_bytes()+20)?
+        let invalid=range_a()
+        invalid.digest[0]=0
+        assert enqueue(mut e,source,move invalid,hint(.Mandatory),cost_fixture(2),0,1,true)? is .Queued(_)
+        let x=execute_next_overlapped(mut e,source,10,dispatch_options(false),true){=>7u64}?
+        let .Finished{publication:_,report,cached}=x.outcome else{assert false;return}
+        assert !cached&&report.status==.DigestMismatch&&report.actual_bytes==5
+        assert altra.policy.claimed(e.ledger,.Optional)?.host==0
+        assert cache_bytes(e)?==0&&payload_bytes_owned(e)?==0&&queue_count(e)==0
+        assert queue_stats(e).wasted_bytes==5
+    }
+}
+test "S12 async source mutation during foreground work retires exact-but-stale payload"{
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks}{
+        if std.tasks.Tasks.width()<2{return}
+        let dir=std.test.TempDir.with_prefix("altra-overlap-mutation")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("weights.bin")?
+        std.sys.Fs.write(path,std.bytes.of_str("abcdefghij"))?
+        let source=open_source(path,7,10)?
+        defer close_source(move source)
+        let e=overlap_fixture(overlap_worker_bytes()+20)?
+        assert enqueue(mut e,source,range_a(),hint(.Mandatory),cost_fixture(2),0,1,true)? is .Queued(_)
+        let x=execute_next_overlapped(mut e,source,10,dispatch_options(false),true){=>
+            (try std.sys.Fs.write(path,std.bytes.of_str("abc"))).is_ok()
+        }?
+        assert x.work&&x.sample.mode==.WorkerJoined
+        let .Finished{publication:_,report,cached}=x.outcome else{assert false;return}
+        assert !cached&&report.status==.ChangedSource
+        assert payload_bytes_owned(e)?==0&&cache_bytes(e)?==0&&queue_count(e)==0
+        assert altra.policy.claimed(e.ledger,.Optional)?.host==0
+    }
+}
+test "S12 scope cancellation while worker outstanding does not publish"{
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks}{
+        if std.tasks.Tasks.width()<2{return}
+        let dir=std.test.TempDir.with_prefix("altra-overlap-cancel")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("weights.bin")?
+        std.sys.Fs.write(path,std.bytes.of_str("abcdefghij"))?
+        let source=open_source(path,7,10)?
+        defer close_source(move source)
+        let e=overlap_fixture(overlap_worker_bytes()+20)?
+        assert enqueue(mut e,source,range_a(),hint(.Mandatory),cost_fixture(2),0,1,true)? is .Queued(_)
+        scope {
+            let token=std.tasks.scope_token()
+            let x=execute_next_overlapped(mut e,source,10,dispatch_options(false),true){=>
+                token.cancel()
+                7u64
+            }?
+            assert x.work==7
+            let .Finished{publication:_,report,cached}=x.outcome else{assert false;return}
+            assert !cached&&report.status==.Cancelled
+        }
+        assert payload_bytes_owned(e)?==0&&cache_bytes(e)?==0&&queue_count(e)==0
+        assert altra.policy.claimed(e.ledger,.Optional)?.host==0
+    }
+}
+test "S12 late speculative completion is not cache-eligible"{
+    provide {std.sys.Host,std.os.Libc,std.tasks.PoolTasks}{
+        if std.tasks.Tasks.width()<2{return}
+        let dir=std.test.TempDir.with_prefix("altra-overlap-late")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("weights.bin")?
+        std.sys.Fs.write(path,std.bytes.of_str("abcdefghij"))?
+        let source=open_source(path,7,10)?
+        defer close_source(move source)
+        let e=overlap_fixture(overlap_worker_bytes()+20)?
+        let h=hint(.Speculative) // dispatch at synthetic logical time 10; wall clock definitely later than deadline 100 ns
+        assert enqueue(mut e,source,range_a(),h,cost_fixture(2),0,1,true)? is .Queued(_)
+        let x=execute_next_overlapped(mut e,source,10,dispatch_options(false),true){=>0u64}?
+        let .Finished{publication:_,report,cached}=x.outcome else{assert false;return}
+        assert x.sample.discarded_for_deadline&&!cached&&report.status==.Exact
+        assert queue_stats(e).wasted_bytes==5&&payload_bytes_owned(e)?==0&&cache_bytes(e)?==0
+        assert altra.policy.claimed(e.ledger,.Optional)?.host==0
+    }
+}

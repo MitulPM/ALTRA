@@ -1,0 +1,245 @@
+namespace altra.sampling_cli
+
+// Native, bounded CPU generation adapter for the two v8 admitted model
+// families. Raw token IDs as input; JSON-lines output. Decoded bytes are
+// hex-encoded so incomplete UTF-8 token boundaries are never corrupted.
+pub fn usage()->str {
+    "altra sample-ids <tiny|lfm> <model> <steps> [--seed N] [--temperature F] [--top-k N] [--top-p F] [--min-p F] [--typical-p F] [--top-n-sigma F] [--repeat-penalty F] [--presence-penalty F] [--frequency-penalty F] [--repeat-last-n N] [--bias ID:F] [--ban-token ID] [--ignore-eos] [--stop-hex HEX] [--top-logprobs N] [--deadline-ms N] [--fast] -- <prompt IDs...>"
+}
+priv struct Options {
+    cfg:altra.sampling.Config
+    seed:u64
+    ignore_eos:bool
+    fast:bool
+    deadline_ms:u64
+    top_logprobs:u64
+    biases:Vec<altra.sampling.Bias>
+    banned:Vec<u64>
+    stops:Vec<Vec<u8>>
+    tokens:Vec<u64>
+}
+priv fn parse(raw:[str],vocabulary:u64,steps:u64)->Option<Options> {
+    if raw.len()>2048 || steps==0 || steps>128 {return .None}
+    let options=Options{cfg:altra.sampling.defaults(),seed:0,ignore_eos:false,fast:false,
+        deadline_ms:0,top_logprobs:0,biases:Vec.new<altra.sampling.Bias>(),banned:Vec.new<u64>(),
+        stops:Vec.new<Vec<u8>>(),tokens:Vec.new<u64>()}
+    let seen=Set.new<str>()
+    let i:u64=0
+    let delimiter=false
+    while i<raw.len() {
+        let arg=raw[i]
+        i+=1
+        if arg=="--" {delimiter=true;break}
+        if arg!="--bias" && arg!="--ban-token" && arg!="--stop-hex" {
+            if !seen.insert(arg.clone()) {return .None}
+        }
+        if arg=="--ignore-eos" {options.ignore_eos=true;continue}
+        if arg=="--fast" {options.fast=true;continue}
+        if i>=raw.len(){return .None}
+        let value=raw[i]
+        i+=1
+        if arg=="--bias" {
+            let fields=value.split(":")
+            if fields.len()!=2 {return .None}
+            let n:Option<u64>=try std.num.parse_u64(fields[0])
+            let x:Option<f64>=try std.num.parse_f64(fields[1])
+            let .Some(id)=n else{return .None}
+            let .Some(amount)=x else{return .None}
+            options.biases.push(altra.sampling.Bias{token:id,amount:amount})
+        } else if arg=="--ban-token" {
+            let n:Option<u64>=try std.num.parse_u64(value)
+            let .Some(id)=n else{return .None}
+            options.banned.push(id)
+        } else if arg=="--stop-hex" {
+            if value.len()==0 || value.len()>2048 {return .None}
+            let .Ok(bytes)=try std.enc.hex_decode_vec(value) else{return .None}
+            options.stops.push(move bytes)
+        } else if arg=="--seed" || arg=="--top-k" || arg=="--repeat-last-n" || arg=="--top-logprobs" || arg=="--deadline-ms" {
+            let parsed:Option<u64>=try std.num.parse_u64(value)
+            let .Some(n)=parsed else{return .None}
+            if arg=="--seed" {options.seed=n}
+            if arg=="--top-k" {options.cfg.top_k=n}
+            if arg=="--repeat-last-n" {options.cfg.repeat_last_n=n}
+            if arg=="--top-logprobs" {options.top_logprobs=n}
+            if arg=="--deadline-ms" {options.deadline_ms=n}
+        } else {
+            let parsed:Option<f64>=try std.num.parse_f64(value)
+            let .Some(n)=parsed else{return .None}
+            if arg=="--temperature" {options.cfg.temperature=n}
+            else if arg=="--top-p" {options.cfg.top_p=n}
+            else if arg=="--min-p" {options.cfg.min_p=n}
+            else if arg=="--typical-p" {options.cfg.typical_p=n}
+            else if arg=="--top-n-sigma" {options.cfg.top_n_sigma=.Some(n)}
+            else if arg=="--repeat-penalty" {options.cfg.repetition_penalty=n}
+            else if arg=="--presence-penalty" {options.cfg.presence_penalty=n}
+            else if arg=="--frequency-penalty" {options.cfg.frequency_penalty=n}
+            else {return .None}
+        }
+    }
+    if !delimiter || i>=raw.len() || raw.len()-i>128 || raw.len()-i+steps>129
+        || options.top_logprobs>20 || options.deadline_ms>3600000 {return .None}
+    for j in i..raw.len() {
+        let parsed:Option<u64>=try std.num.parse_u64(raw[j])
+        let .Some(id)=parsed else{return .None}
+        if id>=vocabulary {return .None}
+        options.tokens.push(id)
+    }
+    if (try altra.sampling.validate(options.cfg,vocabulary,options.biases,options.banned)).is_err(){return .None}
+    if (try altra.sampling.stop_buffer(options.stops)).is_err(){return .None}
+    .Some(move options)
+}
+priv fn emit_config(o:Options,kind:str) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let sigma=match o.cfg.top_n_sigma {.Some(n)=>"$n",.None=>"null"}
+    let obj="{\"type\":\"config\",\"schema\":1,\"model\":\"$kind\",\"seed\":${o.seed},\"generation_mode\":\"${if o.cfg.temperature==0.0 {"greedy"}else{"seeded"}}\",\"stochastic_filters_active\":${if o.cfg.temperature==0.0 {"false"}else{"true"}},\"temperature\":${o.cfg.temperature},\"top_k\":${o.cfg.top_k},\"top_p\":${o.cfg.top_p},\"min_p\":${o.cfg.min_p},\"typical_p\":${o.cfg.typical_p},\"top_n_sigma\":$sigma,\"repetition_penalty\":${o.cfg.repetition_penalty},\"presence_penalty\":${o.cfg.presence_penalty},\"frequency_penalty\":${o.cfg.frequency_penalty},\"repeat_last_n\":${o.cfg.repeat_last_n},\"ignore_eos\":${if o.ignore_eos {"true"}else{"false"}},\"fast\":${if o.fast {"true"}else{"false"}},\"deadline_ms\":${o.deadline_ms},\"bias_count\":${o.biases.len()},\"ban_count\":${o.banned.len()},\"stop_count\":${o.stops.len()},\"sampler_order\":\"bias,penalties,temperature,sigma,top_k,min_p,top_p,typical\",\"probability_distribution\":\"post_filter\"}\n"
+    std.sys.Stdio.write_out(obj)?
+}
+priv fn emit_token(c:altra.sampling.Candidate,d:[altra.sampling.Candidate],visible:[u8],n:u64)
+    needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let pairs="["
+    for i in 0..std.num.min(d.len(),n) {
+        if i>0 {pairs.push(",")}
+        pairs.push("{\"id\":${d[i].token},\"logprob\":${d[i].log_probability}}")
+    }
+    pairs.push("]")
+    std.sys.Stdio.write_out("{\"type\":\"token\",\"id\":${c.token},\"logprob\":${c.log_probability},\"probability\":${c.probability},\"top_logprobs\":$pairs,\"visible_hex\":\"${std.enc.hex_str(visible)}\"}\n")?
+}
+priv fn emit_finish(reason:str,committed:u64,tail:[u8]) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out("{\"type\":\"finish\",\"reason\":\"$reason\",\"generated_tokens\":$committed,\"visible_hex\":\"${std.enc.hex_str(tail)}\"}\n")?
+}
+priv fn cancelled(w:std.sys.SignalWatcher,start:u64,limit:u64,phase:str,committed:u64)
+    ->Option<u8> needs {std.sys.Signals,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
+    if altra.cancel.inspect(w,start,limit)? is .Some(stop) {
+        emit_finish("cancelled",committed,[])?
+        return .Some(altra.cancel.cancelled(stop,phase,committed))
+    }
+    .None
+}
+
+priv fn run_tiny(path:str,steps:u64,o:Options)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.sampling.SamplingError} {
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watch)}
+    let start=std.sys.Clock.now()
+    let limit=o.deadline_ms*1000000
+    if cancelled(watch,start,limit,"loading",0)? is .Some(code){return code}
+    let data=altra.session.open(path,64*1024*1024,16*1024*1024)?
+    defer {let closed:Option<()>=try altra.session.close(move data);if closed.is_none(){std.sys.Stdio.eprintln("Sampling mapping cleanup failed")}}
+    let bytes=altra.session.view_of(data)
+    let .Ok(header)=altra.gguf.inspect(bytes) else {return 2}
+    altra.reference.validate_model(bytes,header)?
+    let tokenizer=altra.tokenizer.load(bytes,header)?
+    let state=altra.reference.state_new()
+    let history=o.tokens.clone()
+    let rng=altra.sampling.seeded(o.seed)
+    let stops=altra.sampling.stop_buffer(o.stops)?
+    let logits=Vec.new<f32>()
+    emit_config(o,"tiny")?
+    for tok in o.tokens {
+        if cancelled(watch,start,limit,"prefill",0)? is .Some(code){return code}
+        logits=altra.reference.step(bytes,header,mut state,tok,o.fast)?
+        if cancelled(watch,start,limit,"prefill",0)? is .Some(code){return code}
+    }
+    for i in 0..steps {
+        if cancelled(watch,start,limit,"decode",i)? is .Some(code){return code}
+        let d=Vec.new<altra.sampling.Candidate>()
+        let c=altra.sampling.Candidate{token:0,probability:0.0,log_probability:0.0}
+        if o.top_logprobs>0 {
+            d=altra.sampling.distribution(logits,history,o.cfg,o.biases,o.banned)?
+            c=altra.sampling.draw(mut rng,d)?
+        } else {
+            c=altra.sampling.sample(mut rng,logits,history,o.cfg,o.biases,o.banned)?
+        }
+        let piece=altra.tokenizer.decode(tokenizer,[c.token])?
+        let chunk=altra.sampling.stop_push(mut stops,piece.view_of())?
+        if cancelled(watch,start,limit,"decode",i)? is .Some(code){return code}
+        emit_token(c,d,chunk.visible,o.top_logprobs)?
+        history.push(c.token)
+        if chunk.stopped {emit_finish("stop_sequence",i+1,[])?;return 0}
+        if c.token==2 && !o.ignore_eos {emit_finish("eos",i+1,altra.sampling.stop_finish(mut stops)?)?;return 0}
+        if i+1==steps {emit_finish("length",i+1,altra.sampling.stop_finish(mut stops)?)?;return 0}
+        logits=altra.reference.step(bytes,header,mut state,c.token,o.fast)?
+    }
+    2
+}
+
+priv fn run_lfm(path:str,steps:u64,o:Options)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError,altra.sampling.SamplingError} {
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watch)}
+    let start=std.sys.Clock.now()
+    let limit=o.deadline_ms*1000000
+    if cancelled(watch,start,limit,"loading",0)? is .Some(code){return code}
+    let data=altra.session.open(path,3*1024*1024*1024,256*1024*1024)?
+    let p=altra.lfm.program_compile(move data)?
+    defer {let closed:Option<()>=try altra.lfm.program_close(move p);if closed.is_none(){std.sys.Stdio.eprintln("Sampling mapping cleanup failed")}}
+    let bytes=altra.lfm.program_view(p)
+    let header=altra.lfm.program_header(p)
+    let .Ok(tokenizer)=altra.lfmtokenizer.load(bytes,header) else{return 2}
+    let state=altra.lfm.state_new(128)?
+    let history=o.tokens.clone()
+    let rng=altra.sampling.seeded(o.seed)
+    let stops=altra.sampling.stop_buffer(o.stops)?
+    let logits=Vec.new<f32>()
+    emit_config(o,"lfm")?
+    for tok in o.tokens {
+        if cancelled(watch,start,limit,"prefill",0)? is .Some(code){return code}
+        logits=altra.lfm.step_compiled(p,mut state,tok,o.fast,1)?
+        if cancelled(watch,start,limit,"prefill",0)? is .Some(code){return code}
+    }
+    for i in 0..steps {
+        if cancelled(watch,start,limit,"decode",i)? is .Some(code){return code}
+        let d=Vec.new<altra.sampling.Candidate>()
+        let c=altra.sampling.Candidate{token:0,probability:0.0,log_probability:0.0}
+        if o.top_logprobs>0 {
+            d=altra.sampling.distribution(logits,history,o.cfg,o.biases,o.banned)?
+            c=altra.sampling.draw(mut rng,d)?
+        } else {
+            c=altra.sampling.sample(mut rng,logits,history,o.cfg,o.biases,o.banned)?
+        }
+        let .Ok(piece)=altra.lfmtokenizer.decode_bytes(tokenizer,[c.token],false) else{return 2}
+        let chunk=altra.sampling.stop_push(mut stops,piece)?
+        if cancelled(watch,start,limit,"decode",i)? is .Some(code){return code}
+        emit_token(c,d,chunk.visible,o.top_logprobs)?
+        history.push(c.token)
+        if chunk.stopped {emit_finish("stop_sequence",i+1,[])?;return 0}
+        if c.token==tokenizer.eos_id && !o.ignore_eos {emit_finish("eos",i+1,altra.sampling.stop_finish(mut stops)?)?;return 0}
+        if i+1==steps {emit_finish("length",i+1,altra.sampling.stop_finish(mut stops)?)?;return 0}
+        logits=altra.lfm.step_compiled(p,mut state,c.token,o.fast,1)?
+    }
+    2
+}
+
+pub fn run(kind:str,path:str,steps:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.lfm.LfmError,altra.sampling.SamplingError} {
+    if kind!="tiny" && kind!="lfm" {std.sys.Stdio.eprintln("Unsupported model kind.");return 2}
+    let .Some(o)=parse(raw,if kind=="tiny" {32000} else {128000},steps) else {
+        std.sys.Stdio.eprintln("Invalid sampling arguments. ${usage()}")
+        return 2
+    }
+    if kind=="tiny" {return run_tiny(path,steps,o)?}
+    run_lfm(path,steps,o)?
+}
+
+test "sampling CLI rejects duplicate, malformed and invalid inputs before loading" {
+    assert parse(["--seed","1","--seed","2","--","1"],32000,2).is_none()
+    assert parse(["--temperature","0.4","--top-p","1.5","--","1"],32000,2).is_none()
+    assert parse(["--ban-token","32000","--","1"],32000,2).is_none()
+    assert parse(["--stop-hex","abz","--","1"],32000,2).is_none()
+    assert parse(["--top-logprobs","21","--","1"],32000,2).is_none()
+    assert parse(["--","1"],32000,128).is_some()
+    assert parse(["--","1","2"],32000,128).is_none()
+    assert parse(["--seed","1","1"],32000,2).is_none()
+}
+test "sampling CLI parses all effective options and histories" {
+    let .Some(o)=parse(["--seed","42","--temperature","0.8","--top-k","10","--top-p","0.9",
+        "--min-p","0.01","--typical-p","0.75","--top-n-sigma","2","--repeat-penalty","1.1",
+        "--presence-penalty","0.1","--frequency-penalty","0.3","--repeat-last-n","20",
+        "--bias","2:0.5","--ban-token","3","--ignore-eos","--stop-hex","c3a9","--top-logprobs","5",
+        "--deadline-ms","1200","--fast","--","1","2"],32000,2) else{assert false;return}
+    assert o.seed==42 && o.cfg.top_k==10 && o.cfg.top_n_sigma==.Some(2.0)
+    assert o.cfg.repeat_last_n==20 && o.tokens==[1,2] && o.stops[0]==[195,169]
+    assert o.ignore_eos && o.fast && o.deadline_ms==1200 && o.top_logprobs==5
+}

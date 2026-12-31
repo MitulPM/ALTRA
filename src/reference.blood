@@ -20,6 +20,13 @@ pub struct Span {
     pub type_code: u32
 }
 
+@derive(Copy, std.Eq)
+pub enum Arithmetic {
+    F32Scalar
+    F32Simd
+    X86Q8Activation
+}
+
 pub struct State {
     pub position: u64
     pub keys: Vec<f32>
@@ -79,10 +86,12 @@ priv fn span(data: [u8], t: Span) -> [u8] fails { ReferenceError } {
     data[t.offset..t.offset + t.len]
 }
 
-priv fn multiply(data: [u8], header: altra.gguf.ModelHeader, name: str, input: [f32], rows: u64, fast: bool) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
+priv fn multiply(data: [u8], header: altra.gguf.ModelHeader, name: str, input: [f32], rows: u64, arithmetic: Arithmetic) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
     let t = tensor(header, name, input.len(), rows)?
     let result = Vec.filled<f32>(rows, 0.0)
-    if fast && t.type_code == 8 {
+    if arithmetic == .X86Q8Activation && t.type_code == 8 {
+        altra.tiny_quant.matvec_q8_0_activations(span(data, t)?, input, mut result)?
+    } else if arithmetic == .F32Simd && t.type_code == 8 {
         altra.cpu.matvec_q8_0_simd(span(data, t)?, input, mut result)?
     } else {
         altra.cpu.matvec_gguf(t.type_code, span(data, t)?, input, mut result)?
@@ -143,6 +152,10 @@ priv fn attention(q: [f32], k: [f32], v: [f32], layer: u64, pos: u64) -> Vec<f32
 }
 
 pub fn step(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token: u64, fast: bool) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
+    step_mode(data, header, mut state, token, if fast { .F32Simd } else { .F32Scalar })?
+}
+
+pub fn step_mode(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token: u64, arithmetic: Arithmetic) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
     let pos = state.position
     if pos >= 128 { fail .ContextFull }
     if state.keys.len() != 6 * 128 * 288 || state.values.len() != 6 * 128 * 288 { fail .UnsupportedShape }
@@ -150,9 +163,9 @@ pub fn step(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token:
     for layer in 0..6 {
         let prefix = "blk.${layer}"
         let z = norm(data, header, "${prefix}.attn_norm.weight", x)?
-        let q = multiply(data, header, "${prefix}.attn_q.weight", z, 288, fast)?
-        let k = multiply(data, header, "${prefix}.attn_k.weight", z, 288, fast)?
-        let v = multiply(data, header, "${prefix}.attn_v.weight", z, 288, fast)?
+        let q = multiply(data, header, "${prefix}.attn_q.weight", z, 288, arithmetic)?
+        let k = multiply(data, header, "${prefix}.attn_k.weight", z, 288, arithmetic)?
+        let v = multiply(data, header, "${prefix}.attn_v.weight", z, 288, arithmetic)?
         rotate(mut q, pos)?
         rotate(mut k, pos)?
         let offset = layer * 128 * 288 + pos * 288
@@ -161,17 +174,17 @@ pub fn step(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token:
             state.values[offset + d] = v[d]
         }
         let a = attention(q, state.keys, state.values, layer, pos)?
-        let ao = multiply(data, header, "${prefix}.attn_output.weight", a, 288, fast)?
+        let ao = multiply(data, header, "${prefix}.attn_output.weight", a, 288, arithmetic)?
         for d in 0..288 { x[d] += ao[d] }
         let zz = norm(data, header, "${prefix}.ffn_norm.weight", x)?
-        let gate = multiply(data, header, "${prefix}.ffn_gate.weight", zz, 768, fast)?
-        let up = multiply(data, header, "${prefix}.ffn_up.weight", zz, 768, fast)?
+        let gate = multiply(data, header, "${prefix}.ffn_gate.weight", zz, 768, arithmetic)?
+        let up = multiply(data, header, "${prefix}.ffn_up.weight", zz, 768, arithmetic)?
         for d in 0..768 { gate[d] = gate[d] / (1.0 + std.f32.exp(-gate[d])) * up[d] }
-        let down = multiply(data, header, "${prefix}.ffn_down.weight", gate, 288, fast)?
+        let down = multiply(data, header, "${prefix}.ffn_down.weight", gate, 288, arithmetic)?
         for d in 0..288 { x[d] += down[d] }
     }
     let final_x = norm(data, header, "output_norm.weight", x)?
-    let logits = multiply(data, header, "output.weight", final_x, 32000, fast)?
+    let logits = multiply(data, header, "output.weight", final_x, 32000, arithmetic)?
     // The position is the commit boundary; tentative slots are never read by
     // an earlier committed token and are overwritten on retry.
     for val in logits {

@@ -24,6 +24,11 @@ import socket
 import signal
 from qualify_llama_server import identity,pinned_files,port_number,request,ENV,CAPTURE_LIMIT
 
+ARITHMETIC_MODES=("manifest","x86-q8-activation","x86-q8-activation-lanes")
+# An explicit native arithmetic variant, not a modification to the frozen manifest.
+# Restrict the registered alternate to cells exercised on the actual comparator.
+ALTERNATE_COMMANDS={("stories15m-q8","strict","x86-q8-activation"):"run-ids-q8a",
+                    ("lfm25-dense-q8","strict","x86-q8-activation-lanes"):"lfm-run-ids-compat"}
 PROFILE_COMMANDS={"stories15m-q8":("run-ids-fast",None,32000,2),
                   "lfm25-dense-q8":("lfm-run-ids-fast","lfm-run-ids-fused",128000,124900),
                   "lfm2-moe-q8":("moe-run-ids",None,65536,7)}
@@ -68,6 +73,20 @@ def load_profile(path,profile):
         if not valid_ids(c.get("prompt"),vocab) or type(c.get("output_count")) is not int or c["output_count"]<1 or len(c["prompt"])+c["output_count"]>ctx:
             raise ValueError("invalid prompt or generation limit")
     return p,canonical_hash(manifest)
+
+def resolve_command(p,profile,track,workers,arithmetic):
+    """Preserve the original manifest selection unless explicitly requested."""
+    if arithmetic=="manifest":
+        return p["strict_command"] if track=="strict" else p["tuned_command"]
+    if arithmetic not in ARITHMETIC_MODES:
+        raise ValueError("unknown arithmetic mode")
+    if (profile,track,arithmetic) not in ALTERNATE_COMMANDS:
+        raise ValueError("arithmetic mode unregistered for this profile/track")
+    if workers!=1:
+        raise ValueError("alternate arithmetic is qualified only with one worker")
+    if p.get("strict_command")!=PROFILE_COMMANDS[profile][0]:
+        raise ValueError("alternate arithmetic requires unchanged manifest command")
+    return ALTERNATE_COMMANDS[profile,track,arithmetic]
 
 def server_args(server,model,port,p,threads):
     return [str(server),"-m",str(model),"--offline","--host","127.0.0.1","--port",str(port),
@@ -115,8 +134,7 @@ def invoke_server(opener,url,key,case,p,timeout):
         timed=isinstance(e,(TimeoutError,socket.timeout)) or isinstance(e,urllib.error.URLError) and isinstance(e.reason,(TimeoutError,socket.timeout))
         return {"status":"timeout" if timed else "transport_or_parse_error","request_ns":time.monotonic_ns()-start,"request":req,"error":str(e)}
 
-def invoke_altra(binary,model,case,p,track,workers,timeout):
-    command=p["strict_command"] if track=="strict" else p["tuned_command"]
+def invoke_altra(binary,model,case,p,track,workers,timeout,command):
     if not command:return {"status":"unsupported_tuned_path"}
     argv=[str(binary),command,str(model),str(case["output_count"])]
     if track=="best_supported":argv.append(str(workers))
@@ -142,7 +160,7 @@ def invoke_altra(binary,model,case,p,track,workers,timeout):
         except (ValueError,UnicodeError):pass
     return row
 
-def summarize(p,pairs,repeats,smoke,stable,track):
+def summarize(p,pairs,repeats,smoke,stable,track,arithmetic="manifest",command=None):
     result=[]
     for case in p["cases"]:
         rows=[x for x in pairs if x["case_id"]==case["id"]]
@@ -158,25 +176,41 @@ def summarize(p,pairs,repeats,smoke,stable,track):
             item["llama_internal_generation_median_ms"]=statistics.median(r["llama"]["response"]["timings"]["predicted_ms"] for r in measured)
         result.append(item)
     quality=bool(result) and all(x["exact_quality"] for x in result)
-    return {"schema":1,"track":track,"smoke_only":smoke,"exact_token_quality_observed":quality,
+    return {"schema":1,"track":track,"arithmetic_mode":arithmetic,"effective_altra_command":command,
+            "smoke_only":smoke,"exact_token_quality_observed":quality,
             "quality_gate_passed":quality and not smoke and repeats>=5,
             "matched_speed_comparison":False,"performance_gate_passed":False,"cases":result,
             "reason":"ALTRA fresh process includes model loading and verification; llama.cpp resident HTTP/internal phases exclude startup. Batch/operator paths differ. No speed ratio or winner."}
 
-def run(binary,server,model,p,manifest_hash,profile,track,workers,repeats,smoke,timeout):
+def run(binary,server,model,p,manifest_hash,profile,track,workers,repeats,smoke,timeout,arithmetic="manifest"):
+    command=None
     report={"schema":2,"manifest_sha256":manifest_hash,"profile_id":profile,"profile":p,"track":track,
+            "arithmetic_mode":arithmetic,"manifest_altra_command":p["strict_command"] if track=="strict" else p["tuned_command"],
             "smoke_only":smoke,"requested_repeats":repeats,"workers":workers,"timeout_seconds":timeout,
             "pairs":[],"status":"started","environment":ENV,
             "host":{"os":platform.system(),"kernel":platform.release(),"machine":platform.machine()},
             "timing_contract":"fresh ALTRA process vs resident server HTTP and internal phases; NOT matched",
             "cache_policy":"explicit cache_prompt=false; observed cache_n=0; OS cache uncontrolled",
             "strict_contract":"same pinned model, raw prompt and count, greedy, CPU only, nominal threads 1/f32 KV; differing prefill batches and boundaries not speed comparable"}
+    try:
+        command=resolve_command(p,profile,track,workers,arithmetic)
+    except ValueError as e:
+        report.update(status="unsupported_arithmetic",error=str(e),effective_altra_command=None,
+                      summary=summarize(p,[],repeats,smoke,False,track,arithmetic))
+        return report
+    report["effective_altra_command"]=command
+    report["execution_contract_sha256"]=canonical_hash({"manifest_sha256":manifest_hash,"profile_id":profile,
+            "track":track,"workers":workers,"arithmetic_mode":arithmetic,"effective_altra_command":command})
+    if arithmetic=="x86-q8-activation":
+        report["strict_contract"]+="; explicit ALTRA x86-style Q8_0 activation rounding; original manifest command unchanged"
+    if arithmetic=="x86-q8-activation-lanes":
+        report["strict_contract"]+="; explicit ALTRA Q8_0 activation lane accumulation and comparator-style RMS; original manifest command unchanged"
     if track=="best_supported" and p["tuned_command"] is None:
         report["status"]="unsupported_tuned_profile"
-        report["summary"]=summarize(p,[],repeats,smoke,False,track);return report
+        report["summary"]=summarize(p,[],repeats,smoke,False,track,arithmetic,command);return report
     if not model.is_file():
         report["status"]="blocked_model_missing"
-        report["summary"]=summarize(p,[],repeats,smoke,False,track);return report
+        report["summary"]=summarize(p,[],repeats,smoke,False,track,arithmetic,command);return report
     try:
         identities={k:identity(v) for k,v in (("altra",binary),("server",server),("model",model))}
         report["identities"]=identities
@@ -187,7 +221,7 @@ def run(binary,server,model,p,manifest_hash,profile,track,workers,repeats,smoke,
         report["llama_version"]=text
         if version.returncode or f"build {BUILD}, commit {COMMIT}" not in text:raise ValueError("pinned server version mismatch")
     except (ValueError,OSError,subprocess.SubprocessError) as e:
-        report.update(status="configuration_or_identity_failure",error=str(e),summary=summarize(p,[],repeats,smoke,False,track));return report
+        report.update(status="configuration_or_identity_failure",error=str(e),summary=summarize(p,[],repeats,smoke,False,track,arithmetic,command));return report
     port=port_number();key=secrets.token_hex(32)
     args=server_args(server,model,port,p,workers);report["server_argv"]=args
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}));url=f"http://127.0.0.1:{port}"
@@ -208,7 +242,7 @@ def run(binary,server,model,p,manifest_hash,profile,track,workers,repeats,smoke,
                     order=("altra","llama") if pair%2==0 else ("llama","altra")
                     row={"case_id":case["id"],"phase":"warmup" if pair==0 else "measured","pair":pair,"order":order}
                     for engine in order:
-                        row[engine]=invoke_altra(binary,model,case,p,track,workers,timeout) if engine=="altra" else invoke_server(opener,url,key,case,p,timeout)
+                        row[engine]=invoke_altra(binary,model,case,p,track,workers,timeout,command) if engine=="altra" else invoke_server(opener,url,key,case,p,timeout)
                     row["quality"]="exact_tokens" if row["altra"]["status"]==row["llama"]["status"]=="success" and row["altra"]["tokens"]==row["llama"]["tokens"] else "mismatch_or_unqualified"
                     report["pairs"].append(row)
             report["status"]="observed" 
@@ -229,7 +263,7 @@ def run(binary,server,model,p,manifest_hash,profile,track,workers,repeats,smoke,
     except (OSError,ValueError):stable=False
     if not stable:report["status"]="changed_input"
     report["input_hashes_stable"]=stable
-    report["summary"]=summarize(p,report["pairs"],repeats,smoke,stable,track)
+    report["summary"]=summarize(p,report["pairs"],repeats,smoke,stable,track,arithmetic,command)
     return report
 
 def main():
@@ -240,6 +274,8 @@ def main():
     parser.add_argument("--server",type=Path,required=True)
     parser.add_argument("--model",type=Path,required=True)
     parser.add_argument("--track",choices=("strict","best_supported"),default="strict")
+    parser.add_argument("--arithmetic",choices=ARITHMETIC_MODES,default="manifest",
+                        help="Select registered ALTRA arithmetic; x86-q8-activation for strict TinyStories; x86-q8-activation-lanes for strict LFM dense")
     parser.add_argument("--workers",type=int,default=1)
     parser.add_argument("--repeats",type=int,default=5)
     parser.add_argument("--smoke-repeats",type=int)
@@ -250,7 +286,7 @@ def main():
     if not ((1<=repeats<=2) if smoke else 5<=repeats<=20) or not 1<=a.workers<=64 or not 1<=a.timeout<=180 or a.track=="strict" and a.workers!=1:
         parser.error("invalid repeat/worker/timeout settings")
     p,mhash=load_profile(a.manifest,a.profile)
-    report=run(a.altra.resolve(),a.server.resolve(),a.model.resolve(),p,mhash,a.profile,a.track,a.workers,repeats,smoke,a.timeout)
+    report=run(a.altra.resolve(),a.server.resolve(),a.model.resolve(),p,mhash,a.profile,a.track,a.workers,repeats,smoke,a.timeout,a.arithmetic)
     with a.output.open("x") as out:json.dump(report,out,indent=2,allow_nan=False)
     print(json.dumps({"status":report["status"],"summary":report["summary"]},indent=2))
     return 0 if report["summary"]["exact_token_quality_observed"] else 1

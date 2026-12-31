@@ -467,17 +467,27 @@ test "S11 S12 native online exact provider and calibrated placement or refusal" 
         let schedule=schedule_predictions(mut r,source,PredictionWindow {token:3,layer:2,phase:.Decode,
             now_ns:now,deadline_ns:now+5000000000,margin_ns:0,expert_limit:1})?
         assert schedule.predicted_experts==1 && schedule.eligible_parts==1
+        // A real scheduler may preempt this test past its 5s deadline.
+        // An expired speculative transfer must retire its reservation and
+        // use the exact demand path; other unexpected outcomes still fail.
+        let cached=false
         if schedule.queued_parts==1 {
             let outcome=pump(mut r,source,.Decode,false)?
-            assert outcome.outcome is .Finished {cached:true,..}
-            observe_routes(mut r,3,2,.Decode,[3])?
+            if outcome.outcome is .Finished {cached:true,report,..} {
+                assert report.status==.Exact && report.actual_bytes==65536
+                cached=true
+            } else {
+                assert outcome.outcome is .Expired {..}
+                assert queue_count(r)==0
+            }
+        }
+        observe_routes(mut r,3,2,.Decode,[3])?
+        let report=read_expert(mut r,source,selected,.Decode,mut dest,false)?
+        if cached {
             assert forecast_outcome(r).matched_parts==1
-            let report=read_expert(mut r,source,selected,.Decode,mut dest,false)?
             assert report.report.status==.Exact && report.cache_hit && report.report.actual_bytes==0
             assert queue_stats(r).moved_bytes==65536
         } else {
-            observe_routes(mut r,3,2,.Decode,[3])?
-            let report=read_expert(mut r,source,selected,.Decode,mut dest,false)?
             assert report.report.status==.Exact && !report.cache_hit && report.report.actual_bytes==65536
         }
         assert dest.view_of()==bytes[0..65536]

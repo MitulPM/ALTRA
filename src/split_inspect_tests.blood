@@ -1,0 +1,178 @@
+namespace altra.split_inspect
+
+priv fn field(mut b:std.bytes.Bytes,s:str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn metadata(mut b:std.bytes.Bytes,key:str,code:u32) {
+    field(mut b,key);b.push_u32_le(code)
+}
+
+// One Q8_0 row; first shard can also contain model metadata only.
+priv fn fixture(index:u16,count:u16,total:u32,name:str,arch:str)->Vec<u8> {
+    let b=std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(if name.is_empty(){0}else{1})
+    b.push_u64_le(if arch.is_empty(){3}else{4})
+    metadata(mut b,"split.no",2);b.push_u16_le(index)
+    metadata(mut b,"split.count",2);b.push_u16_le(count)
+    metadata(mut b,"split.tensors.count",5);b.push_u32_le(total)
+    if !arch.is_empty() {
+        metadata(mut b,"general.architecture",8);field(mut b,arch)
+    }
+    if !name.is_empty() {
+        field(mut b,name)
+        b.push_u32_le(1)
+        b.push_u64_le(32)
+        b.push_u32_le(8)
+        b.push_u64_le(0)
+    }
+    while b.len()%32!=0 {b.push_byte(0)}
+    if !name.is_empty(){for _ in 0..34 {b.push_byte(0)}}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "conventional shard paths resolve from any numbered member" {
+    let .Some(n)=split_name("/var/model-世界-00003-of-00012.gguf") else {assert false;return}
+    assert n.index==2 && n.count==12
+    assert shard_path(n,0)==.Some("/var/model-世界-00001-of-00012.gguf")
+    assert shard_path(n,11)==.Some("/var/model-世界-00012-of-00012.gguf")
+    assert shard_path(n,12).is_none()
+    for path in ["x-00001-of-00000.gguf","x-00000-of-00002.gguf","x-00003-of-00002.gguf","x-00001-of-00001.gguf","x-00001-of-00257.gguf","x-000é-of-00002.gguf","x-00001-oé00002.gguf","x.gguf"] {
+        assert split_name(path).is_none()
+    }
+}
+
+test "split preflight parser is strictly separate from ordinary inference parser" {
+    let f=fixture(0,2,2,"a","llama")
+    assert altra.gguf.inspect(f) is .Err(.UnsupportedShards)
+    assert altra.gguf.inspect_header(f,f.len()) is .Err(.UnsupportedShards)
+    let .Ok(h)=altra.gguf.inspect_shard_header(f,f.len()) else {assert false;return}
+    let .Some(m)=manifest(f,h) else {assert false;return}
+    assert m.index==0 && m.count==2 && m.tensors==2
+    assert altra.gguf.inspect_shard_header(f,f.len()-1).is_err()
+}
+
+test "all shard metadata, exact file hashes, tensor inventories and JSON are verified" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.with_prefix("altra-split")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a=dir.join("model-00001-of-00002.gguf")?
+        let b=dir.join("model-00002-of-00002.gguf")?
+        let bytes_a=fixture(0,2,2,"a\"line","llama")
+        let bytes_b=fixture(1,2,2,"b","")
+        std.sys.Fs.write_durable(a,bytes_a,.Stable)?
+        std.sys.Fs.write_durable(b,bytes_b,.Stable)?
+        let report=inspect_path(b,true)?
+        assert report.total_tensors==2 && report.shards.len()==2 && report.architecture=="llama"
+        assert report.total_bytes==bytes_a.len()+bytes_b.len()
+        assert report.shards[0].sha256==.Some(std.enc.hex_str(std.crypto.sha256(bytes_a)))
+        assert report.shards[1].sha256==.Some(std.enc.hex_str(std.crypto.sha256(bytes_b)))
+        let raw=format_report(report)
+        let parsed=try std.json.Value.parse(raw)
+        assert parsed.is_ok()
+        let unverified=inspect_path(a,false)?
+        assert unverified.shards[0].sha256.is_none() && unverified.shards[1].sha256.is_none()
+    }
+}
+
+priv fn valid(path:str)->bool needs {std.sys.Fs} {
+    let r:Option<SplitReport>=try inspect_path(path,false)
+    r.is_some()
+}
+
+test "missing, duplicate, conflicting and symlink shards fail closed" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.with_prefix("altra-split-errors")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a=dir.join("model-00001-of-00002.gguf")?
+        let b=dir.join("model-00002-of-00002.gguf")?
+        std.sys.Fs.write_durable(a,fixture(0,2,2,"a","llama"),.Stable)?
+        assert !valid(a)
+        std.sys.Fs.write_durable(b,fixture(0,2,2,"b",""),.Stable)?
+        assert !valid(a)
+        std.sys.Fs.write_durable(b,fixture(1,3,2,"b",""),.Stable)?
+        assert !valid(a)
+        std.sys.Fs.write_durable(b,fixture(1,2,3,"b",""),.Stable)?
+        assert !valid(a)
+        std.sys.Fs.write_durable(b,fixture(1,2,2,"a",""),.Stable)?
+        assert !valid(a)
+        std.sys.Fs.write_durable(b,fixture(1,2,2,"b","lfm2"),.Stable)?
+        assert !valid(a)
+        std.sys.Fs.remove(b)?
+        std.sys.Fs.symlink(a,b)?
+        assert !valid(a)
+        std.sys.Fs.remove(b)?
+        // Both shards may validly repeat identical architecture metadata.
+        std.sys.Fs.write_durable(b,fixture(1,2,2,"b","llama"),.Stable)?
+        assert valid(a)
+    }
+}
+
+test "metadata-only first shard allowed; actual total still required" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.with_prefix("altra-split-empty")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a=dir.join("model-00001-of-00002.gguf")?
+        let b=dir.join("model-00002-of-00002.gguf")?
+        std.sys.Fs.write_durable(a,fixture(0,2,1,"","llama"),.Stable)?
+        std.sys.Fs.write_durable(b,fixture(1,2,1,"b",""),.Stable)?
+        assert valid(a)
+        std.sys.Fs.write_durable(a,fixture(0,2,2,"","llama"),.Stable)?
+        std.sys.Fs.write_durable(b,fixture(1,2,2,"b",""),.Stable)?
+        assert !valid(a)
+    }
+}
+
+test "large tensor payload extents use 64-bit arithmetic" {
+    let b=std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(1)
+    b.push_u64_le(3)
+    metadata(mut b,"split.no",2);b.push_u16_le(0)
+    metadata(mut b,"split.count",2);b.push_u16_le(2)
+    metadata(mut b,"split.tensors.count",5);b.push_u32_le(2)
+    field(mut b,"big")
+    b.push_u32_le(2);b.push_u64_le(32);b.push_u64_le(268435456)
+    b.push_u32_le(8);b.push_u64_le(0)
+    while b.len()%32!=0 {b.push_byte(0)}
+    let bytes=9126805504u64
+    let .Ok(h)=altra.gguf.inspect_shard_header(b.view_of(),b.len()+bytes) else {assert false;return}
+    assert h.tensors[0].byte_len==bytes
+    assert altra.gguf.inspect_shard_header(b.view_of(),b.len()+bytes-1) is .Err(.TensorOutOfBounds)
+}
+
+priv fn fixture_be(index:u16,count:u16,total:u32,name:str)->Vec<u8> {
+    let b=std.bytes.Bytes.new()
+    b.push_str("GGUF");b.push_u32_be(3)
+    b.push_u64_be(1);b.push_u64_be(3)
+    for i in 0..3 {
+        let key=if i==0{"split.no"}else if i==1{"split.count"}else{"split.tensors.count"}
+        b.push_u64_be(key.len());b.push_str(key)
+        if i==2{b.push_u32_be(5);b.push_u32_be(total)}
+        else {b.push_u32_be(2);b.push_u16_be(if i==0{index}else{count})}
+    }
+    b.push_u64_be(name.len());b.push_str(name);b.push_u32_be(1);b.push_u64_be(32);b.push_u32_be(8);b.push_u64_be(0)
+    while b.len()%32!=0 {b.push_byte(0)}
+    for _ in 0..34{b.push_byte(0)}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "split metadata accepts big-endian v3 only consistently across shards" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.with_prefix("altra-split-be")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a=dir.join("b-00001-of-00002.gguf")?
+        let b=dir.join("b-00002-of-00002.gguf")?
+        std.sys.Fs.write_durable(a,fixture_be(0,2,2,"a"),.Stable)?
+        std.sys.Fs.write_durable(b,fixture_be(1,2,2,"b"),.Stable)?
+        let r=inspect_path(b,true)?
+        assert r.shards[0].header.big_endian && r.shards[1].header.big_endian
+        assert r.total_tensors==2
+        std.sys.Fs.write_durable(b,fixture(1,2,2,"b",""),.Stable)?
+        assert !valid(a)
+    }
+}

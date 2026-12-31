@@ -11,6 +11,52 @@ class MatrixTest(unittest.TestCase):
             p,h=matrix.load_profile(BASE,name)
             self.assertEqual(len(h),64)
             self.assertTrue(p["cases"])
+    def test_alternate_arithmetic_identity_and_unchanged_manifest(self):
+        original=BASE.read_bytes()
+        p,h=matrix.load_profile(BASE,"stories15m-q8")
+        base=matrix.run(Path("/missing/bin"),Path("/missing/server"),Path("/missing/model"),p,h,
+                        "stories15m-q8","strict",1,5,False,10)
+        alternate=matrix.run(Path("/missing/bin"),Path("/missing/server"),Path("/missing/model"),p,h,
+                             "stories15m-q8","strict",1,5,False,10,"x86-q8-activation")
+        self.assertEqual(alternate["status"],"blocked_model_missing")
+        self.assertEqual(alternate["profile"]["strict_command"],"run-ids-fast")
+        self.assertEqual(alternate["manifest_sha256"],base["manifest_sha256"])
+        self.assertEqual(alternate["manifest_altra_command"],"run-ids-fast")
+        self.assertEqual(alternate["effective_altra_command"],"run-ids-q8a")
+        self.assertEqual(alternate["summary"]["arithmetic_mode"],"x86-q8-activation")
+        self.assertEqual(alternate["summary"]["effective_altra_command"],"run-ids-q8a")
+        self.assertNotEqual(alternate["execution_contract_sha256"],base["execution_contract_sha256"])
+        self.assertEqual(base["effective_altra_command"],"run-ids-fast")
+        self.assertEqual(BASE.read_bytes(),original)
+        self.assertFalse(alternate["summary"]["quality_gate_passed"])
+    def test_dense_lanes_preserve_frozen_profile(self):
+        p,h=matrix.load_profile(BASE,"lfm25-dense-q8")
+        r=matrix.run(Path("/missing/bin"),Path("/missing/server"),Path("/missing/model"),p,h,
+                     "lfm25-dense-q8","strict",1,5,False,10,"x86-q8-activation-lanes")
+        self.assertEqual(r["status"],"blocked_model_missing")
+        self.assertEqual(r["manifest_altra_command"],"lfm-run-ids-fast")
+        self.assertEqual(r["effective_altra_command"],"lfm-run-ids-compat")
+        with self.assertRaises(ValueError):
+            matrix.resolve_command(p,"lfm25-dense-q8","strict",2,"x86-q8-activation-lanes")
+        with self.assertRaises(ValueError):
+            matrix.resolve_command(p,"lfm25-dense-q8","best_supported",1,"x86-q8-activation-lanes")
+    def test_alternate_arithmetic_rejects_unregistered_cells_before_io(self):
+        for profile,track,workers in [
+            ("lfm25-dense-q8","strict",1),("lfm2-moe-q8","strict",1),
+            ("stories15m-q8","best_supported",1),("stories15m-q8","strict",2),
+        ]:
+            p,h=matrix.load_profile(BASE,profile)
+            r=matrix.run(Path("/missing/bin"),Path("/missing/server"),Path("/missing/model"),p,h,
+                         profile,track,workers,5,False,10,"x86-q8-activation")
+            self.assertEqual(r["status"],"unsupported_arithmetic")
+            self.assertIsNone(r["effective_altra_command"])
+            self.assertFalse(r["summary"]["quality_gate_passed"])
+            self.assertEqual(r["pairs"],[])
+        p,h=matrix.load_profile(BASE,"stories15m-q8")
+        altered=dict(p,strict_command="run-ids-q8a")
+        r=matrix.run(Path("/missing/bin"),Path("/missing/server"),Path("/missing/model"),altered,h,
+                     "stories15m-q8","strict",1,5,False,10,"x86-q8-activation")
+        self.assertEqual(r["status"],"unsupported_arithmetic")
     def test_reject_changed_official_hash(self):
         with tempfile.TemporaryDirectory() as t:
             data=json.loads(BASE.read_text()); data["profiles"]["lfm25-dense-q8"]["model_sha256"]="0"*64

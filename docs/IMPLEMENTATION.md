@@ -2,6 +2,12 @@
 
 The frozen [v8 plan](PLAN.md) and [18 specifications](specs/) govern this development branch. [112-entry scope trace](REQUIREMENT-TRACE.md) · [current evidence](evidence/sprint-05.md) · [qualification commands](QUALIFICATION-MATRIX.md).
 
+## Completeness expansion
+
+The separate approved [180-bundle expansion](expansion/REQUIREMENTS.md) extends, not replaces, the frozen v8 acceptance trace. [Expansion ledger](expansion/ACCEPTANCE.md) · [first sprint evidence](expansion/SPRINT-01.md). The engine remains native BLOOD. Only qualified paths are advertised; file header recognition, row codec correctness and full-model execution are distinct.
+
+Run `altra capabilities`, `altra help`, `altra inspect-gguf`, `altra inspect-safetensors`, `altra quant-formats`, `altra generate`, `altra sample-ids-help` and `altra doctor` for current native entry points. The [experimental loopback HTTP service](expansion/HTTP-SLICE.md) is a custom fixed-model API, not OpenAI/Anthropic compatibility.
+
 ## Runtime
 
 ALTRA uses native BLOOD 0.0.28 with checked local GGUF loading, retained immutable file identity and system SHA-256 where artifact identity is required. The working CPU paths are TinyStories and official LFM2.5-2.6B Q8_0. The full pinned LFM2-8B-A1B Q8_0 source graph is implemented and synthetic full-graph plus real official selected-layer evidence is retained; full real model generation requires the complete verified checkpoint.
@@ -11,7 +17,7 @@ ALTRA uses native BLOOD 0.0.28 with checked local GGUF loading, retained immutab
 - Native exact paged context, durable checkpoint and batched exact-prefix extension, greedy fixed/adaptive verified proposals. Optional Q4/Q8 state codec is an explicit unqualified trial, not automatically enabled.
 - Packed OpenCL Q8/Q4 kernels, checked event timing, bounded resident/streamed/independent-pair execution and full multi-tensor residency source. Per-shape and per-expert adaptive selection gates on observed quality/cost; absent physical GPU is explicit, never reported as a GPU run.
 - Read-only pressure/battery/temperature and energy domain observations, bounded host/device budgets and optional cooperative cancellation.
-- Full Unicode tokenization and exact pinned plain multi-turn template. Unsupported tools, generic templates, sharded model files and arbitrary architectures explicitly reject.
+- Full Unicode tokenization and exact pinned plain multi-turn template. Unsupported tools, generic templates, sharded model execution and arbitrary architectures explicitly reject. Separate split/BE inspection does not admit generation.
 
 ## Local build
 

@@ -1,0 +1,89 @@
+namespace altra.safetensors
+
+priv fn fixture(json:str,payload:u64)->Vec<u8>{
+    let b=std.bytes.Bytes.new()
+    b.push_u64_le(json.len())
+    b.push_str(json)
+    for _ in 0..payload {b.push_byte(0)}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Safetensors scalar, empty, mixed types and complete data coverage" {
+    let b=fixture("{\"__metadata__\":{\"format\":\"pt\"},\"tensor\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]},\"scalar\":{\"dtype\":\"I64\",\"shape\":[],\"data_offsets\":[8,16]},\"empty\":{\"dtype\":\"F32\",\"shape\":[3,0],\"data_offsets\":[0,0]},\"float4\":{\"dtype\":\"F4\",\"shape\":[2],\"data_offsets\":[16,17]}}  ",17)
+    let .Ok(r)=inspect_header(b,b.len()) else {assert false;return}
+    assert r.payload_bytes==17 && r.tensors.len()==4 && r.metadata_count==1
+    assert r.tensors[0].name=="empty"
+    assert r.tensors[1].name=="tensor"
+    assert r.tensors[2].shape.len()==0
+    assert r.tensors[3].dtype=="F4"
+    assert (try std.json.Value.parse(format_report(r))).is_ok()
+}
+
+test "Safetensors duplicate keys, even escaped aliases, are refused" {
+    for j in [
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"\\u0078\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"__metadata__\":{\"a\":\"b\",\"a\":\"c\"},\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}"
+    ]{
+        let f=fixture(j,4)
+        assert inspect_header(f,f.len()).is_err()
+    }
+}
+
+test "Safetensors rejects unmatched payload extents, overlap, holes and trailing bytes" {
+    for j in [
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[1,5]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"y\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[3,7]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[9],\"data_offsets\":[0,7]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,0]}}"
+    ]{
+        let f=fixture(j,7)
+        assert inspect_header(f,f.len()).is_err()
+    }
+}
+
+test "Safetensors malformed metadata, unknown or unaligned types, invalid integers, depth and overflow" {
+    for j in [
+        "{\"__metadata__\":{\"a\":1}}",
+        "{\"x\":{\"dtype\":\"UNSUPPORTED\",\"shape\":[1],\"data_offsets\":[0,0]}}",
+        "{\"x\":{\"dtype\":\"F4\",\"shape\":[1],\"data_offsets\":[0,0]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[-1],\"data_offsets\":[0,0]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[1.1],\"data_offsets\":[0,0]}}",
+        "{\"x\":{\"dtype\":\"F64\",\"shape\":[18446744073709551615,2],\"data_offsets\":[0,0]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[[[[[[[[[[1]]]]]]]]]],\"data_offsets\":[0,0]}}",
+        "{\"x\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0],\"other\":true}}",
+        "{\"\\uD800\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}}",
+        " {}",
+        "{}a"
+    ] {
+        let f=fixture(j,0)
+        assert inspect_header(f,f.len()).is_err()
+    }
+}
+
+test "Safetensors large logical byte extents and bounded read" {
+    let f=fixture("{\"x\":{\"dtype\":\"F32\",\"shape\":[1073741825],\"data_offsets\":[0,4294967300]}}",0)
+    let .Ok(r)=inspect_header(f,f.len()+4294967300) else {assert false;return}
+    assert r.payload_bytes==4294967300
+    assert inspect_header(f,f.len()+4294967299).is_err()
+    let b:Vec<u8>=[255,255,255,255,255,255,255,255]
+    assert inspect_header(b,8) is .Err(.HeaderBudget)
+}
+
+test "Safetensors ordinary file preflight and symlink refusal" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.with_prefix("altra-sft")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("fixture.safetensors")?
+        let link=dir.join("link.safetensors")?
+        let b=fixture("{\"x\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}",2)
+        std.sys.Fs.write_durable(path,b,.Stable)?
+        let r=inspect_file(path)?
+        assert r.payload_bytes==2
+        std.sys.Fs.symlink(path,link)?
+        let invalid:Option<ModelInfo>=try inspect_file(link)
+        assert invalid.is_none()
+    }
+}

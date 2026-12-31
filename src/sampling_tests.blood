@@ -1,0 +1,166 @@
+namespace altra.sampling
+
+priv fn near(a:f64,b:f64)->bool {std.f64.abs(a-b)<0.000000001}
+
+test "sampling greedy equals stable lower-ID argmax and does not advance RNG" {
+    let cfg=defaults()
+    let random=seeded(17)
+    let control=seeded(17)
+    let out=sample(mut random,[3.0,4.0,4.0],[],cfg,[],[])?
+    assert out.token==1
+    assert out.probability==1.0 && out.log_probability==0.0
+    assert random_bits(mut random)==random_bits(mut control)
+}
+test "sampling seeded SplitMix64 fixed golden and repeatability" {
+    let rng=seeded(0)
+    assert random_bits(mut rng)==0xe220a8397b1dcdaf
+    assert random_bits(mut rng)==0x6e789e6aa1b965f4
+    assert random_bits(mut rng)==0x06c45d188009454f
+    let a=seeded(422)
+    let b=seeded(422)
+    let c=seeded(423)
+    let cfg=defaults()
+    cfg.temperature=0.8
+    let d=distribution([1.0,2.0,0.0,2.0],[],cfg,[],[])?
+    let differs=false
+    for i in 0..200 {
+        let x=draw(mut a,d)?
+        assert x.token==draw(mut b,d)?.token
+        if x.token!=draw(mut c,d)?.token {differs=true}
+    }
+    assert differs
+}
+test "sampling categorical frequencies reflect known weights" {
+    let cfg=defaults()
+    cfg.temperature=1.0
+    let d=distribution([0.0,1.0,2.0],[],cfg,[],[])?
+    let sum:f64=0.0
+    for c in d {sum+=c.probability}
+    assert near(sum,1.0)
+    let denominator=1.0+std.f64.exp(-1.0)+std.f64.exp(-2.0)
+    assert near(d[0].probability,1.0/denominator)
+    assert near(d[1].probability,std.f64.exp(-1.0)/denominator)
+    assert near(d[2].probability,std.f64.exp(-2.0)/denominator)
+    let rng=seeded(90210)
+    let count=Vec.filled<u64>(3,0)
+    for i in 0..24000 {
+        let selected=draw(mut rng,d)?
+        count[selected.token]+=1
+    }
+    for c in d {
+        assert std.f64.abs(count[c.token].to_f64()/24000.0-c.probability)<0.012
+    }
+}
+test "sampling ordered filters preserve only valid survivors and normalize" {
+    let cfg=defaults()
+    cfg.temperature=1.0
+    cfg.top_k=3
+    cfg.min_p=0.3
+    cfg.top_p=0.6
+    let d=distribution([0.0,1.0,2.0,3.0],[],cfg,[],[])?
+    // top-k keeps IDs 3,2,1; min-p removes 1; p>=0.6 reached by 3.
+    assert d.len()==1 && d[0].token==3 && d[0].probability==1.0
+    cfg.top_k=0;cfg.min_p=0.0;cfg.top_p=1.0;cfg.top_n_sigma=.Some(0.0)
+    let sigma=distribution([0.0,2.0,2.0],[],cfg,[],[])?
+    assert sigma.len()==2 && sigma[0].token==1 && sigma[1].token==2
+    assert near(sigma[0].probability,0.5)
+    cfg.top_n_sigma=.None;cfg.typical_p=0.3
+    let typical=distribution([0.0,1.0,2.0],[],cfg,[],[])?
+    assert typical.len()>0
+    let total:f64=0.0
+    for row in typical {total+=row.probability}
+    assert near(total,1.0)
+}
+test "sampling sign-sensitive repetition and windowed frequency/presence with bias and bans" {
+    let cfg=defaults()
+    cfg.repeat_last_n=2
+    cfg.repetition_penalty=2.0
+    cfg.presence_penalty=0.5
+    cfg.frequency_penalty=0.25
+    let d=distribution([3.0,4.0,1.0], [0,1,1],cfg,[],[])?
+    assert d[0].token==0
+    let b:Vec<Bias>=[Bias{token:2,amount:4.0}]
+    let d2=distribution([3.0,4.0,1.0],[0,1,1],cfg,b,[0])?
+    assert d2[0].token==2
+    // Repeating negative logits pushes them down, never closer to zero.
+    cfg.presence_penalty=0.0;cfg.frequency_penalty=0.0
+    let negative=distribution([-1.0,-1.5],[0],cfg,[],[])?
+    assert negative[0].token==1
+}
+test "sampling underflow, malformed values, duplicates, and all-masked fail or normalize exactly" {
+    let cfg=defaults()
+    cfg.temperature=1.0
+    let d=distribution([-3e38,3e38],[],cfg,[],[])?
+    assert d.len()==1 && d[0].token==1 && d[0].probability==1.0
+    assert (try distribution([0.0,std.f32.NAN],[],cfg,[],[1])) is .Err(.NonFinite)
+    assert (try distribution([0.0],[1],cfg,[],[])) is .Err(.InvalidToken)
+    assert (try distribution([0.0,1.0],[],cfg,[],[0,0])) is .Err(.DuplicateToken)
+    assert (try distribution([0.0,1.0],[],cfg,[],[0,1])) is .Err(.NoCandidates)
+    cfg.temperature=-1.0
+    assert (try distribution([0.0],[],cfg,[],[])) is .Err(.InvalidParameter)
+    let r=seeded(5)
+    assert (try draw(mut r,[Candidate{token:0,probability:0.7,log_probability:std.f64.ln(0.7)}])) is .Err(.InvalidParameter)
+}
+test "sampling stop buffer hides stops spanning token byte chunks including overlap" {
+    let patterns:Vec<Vec<u8>>=[[97,98,97],[98,97]]
+    let s=stop_buffer(patterns)?
+    let first=stop_push(mut s,[120,120,97])?
+    assert first.visible==[120,120] && !first.stopped && first.consumed==3
+    let second=stop_push(mut s,[98])?
+    assert second.visible.len()==0 && !second.stopped
+    let third=stop_push(mut s,[97,121])?
+    assert third.stopped && third.visible.len()==0 && third.consumed==1
+    assert (try stop_push(mut s,[121])) is .Err(.AlreadyFinished)
+}
+test "sampling stop buffer releases failed prefix or trailing partial stop without losing bytes" {
+    let patterns:Vec<Vec<u8>>=[[195,169],[97,98,97]]
+    let s=stop_buffer(patterns)?
+    let a=stop_push(mut s,[97,98])?
+    assert a.visible.len()==0
+    let b=stop_push(mut s,[99,195])?
+    assert b.visible==[97,98,99]
+    let c=stop_push(mut s,[169,100])?
+    assert c.stopped && c.consumed==1 && c.visible.len()==0
+    let s2=stop_buffer(patterns)?
+    let d=stop_push(mut s2,[120,97,98])?
+    assert d.visible==[120]
+    assert stop_finish(mut s2)?==[97,98]
+}
+test "sampling stop buffer partition invariance up to earliest match" {
+    let pattern:Vec<Vec<u8>>=[[97,98,97],[98,97,98]]
+    let text:Vec<u8>=[120,121,97,97,98,97,122]
+    let one=stop_buffer(pattern)?
+    let expected=stop_push(mut one,text)?
+    assert expected.stopped && expected.visible==[120,121,97]
+    for cut in 0..text.len()+1 {
+        let buffer=stop_buffer(pattern)?
+        let left=stop_push(mut buffer,text[0..cut])?
+        let got=left.visible.clone()
+        if !left.stopped {
+            let right=stop_push(mut buffer,text[cut..text.len()])?
+            assert right.stopped
+            for v in right.visible {got.push(v)}
+        }
+        assert got==expected.visible
+    }
+}
+
+test "sampling typical filter favors entropy-nearest token rather than most likely" {
+    let cfg=defaults()
+    cfg.temperature=1.0
+    cfg.typical_p=0.3
+    let logits:Vec<f32>=[std.f64.ln(0.45).to_f32(),std.f64.ln(0.35).to_f32(),std.f64.ln(0.2).to_f32()]
+    let d=distribution(logits,[],cfg,[],[])?
+    assert d.len()==1 && d[0].token==1
+}
+test "sampling stop buffer worst-case repeated prefix commits exact bytes without suffix rescans" {
+    let pattern=Vec.filled<u8>(1024,97)
+    pattern[1023]=98
+    let patterns:Vec<Vec<u8>>=[pattern]
+    let stop=stop_buffer(patterns)?
+    let raw=Vec.filled<u8>(5000,97)
+    let a=stop_push(mut stop,raw)?
+    assert a.visible.len()==3977 && !a.stopped
+    let b=stop_push(mut stop,[98,120])?
+    assert b.stopped && b.visible.len()==0 && b.consumed==1
+}

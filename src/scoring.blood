@@ -1,0 +1,77 @@
+namespace altra.scoring
+
+// Teacher-forced evaluation. No sampled history; each next-token score uses
+// the supplied exact previous tokens. Numerical policy is explicitly FP32
+// activation + stable FP64 logsumexp, not comparator-equivalent arithmetic.
+pub struct TokenScore {pub target:u64,pub best:u64,pub log_probability:f64,pub rank:u64}
+
+pub fn score(logits:[f32],target:u64)->Option<TokenScore>{
+    if target>=logits.len(){return .None}
+    let .Ok(best)=altra.model.greedy_argmax(logits) else{return .None}
+    let high=logits[best].to_f64()
+    let mass:f64=0.0
+    let rank:u64=1
+    for i in 0..logits.len(){
+        mass+=std.f64.exp(logits[i].to_f64()-high)
+        if logits[i]>logits[target] || (logits[i]==logits[target]&&i<target){rank+=1}
+    }
+    if !std.f64.is_finite(mass)||mass<=0.0{return .None}
+    let lp=logits[target].to_f64()-high-std.f64.ln(mass)
+    if !std.f64.is_finite(lp)||lp>0.0{return .None}
+    .Some(TokenScore{target:target,best:best,log_probability:lp,rank:rank})
+}
+priv fn output(row:TokenScore,pos:u64) needs {std.sys.Stdio} fails {std.sys.IoError}{
+    std.sys.Stdio.write_out("{\"position\":${pos},\"target\":${row.target},\"greedy\":${row.best},\"rank\":${row.rank},\"log_probability\":${row.log_probability}}\n")?
+}
+priv fn summary(count:u64,sum:f64) needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let nll=-sum/count.to_f64()
+    let ppl=std.f64.exp(nll)
+    let ppl_text=if std.f64.is_finite(ppl){"${ppl}"}else{"null"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"type\":\"summary\",\"scored\":${count},\"mean_nll\":${nll},\"perplexity\":${ppl_text},\"arithmetic\":\"fp32-activation\"}\n")?
+}
+pub fn run(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError}{
+    if raw.len()<2||raw.len()>8192{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    let .Some(f)=altra.unified.fit(h.family,h.size,raw.len()) else{return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    let vocab:u64=if h.family==.Tiny{32000}else{128000}
+    for r in raw{let .Some(id):Option<u64>=try std.num.parse_u64(r) else{return 2};if id>=vocab{return 2};ids.push(id)}
+    let sum:f64=0.0
+    if h.family==.Tiny{
+        let map=altra.session.open(path,64*1024*1024,f.state_bytes+f.workspace_bytes)?
+        defer{let _:Option<()>=try altra.session.close(move map)}
+        let data=altra.session.view_of(map)
+        let .Ok(header)=altra.gguf.inspect(data) else{return 2}
+        altra.reference.validate_model(data,header)?
+        let state=altra.reference.state_new()
+        for i in 0..ids.len()-1{
+            let logits=altra.reference.step(data,header,mut state,ids[i],true)?
+            let .Some(row)=score(logits,ids[i+1]) else{return 2}
+            if !altra.session.unchanged(map){return 2}
+            sum+=row.log_probability;output(row,i+1)?
+        }
+    } else if h.family==.Dense {
+        let map=altra.session.open(path,3*1024*1024*1024,f.state_bytes+f.workspace_bytes)?
+        let p=altra.lfm.program_compile(move map)?
+        defer{let _:Option<()>=try altra.lfm.program_close(move p)}
+        let state=altra.lfm.state_new(ids.len())?
+        for i in 0..ids.len()-1{
+            let logits=altra.lfm.step_compiled(p,mut state,ids[i],true,1)?
+            let .Some(row)=score(logits,ids[i+1]) else{return 2}
+            if !altra.lfm.program_unchanged(p){return 2}
+            sum+=row.log_probability;output(row,i+1)?
+        }
+    }else{return 2}
+    summary(ids.len()-1,sum)?
+    0
+}
+test "teacher forced score and rank use stable normalizer"{
+    let .Some(row)=score([0.0f32,0.0,0.0],2) else{assert false;return}
+    assert row.best==0&&row.rank==3
+    assert std.f64.abs(row.log_probability+1.0986122886681098)<0.000000001
+    let .Some(high)=score([10000.0f32,-10000.0,9999.0],1) else{assert false;return}
+    assert high.rank==3&&high.log_probability< -20000.0
+    assert score([1.0f32],1).is_none()
+    assert score([],0).is_none()
+}

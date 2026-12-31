@@ -1,0 +1,272 @@
+namespace altra.split_inspect
+
+// Conventional llama.cpp GGUF v2/v3 split sets. Independent header validation,
+// no mapping or executing of split weights. The default performs structural
+// verification only; optional full-file SHA256 fingerprints do not establish
+// provenance unless separately compared to a trusted manifest.
+priv const MAX_SHARDS:u64 = 256
+priv const MAX_HEADER_BYTES:u64 = 64*1024*1024
+priv const MAX_TOTAL_HEADER_BYTES:u64 = 128*1024*1024
+priv const MAX_TENSORS:u64 = 262144
+
+@derive(Copy, Eq)
+pub enum SplitError {
+    Filename
+    Header
+    Manifest
+    ConflictingMetadata
+    DuplicateTensor
+    DuplicateFile
+    TotalTensors
+    Budget
+    Overflow
+    Changed
+    NotRegular
+}
+
+pub struct SplitName {
+    pub prefix:str
+    pub index:u64
+    pub count:u64
+}
+
+@derive(Copy)
+pub struct Manifest {
+    pub index:u64
+    pub count:u64
+    pub tensors:u64
+}
+
+pub struct ShardReport {
+    pub path:str
+    pub observed:std.sys.Stat
+    pub header:altra.gguf.ModelHeader
+    pub sha256:Option<str>
+}
+
+pub struct SplitReport {
+    pub shards:Vec<ShardReport>
+    pub total_tensors:u64
+    pub total_bytes:u64
+    pub architecture:str
+    pub hashed:bool
+}
+
+priv fn digits5(s:str)->Option<u64> {
+    if s.len()!=5 {return .None}
+    let n:u64=0
+    for i in 0..5 {
+        let b=s.byte(i)
+        if b<48 || b>57 {return .None}
+        n=n*10+(b-48).to_u64()
+    }
+    .Some(n)
+}
+
+pub fn split_name(path:str)->Option<SplitName> {
+    let n=path.len()
+    if n<21 || n>4096 || !path.ends_with(".gguf") || !path.is_char_boundary(n-20) {return .None}
+    let tail=path[n-20..n]
+    if tail.byte(0)!=45 || tail.byte(6)!=45 || tail.byte(7)!=111 || tail.byte(8)!=102 || tail.byte(9)!=45 {return .None}
+    for k in 1..6 {if tail.byte(k)<48 || tail.byte(k)>57 {return .None}}
+    for k in 10..15 {if tail.byte(k)<48 || tail.byte(k)>57 {return .None}}
+    let .Some(i)=digits5(tail[1..6]) else {return .None}
+    let .Some(count)=digits5(tail[10..15]) else {return .None}
+    if i==0 || i>count || count<2 || count>MAX_SHARDS {return .None}
+    let prefix=path[0..n-20]
+    if prefix.ends_with("/") || prefix.is_empty() {return .None}
+    .Some(SplitName {prefix:prefix.clone(),index:i-1,count:count})
+}
+
+priv fn padded(n:u64)->str {
+    let s="${n}"
+    let result=""
+    for _ in s.len()..5 {result.push("0")}
+    result.push(s)
+    result
+}
+
+pub fn shard_path(n:SplitName,index:u64)->Option<str> {
+    if index>=n.count || n.count<2 || n.count>MAX_SHARDS {return .None}
+    .Some("${n.prefix}-${padded(index+1)}-of-${padded(n.count)}.gguf")
+}
+
+pub fn manifest(data:[u8], h:altra.gguf.ModelHeader)->Option<Manifest> {
+    let .Some(i)=altra.gguf.metadata_index(h,"split.no") else {return .None}
+    let .Some(c)=altra.gguf.metadata_index(h,"split.count") else {return .None}
+    let .Some(t)=altra.gguf.metadata_index(h,"split.tensors.count") else {return .None}
+    if h.metadata[i].type_code!=2 || h.metadata[c].type_code!=2 || h.metadata[t].type_code!=5 {return .None}
+    let .Ok(no)=altra.gguf.metadata_uint(data,h,"split.no") else {return .None}
+    let .Ok(count)=altra.gguf.metadata_uint(data,h,"split.count") else {return .None}
+    let .Ok(total)=altra.gguf.metadata_int(data,h,"split.tensors.count") else {return .None}
+    if count<2 || count>MAX_SHARDS || no>=count || total<=0 || total.to_u64()>MAX_TENSORS {return .None}
+    .Some(Manifest {index:no,count:count,tensors:total.to_u64()})
+}
+
+priv fn split_key(key:str)->bool {
+    key=="split.no" || key=="split.count" || key=="split.tensors.count"
+}
+
+// Read a bounded adaptive prefix instead of loading weight payloads. Retry
+// only complete-prefix truncation, not malformed or unsupported headers.
+priv fn read_prefix(fd:std.os.Fd,len:u64)->Vec<u8>
+    needs {std.sys.Fs} fails {std.sys.IoError,SplitError} {
+    let cap=std.num.min(len,MAX_HEADER_BYTES)
+    let n=std.num.min(cap,65536)
+    while true {
+        let data=std.sys.Fs.read_exact_at(fd,0,n)?
+        let parsed=altra.gguf.inspect_shard_header(data,len)
+        if parsed.is_ok() {return data}
+        if !(parsed is .Err(.Truncated)) {fail .Header}
+        if n==cap {
+            if cap<len {fail .Budget}
+            fail .Header
+        }
+        n=std.num.min(n*2,cap)
+    }
+    fail .Header
+}
+
+priv fn digest_fd(fd:std.os.Fd,len:u64)->str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let digest=std.crypto.Sha256.new()
+    let pos:u64=0
+    while pos<len {
+        let n=std.num.min(len-pos,1024*1024)
+        let data=std.sys.Fs.read_exact_at(fd,pos,n)?
+        digest.update(data)
+        pos+=n
+    }
+    std.enc.hex_str(digest.finish())
+}
+
+pub fn inspect_path(path:str,hash_all:bool)->SplitReport
+    needs {std.sys.Fs} fails {std.sys.IoError,SplitError} {
+    let .Some(n)=split_name(path) else {fail .Filename}
+    let metadata=std.BTreeMap.new<str,str>()
+    let names=std.BTreeMap.new<str,bool>()
+    let reports:Vec<ShardReport>=[]
+    let total:u64=0
+    let bytes:u64=0
+    let header_bytes:u64=0
+    let expected:u64=0
+    let version:u32=0
+    let big_endian=false
+    let architecture="unknown"
+    for i in 0..n.count {
+        let .Some(current)=shard_path(n,i) else {fail .Filename}
+        let fd=std.sys.Fs.open(current,.ReadNonBlockNoFollow)?
+        defer {std.sys.Fs.close_quiet(move fd)}
+        let before=std.sys.Fs.stat_fd(fd)?
+        if before.kind!=.File {fail .NotRegular}
+        for r in reports {
+            if r.observed.dev==before.dev && r.observed.inode==before.inode && r.observed.inode_hi==before.inode_hi {fail .DuplicateFile}
+        }
+        let prefix=read_prefix(fd,before.len)?
+        let .Ok(h)=altra.gguf.inspect_shard_header(prefix,before.len) else {fail .Header}
+        if h.data_offset>before.len {fail .Header}
+        if h.data_offset>MAX_TOTAL_HEADER_BYTES-header_bytes {fail .Budget}
+        header_bytes+=h.data_offset
+        let .Some(m)=manifest(prefix,h) else {fail .Manifest}
+        if m.index!=i || m.count!=n.count {fail .Manifest}
+        if i==0 {
+            expected=m.tensors
+            version=h.version
+            big_endian=h.big_endian
+            if altra.gguf.metadata_string(prefix,h,"general.architecture") is .Ok(arch) {
+                architecture=arch
+            }
+        } else {
+            if m.tensors!=expected || h.version!=version || h.big_endian!=big_endian {fail .Manifest}
+            if h.tensor_count==0 {fail .TotalTensors}
+        }
+        // Official split tool writes full model metadata only to shard zero.
+        // If later shards repeat fields, require identical raw typed value.
+        // Alignment is strictly validated per file and may be shard-local.
+        for entry in h.metadata {
+            if split_key(entry.key) || entry.key=="general.alignment" {continue}
+            let value=prefix[entry.value_offset..entry.value_offset+entry.value_len]
+            let sha=std.enc.hex_str(std.crypto.sha256(value))
+            let typed="${entry.type_code}:${sha}"
+            if i==0 { metadata.insert(entry.key.clone(),typed) }
+            else {
+                if metadata.get_cloned(entry.key)!=.Some(typed) {fail .ConflictingMetadata}
+            }
+        }
+        if h.tensor_count>expected-total || h.tensor_count>MAX_TENSORS-total {fail .TotalTensors}
+        total+=h.tensor_count
+        for t in h.tensors {
+            if names.contains(t.name) {fail .DuplicateTensor}
+            names.insert(t.name.clone(),true)
+        }
+        if before.len>std.u64.MAX-bytes {fail .Overflow}
+        bytes+=before.len
+        let hash:Option<str>=if hash_all {.Some(digest_fd(fd,before.len)?)}else{.None}
+        if std.sys.Fs.stat_fd(fd)?!=before || std.sys.Fs.lstat(current)?!=before {fail .Changed}
+        reports.push(ShardReport {path:current,observed:before,header:move h,sha256:hash})
+    }
+    if total!=expected {fail .TotalTensors}
+    // Revalidate earlier paths after the final shard is inspected. This is
+    // a conservative snapshot check, not an immutable file lock.
+    for r in reports {
+        if std.sys.Fs.lstat(r.path)?!=r.observed {fail .Changed}
+    }
+    SplitReport {shards:move reports,total_tensors:total,total_bytes:bytes,architecture:architecture,hashed:hash_all}
+}
+
+priv fn error_name(e:SplitError)->str {
+    match e {
+        .Filename=>"invalid-conventional-filename"
+        .Header=>"invalid-or-unsupported-shard-header"
+        .Manifest=>"conflicting-or-invalid-shard-manifest"
+        .ConflictingMetadata=>"conflicting-metadata"
+        .DuplicateTensor=>"duplicate-tensor"
+        .DuplicateFile=>"duplicate-file"
+        .TotalTensors=>"total-tensors-mismatch"
+        .Budget=>"inspection-budget"
+        .Overflow=>"size-overflow"
+        .Changed=>"file-changed"
+        .NotRegular=>"not-regular-file"
+    }
+}
+
+// JSON strings are encoded by std.json, not manually interpolated.
+pub fn format_report(r:SplitReport)->str {
+    let out="{\"schema\":1,\"status\":\"structurally-verified\",\"generation_supported\":false,\"trusted_provenance\":false,\"hashed\":${r.hashed},\"architecture\":${std.json.encode(r.architecture)},\"total_tensors\":${r.total_tensors},\"total_bytes\":${r.total_bytes},\"shards\":["
+    let histogram=std.BTreeMap.new<u32,u64>()
+    for i in 0..r.shards.len() {
+        let shard=r.shards[i]
+        if i!=0 {out.push(",")}
+        out.push("{\"index\":${i},\"path\":${std.json.encode(shard.path)},\"bytes\":${shard.observed.len},\"version\":${shard.header.version},\"big_endian\":${shard.header.big_endian},\"alignment\":${shard.header.alignment},\"data_offset\":${shard.header.data_offset},\"sha256\":")
+        if shard.sha256 is .Some(sha) {out.push(std.json.encode(sha))}else{out.push("null")}
+        out.push(",\"tensors\":[")
+        for j in 0..shard.header.tensors.len() {
+            let t=shard.header.tensors[j]
+            if j!=0 {out.push(",")}
+            let count=histogram.get_cloned(t.type_code) ?? 0
+            histogram.insert(t.type_code,count+1)
+            out.push("{\"name\":${std.json.encode(t.name)},\"type\":${t.type_code},\"bytes\":${t.byte_len},\"offset\":${t.offset},\"dims\":[")
+            for k in 0..t.dims.len() {if k!=0 {out.push(",")};out.push("${t.dims[k]}")}
+            out.push("]}")
+        }
+        out.push("]}")
+    }
+    out.push("],\"type_histogram\":{")
+    let first=true
+    for i in histogram.keys_cloned() {
+        let count=histogram.get_cloned(i) ?? 0
+        if !first {out.push(",")}
+        first=false
+        out.push("\"${i}\":${count}")
+    }
+    out.push("},\"warnings\":[\"Split inference not enabled; header checks and optional fingerprints do not establish trusted provenance.\"]}\n")
+    out
+}
+
+pub fn run(path:str,hash_all:bool)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let r=try { inspect_path(path,hash_all)? } catch {
+        std.sys.IoError {..} => {std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"refused\",\"error\":\"missing-inaccessible-or-unreadable-shard\"}\n")?;return 2}
+        e => {std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"refused\",\"error\":${std.json.encode(error_name(e))}}\n")?;return 2}
+    }
+    std.sys.Stdio.write_out(format_report(r))?
+    0
+}

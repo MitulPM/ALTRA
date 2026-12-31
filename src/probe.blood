@@ -1,5 +1,25 @@
 namespace altra.gpu_probe
 
+// Explicit qualification exit code: enumeration is not a test pass.
+pub fn qualify_fixtures()->u8 needs {std.sys.Stdio,std.sys.Clock,std.Unsafe,altra.gpu.Loader,altra.gpu.CL} fails {std.sys.IoError}{
+    let p=altra.gpu.probe()
+    if !(p.state is .Available){
+        std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"hardware-unavailable\",\"platforms\":${p.platforms},\"devices\":${p.devices},\"fixture_passed\":false}\n")?
+        return 2
+    }
+    let w=[1.0f32,2.0,3.0,4.0,5.0,6.0]
+    let x=[3.0f32,-1.0,2.0]
+    let out=[0.0f32,0.0]
+    let f32_ok=(try altra.gpu.matvec_f32(w,x,2,3,mut out,1024)).is_ok()&&out[0]==7.0&&out[1]==19.0
+    let q8=altra.gpu.q8_smoke_fixture()
+    let persistent=altra.gpu.persistent_q8_smoke_fixture()
+    let split=altra.gpu.persistent_partition_smoke_fixture()
+    let chunked=altra.gpu.chunked_q8_smoke_fixture()
+    let resident=altra.gpu.resident_cache_smoke_fixture()
+    let ok=f32_ok&&q8&&persistent&&split&&chunked&&resident
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"actual-device-fixture\",\"f32\":${f32_ok},\"q8\":${q8},\"persistent\":${persistent},\"partition\":${split},\"chunked\":${chunked},\"resident\":${resident},\"fixture_passed\":${ok},\"full_model_qualified\":false}\n")?
+    if ok{0}else{2}
+}
 pub fn run_probe() needs { std.sys.Stdio, std.sys.Clock, std.Unsafe, altra.gpu.Loader, altra.gpu.CL } fails { std.sys.IoError } {
         let p = altra.gpu.probe()
         let label = match p.state {

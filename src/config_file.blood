@@ -1,0 +1,94 @@
+namespace altra.config_file
+
+// A small documented, deterministic plaintext profile. Deliberately excludes
+// prompts, credentials, model paths, shell commands and network configuration.
+// Explicit flags override profile defaults. Invalid profiles fail closed.
+pub struct Profile {
+    pub context:Option<u64>
+    pub threads:Option<u64>
+    pub steps:Option<u64>
+    pub mode:Option<str>
+}
+
+pub fn parse(text:str)->Option<Profile> {
+    if text.len()>8192{return .None}
+    let p=Profile{context:.None,threads:.None,steps:.None,mode:.None}
+    let lines=text.lines()
+    if lines.len()==0||lines[0].trim()!="ALTRA_PROFILE_V1"{return .None}
+    for i in 1..lines.len(){
+        let line=lines[i].trim()
+        if line.is_empty()||line.starts_with("#"){continue}
+        let parts=line.split("=")
+        if parts.len()!=2{return .None}
+        let k=parts[0].trim();let v=parts[1].trim()
+        if k=="mode"&&p.mode.is_none() {
+            if v!="scalar"&&v!="fast"&&v!="fused"&&v!="q8a"&&v!="compat"{return .None}
+            p.mode=.Some(v.clone())
+        }else{
+            let .Some(value):Option<u64>=try std.num.parse_u64(v) else{return .None}
+            if value==0{return .None}
+            if k=="context"&&p.context.is_none()&&value<=8192{p.context=.Some(value)}
+            else if k=="threads"&&p.threads.is_none()&&value<=64{p.threads=.Some(value)}
+            else if k=="max-tokens"&&p.steps.is_none()&&value<=8192{p.steps=.Some(value)}
+            else{return .None}
+        }
+    }
+    .Some(move p)
+}
+pub fn read(path:str)->Option<Profile> needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(before)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if before.kind!=.File||before.len==0||before.len>8192{return .None}
+    let .Ok(bytes)=try std.sys.Fs.read_exact_at(fd,0,before.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(before)||(try std.sys.Fs.lstat(path))!=.Ok(before){return .None}
+    let .Ok(text)=try std.bytes.to_str(bytes) else{return .None}
+    parse(text)
+}
+pub fn merge(p:Profile,args:[str])->Vec<str>{
+    let out=Vec.new<str>()
+    let has_context=false;let has_threads=false;let has_steps=false;let has_mode=false
+    let i:u64=0
+    // Traverse only option keys, not opaque model/prompt values.
+    while i<args.len(){
+        let k=args[i]
+        if k=="--ids"{break}
+        if k=="--context"{has_context=true}
+        if k=="--threads"{has_threads=true}
+        if k=="--max-tokens"{has_steps=true}
+        if k=="--mode"{has_mode=true}
+        i+=2
+    }
+    if !has_context{if p.context is .Some(n){out.push("--context");out.push("${n}")}}
+    if !has_threads{if p.threads is .Some(n){out.push("--threads");out.push("${n}")}}
+    if !has_steps{if p.steps is .Some(n){out.push("--max-tokens");out.push("${n}")}}
+    if !has_mode{if p.mode is .Some(n){out.push("--mode");out.push(n.clone())}}
+    for arg in args{out.push(arg.clone())}
+    out
+}
+pub fn load_args(args:[str])->Option<Vec<str>> needs {std.sys.Fs}{
+    if args.len()>=2&&args[0]=="--config"{
+        let .Some(p)=read(args[1]) else{return .None}
+        return .Some(merge(p,args[2..args.len()]))
+    }
+    let out=Vec.with_capacity<str>(args.len())
+    for arg in args{out.push(arg.clone())}
+    .Some(out)
+}
+pub fn preset(name:str)->Option<str>{
+    match name {
+      "exact"=>.Some("ALTRA_PROFILE_V1\nmode=scalar\nthreads=1\n"),
+      "fast"=>.Some("ALTRA_PROFILE_V1\nmode=fast\nthreads=4\n"),
+      "quiet"=>.Some("ALTRA_PROFILE_V1\nmode=scalar\nthreads=1\ncontext=128\n"),
+      _=>.None
+    }
+}
+test "profile rejects executable settings invalid duplicates and unknown schema"{
+    assert parse("ALTRA_PROFILE_V2\nthreads=1").is_none()
+    assert parse("ALTRA_PROFILE_V1\nthreads=0").is_none()
+    assert parse("ALTRA_PROFILE_V1\nmode=fast\nmode=scalar").is_none()
+    assert parse("ALTRA_PROFILE_V1\ncmd=rm").is_none()
+    let .Some(p)=parse("ALTRA_PROFILE_V1\nthreads=4\nmax-tokens=2\nmode=fast") else{assert false;return}
+    let .Some(c)=altra.unified.parse(merge(p,["--model","x","--threads","2","--ids","1"])) else{assert false;return}
+    assert c.steps==2&&c.workers==2&&c.mode==.Fast
+}

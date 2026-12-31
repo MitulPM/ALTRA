@@ -254,6 +254,31 @@ priv fn norm_weights(data: [u8], t: Span) -> Vec<f32> fails { LfmError, altra.cp
     weights
 }
 
+// Comparator-oriented RMS arithmetic uses f32 products and f32 scale,
+// rather than the mathematical reference's wider intermediate precision.
+priv fn rms_compat(x:[f32],w:[f32])->Vec<f32> fails {LfmError} {
+    if x.len()==0 || x.len()!=w.len(){fail .Shape}
+    let sum:f64=0.0
+    for a in x {
+        if !std.f32.is_finite(a){fail .NonFinite}
+        sum+=(a*a).to_f64()
+    }
+    let mean=(sum/x.len().to_f64()).to_f32()
+    let scale=1.0/std.f32.sqrt(mean+0.00001)
+    if !std.f32.is_finite(scale) || scale<=0.0 {fail .NonFinite}
+    let out=Vec.filled<f32>(x.len(),0.0)
+    for j in 0..x.len() {
+        out[j]=(x[j]*scale)*w[j]
+        if !std.f32.is_finite(out[j]){fail .NonFinite}
+    }
+    out
+}
+priv fn norm_compat(data:[u8],t:Span,x:[f32])->Vec<f32> fails {LfmError,altra.cpu.CpuError} {
+    if x.len()!=t.cols {fail LfmError.Shape}
+    let w=norm_weights(data,t)?
+    rms_compat(x,w)?
+}
+
 priv fn norm(data: [u8], t: Span, x: [f32]) -> Vec<f32> fails { LfmError, altra.cpu.CpuError } {
     if x.len() != t.cols { fail LfmError.Shape }
     let w = norm_weights(data, t)?
@@ -296,10 +321,16 @@ pub fn shortconv(bcx: [f32], taps: [f32], old: [f32], recent: [f32]) -> ShortCon
 }
 
 priv fn normalize_rotate(mut a: [f32], weights: [f32], pos: u64) fails { LfmError } {
+    normalize_rotate_policy(mut a,weights,pos,false)?
+}
+priv fn normalize_rotate_policy(mut a:[f32],weights:[f32],pos:u64,compat:bool) fails {LfmError} {
     if weights.len() != 64 || a.len() % 64 != 0 { fail LfmError.Shape }
     for head in 0..a.len()/64 {
         let start = head * 64
-        let .Ok(n) = altra.model.rms_norm(a[start..start+64], weights, 0.00001) else { fail .NonFinite }
+        let n=if compat {rms_compat(a[start..start+64],weights)?} else {
+            let .Ok(row)=altra.model.rms_norm(a[start..start+64],weights,0.00001) else {fail .NonFinite}
+            row
+        }
         let .Ok(r) = altra.model.rope(n, 64, pos, 10000000.0, .SplitHalf) else { fail .NonFinite }
         for d in 0..64 { a[start+d] = r[d] }
     }
@@ -526,9 +557,15 @@ pub fn graph_metrics_add(mut metrics:GraphMetrics,tensor_id:u64,r:altra.gpu.Grap
     if r.upload_ns.is_some() && r.kernel_ns.is_some() && r.download_ns.is_some(){metrics.device_samples+=1}
 }
 
-priv fn dispatch_matrix(data:[u8],t:Span,input:[f32],fast:bool,workers:u64,gpu_percent:u64,gpu_budget:u64,
+priv fn dispatch_matrix(data:[u8],t:Span,input:[f32],fast:bool,workers:u64,gpu_percent:u64,gpu_budget:u64,compat:bool,
     mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics)->Vec<f32>
     needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
+    if compat {
+        if runtime.is_some() || gpu_percent!=0 || workers>1 || t.code!=8 || input.len()!=t.cols {fail LfmError.Shape}
+        let out=Vec.filled<f32>(t.rows,0.0)
+        altra.tiny_quant.matvec_q8_0_activations_lanes(span(data,t)?,input,mut out)?
+        return out
+    }
     let current=move runtime
     match move current {
         .None=>{
@@ -560,16 +597,42 @@ priv fn step_impl(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
     let runtime:Option<altra.gpu.Q8GraphRuntime>=.None
     defer {let _=graph_runtime_close(move runtime)}
     let metrics=graph_metrics_new()
-    step_core(data,graph,mut state,token,fast,workers,need_logits,trace_enabled,mut trace,gpu_percent,gpu_budget,paired,mut runtime,mut metrics)?
+    step_core(data,graph,mut state,token,fast,workers,need_logits,trace_enabled,mut trace,gpu_percent,gpu_budget,paired,false,mut runtime,mut metrics)?
 }
 
+// Separate state type forbids silently resuming an ordinary F32-activation
+// session with this experimental comparator arithmetic.
+pub struct CompatState { priv inner:State }
+pub fn compat_state_new(context:u64)->CompatState fails {LfmError} {
+    CompatState {inner:state_new(context)?}
+}
+pub fn step_compat_compiled(program:CompiledProgram,mut state:CompatState,token:u64,need_logits:bool)
+    -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError} {
+    if !state.inner.valid || !program_unchanged(program) {state.inner.valid=false;fail .BadTensor}
+    let runtime:Option<altra.gpu.Q8GraphRuntime>=.None
+    defer {let _=graph_runtime_close(move runtime)}
+    let trace=Vec.new<u64>()
+    let metrics=graph_metrics_new()
+    let result=step_core(program_view(program),program.graph,mut state.inner,token,false,0,need_logits,false,mut trace,0,0,false,true,mut runtime,mut metrics)?
+    if !program_unchanged(program) {state.inner.valid=false;fail .BadTensor}
+    result
+}
+
+test "LFM comparator normalization rejects nonfinite and keeps defined f32 arithmetic" {
+    let r=rms_compat([3.0f32,4.0],[2.0f32,-1.0])?
+    assert std.f32.abs(r[0]-1.6970556)<0.00001
+    assert std.f32.abs(r[1]+1.1313704)<0.00001
+    assert (try rms_compat([std.f32.from_bits(0x7f800000)],[1.0f32])).is_err()
+    assert (try rms_compat([1.0f32],[std.f32.from_bits(0x7f800000)])).is_err()
+    assert (try compat_state_new(0)).is_err()
+}
 pub fn graph_step(program:CompiledProgram,mut state:State,token:u64,need_logits:bool,mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics) -> Vec<f32>
     needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError} {
     if !state.valid || !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
 
     if runtime.is_none(){fail LfmError.DeviceFailure}
     let trace=Vec.new<u64>()
-    let result=step_core(program_view(program),program.graph,mut state,token,true,0,need_logits,false,mut trace,0,0,false,mut runtime,mut metrics)?
+    let result=step_core(program_view(program),program.graph,mut state,token,true,0,need_logits,false,mut trace,0,0,false,false,mut runtime,mut metrics)?
     if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
     result
 }
@@ -602,7 +665,7 @@ pub fn graph_runtime_open(program:CompiledProgram,percent:u64,resident_budget:u6
     match move r {.Ok(v)=>.Some(move v),.Err(_)=>fail LfmError.DeviceFailure}
 }
 
-priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fast: bool, workers: u64, need_logits:bool, trace_enabled:bool, mut trace:Vec<u64>,gpu_percent:u64,gpu_budget:u64,paired:bool,mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics) -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
+priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fast: bool, workers: u64, need_logits:bool, trace_enabled:bool, mut trace:Vec<u64>,gpu_percent:u64,gpu_budget:u64,paired:bool,compat:bool,mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics) -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
     if !state.valid {fail LfmError.BadTensor}
     let pos = state.position
     if pos >= state.context { fail .ContextFull }
@@ -617,42 +680,42 @@ priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
         if (try altra.execution.ready(graph.schedule,mut cursor))!=.Ok(.Some(layer+1)){fail LfmError.Shape}
         let lp = graph.layers[layer]
         let layer_start=if trace_enabled {std.perf.now_ns()} else {0}
-        let z = norm(data, lp.attn_norm, x)?
+        let z=if compat {norm_compat(data,lp.attn_norm,x)?}else{norm(data,lp.attn_norm,x)?}
         if lp.core is .Attention(a) {
-            let q = dispatch_matrix(data, a.q, z, fast, workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
-            let k = dispatch_matrix(data, a.k, z, fast, workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
-            let v = dispatch_matrix(data, a.v, z, fast, workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+            let q = dispatch_matrix(data, a.q, z, fast, workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
+            let k = dispatch_matrix(data, a.k, z, fast, workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
+            let v = dispatch_matrix(data, a.v, z, fast, workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
             let qw = norm_weights(data, a.q_norm)?
             let kw = norm_weights(data, a.k_norm)?
-            normalize_rotate(mut q, qw, pos)?
-            normalize_rotate(mut k, kw, pos)?
+            normalize_rotate_policy(mut q,qw,pos,compat)?
+            normalize_rotate_policy(mut k,kw,pos,compat)?
             if (try altra.kv.write(mut state.kv,a.cache_index,pos,k,v)).is_err() { fail LfmError.Shape }
             let attended = gqa_paged(q,state.kv,a.cache_index,pos+1,32,8,64)?
-            let o = dispatch_matrix(data, a.output, attended, fast, workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+            let o = dispatch_matrix(data, a.output, attended, fast, workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
             for d in 0..2048 { x[d] += o[d] }
         } else {
             let .Conv(c) = lp.core else { fail LfmError.Shape }
-            let bcx = dispatch_matrix(data,c.input_proj,z,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+            let bcx = dispatch_matrix(data,c.input_proj,z,fast,workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
             let t = c.taps
             let taps = Vec.filled<f32>(6144,0.0)
             altra.cpu.decode_f32_row(span(data,t)?,mut taps)?
             let base = layer*4096
             let convolved = shortconv(bcx,taps,state.conv[base..base+2048],state.conv[base+2048..base+4096])?
-            let o = dispatch_matrix(data,c.output_proj,convolved.gated,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+            let o = dispatch_matrix(data,c.output_proj,convolved.gated,fast,workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
             for d in 0..2048 {
                 x[d] += o[d]
                 state.conv_scratch[layer*2048+d] = convolved.pending[d]
             }
         }
-        let ff = norm(data,lp.ffn_norm,x)?
+        let ff=if compat {norm_compat(data,lp.ffn_norm,x)?}else{norm(data,lp.ffn_norm,x)?}
         let (gate,up)=if paired {
             let a=Vec.filled<f32>(10752,0.0)
             let b=Vec.filled<f32>(10752,0.0)
             altra.cpu.matvec_q8_0_pair(span(data,lp.gate)?,span(data,lp.up)?,ff,mut a,mut b,std.num.max(workers,1))?
             (move a,move b)
         } else {
-            let a=dispatch_matrix(data,lp.gate,ff,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
-            let b=dispatch_matrix(data,lp.up,ff,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+            let a=dispatch_matrix(data,lp.gate,ff,fast,workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
+            let b=dispatch_matrix(data,lp.up,ff,fast,workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
             (move a,move b)
         }
         for d in 0..10752 {
@@ -660,7 +723,7 @@ priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
             let silu = if val >= 0.0 { val / (1.0+std.f32.exp(-val)) } else { val*std.f32.exp(val)/(1.0+std.f32.exp(val)) }
             gate[d] = silu*up[d]
         }
-        let down = dispatch_matrix(data,lp.down,gate,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+        let down = dispatch_matrix(data,lp.down,gate,fast,workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
         for d in 0..2048 { x[d] += down[d] }
         if trace_enabled {trace.push(std.perf.now_ns()-layer_start)}
         if (try altra.execution.finish(mut cursor,layer+1,true)).is_err(){fail LfmError.Shape}
@@ -670,8 +733,8 @@ priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
     for v in x {if !std.f32.is_finite(v) {fail .NonFinite}}
     let logits=Vec.new<f32>()
     if need_logits {
-        let final_x=norm(data,graph.final_norm,x)?
-        logits=dispatch_matrix(data,graph.embedding,final_x,fast,workers,gpu_percent,gpu_budget,mut runtime,mut metrics)?
+        let final_x=if compat {norm_compat(data,graph.final_norm,x)?}else{norm(data,graph.final_norm,x)?}
+        logits=dispatch_matrix(data,graph.embedding,final_x,fast,workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
         for v in logits {if !std.f32.is_finite(v) {fail .NonFinite}}
     }
     if trace_enabled {trace.push(std.perf.now_ns()-head_start)}

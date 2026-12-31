@@ -1,0 +1,72 @@
+namespace altra.stochastic_cli
+
+// Explicit serial diagnostic trial on the already supported actual dense
+// LFM model. All modes use the identical declared integer CDF temperature-1
+// target law. Lookup is its actual deterministic point-mass proposal; point
+// is a forced diagnostic proposal supplied by the caller, not a performance
+// method. No grouped stochastic verification or quality qualification.
+pub fn run(path:str,steps:u64,seed:u64,mode:str,point:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.lfm.LfmError,altra.context.ContextError,altra.cpu.CpuError,altra.policy.AdmissionError} {
+    if steps==0 || steps>8 || raw.len()==0 || raw.len()>120 {return 2}
+    if mode!="target" && mode!="lookup" && mode!="point" {return 2}
+    if (mode=="point" && point>=128000) || (mode!="point" && point!=0) {return 2}
+    let .Ok(random)=try altra.stochastic.rng(seed) else {return 2}
+    let ids=Vec.with_capacity<u64>(raw.len()+steps)
+    for t in raw{
+        let n=std.num.parse_u64(t) ?? std.u64.MAX
+        if n>=128000 {return 2}
+        ids.push(n)
+    }
+    let capacity=raw.len()+steps
+    let workspace=altra.lfm.state_payload_bytes(capacity)?*3+128*1024*1024
+    let map=altra.session.open(path,3*1024*1024*1024,workspace)?
+    let model=altra.context.bind(move map)?
+    defer {let closed:Option<()>=try altra.context.close(move model);if closed.is_none(){std.sys.Stdio.eprintln("Model close failed.")}}
+    let session=altra.context.session_new(model,capacity,true,workspace)?
+    let _=altra.context.prefill_chunked(model,mut session,0,ids,1,workspace,false)?
+    let accepted:u64=0
+    let rejected:u64=0
+    let emitted:u64=0
+    let ordinary:u64=0
+    while emitted<steps {
+        if ids[ids.len()-1]==124900 {break}
+        if std.tasks.scope_cancelled(){return 2}
+        let logits=altra.context.target_logits(session)
+        if logits.len()!=128000 {return 2}
+        let .Ok(p)=try altra.stochastic.softmax_mass(logits,1.0,1000000000) else{return 2}
+        let proposed:Option<u64>=.None
+        if mode=="point"{proposed=.Some(point)}
+        else if mode=="lookup"{
+            let draft=altra.context.propose(session,4,1,4096)
+            if draft.len()==1{proposed=.Some(draft[0])}
+        }
+        let chosen:u64=0
+        let was_accepted=false
+        let had_proposal=false
+        if proposed is .Some(x){
+            let .Ok(law)=try altra.stochastic.point_pair(p,x) else{return 2}
+            let .Ok(result)=try altra.stochastic.sample_step(law,mut random) else{return 2}
+            chosen=result.emitted
+            had_proposal=true
+            was_accepted=result.accepted
+        }else{
+            let .Ok(token)=try altra.stochastic.sample_weights(p,mut random) else{return 2}
+            chosen=token
+        }
+        let prior=altra.context.revision(session)
+        ids.push(chosen)
+        // Only a successful exact target token step is published. Rejected
+        // proposals were never advanced. The PRNG is local to this invocation;
+        // errors abort rather than offer any false resumable RNG state.
+        let receipt=altra.context.prefill_chunked(model,mut session,prior,ids,1,workspace,false)?
+        if receipt.revision!=prior+1 || receipt.computed!=1 {return 2}
+        if had_proposal{
+            if was_accepted{accepted+=1}else{rejected+=1}
+        }else{ordinary+=1}
+        emitted+=1
+        std.sys.Stdio.write_out("${chosen}\n")?
+    }
+    std.sys.Stdio.eprintln("Experimental stochastic serial trial mode=${mode}; law=temperature-1-f64-cdf-quantized-1e9; emitted=${emitted}; ordinary=${ordinary}; accepted=${accepted}; rejected=${rejected}; no grouped speed or stochastic production qualification claimed.")
+    0
+}

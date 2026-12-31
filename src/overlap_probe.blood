@@ -1,0 +1,95 @@
+namespace altra.overlap_probe
+
+// Real-file, bounded, explicit one-worker read-ahead experiment. The first
+// of two disjoint Q8_0 row ranges is transferred to a cache lease; the caller
+// simultaneously evaluates the second range. No inference/provider defaults
+// change. OS page cache is uncontrolled; digest construction warms input,
+// so these measurements are NOT cold-SSD latency or physical SSD throughput.
+priv fn duration(start:u64,end:u64)->u64 {if end>=start{end-start}else{0}}
+priv fn mode_name(mode:altra.transfer.OverlapMode)->str {
+    match mode {
+        .NoWork=>"no-work"
+        .SerialDisabled=>"serial-disabled"
+        .SerialNoPool=>"serial-no-pool"
+        .SerialBudgetRefused=>"serial-budget-refused"
+        .WorkerJoined=>"worker-joined"
+    }
+}
+priv fn evaluate(weights:[u8],input:[f32],rows:u64)->Vec<f32> fails {altra.cpu.CpuError} {
+    let out=Vec.filled<f32>(rows,0.0)
+    altra.cpu.matvec_q8_0_simd(weights,input,mut out)?
+    out
+}
+priv fn one(source:altra.transfer.Source,first:[u8],second:[u8],offset:u64,input:[f32],
+    expected:[f32],digest:[u8;32],rows:u64,pair:u64,worker:bool)->bool
+    needs {std.sys.Fs,std.os.Libc,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.transfer.TransferError} {
+    let size=first.len()
+    let budget=altra.policy.Budget{topology:.Discrete,
+        capacity:altra.policy.Bytes{host:altra.transfer.overlap_worker_bytes()+size*3,device:0,pinned:0},
+        headroom:altra.policy.zero_bytes(),mandatory_min:altra.policy.zero_bytes()}
+    let limits=altra.transfer.ReadLimits{max_range_bytes:size,chunk_bytes:std.num.min(size,65536)}
+    let e=altra.transfer.executor_new(19,move budget,4,8,size,size,2,size*2,1,size,limits)?
+    let key=altra.policy.ExpertKey{scope:19,layer:0,expert:0,bundle:0,quant:8,layout:0,device:0}
+    let start=std.sys.Clock.now()
+    let hint=altra.transfer.TransferHint{priority:.Mandatory,deadline_ns:start+10000000000,
+        finish_upper_ns:start+5000000000,probability_ppm:1000000,avoided_wait_ns:10000000,
+        movement_ns:100,contention_ns:0}
+    let cost=altra.transfer.CostHint{reuses:2,uncached_ns:1000,resident_ns:100,movement_ns:100,disruption_ns:0,hysteresis_ns:0}
+    if !(altra.transfer.enqueue(mut e,source,altra.transfer.RangeSpec{key,offset,length:size,digest},hint,cost,start,0,true)? is .Queued(_)){return false}
+    let dispatch=std.sys.Clock.now()
+    let result=altra.transfer.execute_next_overlapped(mut e,source,dispatch,
+        altra.transfer.DispatchOptions{allow_speculation:true,cancelled_before_io:false},worker){=>
+        try evaluate(second,input,rows)
+    }?
+    let finish=std.sys.Clock.now()
+    let .Ok(observed)=result.work else{return false}
+    if observed!=expected{return false}
+    let .Finished{publication:_,report,cached}=result.outcome else{return false}
+    if !cached||report.status!=.Exact||report.actual_bytes!=size{return false}
+    let .Ready(borrow)=altra.transfer.checkout(mut e,key)? else{return false}
+    let exact=altra.transfer.checkout_bytes(e,borrow)?==first
+    altra.transfer.release_checkout(mut e,borrow,.Decode,exact)?
+    if !exact||altra.transfer.payload_bytes_owned(e)?!=size||altra.transfer.queue_count(e)!=0{return false}
+    let s=result.sample
+    let mode=mode_name(s.mode)
+    std.sys.Stdio.write_out("pair=${pair} requested_worker=${worker} mode=${mode} actual_bytes=${report.actual_bytes} read_or_dispatch_ns=${duration(s.io_start_ns,s.io_end_ns)} work_ns=${duration(s.work_start_ns,s.work_end_ns)} interval_overlap_ns=${s.interval_overlap_ns} total_ns=${duration(dispatch,finish)} worker_claim_bytes=${s.worker_claim_bytes} cache_exact=true foreground_exact=true\n")?
+    true
+}
+pub fn run(path:str,rows:u64,pairs:u64)->u8
+    needs {std.sys.Fs,std.os.Libc,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.transfer.TransferError,altra.cpu.CpuError} {
+    if rows<16||rows>4096||pairs<5||pairs>20{return 2}
+    let model=altra.session.open(path,3*1024*1024*1024,64*1024*1024)?
+    defer{let _cleanup:Option<()>=try altra.session.close(move model)}
+    let data=altra.session.view_of(model)
+    let .Ok(header)=altra.gguf.inspect_header(data,data.len()) else{return 2}
+    for t in header.tensors {
+        if t.name!="token_embd.weight"||t.type_code!=8||t.dims.len()!=2||t.dims[0]==0||
+            t.dims[0]%32!=0||t.dims[0]>8192||t.dims[1]<2*rows{continue}
+        let size=rows*(t.dims[0]/32)*34
+        if size>8*1024*1024||size*2>t.byte_len||t.offset>data.len()||size*2>data.len()-t.offset{return 2}
+        let first=data[t.offset..t.offset+size]
+        let second=data[t.offset+size..t.offset+size*2]
+        let digest=std.crypto.sha256(first)
+        let source=altra.transfer.open_source(path,19,data.len())?
+        defer altra.transfer.close_source(move source)
+        let input=Vec.filled<f32>(t.dims[0],1.0)
+        let expected=evaluate(second,input,rows)?
+        std.sys.Stdio.write_out("schema=1 lane=explicit-one-stage-read-ahead cache_state=os_page_cache_uncontrolled_digest_warms_range default_enabled=false rows=${rows} range_bytes=${size} pairs=${pairs} task_width=${std.tasks.Tasks.width()}\n")?
+        for i in 0..pairs {
+            // Same exact bytes and independent CPU work, alternating order.
+            if i%2==0 {
+                if !one(source,first,second,t.offset,input,expected,digest,rows,i,false)?{return 2}
+                if !one(source,first,second,t.offset,input,expected,digest,rows,i,true)?{return 2}
+            } else {
+                if !one(source,first,second,t.offset,input,expected,digest,rows,i,true)?{return 2}
+                if !one(source,first,second,t.offset,input,expected,digest,rows,i,false)?{return 2}
+            }
+        }
+        if !altra.session.unchanged(model)||!altra.transfer.source_unchanged(source){return 2}
+        std.sys.Stdio.write_out("all_pairs_exact=true real_laptop_ssd_qualification=false default=sync\n")?
+        return 0
+    }
+    2
+}

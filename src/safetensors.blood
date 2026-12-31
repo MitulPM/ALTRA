@@ -1,0 +1,230 @@
+namespace altra.safetensors
+
+// Local Safetensors structural preflight (not model execution or conversion).
+// Format and dtype bit-widths: https://github.com/safetensors/safetensors
+// Native reader validates the complete header and payload extents without
+// allocating or interpreting tensor data. Explicit limits are ALTRA limits.
+priv const MAX_HEADER:u64=32*1024*1024
+priv const MAX_TENSORS:u64=262144
+priv const MAX_NAME:u64=65535
+priv const MAX_RANK:u64=32
+
+@derive(Copy,Eq)
+pub enum FormatError {
+    ShortFile
+    HeaderBudget
+    InvalidJson
+    InvalidUtf8
+    DuplicateKey
+    InvalidMetadata
+    InvalidTensor
+    UnknownDtype
+    InvalidShape
+    Overflow
+    InvalidOffset
+    PayloadExtent
+    NotRegular
+    Changed
+}
+
+pub struct Tensor {
+    pub name:str
+    pub dtype:str
+    pub shape:Vec<u64>
+    pub begin:u64
+    pub end:u64
+}
+
+pub struct ModelInfo {
+    pub data_offset:u64
+    pub payload_bytes:u64
+    pub metadata_count:u64
+    pub tensors:Vec<Tensor>
+}
+
+priv fn bitsize(dtype:str)->Option<u64> {
+    match dtype {
+        "F4"=>.Some(4)
+        "F6_E2M3"|"F6_E3M2"=>.Some(6)
+        "BOOL"|"U8"|"I8"|"F8_E5M2"|"F8_E4M3"|"F8_E8M0"|"F8_E4M3FNUZ"|"F8_E5M2FNUZ"=>.Some(8)
+        "I16"|"U16"|"F16"|"BF16"=>.Some(16)
+        "I32"|"U32"|"F32"=>.Some(32)
+        "I64"|"U64"|"F64"|"C64"=>.Some(64)
+        _=>.None
+    }
+}
+
+priv fn header_len(bytes:[u8],file_len:u64)->u64 fails {FormatError} {
+    if file_len<8 || bytes.len()<8 {fail .ShortFile}
+    let n:u64=0
+    for i in 0..8 {n|=bytes[i].to_u64()<<(i*8)}
+    if n<2 || n>MAX_HEADER {fail .HeaderBudget}
+    if n>file_len-8 {fail .ShortFile}
+    n
+}
+
+priv fn checked_mul(a:u64,b:u64)->u64 fails {FormatError} {
+    if a!=0 && b>std.u64.MAX/a {fail .Overflow}
+    a*b
+}
+
+priv fn good_name(s:str)->bool {
+    if s.is_empty() || s.len()>MAX_NAME {return false}
+    for b in std.bytes.of_str(s) {if b==0{return false}}
+    true
+}
+
+priv fn metadata_count(node:std.json.DocNode)->u64 fails {FormatError} {
+    if !node.is_object() || node.len()>MAX_TENSORS {fail .InvalidMetadata}
+    let keys=std.BTreeMap.new<str,bool>()
+    let it=node.fields()
+    while it.next(node) is .Some(kv) {
+        let key=kv.key_str()
+        if keys.contains(key) {fail .DuplicateKey}
+        if !good_name(key) || !kv.value.is_str() {fail .InvalidMetadata}
+        keys.insert(key,true)
+    }
+    keys.len()
+}
+
+priv fn tensor(name:str,node:std.json.DocNode,payload:u64)->Tensor fails {FormatError} {
+    if !node.is_object() || !good_name(name) {fail .InvalidTensor}
+    let keys=std.BTreeMap.new<str,bool>()
+    let it=node.fields()
+    while it.next(node) is .Some(kv) {
+        let key=kv.key_str()
+        if keys.contains(key) {fail .DuplicateKey}
+        if key!="shape" && key!="dtype" && key!="data_offsets" {fail .InvalidTensor}
+        keys.insert(key,true)
+    }
+    if keys.len()!=3 {fail .InvalidTensor}
+    let .Some(dtype_value)=node.get("dtype") else {fail .InvalidTensor}
+    let .Some(dtype)=dtype_value.as_str() else {fail .InvalidTensor}
+    let .Some(bits)=bitsize(dtype) else {fail .UnknownDtype}
+    let .Some(shape_value)=node.get("shape") else {fail .InvalidShape}
+    if !shape_value.is_array() || shape_value.len()>MAX_RANK {fail .InvalidShape}
+    let shape:Vec<u64>=[]
+    let empty=false
+    for i in 0..shape_value.len() {
+        let .Some(dim)=shape_value.at(i) else {fail .InvalidShape}
+        let .Some(n)=dim.as_u64() else {fail .InvalidShape}
+        if n==0 {empty=true}
+        shape.push(n)
+    }
+    // [] is a scalar; any zero dimension is an empty tensor.
+    let elems:u64=if empty{0}else{1}
+    if !empty {for n in shape {elems=checked_mul(elems,n)?}}
+    // Calculate packed bit-size without an overflowing intermediate bit
+    // product for perfectly representable large byte extents.
+    let .Some(off)=node.get("data_offsets") else {fail .InvalidOffset}
+    if !off.is_array() || off.len()!=2 {fail .InvalidOffset}
+    let .Some(a)=off.at(0) else {fail .InvalidOffset}
+    let .Some(b)=off.at(1) else {fail .InvalidOffset}
+    let .Some(begin)=a.as_u64() else {fail .InvalidOffset}
+    let .Some(end)=b.as_u64() else {fail .InvalidOffset}
+    if begin>end || end>payload {fail .InvalidOffset}
+    let base=checked_mul(elems/8,bits)?
+    let rem=(elems%8)*bits
+    if rem%8!=0 || rem/8>std.u64.MAX-base {fail .InvalidShape}
+    if end-begin!=base+rem/8 {fail .PayloadExtent}
+    Tensor {name:name.clone(),dtype:dtype,shape:move shape,begin:begin,end:end}
+}
+
+priv fn parse(bytes:[u8],file_len:u64)->ModelInfo fails {FormatError} {
+    let n=header_len(bytes,file_len)?
+    let end=8+n
+    if bytes.len()<end || bytes.len()>file_len {fail .ShortFile}
+    let raw=bytes[8..end]
+    if raw[0]!=123 {fail .InvalidJson}
+    if !std.bytes.is_valid_utf8_range(raw,0,raw.len()) {fail .InvalidUtf8}
+    let parsed=try std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions {max_depth:8,surrogates:.Reject})
+    let .Ok(doc)=parsed else {fail .InvalidJson}
+    let root=doc.root()
+    if !root.is_object() || root.len()>MAX_TENSORS+1 {fail .InvalidJson}
+    let root_len=root.raw_bytes().len()
+    for i in root_len..raw.len() {if raw[i]!=32 {fail .InvalidJson}}
+    let payload=file_len-end
+    let seen=std.BTreeMap.new<str,bool>()
+    let tensors:Vec<Tensor>=[]
+    let count:u64=0
+    let it=root.fields()
+    while it.next(root) is .Some(f) {
+        let name=f.key_str()
+        if seen.contains(name) {fail .DuplicateKey}
+        seen.insert(name.clone(),true)
+        if name=="__metadata__" {count=metadata_count(f.value)?}
+        else{
+            if tensors.len()>=MAX_TENSORS {fail .HeaderBudget}
+            tensors.push(tensor(name,f.value,payload)?)
+        }
+    }
+    // Contiguous exact coverage forbids holes, overlapping byte regions and
+    // extra trailing bytes. Zero-length tensors can share the current edge.
+    tensors.sort_by_key {t=>(t.begin,t.end)}
+    let cursor:u64=0
+    for t in tensors {
+        if t.begin!=cursor {fail .PayloadExtent}
+        cursor=t.end
+    }
+    if cursor!=payload {fail .PayloadExtent}
+    ModelInfo {data_offset:end,payload_bytes:payload,metadata_count:count,tensors:move tensors}
+}
+
+pub fn inspect_header(data:[u8],file_len:u64)->Result<ModelInfo,FormatError> {
+    try parse(data,file_len)
+}
+
+pub fn inspect_file(path:str)->ModelInfo needs {std.sys.Fs} fails {std.sys.IoError,FormatError} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File {fail .NotRegular}
+    if st.len<8 {fail .ShortFile}
+    let first=std.sys.Fs.read_exact_at(fd,0,8)?
+    let h=header_len(first,st.len)?
+    let raw=std.sys.Fs.read_exact_at(fd,0,8+h)?
+    let result=parse(raw,st.len)?
+    if std.sys.Fs.stat_fd(fd)?!=st || std.sys.Fs.lstat(path)?!=st {fail .Changed}
+    result
+}
+
+priv fn error_name(e:FormatError)->str {
+    match e {
+        .ShortFile=>"short-file"
+        .HeaderBudget=>"header-budget"
+        .InvalidJson=>"invalid-json"
+        .InvalidUtf8=>"invalid-utf8"
+        .DuplicateKey=>"duplicate-json-key"
+        .InvalidMetadata=>"invalid-metadata"
+        .InvalidTensor=>"invalid-tensor"
+        .UnknownDtype=>"unknown-dtype"
+        .InvalidShape=>"invalid-or-unaligned-shape"
+        .Overflow=>"size-overflow"
+        .InvalidOffset=>"invalid-offset"
+        .PayloadExtent=>"payload-extent"
+        .NotRegular=>"not-regular-file"
+        .Changed=>"file-changed"
+    }
+}
+
+pub fn format_report(r:ModelInfo)->str {
+    let out="{\"schema\":1,\"status\":\"structurally-verified\",\"format\":\"safetensors\",\"generation_supported\":false,\"trusted_provenance\":false,\"data_offset\":${r.data_offset},\"payload_bytes\":${r.payload_bytes},\"metadata_count\":${r.metadata_count},\"tensor_count\":${r.tensors.len()},\"tensors\":["
+    for i in 0..r.tensors.len() {
+        if i!=0 {out.push(",")}
+        let t=r.tensors[i]
+        out.push("{\"name\":${std.json.encode(t.name)},\"dtype\":${std.json.encode(t.dtype)},\"bytes\":${t.end-t.begin},\"offset\":${r.data_offset+t.begin},\"shape\":[")
+        for j in 0..t.shape.len(){if j!=0{out.push(",")};out.push("${t.shape[j]}")}
+        out.push("]}")
+    }
+    out.push("],\"warnings\":[\"Header and payload extents only. No inference, model conversion or payload authentication.\"]}\n")
+    out
+}
+
+pub fn run(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let r=try {inspect_file(path)?} catch {
+        std.sys.IoError {..}=>{std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"refused\",\"error\":\"unreadable-file\"}\n")?;return 2}
+        e=>{std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"refused\",\"error\":${std.json.encode(error_name(e))}}\n")?;return 2}
+    }
+    std.sys.Stdio.write_out(format_report(r))?
+    0
+}

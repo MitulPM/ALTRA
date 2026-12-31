@@ -52,6 +52,26 @@ The external server is loopback-only with ephemeral API key, no proxy and
 no public exposure. Never compare resident server engine phase times with
 ALTRA's fresh process time as a relative speedup.
 
+## Explicit arithmetic repair tracks (sprint 06)
+
+The original commands remain unchanged, including their failed held-out comparisons.
+The registered alternate modes preserve the frozen profile and require one worker.
+
+```sh
+python3 tests/qualify_model_matrix.py --profile stories15m-q8 --arithmetic x86-q8-activation \
+  --altra "$ALTRA" --server "$LLAMA_SERVER" --model "$STORIES" --output stories-q8a.json
+python3 tests/qualify_model_matrix.py --profile lfm25-dense-q8 --arithmetic x86-q8-activation-lanes \
+  --altra "$ALTRA" --server "$LLAMA_SERVER" --model "$DENSE" --output dense-compat.json
+```
+
+Isolated actual native builds matched 15/15 TinyStories and 10/10 LFM dense measured
+pairs in these explicitly selected modes, with raw token results, binary/model
+identities and noncomparable timing boundaries recorded in
+[evidence/sprint-06-tiny-quality.json](evidence/sprint-06-tiny-quality.json) and
+[evidence/sprint-06-dense-quality.json](evidence/sprint-06-dense-quality.json).
+These are frozen narrow exact-token quality gates, not full logit equality,
+full-model MoE, speed comparisons or hardware qualification.
+
 ## Internal ablations
 
 All rows require exact model/prompt/budget identity and valid output parity;

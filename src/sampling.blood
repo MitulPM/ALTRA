@@ -1,0 +1,328 @@
+namespace altra.sampling
+
+// Exact documented order: bias, repetition/presence/frequency penalties,
+// temperature, top-n-sigma, top-k, min-p, top-p, typical-p. Survivors are
+// normalized after each mass-dependent filter. Lowest token ID breaks ties.
+// No sampling path is called by the frozen v8 greedy commands.
+@derive(Copy)
+pub enum SamplingError {
+    Shape
+    NonFinite
+    InvalidParameter
+    InvalidToken
+    DuplicateToken
+    NoCandidates
+    TooManyStops
+    InvalidStop
+    AlreadyFinished
+    Limit
+}
+
+pub const MAX_VOCAB: u64 = 1048576
+pub const MAX_HISTORY: u64 = 1048576
+
+pub struct Config {
+    pub temperature:f64
+    pub top_k:u64
+    pub top_p:f64
+    pub min_p:f64
+    pub typical_p:f64
+    pub top_n_sigma:Option<f64>
+    pub repetition_penalty:f64
+    pub presence_penalty:f64
+    pub frequency_penalty:f64
+    pub repeat_last_n:u64
+}
+
+pub fn defaults()->Config {
+    Config {
+        temperature:0.0,top_k:0,top_p:1.0,min_p:0.0,typical_p:1.0,
+        top_n_sigma:.None,repetition_penalty:1.0,presence_penalty:0.0,
+        frequency_penalty:0.0,repeat_last_n:64
+    }
+}
+
+@derive(Copy)
+pub struct Bias { pub token:u64, pub amount:f64 }
+@derive(Copy)
+pub struct Candidate {
+    pub token:u64
+    pub probability:f64
+    pub log_probability:f64
+}
+@derive(Copy)
+priv struct Work { token:u64, logit:f64, weight:f64, typical:f64 }
+
+pub fn validate(config:Config, vocabulary:u64, biases:[Bias], banned:[u64]) fails {SamplingError} {
+    if vocabulary==0 || vocabulary>MAX_VOCAB {fail .Shape}
+    if !std.f64.is_finite(config.temperature) || !std.f64.is_finite(config.top_p)
+        || !std.f64.is_finite(config.min_p) || !std.f64.is_finite(config.typical_p)
+        || !std.f64.is_finite(config.repetition_penalty) || !std.f64.is_finite(config.presence_penalty)
+        || !std.f64.is_finite(config.frequency_penalty) {fail .NonFinite}
+    if config.temperature<0.0 || config.temperature>1000.0
+        || (config.temperature>0.0 && config.temperature<0.000001)
+        || config.top_k>vocabulary || config.top_p<=0.0 || config.top_p>1.0
+        || config.min_p<0.0 || config.min_p>1.0 || config.typical_p<=0.0 || config.typical_p>1.0
+        || config.repetition_penalty<=0.0 || config.repetition_penalty>1000.0
+        || config.repetition_penalty<0.001
+        || std.f64.abs(config.presence_penalty)>1000.0 || std.f64.abs(config.frequency_penalty)>1000.0
+        || config.repeat_last_n>MAX_HISTORY {fail .InvalidParameter}
+    if config.top_n_sigma is .Some(sigma) {
+        if !std.f64.is_finite(sigma) {fail .NonFinite}
+        if sigma<0.0 || sigma>1000.0 {fail .InvalidParameter}
+    }
+    if biases.len()>vocabulary || banned.len()>vocabulary {fail .Shape}
+    let seen=Set.new<u64>()
+    for b in biases {
+        if b.token>=vocabulary {fail .InvalidToken}
+        if !std.f64.is_finite(b.amount) {fail .NonFinite}
+        if std.f64.abs(b.amount)>1000000.0 {fail .InvalidParameter}
+        if !seen.insert(b.token) {fail .DuplicateToken}
+    }
+    let blocked=Set.new<u64>()
+    for id in banned {
+        if id>=vocabulary {fail .InvalidToken}
+        if !blocked.insert(id) {fail .DuplicateToken}
+    }
+    if banned.len()==vocabulary {fail .NoCandidates}
+}
+
+priv fn normalization(mut rows:Vec<Work>) fails {SamplingError} {
+    let sum:f64=0.0
+    for row in rows {sum+=row.weight}
+    if rows.len()==0 || !std.f64.is_finite(sum) || sum<=0.0 {fail .NoCandidates}
+    for i in 0..rows.len() {rows[i].weight/=sum}
+    // Extremely tiny subnormals can underflow only at normalization.
+    // Drop those zero-mass entries rather than exposing -inf logprobs.
+    let kept=Vec.with_capacity<Work>(rows.len())
+    for row in rows {if row.weight>0.0 {kept.push(row)}}
+    rows=move kept
+}
+
+pub fn distribution(logits:[f32], history:[u64], config:Config, biases:[Bias], banned:[u64]) -> Vec<Candidate> fails {SamplingError} {
+    validate(config,logits.len(),biases,banned)?
+    if history.len()>MAX_HISTORY {fail .Limit}
+    let penalized=config.repeat_last_n>0 && (config.repetition_penalty!=1.0 ||
+        config.presence_penalty!=0.0 || config.frequency_penalty!=0.0)
+    let counts=Vec.filled<u64>(if penalized {logits.len()}else{0},0)
+    let start=history.len()-std.num.min(history.len(),config.repeat_last_n)
+    for i in 0..history.len() {
+        let id=history[i]
+        if id>=logits.len() {fail .InvalidToken}
+        if penalized && i>=start {counts[id]+=1}
+    }
+    if config.temperature==0.0 && !penalized && biases.len()==0 && banned.len()==0 {
+        let .Ok(best)=altra.model.greedy_argmax(logits) else {fail .NonFinite}
+        return [Candidate{token:best,probability:1.0,log_probability:0.0}]
+    }
+    let bias_values=Vec.filled<f64>(if biases.len()>0 {logits.len()}else{0},0.0)
+    for b in biases {bias_values[b.token]=b.amount}
+    let blocked=Vec.filled<bool>(if banned.len()>0 {logits.len()}else{0},false)
+    for id in banned {blocked[id]=true}
+    let rows=Vec.with_capacity<Work>(if config.temperature>0.0 {logits.len()-banned.len()}else{0})
+    let best:u64=0
+    let high:f64=0.0
+    let found=false
+    for i in 0..logits.len() {
+        // Even masked nonfinite logits fail closed; a corrupt model is not hidden.
+        if !std.f32.is_finite(logits[i]) {fail .NonFinite}
+        if !blocked.is_empty() && blocked[i] {continue}
+        let z=logits[i].to_f64()+if bias_values.is_empty(){0.0}else{bias_values[i]}
+        let n=if penalized{counts[i]}else{0}
+        if n>0 {
+            z=if z>0.0 {z/config.repetition_penalty} else {z*config.repetition_penalty}
+            z-=config.presence_penalty+config.frequency_penalty*n.to_f64()
+        }
+        if !std.f64.is_finite(z) {fail .NonFinite}
+        if !found || z>high {high=z;best=i;found=true}
+        if config.temperature>0.0 {rows.push(Work{token:i,logit:z,weight:0.0,typical:0.0})}
+    }
+    if !found {fail .NoCandidates}
+    if config.temperature==0.0 {
+        return [Candidate{token:best,probability:1.0,log_probability:0.0}]
+    }
+    // Sigma uses the standard deviation of adjusted logits BEFORE temperature.
+    // This is an explicitly defined mode, not a promise of llama.cpp flag parity.
+    if config.top_n_sigma is .Some(sigma) {
+        let total:f64=0.0
+        for row in rows {total+=row.logit}
+        let mean=total/rows.len().to_f64()
+        let square:f64=0.0
+        for row in rows {let d=row.logit-mean;square+=d*d}
+        let threshold=high-sigma*std.f64.sqrt(square/rows.len().to_f64())
+        let keep=Vec.with_capacity<Work>(rows.len())
+        for row in rows {if row.logit>=threshold {keep.push(row)}}
+        rows=move keep
+    }
+    rows.sort_by {a,b =>
+        if a.logit>b.logit {.Less} else if a.logit<b.logit {.Greater} else {a.token.cmp(b.token)}
+    }
+    if config.top_k>0 && rows.len()>config.top_k {rows.truncate(config.top_k)}
+    for i in 0..rows.len() {rows[i].weight=std.f64.exp((rows[i].logit-high)/config.temperature)}
+    // Stable exponent is in [0,1]; exact zero (underflow) cannot be drawn.
+    let nonzero=Vec.with_capacity<Work>(rows.len())
+    for row in rows {if row.weight>0.0 {nonzero.push(row)}}
+    rows=move nonzero
+    if config.min_p>0.0 {
+        let threshold=rows[0].weight*config.min_p
+        let cut:u64=0
+        for row in rows {if row.weight<threshold {break};cut+=1}
+        rows.truncate(cut)
+    }
+    normalization(mut rows)?
+    if config.top_p<1.0 {
+        let cumulative:f64=0.0
+        let cut:u64=0
+        for row in rows {cumulative+=row.weight;cut+=1;if cumulative>=config.top_p {break}}
+        rows.truncate(cut)
+        normalization(mut rows)?
+    }
+    if config.typical_p<1.0 {
+        let entropy:f64=0.0
+        for row in rows {entropy-=row.weight*std.f64.ln(row.weight)}
+        for i in 0..rows.len() {rows[i].typical=std.f64.abs(-std.f64.ln(rows[i].weight)-entropy)}
+        rows.sort_by {a,b =>
+            if a.typical<b.typical {.Less} else if a.typical>b.typical {.Greater} else {a.token.cmp(b.token)}
+        }
+        let cumulative:f64=0.0
+        let cut:u64=0
+        for row in rows {cumulative+=row.weight;cut+=1;if cumulative>=config.typical_p {break}}
+        rows.truncate(cut)
+        normalization(mut rows)?
+    }
+    rows.sort_by {a,b =>
+        if a.weight>b.weight {.Less} else if a.weight<b.weight {.Greater} else {a.token.cmp(b.token)}
+    }
+    let result=Vec.with_capacity<Candidate>(rows.len())
+    for row in rows {
+        result.push(Candidate{token:row.token,probability:row.weight,log_probability:std.f64.ln(row.weight)})
+    }
+    result
+}
+
+// SplitMix64 keeps the seed-to-stream mapping explicit and has no zero-state
+// trap. Modulo-2^64 arithmetic is intentional. Not for cryptographic use.
+pub struct Random { state:u64 }
+pub fn seeded(seed:u64)->Random {Random{state:seed}}
+pub fn random_bits(mut rng:Random)->u64 {
+    rng.state=std.u64.wrapping_add(rng.state,0x9e3779b97f4a7c15)
+    let z=rng.state
+    z=std.u64.wrapping_mul(z^(z>>30),0xbf58476d1ce4e5b9)
+    z=std.u64.wrapping_mul(z^(z>>27),0x94d049bb133111eb)
+    z^(z>>31)
+}
+priv fn unit(mut rng:Random)->f64 {(random_bits(mut rng)>>11).to_f64()/9007199254740992.0}
+
+// The draw validates the normalized public distribution even if a caller
+// constructed it directly. Greedy/singleton does not advance the PRNG.
+pub fn draw(mut rng:Random, candidates:[Candidate])->Candidate fails {SamplingError} {
+    if candidates.len()==0 || candidates.len()>MAX_VOCAB {fail .Shape}
+    let total:f64=0.0
+    let seen=Set.new<u64>()
+    for row in candidates {
+        if !std.f64.is_finite(row.probability) || !std.f64.is_finite(row.log_probability) {fail .NonFinite}
+        if row.probability<=0.0 || row.probability>1.0
+            || std.f64.abs(std.f64.ln(row.probability)-row.log_probability)>0.000000001
+            || row.token>=MAX_VOCAB {fail .InvalidParameter}
+        if !seen.insert(row.token) {fail .DuplicateToken}
+        total+=row.probability
+    }
+    if std.f64.abs(total-1.0)>0.000000001 {fail .InvalidParameter}
+    draw_trusted(mut rng,candidates,total)
+}
+priv fn draw_trusted(mut rng:Random,candidates:[Candidate],total:f64)->Candidate {
+    if candidates.len()==1 {return candidates[0]}
+    let threshold=unit(mut rng)*total
+    let cumulative:f64=0.0
+    for row in candidates {cumulative+=row.probability;if threshold<cumulative {return row}}
+    // Rounding-only catch at the endpoint, never a zero-weight candidate.
+    candidates[candidates.len()-1]
+}
+pub fn sample(mut rng:Random, logits:[f32], history:[u64], config:Config, biases:[Bias], banned:[u64])->Candidate fails {SamplingError} {
+    let d=distribution(logits,history,config,biases,banned)?
+    let total:f64=0.0
+    for row in d {total+=row.probability}
+    draw_trusted(mut rng,d,total)
+}
+
+// Byte-oriented stop matching: chunks may bisect UTF-8 codepoints. Preserve
+// the exact longest suffix that could become a stop; never expose it until
+// it cannot match or finish() is explicitly called. A completed stop and the
+// remainder of its input chunk are withheld. No arbitrary regex interpretation.
+priv struct StopPattern {
+    bytes:Vec<u8>
+    prefix:Vec<u64>
+    state:u64
+}
+pub struct StopBuffer {
+    patterns:Vec<StopPattern>
+    pending:Vec<u8>
+    finished:bool
+}
+pub struct StopChunk { pub visible:Vec<u8>, pub stopped:bool, pub consumed:u64 }
+pub fn stop_buffer(patterns:[Vec<u8>])->StopBuffer fails {SamplingError} {
+    if patterns.len()>64 {fail .TooManyStops}
+    let owned=Vec.with_capacity<StopPattern>(patterns.len())
+    let total:u64=0
+    for p in patterns {
+        if p.len()==0 || p.len()>1024 {fail .InvalidStop}
+        total+=p.len()
+        if total>8192 {fail .Limit}
+        for old in owned {if old.bytes==p {fail .DuplicateToken}}
+        // KMP prefix function: each stream byte causes amortized constant
+        // transitions per bounded pattern (no scan over all suffix lengths).
+        let prefix=Vec.filled<u64>(p.len(),0)
+        let matched:u64=0
+        for i in 1..p.len() {
+            while matched>0 && p[i]!=p[matched] {matched=prefix[matched-1]}
+            if p[i]==p[matched] {matched+=1}
+            prefix[i]=matched
+        }
+        owned.push(StopPattern{bytes:p.clone(),prefix:move prefix,state:0})
+    }
+    StopBuffer{patterns:move owned,pending:Vec.new<u8>(),finished:false}
+}
+pub fn stop_push(mut buffer:StopBuffer, chunk:[u8])->StopChunk fails {SamplingError} {
+    if buffer.finished {fail .AlreadyFinished}
+    if chunk.len()>65536 {fail .Limit}
+    if buffer.patterns.is_empty() {return StopChunk{visible:chunk.to_vec(),stopped:false,consumed:chunk.len()}}
+    let shown=Vec.with_capacity<u8>(chunk.len()+buffer.pending.len())
+    for i in 0..chunk.len() {
+        buffer.pending.push(chunk[i])
+        let complete:u64=0
+        let keep:u64=0
+        for each in 0..buffer.patterns.len() {
+            let state=buffer.patterns[each].state
+            let b=chunk[i]
+            while state>0 && b!=buffer.patterns[each].bytes[state] {
+                state=buffer.patterns[each].prefix[state-1]
+            }
+            if b==buffer.patterns[each].bytes[state] {state+=1}
+            if state==buffer.patterns[each].bytes.len() {
+                complete=std.num.max(complete,state)
+            } else {
+                keep=std.num.max(keep,state)
+            }
+            buffer.patterns[each].state=state
+        }
+        if complete>0 {
+            for j in 0..buffer.pending.len()-complete {shown.push(buffer.pending[j])}
+            buffer.pending.clear()
+            buffer.finished=true
+            return StopChunk{visible:move shown,stopped:true,consumed:i+1}
+        }
+        let ready=buffer.pending.len()-keep
+        for j in 0..ready {shown.push(buffer.pending[j])}
+        if ready>0 {
+            let tail=buffer.pending[ready..buffer.pending.len()].to_vec()
+            buffer.pending=move tail
+        }
+    }
+    StopChunk{visible:move shown,stopped:false,consumed:chunk.len()}
+}
+pub fn stop_finish(mut buffer:StopBuffer)->Vec<u8> fails {SamplingError} {
+    if buffer.finished {fail .AlreadyFinished}
+    let tail=std.mem.take(mut buffer.pending)
+    buffer.finished=true
+    tail
+}

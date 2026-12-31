@@ -1,0 +1,261 @@
+namespace altra.unified
+
+// Stable native entry points. Shape identification is NOT runtime approval;
+// old exact model validators still govern execution. No network or fallback.
+@derive(Copy, Eq)
+pub enum Family { Tiny, Dense, Moe, Unknown }
+
+pub struct Header {
+    pub bytes: Vec<u8>
+    pub model: altra.gguf.ModelHeader
+    pub size: u64
+    pub family: Family
+}
+
+pub fn family_name(f:Family)->str {
+    match f {.Tiny=>"tinystories-llama-reference",.Dense=>"lfm2.5-dense-q8-reference",.Moe=>"lfm2-moe-pinned-q8",.Unknown=>"unsupported"}
+}
+
+pub fn classify(data:[u8],h:altra.gguf.ModelHeader)->Family {
+    let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{return .Unknown}
+    if arch=="llama" && h.tensor_count==57 &&
+       altra.gguf.metadata_uint(data,h,"llama.embedding_length")==.Ok(288) &&
+       altra.gguf.metadata_uint(data,h,"llama.block_count")==.Ok(6) &&
+       altra.gguf.metadata_uint(data,h,"llama.context_length")==.Ok(128){return .Tiny}
+    if arch=="lfm2" && h.tensor_count==266 &&
+       altra.gguf.metadata_uint(data,h,"lfm2.embedding_length")==.Ok(2048) &&
+       altra.gguf.metadata_uint(data,h,"lfm2.block_count")==.Ok(30){return .Dense}
+    if arch=="lfm2moe" && h.tensor_count==256 &&
+       altra.gguf.metadata_uint(data,h,"lfm2moe.embedding_length")==.Ok(2048) &&
+       altra.gguf.metadata_uint(data,h,"lfm2moe.block_count")==.Ok(24){return .Moe}
+    .Unknown
+}
+
+pub fn read_header(path:str)->Option<Header> needs {std.sys.Fs} {
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File || st.len==0{return .None}
+    let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024)) else{return .None}
+    let .Ok(model)=altra.gguf.inspect_header(prefix,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st) || (try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let f=classify(prefix,model)
+    .Some(Header{bytes:move prefix,model:move model,size:st.len,family:f})
+}
+
+pub fn capabilities()->str {
+    """
+{"schema":1,"engine":"ALTRA","registry":[{"family":"tinystories-llama-reference","operation":"cpu-raw","evidence":"real-source-reference","context_cap":128},{"family":"lfm2.5-dense-q8-reference","operation":"cpu-raw","evidence":"real-source-reference-comparator-gate-open","context_cap":8192},{"family":"lfm2-moe-pinned-q8","operation":"cpu-raw","evidence":"full-model-unqualified","context_cap":4096}],"formats":{"gguf":"v2-v3-little-endian-single-file-runtime; v3-big-endian-and-split-inspection-only","safetensors":"metadata-preflight-only"},"backends":{"cpu":"linux-x64-reference","opencl":"hardware-unqualified","cuda":"unsupported","metal":"unsupported","vulkan":"unsupported","rocm":"unsupported"},"quant_reference_row_decode_codes":32,"quant_reference_row_encode_codes":9,"native_http":"fixed-tiny-loopback-raw","openai_compatible":false,"anthropic_compatible":false,"universal_model_compatibility":false,"network_fallback":false}
+"""
+}
+
+pub fn info(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(h)=read_header(path) else{std.sys.Stdio.eprintln("Invalid or unsupported single-file GGUF header.");return 2}
+    let f=family_name(h.family)
+    let mut_count:u64=h.model.tensor_count
+    std.sys.Stdio.write_out("{\"schema\":1,\"format\":\"gguf\",\"gguf_version\":${h.model.version},\"bytes\":${h.size},\"tensor_count\":${mut_count},\"metadata_count\":${h.model.metadata_count},\"alignment\":${h.model.alignment},\"family_candidate\":\"${f}\",\"runtime_validated\":false}\n")?
+    0
+}
+
+@derive(Copy,Eq)
+pub enum Mode { Scalar, Fast, Fused, Q8Activation, Compat }
+pub struct Config {
+    pub model:str
+    pub steps:u64
+    pub context:u64
+    pub workers:u64
+    pub mode:Mode
+    pub ids:Vec<u64>
+}
+
+pub fn parse(raw:[str])->Option<Config> {
+    let path:Option<str>=.None
+    let steps:Option<u64>=.None
+    let context:Option<u64>=.None
+    let workers:Option<u64>=.None
+    let mode:Option<Mode>=.None
+    let ids=Vec.new<u64>()
+    let i=0
+    while i<raw.len(){
+        let key=raw[i]
+        i+=1
+        if key=="--ids" {
+            while i<raw.len(){
+                if ids.len()>=8192{return .None}
+                let .Some(id):Option<u64>=try std.num.parse_u64(raw[i]) else{return .None}
+                if id>=128000{return .None}
+                ids.push(id);i+=1
+            }
+        } else {
+            if i>=raw.len(){return .None}
+            let item=raw[i]
+            i+=1
+            if key=="--model" && path.is_none() && item.len()>0 {path=.Some(item.clone())}
+            else if key=="--max-tokens" && steps.is_none() {let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>8192{return .None};steps=.Some(n)}
+            else if key=="--context" && context.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>8192{return .None};context=.Some(n)}
+            else if key=="--threads" && workers.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>64{return .None};workers=.Some(n)}
+            else if key=="--mode" && mode.is_none(){mode=match item {"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"fused"=>.Some(.Fused),"q8a"=>.Some(.Q8Activation),"compat"=>.Some(.Compat),_=>return .None}}
+            else{return .None}
+        }
+    }
+    let .Some(model)=path else{return .None}
+    let .Some(n)=steps else{return .None}
+    if ids.len()==0 || ids.len()+n>8192{return .None}
+    let c=context ?? (ids.len()+n)
+    if c<ids.len()+n{return .None}
+    .Some(Config{model:move model,steps:n,context:c,workers:workers??1,mode:mode??.Scalar,ids:move ids})
+}
+
+pub fn effective_workers(request:u64,p:altra.host.HardwareProfile)->u64 {
+    let logical=p.logical_cpus??1
+    let quota=if p.cpu_quota_us.is_some() && (p.cpu_period_us??0)>0 {std.num.max(1,(p.cpu_quota_us??0)/(p.cpu_period_us??1))}else{logical}
+    std.num.min(request,std.num.min(logical,quota))
+}
+
+pub struct Fit {
+    pub state_bytes:u64
+    pub workspace_bytes:u64
+    pub headroom_bytes:u64
+    pub total_bytes:u64
+}
+
+pub fn fit(f:Family,model_bytes:u64,context:u64)->Option<Fit> {
+    if context==0 || context>8192 || model_bytes==0{return .None}
+    let state=match f {
+        .Tiny=>{if context>128||model_bytes>64*1024*1024{return .None};6*128*288*8},
+        .Dense=>{if model_bytes>3*1024*1024*1024{return .None};let .Some(n):Option<u64>=try altra.lfm.state_payload_bytes(context) else{return .None};n},
+        _=>return .None
+    }
+    let scratch:u64=if f==.Tiny{16*1024*1024}else{256*1024*1024}
+    let head:u64=256*1024*1024
+    .Some(Fit{state_bytes:state,workspace_bytes:scratch,headroom_bytes:head,total_bytes:model_bytes+state+scratch+head})
+}
+
+pub fn plan(path:str,context:u64)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(h)=read_header(path) else{return 2}
+    let .Some(p)=fit(h.family,h.size,context) else{std.sys.Stdio.eprintln("No qualified shape/memory plan for requested context and model.");return 2}
+    let profile=altra.host.discover()
+    let available=if profile.available_ram_upper_bound_bytes is .Some(b){"${b}"}else{"null"}
+    let admissible=(profile.available_ram_upper_bound_bytes??0)>=p.total_bytes
+    std.sys.Stdio.write_out("{\"schema\":1,\"estimate\":true,\"family_candidate\":\"${family_name(h.family)}\",\"context\":${context},\"weights_bytes\":${h.size},\"state_bytes\":${p.state_bytes},\"scratch_reserve_bytes\":${p.workspace_bytes},\"headroom_bytes\":${p.headroom_bytes},\"estimated_total_bytes\":${p.total_bytes},\"observed_available_upper_bound_bytes\":${available},\"estimated_fit\":${admissible},\"runtime_validated\":false,\"backend\":\"cpu\"}\n")?
+    if admissible{0}else{2}
+}
+
+pub fn tokenize(path:str,prompt:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,altra.tokenizer.TokenizerError} {
+    let .Some(h)=read_header(path) else{return 2}
+    let ids=if h.family==.Tiny {
+        let v=altra.tokenizer.load(h.bytes,h.model)?
+        altra.tokenizer.encode(v,prompt)?
+    } else if h.family==.Dense || h.family==.Moe {
+        let .Ok(v)=altra.lfmtokenizer.load(h.bytes,h.model) else{return 2}
+        let .Ok(n)=altra.lfmtokenizer.encode_unicode(v,prompt,true) else{return 2}
+        n
+    }else{return 2}
+    for id in ids{std.sys.Stdio.write_out("${id}\n")?}
+    0
+}
+
+pub fn detokenize(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,altra.tokenizer.TokenizerError} {
+    if raw.len()==0||raw.len()>8192{return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for r in raw{
+        let .Some(n):Option<u64>=try std.num.parse_u64(r) else{return 2}
+        if n>=128000{return 2}
+        ids.push(n)
+    }
+    let .Some(h)=read_header(path) else{return 2}
+    if h.family==.Tiny{
+        let v=altra.tokenizer.load(h.bytes,h.model)?
+        let result=altra.tokenizer.decode(v,ids)?
+        std.sys.Stdio.write_out(result.view_of())?
+    } else if h.family==.Dense||h.family==.Moe{
+        let .Ok(v)=altra.lfmtokenizer.load(h.bytes,h.model) else{return 2}
+        let .Ok(result)=altra.lfmtokenizer.decode_bytes(v,ids,false) else{return 2}
+        std.sys.Stdio.write_out(result)?
+    }else{return 2}
+    0
+}
+
+// CPU-only explicit policy. No silent unsupported flag, model or backend fallback.
+// Output IDs are written as real committed tokens; model bytes stay mapped once.
+pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError} {
+    let .Some(h)=read_header(config.model) else{return 2}
+    let .Some(p)=fit(h.family,h.size,config.context) else{return 2}
+    let profile=altra.host.discover()
+    if (profile.available_ram_upper_bound_bytes??0)<p.total_bytes {std.sys.Stdio.eprintln("Conservative memory admission refused.");return 2}
+    let count=effective_workers(config.workers,profile)
+    if h.family==.Tiny{
+        if config.mode==.Fused || config.mode==.Compat || config.workers!=1{return 2}
+        for id in config.ids{if id>=32000{return 2}}
+        let map=altra.session.open(config.model,64*1024*1024,p.state_bytes+p.workspace_bytes)?
+        defer{let _:Option<()>=try altra.session.close(move map)}
+        let data=altra.session.view_of(map)
+        let .Ok(header)=altra.gguf.inspect(data) else{return 2}
+        altra.reference.validate_model(data,header)?
+        let state=altra.reference.state_new()
+        let logits=Vec.new<f32>()
+        let arithmetic:altra.reference.Arithmetic=if config.mode==.Q8Activation{.X86Q8Activation}else if config.mode==.Fast{.F32Simd}else{.F32Scalar}
+        for id in config.ids{logits=altra.reference.step_mode(data,header,mut state,id,arithmetic)?}
+        for j in 0..config.steps{
+            let next=altra.reference.greedy(logits)?
+            if !altra.session.unchanged(map){return 2}
+            std.sys.Stdio.write_out("${next}\n")?
+            if next==2||j+1==config.steps{break}
+            logits=altra.reference.step_mode(data,header,mut state,next,arithmetic)?
+        }
+        return 0
+    }
+    if h.family!=.Dense||config.mode==.Q8Activation{return 2}
+    if config.mode==.Compat&&(config.workers!=1||config.context>128){return 2}
+    let map=altra.session.open(config.model,3*1024*1024*1024,p.state_bytes+p.workspace_bytes)?
+    let program=altra.lfm.program_compile(move map)?
+    defer{let _:Option<()>=try altra.lfm.program_close(move program)}
+    if config.mode==.Compat {
+        // Keep alternate numerical state isolated, only CPU single worker.
+        let state=altra.lfm.compat_state_new(config.context)?
+        let logits=Vec.new<f32>()
+        for i in 0..config.ids.len(){logits=altra.lfm.step_compat_compiled(program,mut state,config.ids[i],i+1==config.ids.len())?}
+        for j in 0..config.steps{
+            let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
+            if !altra.lfm.program_unchanged(program){return 2}
+            std.sys.Stdio.write_out("${next}\n")?
+            if next==124900||j+1==config.steps{break}
+            logits=altra.lfm.step_compat_compiled(program,mut state,next,true)?
+        }
+        return 0
+    }
+    let state=altra.lfm.state_new(config.context)?
+    let logits=Vec.new<f32>()
+    let fast=config.mode!=.Scalar
+    for i in 0..config.ids.len(){
+        if i+1<config.ids.len(){altra.lfm.step_prefill_compiled(program,mut state,config.ids[i],fast,count)?}
+        else{logits=if config.mode==.Fused{altra.lfm.step_fused_compiled(program,mut state,config.ids[i],count,true)?}else{altra.lfm.step_compiled(program,mut state,config.ids[i],fast,count)?}}
+    }
+    for j in 0..config.steps{
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
+        if !altra.lfm.program_unchanged(program){return 2}
+        std.sys.Stdio.write_out("${next}\n")?
+        if next==124900||j+1==config.steps{break}
+        logits=if config.mode==.Fused{altra.lfm.step_fused_compiled(program,mut state,next,count,true)?}else{altra.lfm.step_compiled(program,mut state,next,fast,count)?}
+    }
+    0
+}
+
+test "unified parser rejects missing duplicate unsafe and unknown options before model I/O" {
+    assert parse(["--model","x","--max-tokens","2","--ids","1"]).is_some()
+    assert parse(["--model","x","--max-tokens","2","--context","2","--ids","1"]).is_none()
+    assert parse(["--model","x","--model","y","--max-tokens","2","--ids","1"]).is_none()
+    assert parse(["--model","x","--max-tokens","2","--gpu","1","--ids","1"]).is_none()
+    assert parse(["--model","x","--max-tokens","2","--ids","1","129000"]).is_none()
+    assert parse(["--model","x","--max-tokens","2","--threads","0","--ids","1"]).is_none()
+}
+test "fit estimates preserve context and reject unknown or excessive models" {
+    assert fit(.Unknown,100,128).is_none()
+    assert fit(.Tiny,100,129).is_none()
+    assert fit(.Dense,std.u64.MAX,128).is_none()
+    let .Some(a)=fit(.Dense,100,16) else{assert false;return}
+    let .Some(b)=fit(.Dense,100,17) else{assert false;return}
+    assert b.state_bytes>a.state_bytes
+    assert b.total_bytes==100+b.state_bytes+b.workspace_bytes+b.headroom_bytes
+}
