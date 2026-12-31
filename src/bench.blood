@@ -218,6 +218,21 @@ pub fn format_report(report: BenchmarkReport) -> str {
     text
 }
 
+// Explicit shareable result: only typed, bounded fields; no captured process
+// streams, argument strings, host inventory or paths. Never redact by regex.
+pub fn format_redacted(report:BenchmarkReport)->str {
+    let mode=if report.prefill {"internal_full_head_vs_prefill_head_elision"}else{"internal_scalar_fast"}
+    let json="{\"schema\":1,\"kind\":\"redacted-local-benchmark\",\"comparison\":${std.json.encode(mode)},\"network_requests\":false,\"external_comparator\":false,\"clock\":\"monotonic-fresh-process\",\"model_sha256\":${std.json.encode(report.model_sha256)},\"executable_sha256\":${std.json.encode(report.executable_sha256)},\"prompt_count\":${report.prompt_ids.len()},\"steps\":${report.steps},\"repeats\":${report.repeat_count},\"input_stable\":${report.input_stable},\"accepted\":${report.accepted},\"observations\":["
+    for i in 0..report.observations.len(){
+        let row=report.observations[i]
+        if i!=0{json.push(",")}
+        let phase=if row.phase=="measured"{"measured"}else{"warmup"}
+        json.push("{\"phase\":${std.json.encode(phase)},\"pair\":${row.pair},\"fast\":${row.fast},\"status\":${std.json.encode(show_kind(row.kind))},\"duration_ns\":${row.duration_ns},\"committed_count\":${row.tokens.len()}}")
+    }
+    json.push("],\"redacted\":[\"paths\",\"prompts\",\"token_ids\",\"host_identifiers\",\"process_streams\",\"environment\"]}\n")
+    json
+}
+
 test "bounded parser rejects malformed early output and permits actual EOS" {
     assert parse_tokens(std.bytes.of_str("123\n2\n"),4,32000,2) == .Some([123,2])
     assert parse_tokens(std.bytes.of_str("123\n"),4,32000,2).is_none()

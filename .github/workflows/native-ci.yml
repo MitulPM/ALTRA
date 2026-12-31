@@ -23,6 +23,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # pinned previous SDK consumer
+        with:
+          ref: 17c21e922246a944b84228d315b35d4dd43a36d4
+          path: sdk-compat-baseline
+          persist-credentials: false
       - name: Pinned compiler and toolchain
         shell: bash
         run: |
@@ -64,6 +69,12 @@ jobs:
           "$bin" verify-model "$model" 2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6
           "$bin" inspect-gguf "$model" | python3 -m json.tool >/dev/null
           python3 tests/verify_token_api.py --binary "$bin" --tiny "$model"
+          python3 tests/verify_format_policy.py --binary "$bin" --tiny "$model"
+          python3 tests/verify_redacted_developer.py --binary "$bin" --tiny "$model"
+          python3 tests/verify_cli_contract.py "$bin" "$model"
+          python3 tests/verify_capabilities.py --altra "$bin" --model "$model"
+          python3 tests/verify_openapi_contract.py --altra "$bin" --tiny "$model"
+          bash tests/verify_sdk_compatibility.sh sdk-compat-baseline "$bin" "$model"
           "$bin" run-ids-q8a "$model" 8 1 306 1724 > "$RUNNER_TEMP/tokens"
           printf '%s\n' 471 14610 3026 13 3421 5637 471 11223 > "$RUNNER_TEMP/expected"
           cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"

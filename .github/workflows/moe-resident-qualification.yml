@@ -67,6 +67,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/comparator"
           server=$(find "$RUNNER_TEMP/comparator" -type f -name llama-server -print -quit)
           test -x "$server"
+          python3 tests/verify_capabilities.py --altra "$bin" --moe "$model"
+          python3 tests/verify_openapi_contract.py --altra "$bin" --moe "$model"
           python3 tests/qualify_resident_cpu.py --profile lfm2-moe-q8 --mode x86-q8-moe-comparator --repeats 5 \
             --timeout 180 --altra "$bin" --server "$server" --model "$model" --output "$RUNNER_TEMP/moe-resident.json"
           # Actual exact-resident short completed-task witness only. Not the

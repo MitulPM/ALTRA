@@ -1,0 +1,80 @@
+namespace altra.cli_contract
+
+// Stable v1 transport and verb semantics for ordinary headless workflows.
+// The help is authoritative for all accepted spellings; classify everything
+// else as developer/experimental, not a compatibility promise.
+priv fn wire(verb:str)->str{
+    match verb {
+        "help"=>"text",
+        "version"=>"text",
+        "status"=>"text",
+        "cli-contract"=>"json",
+        "capabilities"=>"json",
+        "support-matrix"=>"json",
+        "catalog-official"=>"json",
+        "model-info"=>"json",
+        "inspect-gguf"=>"json",
+        "verify-model"=>"json",
+        "plan"=>"json",
+        "tokenizer-info"=>"json",
+        "token-count-model"=>"decimal-line",
+        "tokenize-model"=>"decimal-lines",
+        "detokenize"=>"bytes",
+        "detokenize-stream"=>"jsonl",
+        "generate"=>"decimal-lines",
+        "serve-local"=>"http-loopback",
+        "doctor"=>"text-or-json",
+        _=>"experimental"
+    }
+}
+priv fn aliases(verb:str)->str {
+    match verb{
+        "help"=>"[\"--help\"]",
+        "version"=>"[\"--version\"]",
+        "capabilities"=>"[\"--capabilities\"]",
+        _=>"[]"
+    }
+}
+pub fn json(help:str)->str{
+    let seen=Vec.new<str>()
+    let out="{\"schema\":1,\"cli_contract\":\"1.0\",\"engine_version\":\"0.0.1\",\"headless\":true,\"tui_required\":false,\"no_arguments\":\"help\",\"exit_semantics\":{\"success\":0,\"nonzero\":\"failure; discard incomplete output\"},\"commands\":["
+    for line in help.split("\n"){
+        let s=line.trim()
+        if !s.starts_with("altra "){continue}
+        let syntax=s[6..s.len()].clone()
+        let parts=syntax.split(" ")
+        if parts.len()==0{continue}
+        let verb=parts[0]
+        if seen.contains(verb){continue}
+        seen.push(verb.clone())
+        if seen.len()>1{out.push(",")}
+        let kind=wire(verb)
+        let forms="["
+        let n:u64=0
+        // Preserve multiple actual help forms, e.g. both generate profile
+        // and direct-model. No separate copy of the option syntax.
+        for other in help.split("\n"){
+            let t=other.trim()
+            if !t.starts_with("altra "){continue}
+            let form=t[6..t.len()].clone()
+            let names=form.split(" ")
+            if names.len()==0||names[0]!=verb{continue}
+            if n>0{forms.push(",")}
+            forms.push(std.json.encode(form))
+            n+=1
+        }
+        forms.push("]")
+        out.push("{\"verb\":${std.json.encode(verb)},\"stability\":${std.json.encode(if kind=="experimental"{"developer-experimental"}else{"stable-v1"})},\"stdout\":${std.json.encode(kind)},\"aliases\":${aliases(verb)},\"forms\":$forms}")
+    }
+    out.push("]}\n")
+    out
+}
+
+test "native CLI inventory distinguishes stable and experimental and preserves forms"{
+    let h="  altra help\n  altra generate --model <path>\n  altra generate --named-profile <name>\n  altra edge-probe\n"
+    let doc=std.json.Cursor.new(std.bytes.of_str(json(h)))
+    assert doc.field("schema")?.as_u64()?==1
+    assert doc.field("headless")?.as_bool()?==true
+    assert json(h).contains("developer-experimental")
+    assert json(h).contains("generate --named-profile <name>")
+}

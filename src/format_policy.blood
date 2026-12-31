@@ -1,0 +1,15 @@
+namespace altra.format_policy
+
+// This is an admission contract, not a file sniff or proof of support.
+// GGUF executable semantics are independently validated by the graph reader.
+pub fn json()->str {
+    "{\"schema\":1,\"runtime\":{\"gguf\":\"validated-model-only\"},\"inspection_only\":[\"safetensors\",\"split-gguf\",\"big-endian-gguf\"],\"optional_adapters\":[],\"unsupported\":[\"onnx\",\"mlx\",\"native-foreign-engine\",\"pytorch-pickle\",\"gptq\",\"awq\",\"bitsandbytes\",\"arbitrary-remote-model-code\"],\"requests_network\":false,\"executes_artifact_code\":false,\"implicit_conversion\":false,\"implicit_external_engine\":false}\n"
+}
+
+test "format policy separates inspection from execution and explicitly denies external engines" {
+    let policy=json()
+    assert policy.contains("\"gguf\":\"validated-model-only\"")
+    assert policy.contains("\"inspection_only\":[\"safetensors\",\"split-gguf\",\"big-endian-gguf\"]")
+    assert policy.contains("\"optional_adapters\":[]")
+    assert policy.contains("\"executes_artifact_code\":false")
+}

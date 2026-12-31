@@ -1,4 +1,4 @@
-# ALTRA Python client 0.0.1
+# ALTRA Python client 0.0.2
 
 An offline standard-library integration client for the native BLOOD ALTRA
 executable and its bounded loopback HTTP interface. This wheel contains
@@ -10,7 +10,7 @@ and wheel. From a clean source checkout (no network):
     
 ```sh
 python -m pip wheel --no-index --no-deps --no-build-isolation sdk/python -w ./dist
-python -m pip install --no-index --no-deps ./dist/altra_client-0.0.1-py3-none-any.whl
+python -m pip install --no-index --no-deps ./dist/altra_client-0.0.2-py3-none-any.whl
 ```
 
 ## Native local process
@@ -55,7 +55,7 @@ for event in client.stream_completion(model_id, "Once upon", max_tokens=8):
     print(event["choices"][0]["text"], end="")
 ```
 
-Only 127.0.0.1, no redirects/proxies/DNS or hidden cloud fallback. This is
+Only 127.0.0.2, no redirects/proxies/DNS or hidden cloud fallback. This is
 the verified native TinyStories greedy completion subset, not general
 OpenAI/Anthropic/Codex compatibility. Other model families, tools, chat,
 concurrency and API variations remain separately qualified capabilities.
@@ -67,3 +67,63 @@ Independent installed wheel verification:
 ```sh
 python tests/verify_python_sdk.py /absolute/altra /exact/stories15M-q8_0.gguf
 ```
+
+## API negotiation and compatibility
+
+Python client releases and native engine releases are independent. The
+0.0.2 client adds opt-in, explicit version negotiation to the 0.0.1
+surface; all previous methods and connection counts remain unchanged.
+Before using a newly started engine/service, an integrator can call:
+
+```python
+cli_capabilities = engine.negotiate(major=1)
+http_capabilities = client.negotiate(major=1)
+assert http_capabilities["openai_completions_subset"]
+```
+
+The native CLI capability JSON schema and the authenticated
+`altra-native-http-v1` capability document negotiate independently, with
+strict integer schema 1 and no-fallback checks. HTTP additionally requires
+loopback-only. An incompatible or malformed document raises
+`AltraError` before submitting any inference. New major requests are
+refused without a process or network operation, and unknown additive fields
+are preserved. This is an explicit handshake; existing 0.0.1 calls are
+not silently changed to make extra native processes or HTTP requests.
+Each HTTP handshake consumes one connection from the finite server cap.
+Repeat after restarting the service or changing binaries. A valid major
+does not imply all operations, models or backends are supported; use
+the actual capabilities and support matrix. No HTTP discovery on
+arbitrary endpoints.
+
+### Version/deprecation policy
+
+- API v1 names, argument meaning, response types and error semantics remain
+  supported across additive client and native releases. Unknown additive
+  JSON members must not break v1 clients. Existing members are not retyped,
+  removed, or repurposed.
+- Deprecated v1 functionality is announced in CHANGELOG and SDK docs,
+  with a replacement and removal major. It remains functional throughout
+  v1 and for at least two subsequent minor client releases before removal
+  in a new major. Where security requires emergency refusal, document the
+  exact behavior and regression rather than silently falling back.
+- Incompatible changes require an independently negotiable new API major;
+  ABI changes require new exported v2 names rather than changing `_v1`.
+  Pin to a qualified client/native combination until the newer major is
+  separately verified. This is a compatibility commitment, not a claim
+  about unbuilt future versions or unqualified SDK languages.
+- Run the previous 0.0.1 installed wheel consumer and current 0.0.2
+  installed consumer against the exact native build before claiming
+  backwards compatibility. Current evidence covers the Linux TinyStories
+  native CLI and authenticated HTTP subset only.
+
+Reproduce the backwards-compatibility check using an independently verified
+local checkout of develop commit
+`17c21e922246a944b84228d315b35d4dd43a36d4` as the previous SDK source:
+
+```sh
+bash tests/verify_sdk_compatibility.sh /local/previous-checkout /local/altra /local/stories15M-q8_0.gguf
+```
+
+The script uses an isolated temporary directory and checks both wheel
+dependency manifests. It does not install packages into the host Python,
+retrieve model weights, or access the network.

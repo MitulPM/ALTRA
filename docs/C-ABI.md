@@ -132,3 +132,16 @@ specifies that --rt-prefix should keep those original names local. Do not
 depend on the extra names, mark the strict export gate passed, or publish
 this Windows DLL as a stable ABI. [Functional and negative export
 receipt](evidence/sprint-19-windows-abi-function.json).
+
+## ABI lifecycle
+
+Consumers negotiate by calling `altra_abi_version_v1()` before other
+entry points (major 1 required); a greater compatible minor provides only
+additive functionality. Do not require unknown minor features without
+a separate capability check. Major mismatch must be refused. Any deprecated
+v1 function remains available throughout v1 and for at least two subsequent
+minor releases after an announcement in CHANGELOG and these docs; an
+incompatible replacement receives new v2 symbols. Security-related emergency
+refusal is documented rather than substituted with unsafe behavior. The
+independent C and Python foreign-consumer checks exercise the frozen v1
+codec ABI. Full model/session ABI support remains a separate requirement.

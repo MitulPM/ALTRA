@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Review-only ALTRA repository dependency/license inventory; no network or installation."""
+import argparse, hashlib, json, pathlib, re, sys, tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SHA256 = re.compile(r"[0-9a-f]{64}")
+SHA1 = re.compile(r"[0-9a-f]{40}")
+ACTION = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.M)
+URL = re.compile(r"https://[^\s'\x22<>]+")
+LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
+            "docs/licenses/Arm-Optimized-Routines-LICENSE.txt",
+            "docs/licenses/BLOOD-MIT.txt", "docs/licenses/BLOOD-THIRD-PARTY-NOTICES.md",
+            "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
+# Exact approved artifact digests; only qualification fixtures, never redistributed.
+ARTIFACTS = {
+    "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz": ("6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b","MIT + upstream third-party notices","compiler"),
+    "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-arm64.tar.gz": ("657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce","MIT + upstream third-party notices","compiler"),
+    "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz": ("67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1","MIT + upstream third-party notices","compiler"),
+    "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip": ("096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b","MIT + upstream third-party notices","compiler"),
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz": ("20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83","MIT; comparator distribution notices","reference test only"),
+    "https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf": ("2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6","Original tinyllamas MIT; conversion fixture; mutable revision, exact file digest","qualification weight"),
+    "https://huggingface.co/LiquidAI/LFM2-8B-A1B-GGUF/resolve/145e98524a2ed11d35a45e0080febcee063749b6/LFM2-8B-A1B-Q8_0.gguf": ("3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20","Model redistribution license not qualified; no bundled weights","qualification weight"),
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf": ("ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e","Apache-2.0","qualification weight"),
+    "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf": ("9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031","Apache-2.0","qualification weight"),
+}
+# Separate Mac compiler digest is populated from reviewed workflow below.
+ACTIONS = {
+    "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683":"MIT",
+    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02":"MIT",
+}
+
+def inventory(root):
+    root = pathlib.Path(root)
+    pkg = (root/"package.blood").read_text()
+    if not re.search(r'toolchain:\s*"0\.0\.28"',pkg):
+        raise ValueError("Unreviewed BLOOD toolchain")
+    # package declaration currently has no package dependency list.
+    if re.search(r"\b(dependencies|deps):",pkg):
+        raise ValueError("Review new native package dependencies")
+    sdk = tomllib.loads((root/"sdk/python/pyproject.toml").read_text())
+    if sdk["project"]["dependencies"] != []:
+        raise ValueError("Review new SDK runtime dependency")
+    if sdk["build-system"]["requires"] != ["setuptools>=77","wheel"]:
+        raise ValueError("Review changed SDK build dependencies")
+    licenses = {p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in LICENSES}
+    actions, artifacts = {}, {}
+    for path in sorted((root/".github/workflows").glob("*.y*ml")):
+        s = path.read_text()
+        rel = str(path.relative_to(root))
+        for action in ACTION.findall(s):
+            if action not in ACTIONS or not SHA1.fullmatch(action.split("@")[-1]):
+                raise ValueError("Unreviewed or floating action: "+action)
+            actions.setdefault(action,[]).append(rel)
+        for u in sorted(set(URL.findall(s))):
+            if "/releases/download/" not in u and "/resolve/" not in u:
+                continue
+            if u not in ARTIFACTS: raise ValueError("Unreviewed workflow artifact: "+u)
+            digest, _, _ = ARTIFACTS[u]
+            if digest not in s: raise ValueError("Missing reviewed digest: "+u+" in "+rel)
+            artifacts.setdefault(u,[]).append(rel)
+    return {"schema":1,"scope":"repository-declared dependencies, source attribution and direct CI qualification inputs",
+            "runtime":{"engine":"BLOOD 0.0.28","native_external_packages":[],
+                       "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
+                       "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
+            "build":{"sdk_build_only":[{"requirement":"setuptools>=77","license":"MIT"},{"requirement":"wheel","license":"MIT"}],
+                     "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},
+            "licenses":licenses,
+            "actions":[{"pin":a,"license":ACTIONS[a],"workflows":sorted(set(w))} for a,w in sorted(actions.items())],
+            "artifacts":[{"url":u,"sha256":ARTIFACTS[u][0],"license":ARTIFACTS[u][1],"scope":ARTIFACTS[u][2],"workflows":w} for u,w in sorted(artifacts.items())],
+            "review":{"upstream_changes":"explicit developer review before any lock change; no auto-upgrades",
+                      "model_weights_bundled":False,"comparator_runtime_required":False,"release_sbom_or_signing":False}}
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--check",action="store_true",help="Compare deterministic inventory with reviewed lock")
+    p.add_argument("--root",type=pathlib.Path,default=ROOT)
+    a=p.parse_args()
+    try:
+        value=json.dumps(inventory(a.root),sort_keys=True,indent=2)+"\n"
+        if a.check:
+            if (a.root/"docs/dependencies.lock.json").read_text()!=value:
+                raise ValueError("Inventory changed; review and explicitly regenerate lock")
+            print("Dependency inventory matches reviewed lock")
+        else: print(value,end="")
+    except (OSError, ValueError, KeyError) as e:
+        print(f"Inventory refused: {e}",file=sys.stderr);return 2
+    return 0
+if __name__=="__main__": sys.exit(main())

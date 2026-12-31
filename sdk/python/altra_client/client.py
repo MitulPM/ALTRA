@@ -8,6 +8,24 @@ import time
 
 _MAX_RESPONSE = 4 * 1024 * 1024
 _MAX_EVENT = 64 * 1024
+_API_MAJOR = 1
+
+def _require_version(major):
+    if type(major) is not int or major != _API_MAJOR:
+        raise AltraError("Requested ALTRA API major is unsupported by this client")
+
+def _negotiate(payload, major, *, http):
+    _require_version(major)
+    marker = "protocol" if http else "engine"
+    expected = f"altra-native-http-v{major}" if http else "ALTRA"
+    if (not isinstance(payload,dict) or type(payload.get("schema")) is not int
+            or payload["schema"] != major or payload.get(marker) != expected
+            or payload.get("network_fallback") is not False):
+        raise AltraError("Incompatible ALTRA API contract")
+    if http and payload.get("loopback_only") is not True:
+        raise AltraError("Incompatible ALTRA API contract")
+    return payload
+
 
 class AltraError(RuntimeError):
     """A native or protocol request failed; no alternative provider was invoked."""
@@ -63,6 +81,19 @@ class LocalEngine:
 
     def version(self):
         return self._call(["version"]).decode("utf-8").strip()
+
+    def negotiate(self, *, major=1):
+        """Explicitly validate the installed CLI's capabilities protocol.
+
+        A successful handshake returns actual capabilities, not universal
+        architecture or operation support. Recheck after changing binary.
+        """
+        _require_version(major)
+        try:
+            payload=json.loads(self._call(["capabilities"]))
+        except (ValueError, UnicodeError):
+            raise AltraError("Native capabilities could not be decoded") from None
+        return _negotiate(payload,major,http=False)
 
     def tokenizer_info(self,model):
         return json.loads(self._call(["tokenizer-info",self._model(model)]))
@@ -133,6 +164,16 @@ class LoopbackClient:
             raise AltraError("Local native response could not be decoded") from None
         finally:
             conn.close()
+
+    def negotiate(self, *, major=1):
+        """Authenticate and validate the server protocol before optional operations.
+
+        This performs one explicit connection and no inference or retries.
+        Revalidate after server restart; never infer active model support
+        from version alone.
+        """
+        _require_version(major)
+        return _negotiate(self._json("GET","/altra/v1/capabilities"),major,http=True)
 
     def models(self):
         return self._json("GET","/v1/models")

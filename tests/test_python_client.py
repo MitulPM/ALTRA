@@ -43,6 +43,35 @@ class ClientTest(unittest.TestCase):
             self.assertNotIn("prompt-secret",str(error.exception))
             self.assertTrue(error.exception.__suppress_context__)
 
+    def test_explicit_negotiation_refuses_incompatible_and_untrusted_contract(self):
+        with tempfile.TemporaryDirectory() as d:
+            native=Path(d)/"binary";native.touch();local=LocalEngine(native)
+            valid={"schema":1,"engine":"ALTRA","network_fallback":False,"future_field":"additive"}
+            import json
+            with patch.object(local,"_call",return_value=json.dumps(valid).encode()) as call:
+                self.assertEqual(local.negotiate(),valid)
+                call.assert_called_once_with(["capabilities"])
+                with self.assertRaises(AltraError): local.negotiate(major=2)
+                self.assertEqual(call.call_count,1)
+            for bad in [None,[],{},dict(valid,schema=True),dict(valid,schema=2),
+                        dict(valid,engine="Other"),dict(valid,network_fallback=True)]:
+                with patch.object(local,"_call",return_value=json.dumps(bad).encode()):
+                    with self.assertRaises(AltraError): local.negotiate()
+            with patch.object(local,"_call",return_value=b"not json"):
+                with self.assertRaises(AltraError): local.negotiate()
+        client=LoopbackClient(8765,"a"*64)
+        valid={"schema":1,"protocol":"altra-native-http-v1","network_fallback":False,"loopback_only":True}
+        with patch.object(client,"_json",return_value=valid) as call:
+            self.assertEqual(client.negotiate(),valid)
+            call.assert_called_once_with("GET","/altra/v1/capabilities")
+            for unsupported in (0,2,True,"1"):
+                with self.assertRaises(AltraError): client.negotiate(major=unsupported)
+            self.assertEqual(call.call_count,1)
+        for bad in [dict(valid,schema=2),dict(valid,schema=True),dict(valid,protocol="altra-native-http-v2"),
+                    dict(valid,loopback_only=False),dict(valid,network_fallback=None)]:
+            with patch.object(client,"_json",return_value=bad):
+                with self.assertRaises(AltraError): client.negotiate()
+
     def test_stream_requires_finish_and_done(self):
         class Response:
             status=200
