@@ -6,6 +6,9 @@ pub enum Error {Malformed,Unknown,Duplicate,ModelRequired,ModelNotFound,InvalidM
 
 pub fn parse(bytes:[u8])->Request fails {Error}{parse_bounded(bytes,altra.local_http.GENERATION_LIMIT)?}
 pub fn parse_bounded(bytes:[u8],max_output:u64)->Request fails {Error}{
+    parse_bounded_text(bytes,max_output,altra.http_tokens.TEXT_LIMIT)?
+}
+pub fn parse_bounded_text(bytes:[u8],max_output:u64,message_bytes:u64)->Request fails {Error}{
     if max_output==0||max_output>32{fail .Limit}
     if bytes.len()==0||bytes.len()>altra.local_http.BODY_LIMIT{fail .Malformed}
     let cursor=std.json.Cursor.new(bytes)
@@ -26,7 +29,7 @@ pub fn parse_bounded(bytes:[u8],max_output:u64)->Request fails {Error}{
             if value!=model_id(){fail .ModelNotFound}
             model=true
         }else if key=="messages"{
-            let .Some(m)=altra.http_tokens.parse_messages(field.value) else{fail .InvalidMessages}
+            let .Some(m)=altra.http_tokens.parse_messages_bounded(field.value,message_bytes) else{fail .InvalidMessages}
             messages=.Some(move m)
         }else if key=="max_tokens"||key=="max_completion_tokens"{
             if limit_seen{fail .Duplicate};limit_seen=true
@@ -103,4 +106,13 @@ test "Qwen chat modern completion budget alias is bounded and mutually exclusive
     let bad="{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_completion_tokens\":17}"
     assert (try parse(std.bytes.of_str(bad))) is .Err(.Limit)
     assert parse_bounded(std.bytes.of_str(bad),32)?.steps==17
+}
+
+test "Qwen host plain text expands only explicit byte limit"{
+    let content=""
+    for i in 0..1806{content.push("x")}
+    let raw="{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"system\",\"content\":${std.json.encode(content)}},{\"role\":\"user\",\"content\":\"Hi\"}]}"
+    assert (try parse_bounded(std.bytes.of_str(raw),32)) is .Err(.InvalidMessages)
+    assert parse_bounded_text(std.bytes.of_str(raw),32,2048)?.messages.len()==2
+    assert (try parse_bounded_text(std.bytes.of_str(raw),32,2049)) is .Err(.InvalidMessages)
 }

@@ -7,6 +7,28 @@ SHA="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
 def f32(v):return struct.unpack("<f",struct.pack("<f",v))[0]
 def bits(v):return struct.unpack("<I",struct.pack("<f",v))[0]
 def sha(v):return hashlib.sha256(v).hexdigest()
+def independent_cpu_device(env):
+    # Query the actual selected ICD independently in a fresh Python process.
+    # Device branding is not an OpenCL contract (PoCL need not prefix names).
+    script = r"""
+import ctypes as C,json
+cl=C.CDLL('libOpenCL.so.1'); U=C.c_uint32; I=C.c_int32; S=C.c_size_t; P=C.c_void_p
+cl.clGetPlatformIDs.argtypes=[U,C.POINTER(P),C.POINTER(U)];cl.clGetPlatformIDs.restype=I
+cl.clGetDeviceIDs.argtypes=[P,C.c_uint64,U,C.POINTER(P),C.POINTER(U)];cl.clGetDeviceIDs.restype=I
+cl.clGetDeviceInfo.argtypes=[P,U,S,P,C.POINTER(S)];cl.clGetDeviceInfo.restype=I
+n=U();assert cl.clGetPlatformIDs(0,None,C.byref(n))==0 and n.value==1
+platforms=(P*n.value)();assert cl.clGetPlatformIDs(n,platforms,None)==0
+k=U();assert cl.clGetDeviceIDs(platforms[0],2,0,None,C.byref(k))==0 and k.value==1
+devices=(P*k.value)();assert cl.clGetDeviceIDs(platforms[0],2,k,devices,None)==0
+def get(key):
+    z=S();assert cl.clGetDeviceInfo(devices[0],key,0,None,C.byref(z))==0 and 0<z.value<=4096
+    buf=C.create_string_buffer(z.value);assert cl.clGetDeviceInfo(devices[0],key,z,buf,None)==0
+    return buf.raw
+def string(key):return get(key).split(b'\0',1)[0].decode('utf8','strict')
+print(json.dumps({'device_name':string(0x102b),'driver_version':string(0x102d),'device_type':int.from_bytes(get(0x1000),'little')}))
+"""
+    import sys
+    return json.loads(subprocess.check_output([sys.executable,'-c',script],env=env,timeout=30))
 def main():
     p=argparse.ArgumentParser();p.add_argument("binary",type=Path);p.add_argument("tiny",type=Path);p.add_argument("--output",type=Path)
     a=p.parse_args();b=a.binary.resolve();m=a.tiny.resolve();raw=m.read_bytes()
@@ -43,7 +65,9 @@ def main():
         got=json.loads(call("opencl-cpu-q8-audit",m,SHA).stdout)
         assert got["backend"]=="opencl-software-cpu-diagnostic" and got["device_type"]==2
         assert not got["physical_gpu_executed"] and not got["automatic_fallback"]
-        assert got["device_name"].startswith("pthread-") and got["driver_version"]
+        independent=independent_cpu_device(env)
+        assert independent["device_type"]==2 and independent["device_name"] and independent["driver_version"]
+        assert {k:got[k] for k in independent}==independent,(got,independent)
         assert got["reported_global_memory_bytes"]>=got["reported_max_allocation_bytes"]>=1152
         assert got["model_sha256"]==SHA and got["packed_sha256"]==sha(w)
         assert got["tensor"]=="blk.0.attn_q.weight" and (got["rows"],got["cols"])==(2,288)
@@ -57,7 +81,7 @@ def main():
         assert not call("opencl-cpu-q8-audit",m,"0"*64,ok=False).stdout
         assert sha(m.read_bytes())==SHA
     receipt={**got,"status":"passed","official_ubuntu_packages":packages,"pocl_icd_config_sha256":sha(pinned.read_bytes()),
-             "binary_sha256":sha(b.read_bytes()),"independent_python_raw_f32_exact":True,"repeat_after_release_exact":True,
+             "binary_sha256":sha(b.read_bytes()),"independent_python_raw_f32_exact":True,"independent_cl_device_info":independent,"repeat_after_release_exact":True,
              "no_icd_wrong_pin_refused":True,"gpu_qualification_refused_with_cpu_icd":True,"source_unchanged":True}
     wire=json.dumps(receipt,sort_keys=True);print(wire)
     if a.output:a.output.write_text(wire+"\n")

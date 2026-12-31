@@ -73,6 +73,25 @@ def main():
         assert probe["selected_expert"] in probe["actual_router_experts"] if positive else probe["selected_expert"] is None
         assert probe["positive_cache_witness"]==positive and (p.returncode==0)==positive
         receipt["known_routed_warm_probe"]=probe;receipt["positive_known_demand_cache"]=positive
+        # Controlled queue pressure over actual official model range bytes,
+        # using the same production executor/limits and actual native route.
+        # Logical request hints are stress inputs, not measured performance.
+        q=run("moe-priority-probe",m)
+        assert q.returncode==0,(q.returncode,q.stderr[-3000:])
+        priority=json.loads(q.stdout)
+        assert priority["model_sha256"]==SHA and priority["actual_routed_layer"]==2
+        assert priority["actual_router_experts"]==probe["actual_router_experts"]
+        assert (priority["queue_slots"],priority["queue_bytes"],priority["reserved_mandatory_slots"],priority["reserved_mandatory_bytes"])==(8,24*1024**2,2,4*1024**2)
+        assert priority["speculative_saturation_pending"]==5 and 0<priority["speculative_saturation_bytes"]<=20*1024**2
+        assert priority["extra_speculation_refused"]==1 and priority["mandatory_jobs_before_backlog"]==6
+        assert priority["mandatory_exact_bytes"]>0 and priority["actual_moved_bytes"]>priority["mandatory_exact_bytes"]
+        assert priority["already_pending_upgrade_dispatched_first"] is True
+        assert priority["pending_cancelled_unpublished"]==priority["dispatch_cancelled_zero_bytes"]==priority["speculation_resumed_after_mandatory"]==priority["expired_unpublished"]==1
+        assert priority["queue_completed"]==9 and priority["remaining_queue"]==priority["wasted_bytes"]==0
+        assert priority["actual_moved_bytes"]==priority["resident_bytes"]<=256*1024**2
+        assert priority["exact_consumer_digest_and_stale_checkout_refusals"]==8
+        assert priority["controlled_logical_costs_and_deadlines"] is True and priority["physical_gpu_executed"] is priority["speed_claimed"] is False
+        receipt["actual_official_priority_backlog"]=priority
         assert m.stat().st_ino==start.st_ino and m.stat().st_size==start.st_size and m.stat().st_mtime_ns==start.st_mtime_ns and digest(m)==SHA
         receipt["source_unchanged"]=True
         receipt["route_and_raw_f32_prediction_parity"]=True

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exact local Homebrew keg install on disposable hosted macOS only; no publication."""
-import argparse, hashlib, json, os, platform, re, stat, subprocess, sys, tempfile, zipfile
+import argparse, time, hashlib, json, os, platform, re, stat, subprocess, sys, tempfile, zipfile
 from pathlib import Path, PurePosixPath
 
 SHA="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
@@ -151,21 +151,37 @@ def verify(a):
             native.update({"HOME":str(owner),"XDG_CACHE_HOME":str(owner)})
             assert text([exe,"version"],native)=="ALTRA 0.0.1 (development build)"
             doctor=json.loads(text([exe,"doctor","--json","--model",a.model],native));assert doctor["build"]["sha256"]==binsha and doctor["model"]["artifact"]["sha256"]==SHA and not doctor["model"]["loaded"]
-            ids=list(map(int,call([exe,"run-ids",a.model,"8","1","9038","2501"],native,timeout=120).stdout.split()));assert ids==IDS
+            # Hosted Mac memory pressure can change while Homebrew executes.
+            # Retry only the actual native AdmissionError (no policy override)
+            # and preserve real probes and errors for every attempt.
+            attempts=[]
+            for i in range(4):
+                pressure=json.loads(text([exe,"host-memory-probe"],native))
+                result=call([exe,"run-ids",a.model,"8","1","9038","2501"],native,timeout=120,success=False)
+                stderr=result.stderr.decode(errors="replace").strip()
+                attempts.append({"memory":pressure,"returncode":result.returncode,"stderr":stderr})
+                print(json.dumps({"homebrew_native_attempt":attempts[-1]}),flush=True)
+                if result.returncode==0:
+                    ids=list(map(int,result.stdout.split()));assert ids==IDS;break
+                assert result.returncode==1 and stderr=="blood failure: altra.policy.AdmissionError",attempts
+                if i<3:time.sleep(10)
+            else:raise AssertionError(("native admission held on all attempts",attempts))
             call([BREW,"test","--force",fq],env)
             receipt_sha=sha(receipt)
             runtime_floor=macho_floor(exe,native)
         finally:
             # Only the newly created exact name on this disposable runner.
-            if keg_root.exists():call([BREW,"uninstall","--formula",fq],env)
-            if tap in text([BREW,"tap"],env).splitlines():call([BREW,"untap",tap],env)
+            try:
+                if keg_root.exists():call([BREW,"uninstall","--formula",fq],env,timeout=240)
+            finally:
+                if tap in text([BREW,"tap"],env).splitlines():call([BREW,"untap",tap],env,timeout=240)
         assert text([BREW,"tap"],env).splitlines()==before_taps
         assert not keg_root.exists() and not opt_link.exists() and not opt_link.is_symlink()
         assert text([BREW,"list","--formula","--versions"],env).splitlines()==before_inventory
         assert (global_link.is_symlink(),os.readlink(global_link) if global_link.is_symlink() else None,sha(global_link) if global_link.is_file() else None)==before_global
         assert {p:sha(p) for p in original}==original and sentinel.read_bytes()==b"retain exact owner data" and list(owner.iterdir())==[sentinel]
         return {"schema":1,"kind":"actual-local-homebrew-keg","passed":True,"brew_version":version,"runner":"GitHub-hosted macOS ARM64","binary_sha256":binsha,
-                "archive_sha256":archsha,"model_sha256":SHA,"runtime_floor":runtime_floor,"install_receipt_sha256":receipt_sha,"native_ids":ids,"archive_checksum_mismatch_refused":True,
+                "archive_sha256":archsha,"model_sha256":SHA,"runtime_floor":runtime_floor,"install_receipt_sha256":receipt_sha,"native_ids":ids,"native_attempts":attempts,"archive_checksum_mismatch_refused":True,
                 "private_local_git_tap":True,"prior_tap_inventory_restored":True,"formula_test_passed":True,"actual_brew_install":True,"actual_brew_uninstall":True,"prior_formula_inventory_unchanged":True,
                 "original_model_and_binary_unchanged":True,"owner_data_unchanged":True,"global_link_unchanged":True,"no_bundled_model":True,
                 "sudo_used":False,"public_tap":False,"signed_release":False,"published":False,"older_macos_qualified":False}

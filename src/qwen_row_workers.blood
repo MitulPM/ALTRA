@@ -8,20 +8,28 @@ pub struct QwenRows{
     pub matvecs:u64
     pub rows:u64
     pub joined:u64
+    priv large_only:bool
+    priv serial_matvecs:u64
+    priv serial_rows:u64
     priv tids:Vec<u64>
     priv sampled:u64
     priv unknown:u64
 }
-pub fn qwen_rows_new()->QwenRows{QwenRows{positions:0,matvecs:0,rows:0,joined:0,tids:[],sampled:0,unknown:0}}
+pub fn qwen_rows_new()->QwenRows{QwenRows{positions:0,matvecs:0,rows:0,joined:0,large_only:false,serial_matvecs:0,serial_rows:0,tids:[],sampled:0,unknown:0}}
+pub fn qwen_rows_large_new()->QwenRows{
+    let d=qwen_rows_new();d.large_only=true;d
+}
 pub fn qwen_row_workers_allowed()->bool needs {std.tasks.Tasks,std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
     std.os.linux()&&std.tasks.Tasks.width()>=2&&altra.cpu_topology.validate_policy("inherit",2,"inherit","inherit","cpu","cpu",2)&&altra.unified.effective_workers(2,altra.host.discover())==2
 }
 pub fn qwen_row_extra()->u64{2*1024*1024}
 pub fn qwen_rows_valid(d:QwenRows,prompt:u64)->bool{
-    prompt>0&&d.positions==prompt&&d.matvecs==168*prompt+1&&d.rows==304128*prompt+151936&&d.joined==2*d.matvecs&&d.tids.len()>=2&&d.unknown==0&&d.sampled==2*(prompt+1)
+    let geometry=if d.large_only{d.matvecs==72*prompt+1&&d.rows==254976*prompt+151936&&d.serial_matvecs==96*prompt&&d.serial_rows==49152*prompt}else{d.matvecs==168*prompt+1&&d.rows==304128*prompt+151936&&d.serial_matvecs==0&&d.serial_rows==0}
+    prompt>0&&d.positions==prompt&&geometry&&d.joined==2*d.matvecs&&d.tids.len()>=2&&d.unknown==0&&d.sampled==2*(prompt+1)
 }
 pub fn qwen_rows_json(d:QwenRows)->str needs {std.tasks.Tasks}{
-    "{\"prefill_workers\":2,\"decode_workers\":1,\"task_pool_width\":${std.tasks.Tasks.width()},\"positions\":${d.positions},\"matvecs\":${d.matvecs},\"rows\":${d.rows},\"joined_partitions\":${d.joined},\"sampled_threads\":${d.sampled},\"unknown_threads\":${d.unknown},\"distinct_os_threads\":${d.tids.len()},\"extra_workspace_reserved_bytes\":${qwen_row_extra()},\"physical_simultaneity_measured\":false,\"host_settings_changed\":false,\"fallback\":false}"
+    let extra=if d.large_only{",\"parallel_projection_min_elements\":4194304,\"serial_matvecs\":${d.serial_matvecs},\"serial_rows\":${d.serial_rows}"}else{""}
+    "{\"prefill_workers\":2,\"decode_workers\":1,\"task_pool_width\":${std.tasks.Tasks.width()},\"positions\":${d.positions},\"matvecs\":${d.matvecs},\"rows\":${d.rows},\"joined_partitions\":${d.joined},\"sampled_threads\":${d.sampled},\"unknown_threads\":${d.unknown},\"distinct_os_threads\":${d.tids.len()},\"extra_workspace_reserved_bytes\":${qwen_row_extra()},\"physical_simultaneity_measured\":false,\"host_settings_changed\":false,\"fallback\":false$extra}"
 }
 priv struct QwenRowChunk{values:Vec<f32>,tid:Option<u64>}
 priv fn qwen_row_projection(data:[u8],t:Span,input:[f32],mut d:QwenRows)->Vec<f32>
@@ -29,7 +37,16 @@ priv fn qwen_row_projection(data:[u8],t:Span,input:[f32],mut d:QwenRows)->Vec<f3
     if t.code!=8||t.rows<2||input.len()!=t.cols||t.stride==0||std.tasks.Tasks.width()<2{fail Error.Shape}
     let weights=span(data,t)?
     if weights.len()!=t.rows*t.stride||std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
-    let sample=d.matvecs%168==0||t.rows==151936
+    // Frozen threshold on actual matrix elements, not row count: all
+    // three FFN projections and final vocabulary head split; small Q/K/V/O
+    // stay serial, exactly the same native q8compat arithmetic.
+    if d.large_only&&t.rows*t.cols<4194304{
+        let output=multiply(data,t,input,.Q8Compat)?
+        if std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
+        d.serial_matvecs+=1;d.serial_rows+=t.rows
+        return output
+    }
+    let sample=d.matvecs%(if d.large_only{72}else{168})==0||t.rows==151936
     let rows=t.rows;let row_bytes=t.stride
     let chunks=std.tasks.all_n<QwenRowChunk,altra.cpu.CpuError>(2,2){worker=>
         try{

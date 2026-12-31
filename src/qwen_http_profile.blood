@@ -3,6 +3,7 @@ namespace altra.qwen_http_profile
 pub struct Limits{pub context:u64,pub prompt:u64,pub output:u64,pub token_ids:u64,pub deadline_ns:u64,pub configured:bool}
 pub fn legacy()->Limits{Limits{context:128,prompt:64,output:16,token_ids:128,deadline_ns:30000000000,configured:false}}
 pub fn configure(context:u64,prompt:u64,output:u64)->Option<Limits>{
+    if context==768&&prompt==736&&output==32{return .Some(Limits{context:768,prompt:736,output:32,token_ids:256,deadline_ns:90000000000,configured:true})}
     if context<129||context>256||prompt<65||prompt>240||output==0||output>32||prompt>=context||output>context-prompt{return .None}
     .Some(Limits{context:context,prompt:prompt,output:output,token_ids:context,deadline_ns:90000000000,configured:true})
 }
@@ -13,11 +14,15 @@ pub fn valid(l:Limits)->bool{
     let .Some(v)=configure(l.context,l.prompt,l.output) else{return false}
     l.token_ids==v.token_ids&&l.deadline_ns==v.deadline_ns
 }
+pub fn chat_message_bytes(l:Limits)->u64{if valid(l)&&l.context==768{2048}else{1024}}
 pub fn admits(l:Limits,prompt:u64,output:u64)->bool{valid(l)&&prompt>0&&prompt<=l.prompt&&output>0&&output<=l.output&&prompt<=l.context&&output<=l.context-prompt}
 pub fn observed_room(available:Option<u64>,required:u64)->bool{available.is_some()&&(available??0)>=required}
 test "Qwen configured limits and observed memory refusal"{
     let .Some(l)=configure(256,224,32) else{assert false;return}
     assert admits(l,224,32)&&!admits(l,225,1)&&!admits(legacy(),65,1)
     assert configure(256,240,17).is_none()&&configure(257,200,20).is_none()
+    let .Some(host)=configure(768,736,32) else{assert false;return}
+    assert valid(host)&&admits(host,481,32)&&!admits(host,737,1)&&chat_message_bytes(host)==2048&&chat_message_bytes(tools())==1024&&chat_message_bytes(l)==1024
+    assert configure(768,735,32).is_none()&&configure(768,736,31).is_none()&&configure(769,736,32).is_none()
     assert observed_room(.Some(1024),1024)&&!observed_room(.Some(1023),1024)&&!observed_room(.None,1024)
 }

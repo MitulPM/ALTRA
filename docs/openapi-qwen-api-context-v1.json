@@ -3,7 +3,7 @@
   "info": {
     "title": "Configured Qwen2.5 resident CPU API",
     "version": "1.0.0",
-    "description": "Explicit server context 129..256, prompt65..240, output1..32; actual configured_profile authoritative. No truncation or fallback."
+    "description": "Explicit server context 129..256, prompt65..240, output1..32, or exact host profile 768/736/32; actual configured_profile authoritative. No truncation or fallback."
   },
   "servers": [
     {
@@ -2055,7 +2055,7 @@
                 "context": {
                   "type": "integer",
                   "minimum": 129,
-                  "maximum": 256
+                  "maximum": 768
                 },
                 "evidence": {
                   "const": "pinned-native-artifact"
@@ -2092,7 +2092,7 @@
               "maximum": 151935
             },
             "minItems": 1,
-            "maxItems": 240
+            "maxItems": 736
           },
           "max_tokens": {
             "type": "integer",
@@ -2155,7 +2155,7 @@
               "maximum": 151935
             },
             "minItems": 1,
-            "maxItems": 240
+            "maxItems": 736
           },
           "max_tokens": {
             "type": "integer",
@@ -2757,8 +2757,8 @@
                 },
                 "content": {
                   "type": "string",
-                  "maxLength": 1024,
-                  "description": "Maximum 1024 UTF-8 bytes; NUL/control literals refused. Alternating roles ending user; exact rendered prompt limited to 64 IDs."
+                  "maxLength": 2048,
+                  "description": "Maximum 1024 UTF-8 bytes in original configured profile, 2048 only exact host profile 768/736/32; NUL/control literals refused. Alternating roles ending user; exact rendered prompt bound from active configuration."
                 }
               },
               "required": [
@@ -2888,7 +2888,7 @@
               "prompt_tokens": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 240
+                "maximum": 736
               },
               "completion_tokens": {
                 "type": "integer",
@@ -2898,7 +2898,7 @@
               "total_tokens": {
                 "type": "integer",
                 "minimum": 2,
-                "maximum": 256
+                "maximum": 768
               }
             },
             "required": [
@@ -3150,7 +3150,7 @@
                   "prompt_tokens": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 240
+                    "maximum": 736
                   },
                   "completion_tokens": {
                     "type": "integer",
@@ -3160,7 +3160,7 @@
                   "total_tokens": {
                     "type": "integer",
                     "minimum": 2,
-                    "maximum": 256
+                    "maximum": 768
                   }
                 },
                 "required": [
@@ -3238,7 +3238,7 @@
           "max_prompt_tokens": {
             "type": "integer",
             "minimum": 65,
-            "maximum": 240
+            "maximum": 736
           },
           "max_new_tokens": {
             "type": "integer",
@@ -3713,7 +3713,7 @@
           "input_tokens": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 240
+            "maximum": 736
           }
         },
         "required": [
@@ -3773,7 +3773,7 @@
               "input_tokens": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 240
+                "maximum": 736
               },
               "output_tokens": {
                 "type": "integer",
@@ -3921,7 +3921,7 @@
               "input_tokens": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 240
+                "maximum": 736
               },
               "input_tokens_details": {
                 "type": "object",
@@ -3959,7 +3959,7 @@
               "total_tokens": {
                 "type": "integer",
                 "minimum": 2,
-                "maximum": 256
+                "maximum": 768
               }
             },
             "required": [
@@ -4634,7 +4634,7 @@
               "input_tokens": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 240
+                "maximum": 736
               },
               "output_tokens": {
                 "const": 0
@@ -4798,7 +4798,7 @@
                   "input_tokens": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 240
+                    "maximum": 736
                   },
                   "output_tokens": {
                     "type": "integer",
@@ -4869,12 +4869,12 @@
           "context_tokens": {
             "type": "integer",
             "minimum": 129,
-            "maximum": 256
+            "maximum": 768
           },
           "max_prompt_tokens": {
             "type": "integer",
             "minimum": 65,
-            "maximum": 240
+            "maximum": 736
           },
           "max_output_tokens": {
             "type": "integer",
@@ -4967,7 +4967,7 @@
           "context": {
             "type": "integer",
             "minimum": 129,
-            "maximum": 256
+            "maximum": 768
           },
           "vocabulary": {
             "const": 151936
@@ -4984,7 +4984,7 @@
           "max_prompt_tokens": {
             "type": "integer",
             "minimum": 65,
-            "maximum": 240
+            "maximum": 736
           },
           "max_new_tokens": {
             "type": "integer",
@@ -5051,6 +5051,13 @@
     "deadline_ms": 90000,
     "concurrent_inference": 1,
     "placement": "cpu-only",
-    "runtime_limit_relationship": "max_prompt + max_output <= context"
+    "runtime_limit_relationship": "max_prompt + max_output <= context",
+    "explicit_host_profile": {
+      "context": 768,
+      "max_prompt": 736,
+      "max_output": 32,
+      "chat_message_bytes": 2048,
+      "token_id_limit": 256
+    }
   }
 }

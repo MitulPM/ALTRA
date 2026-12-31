@@ -175,7 +175,7 @@ priv fn handle_qwen_chat(fd:std.os.Fd,p:altra.llama_dense.Program,tokenizer:Opti
     if !altra.llama_dense.qwen_program_unchanged(p){return respond(fd,altra.openai_subset.http_error(503))?}
     let .Some(v)=tokenizer else{return respond(fd,altra.openai_subset.http_error(503))?}
     let body=value.data.view_of()[value.head.body_at..value.head.body_at+value.head.body_len]
-    let request=try altra.openai_qwen_chat.parse_bounded(body,l.output)
+    let request=try altra.openai_qwen_chat.parse_bounded_text(body,l.output,altra.qwen_http_profile.chat_message_bytes(l))
     if request is .Err(e){return respond(fd,altra.openai_qwen_chat.request_error_bounded(e,l.output))?}
     let .Ok(r)=request else{return respond(fd,altra.openai_subset.http_error(400))?}
     if r.stream{return stream_qwen(fd,p,v,r.messages,r.steps,.Chat,r.include_usage,.None,l)?}

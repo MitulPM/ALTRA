@@ -24,7 +24,7 @@ def audit():
     assert SPEC["x-altra-streaming"]=={"chat":True,"responses":True,"messages":True}
     q=SPEC["components"]["schemas"]
     assert conforms({"input_ids":[9707]*144,"max_tokens":17},q["GenerateRequest"])
-    assert not conforms({"input_ids":[9707]*241,"max_tokens":1},q["GenerateRequest"])
+    assert not conforms({"input_ids":[9707]*737,"max_tokens":1},q["GenerateRequest"])
     assert not conforms({"input_ids":[9707],"max_tokens":33},q["GenerateRequest"])
     assert not conforms({"model":MODEL,"input":"Hi","tools":[]},q["ResponsesRequest"])
     try:import jsonschema

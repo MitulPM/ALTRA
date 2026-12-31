@@ -86,16 +86,27 @@ def verify(a):
             # Only this exact generated profile/generations/output, never global GC.
             cleanup=f'''set -eu
 export NIX_CONFIG=$'substituters =\\nfallback = false'
+old_env=$(readlink -f /tmp/altra-private-profile)
+case "$old_env" in /nix/store/*-user-environment) ;; *) exit 2;; esac
+nix-store --query --references "$old_env" | grep -Fx "{out}"
 nix-env --profile /tmp/altra-private-profile --uninstall altra-local-dev-proof
 test ! -e /tmp/altra-private-profile/bin/altra
 nix-env --profile /tmp/altra-private-profile --delete-generations old
-nix-store --delete "{out}"
+new_env=$(readlink -f /tmp/altra-private-profile)
+test "$old_env" != "$new_env"
+# Removed old profile generation is no longer rooted but its store
+# environment still references the package. Delete only the generated
+# old environment and exact package, never unrelated store contents.
+nix-store --query --roots "{out}"
+nix-store --query --referrers "{out}"
+nix-store --option keep-outputs false --delete "$old_env" "{out}"
+test ! -e "$old_env"
 test ! -e "{out}"
 '''
             docker("exec",container,bash,"-c",cleanup)
         finally:docker("rm","-f",container)
         assert sha(a.binary)==meta["binary_sha256"] and sha(a.tiny)==MODEL
-        result.update(actual_nix_derivation=True,actual_nix_install=True,actual_nix_uninstall=True,actual_exact_store_output_deleted=True,
+        result.update(actual_nix_derivation=True,actual_nix_install=True,actual_nix_uninstall=True,actual_exact_store_output_deleted=True,old_private_profile_environment_deleted=True,
                       original_binary_sha256=meta["binary_sha256"],relocated_binary_sha256=new_sha,code_sections_unchanged=True,
                       native_ids=ids,image=NIX_IMAGE,image_id=NIX_IMAGE_ID,loader=vals["ALTRA_LOADER"],libc_runtime=vals["ALTRA_LIBC"],
                       no_nixpkgs=True,network_none=True,no_public_cache=True,no_owner_store_or_profile=True,

@@ -17,6 +17,8 @@ on:
       - tests/verify_native_iq4.py
       - tests/verify_native_iq3s.py
       - tests/verify_native_iq2.py
+      - tests/verify_native_iq13.py
+      - tests/verify_unsloth_ud_import.py
       - tests/verify_importance_recipe.py
       - tests/verify_q4km_tiny.py
       - src/importance_quant.blood
@@ -76,6 +78,7 @@ jobs:
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_native_iq4.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --output "$RUNNER_TEMP/native-iq4.json"
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_native_iq3s.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --output "$RUNNER_TEMP/native-iq3s.json"
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_native_iq2.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --output "$RUNNER_TEMP/native-iq2.json"
+          "$RUNNER_TEMP/oracle/bin/python" tests/verify_native_iq13.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --output "$RUNNER_TEMP/native-iq13.json"
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_draft_conversion.py --altra "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/tiny.gguf" --reference "$ref" --output "$RUNNER_TEMP/draft-convert.json"
 
           quant=$(find "$RUNNER_TEMP/comparator" -name llama-quantize -type f -print -quit)
@@ -84,6 +87,33 @@ jobs:
           python3 tests/verify_rank_padding.py --binary "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-quantize "$quant"
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_role_audit.py --binary "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref"
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_importance_store.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --reference-sha "$sha" --output "$RUNNER_TEMP/importance-store.json"
+      - name: Exact publisher UD import (not UD generation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ud="$RUNNER_TEMP/qwen3-ud.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/233b3855f89029f46416b3e8fe5970c79b2ad25d/Qwen3-0.6B-UD-Q4_K_XL.gguf -o "$ud"
+          test "$(stat -c %s "$ud")" = 405372608
+          echo "b9c5cabd4572a8baa0025d40692f92c6bc16f1898f425438be292fb625b246f0  $ud" | sha256sum -c -
+          ref=$(find "$RUNNER_TEMP/comparator" -name libggml-base.so.1.3.0 -type f -print -quit)
+          server=$(find "$RUNNER_TEMP/comparator" -name llama-server -type f -print -quit)
+          "$RUNNER_TEMP/oracle/bin/python" tests/verify_unsloth_ud_import.py --binary "$RUNNER_TEMP/altra" --model "$ud" --reference "$ref" --server "$server" --output "$RUNNER_TEMP/unsloth-ud-import.json"
+      - name: Retain exact publisher UD import observation
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsloth-ud-import
+          path: ${{ runner.temp }}/unsloth-ud-import.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Retain native IQ1 and IQ3_XXS observation
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-iq13-observation
+          path: ${{ runner.temp }}/native-iq13.json
+          if-no-files-found: warn
+          retention-days: 7
       - name: Retain native IQ2 family observation
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

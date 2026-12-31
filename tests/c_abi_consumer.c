@@ -38,6 +38,9 @@ static void row_roundtrip(void) {
     assert(altra_encode_row_v1(16,input,64,packed,sizeof packed)==ABI_UNSUPPORTED);
     assert(altra_encode_row_v1(17,input,64,packed,sizeof packed)==ABI_UNSUPPORTED);
     assert(altra_encode_row_v1(22,input,64,packed,sizeof packed)==ABI_UNSUPPORTED);
+    assert(altra_encode_row_v1(18,input,64,packed,sizeof packed)==ABI_UNSUPPORTED);
+    assert(altra_encode_row_v1(19,input,64,packed,sizeof packed)==ABI_UNSUPPORTED);
+    assert(altra_encode_row_v1(29,input,64,packed,sizeof packed)==ABI_UNSUPPORTED);
     assert(altra_decode_row_v1(8,NULL,0,NULL,0)==ABI_SHAPE);
     assert(altra_v1_last_trap_code()==0);
 }

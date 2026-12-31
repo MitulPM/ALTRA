@@ -22,8 +22,8 @@ pub fn engine_version()->u32 {1}
 @export("altra_codec_flags_v1")
 pub fn codec_flags(code:u32)->u32 {
     if altra.quant_formats.layout(code).is_none(){return 0}
-    // Frozen ABI v1 IQ2, IQ3_S and IQ4 remain decode-only; newly qualified CLI bulk encoders are not silently advertised to older clients.
-    if altra.quant_encode.can_encode(code)&&!altra.quant_iq4_encode.supported(code)&&!altra.quant_iq3s_encode.supported(code)&&!altra.quant_iq2_encode.supported(code){3}else{1}
+    // Frozen ABI v1 IQ1, IQ2, IQ3 and IQ4 remain decode-only; newly qualified CLI bulk encoders are not silently advertised to older clients.
+    if altra.quant_encode.can_encode(code)&&!altra.quant_iq4_encode.supported(code)&&!altra.quant_iq3s_encode.supported(code)&&!altra.quant_iq2_encode.supported(code)&&!altra.quant_iq13_encode.supported(code){3}else{1}
 }
 
 @export("altra_row_bytes_v1")
@@ -64,7 +64,7 @@ pub fn decode_row(code:u32,packed:[u8],mut output:[f32])->u32 {
 
 priv fn encode_impl(code:u32,input:[f32],mut packed:[u8])->u32 {
     if input.len()>MAX_ROW || packed.len()>MAX_ROW*4{return ABI_LIMIT}
-    if !altra.quant_encode.can_encode(code)||altra.quant_iq4_encode.supported(code)||altra.quant_iq3s_encode.supported(code)||altra.quant_iq2_encode.supported(code){return ABI_UNSUPPORTED}
+    if !altra.quant_encode.can_encode(code)||altra.quant_iq4_encode.supported(code)||altra.quant_iq3s_encode.supported(code)||altra.quant_iq2_encode.supported(code)||altra.quant_iq13_encode.supported(code){return ABI_UNSUPPORTED}
     let .Some(bytes)=altra.quant_formats.row_bytes(code,input.len()) else{return ABI_SHAPE}
     if packed.len()!=bytes{return ABI_SHAPE}
     let row=Vec.filled<u8>(bytes,0)

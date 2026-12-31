@@ -62,7 +62,7 @@ def actual_prompt_count(B,Q,flat,env):
     if r.returncode:return {'available':False,'reason':'native_template_refused','exit':r.returncode}
     ids=r.stdout.split()
     if not ids or not all(x.isdigit() for x in ids):return {'available':False,'reason':'invalid_native_token_output'}
-    return {'available':True,'rendered_prompt_tokens':len(ids),'native_profile_prompt_limit':480,'native_profile_context':512,'native_profile_output_limit':32}
+    return {'available':True,'rendered_prompt_tokens':len(ids),'native_profile_prompt_limit':736,'native_profile_context':768,'native_profile_output_limit':32,'native_profile_message_bytes':2048}
 
 def run():
     base={'schema':1,'official_release':'v2.7.0','official_archive_sha256':'da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60','official_archive_bytes':131118988,'actual_agent_started':False,'native_requests':0,'named_host_accepted':False,'cloud_fallback':False,'real_credentials_used':False}
@@ -74,7 +74,7 @@ def run():
     version=subprocess.run([str(A),'--version'],env=baseenv,stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
     base['official_binary_version_exit']=version.returncode;base['official_binary_version_stdout_sha256']=digest(version.stdout)
     if version.returncode or b'2.7.0' not in version.stdout+version.stderr:return {**base,'status':'blocked_official_binary_version'}
-    p=subprocess.Popen([str(B),'serve-local-qwen-api-tools',str(Q),'0','24'],env={**baseenv,'ALTRA_HTTP_TOKEN':key},stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    p=subprocess.Popen([str(B),'serve-local-qwen-api-context',str(Q),'0','24','768','736','32'],env={**baseenv,'ALTRA_HTTP_TOKEN':key},stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     calls=[];answers=[];proxy=None;thread=None
     try:
         assert select.select([p.stderr],[],[],90)[0];line=p.stderr.readline().decode();m=re.search(r'http://127\.0\.0\.1:(\d+)',line);assert m and key not in line
@@ -113,6 +113,7 @@ def run():
                                 if msg==b'[DONE]':done=True
                                 else:
                                     event=json.loads(msg)
+                                    if event.get('usage') is not None:row['usage']=event['usage']
                                     for ch in event.get('choices',[]):
                                         part=ch.get('delta',{}).get('content')
                                         if isinstance(part,str):parts.append(part)
@@ -132,7 +133,7 @@ def run():
         policies=[{'action':'provider.use','resource':'*','effect':'deny'},{'action':'provider.use','resource':'altra','effect':'allow'}]+[{'action':a,'resource':'*','effect':'deny'} for a in ['tool.use','integration.connect','integration.use','mcp.use','skill.use','plugin.use','websearch.use','experimental.server.pair']]+[{'action':'integration.use','resource':'altra','effect':'allow'}]
         # Native official built-in provider. No third-party npm package can
         # be installed inside the already isolated namespace.
-        cfg={'model':'altra/'+MODEL,'default_agent':'localcheck','providers':{'altra':{'name':'ALTRA local','package':'@opencode/ai/providers/openai-compatible','settings':{'baseURL':f'http://127.0.0.1:{port}/v1','apiKey':'{env:ALTRA_LOCAL_KEY}','timeout':120000},'models':{MODEL:{'modelID':MODEL,'capabilities':{'tools':False,'input':['text'],'output':['text']},'limit':{'context':512,'output':16}}}}},'policies':policies,'permissions':[{'action':a,'resource':'*','effect':'deny'} for a in ['shell','read','edit','external_directory','subagent','webfetch','execute']],'agents':{'localcheck':{'mode':'primary','system':'Answer the supplied question concisely. Do not call tools or modify files.','model':'altra/'+MODEL}},'plugins':[],'mcp':{}}
+        cfg={'model':'altra/'+MODEL,'default_agent':'localcheck','providers':{'altra':{'name':'ALTRA local','package':'@opencode/ai/providers/openai-compatible','settings':{'baseURL':f'http://127.0.0.1:{port}/v1','apiKey':'{env:ALTRA_LOCAL_KEY}','timeout':120000},'models':{MODEL:{'modelID':MODEL,'capabilities':{'tools':False,'input':['text'],'output':['text']},'limit':{'context':768,'output':32}}}}},'policies':policies,'permissions':[{'action':a,'resource':'*','effect':'deny'} for a in ['shell','read','edit','external_directory','subagent','webfetch','execute']],'agents':{'localcheck':{'mode':'primary','system':'Answer the supplied question concisely. Do not call tools or modify files.','model':'altra/'+MODEL}},'plugins':[],'mcp':{}}
         Path('/work/opencode.json').write_text(json.dumps(cfg));base['actual_agent_started']=True
         try:
             res=subprocess.run([str(A),'run','--standalone','--format','json','--agent','localcheck','--model','altra/'+MODEL,'--file','example.txt','What is ALTRA_CANARY in the attached example? Reply only the number.'],cwd='/work',env={**baseenv,'ALTRA_LOCAL_KEY':key},stdin=subprocess.DEVNULL,capture_output=True,timeout=220)
@@ -145,7 +146,7 @@ def run():
             if isinstance(j,dict):events.append(str(j.get('type','')))
         native_count=sum(bool(x.get('native')) for x in calls);native_ok=sum(bool(x.get('native_status')==200) for x in calls)
         unchanged=sha(fixture)==before;tool_event=any('tool' in e.lower() for e in events)
-        accepted=rc==0 and native_ok>0 and len(answers)==1 and answers[0].strip()=='7' and unchanged and not tool_event and all(x.get('native') for x in calls)
+        accepted=rc==0 and native_ok==1 and all(0<x.get('usage',{}).get('completion_tokens',0)<=32 and x.get('usage',{}).get('prompt_tokens')==x.get('native_prompt_diagnostic',{}).get('rendered_prompt_tokens') for x in calls if x.get('native_status')==200) and len(answers)==1 and answers[0].strip()=='7' and unchanged and not tool_event and all(x.get('native') or (x.get('guard_refusal') and x.get('reason')=='model_or_tool_declarations' and x.get('actual_model')==MODEL and x.get('tool_declarations')) for x in calls)
         return {**base,'status':'accepted_read_only_named_host' if accepted else 'observed_named_host_not_accepted','named_host_accepted':accepted,'native_requests':native_count,'native_successes':native_ok,'native_calls':calls,'agent_exit':rc,'agent_event_types':events,'agent_stdout_sha256':digest(out),'agent_stderr_sha256':digest(err),'fixture_unchanged':unchanged,'tool_event_observed':tool_event,'actual_answer_match':len(answers)==1 and answers[0].strip()=='7'}
     finally:
         if proxy:proxy.shutdown();proxy.server_close()

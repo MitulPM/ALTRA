@@ -1109,6 +1109,104 @@ pub fn run_cache_probe(path:str,layer:u64,repeats:u64,cache:u64,ram:u64)->u8
     if success{0}else{2}
 }
 
+// S12 controlled saturation test: actual native router, exact official
+// weight ranges, real production transfer executor. Logical request
+// costs/deadlines are deterministic stress inputs, not measured forecasts.
+priv fn priority_range(p:Program,ml:altra.moe.Layer,id:u64,part:u64)->altra.transfer.RangeSpec
+    needs {std.sys.Fs} fails {RunError,std.sys.IoError,altra.moe.MoeError}{
+    let t=altra.moe.selected_spans(ml,id)?[part]
+    let bytes=std.sys.Fs.read_exact_at(p.fd,t.offset,t.bytes)?
+    if bytes.len()!=t.bytes{fail RunError.InvalidFile}
+    altra.transfer.RangeSpec{key:altra.moe.runtime_key(runtime_scope(),2,id,part,t),offset:t.offset,length:t.bytes,digest:std.crypto.sha256(bytes)}
+}
+priv fn priority_hint(priority:altra.policy.TransferPriority)->altra.transfer.TransferHint{
+    altra.transfer.TransferHint{priority,deadline_ns:100,finish_upper_ns:90,probability_ppm:1000000,avoided_wait_ns:1000,movement_ns:10,contention_ns:0}
+}
+priv fn priority_cost()->altra.transfer.CostHint{
+    altra.transfer.CostHint{reuses:32,uncached_ns:100,resident_ns:1,movement_ns:10,disruption_ns:0,hysteresis_ns:0}
+}
+priv fn priority_consume(mut e:altra.transfer.Executor,source:altra.transfer.Source,key:altra.policy.ExpertKey,digest:[u8;32],length:u64)->bool
+    needs {std.sys.Fs,std.os.Libc}
+    fails {altra.transfer.TransferError,altra.policy.AdmissionError}{
+    let .Finished{publication,report,cached}=altra.transfer.execute_next(mut e,source,10,altra.transfer.DispatchOptions{allow_speculation:true,cancelled_before_io:false})? else{return false}
+    if !cached||report.status!=.Exact||report.actual_bytes!=length||altra.transfer.publication_key(e,publication)!=.Some(key){return false}
+    let .Ready(borrow)=altra.transfer.checkout(mut e,key)? else{return false}
+    let bytes=altra.transfer.checkout_bytes(e,borrow)?
+    let exact=bytes.len()==length&&std.crypto.sha256(bytes)==digest
+    altra.transfer.release_checkout(mut e,borrow,.Decode,true)?
+    exact&&(try altra.transfer.checkout_bytes(e,borrow)).is_err()
+}
+pub fn run_priority_probe(path:str)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.os.Libc,altra.host.MemoryIo}
+    fails {RunError,std.sys.IoError,altra.moe.MoeError,altra.cpu.CpuError,altra.transfer.TransferError,altra.policy.AdmissionError}{
+    let available=std.num.min(1024*1024*1024,altra.host.discover().available_ram_upper_bound_bytes??0)
+    if available<768*1024*1024{return 2}
+    let p=open_verified(path,16*1024*1024)?
+    defer{close(move p)}
+    let .M(ml)=p.graph.layers[2].ffn else{return 2}
+    let src=open_runtime_source(p,path)?
+    defer{altra.transfer.close_source(move src)}
+    let x=Vec.filled<f32>(p.graph.profile.hidden,0.0)
+    for i in 0..x.len(){x[i]=((i%17).to_f32()-8.0)/8.0}
+    let routed=altra.moe.forward_layer_fd(p.fd,ml,x,16*1024*1024,256*1024*1024)?
+    if routed.route.ids.len()!=4{return 2}
+    let cache:u64=256*1024*1024
+    let budget=altra.policy.Budget{topology:.Discrete,capacity:altra.policy.Bytes{host:available,device:0,pinned:0},headroom:altra.policy.Bytes{host:256*1024*1024,device:0,pinned:0},mandatory_min:altra.policy.Bytes{host:192*1024*1024,device:0,pinned:0}}
+    let e=altra.transfer.executor_new(runtime_scope(),move budget,64,128,cache,16*1024*1024,8,24*1024*1024,2,4*1024*1024,altra.transfer.ReadLimits{max_range_bytes:4*1024*1024,chunk_bytes:256*1024})?
+    let pending=Vec.new<altra.policy.TransferId>()
+    let backlog_bytes:u64=0
+    for i in 0..6{
+        let r=priority_range(p,ml,routed.route.ids[i/3],i%3)?
+        let n=r.length
+        let result=altra.transfer.enqueue(mut e,src,move r,priority_hint(.Speculative),priority_cost(),0,0,true)?
+        if i<5{
+            let .Queued(id)=result else{return 2}
+            pending.push(id);backlog_bytes+=n
+        }else{if result!=.OnDemand{return 2}}
+    }
+    if altra.transfer.queue_count(e)!=5||backlog_bytes>20*1024*1024||altra.transfer.cache_bytes(e)?!=backlog_bytes{return 2}
+    let mandatory_bytes:u64=0
+    // Six independently requested actual routed range transfers each enter
+    // behind the full pending speculative backlog; every one must dispatch
+    // first even with speculation enabled.
+    for i in 0..6{
+        let r=priority_range(p,ml,routed.route.ids[2+i/3],i%3)?
+        let key=r.key;let sha=r.digest;let n=r.length
+        let .Queued(_)=altra.transfer.enqueue(mut e,src,move r,priority_hint(.Mandatory),priority_cost(),0,0,true)? else{return 2}
+        if altra.transfer.queue_count(e)!=6||!(priority_consume(mut e,src,key,sha,n)?)||altra.transfer.queue_count(e)!=5{return 2}
+        for id in pending{if (try altra.transfer.transfer_stage(e,id))!=.Ok(altra.policy.TransferStage.Pending){return 2}}
+        mandatory_bytes+=n
+    }
+    // Upgrade an already pending exact request (do not allocate a duplicate).
+    let r=priority_range(p,ml,routed.route.ids[0],0)?
+    let key=r.key;let sha=r.digest;let n=r.length
+    altra.transfer.upgrade_pending(mut e,pending[0])?
+    if altra.transfer.queue_count(e)!=5||!(priority_consume(mut e,src,key,sha,n)?){return 2}
+    let moved=mandatory_bytes+n
+    let cancelled=priority_range(p,ml,routed.route.ids[0],1)?
+    altra.transfer.cancel_pending(mut e,pending[1])?
+    if (try altra.transfer.transfer_stage(e,pending[1])).is_ok()||altra.transfer.checkout(mut e,cancelled.key)?!=.ExactOnDemand{return 2}
+    let aborted=priority_range(p,ml,routed.route.ids[0],2)?
+    altra.transfer.upgrade_pending(mut e,pending[2])?
+    let .Finished{report,cached,..}=altra.transfer.execute_next(mut e,src,10,altra.transfer.DispatchOptions{allow_speculation:true,cancelled_before_io:true})? else{return 2}
+    if cached||report.status!=.Cancelled||report.actual_bytes!=0||altra.transfer.checkout(mut e,aborted.key)?!=.ExactOnDemand{return 2}
+    // Speculation is eligible again after mandatory traffic is drained:
+    // first remaining live item must run, last deliberately expires.
+    let remaining=priority_range(p,ml,routed.route.ids[1],0)?
+    if !(priority_consume(mut e,src,remaining.key,remaining.digest,remaining.length)?){return 2}
+    moved+=remaining.length
+    let expired=priority_range(p,ml,routed.route.ids[1],1)?
+    let end=altra.transfer.execute_next(mut e,src,1000,altra.transfer.DispatchOptions{allow_speculation:true,cancelled_before_io:false})?
+    if !(end is .Expired(_))||altra.transfer.checkout(mut e,expired.key)?!=.ExactOnDemand{return 2}
+    let stats=altra.transfer.queue_stats(e)
+    let resident=altra.transfer.cache_bytes(e)?
+    if altra.transfer.queue_count(e)!=0||stats.completed!=9||stats.cancelled_pending!=1||stats.expired_pending!=1||stats.moved_bytes!=moved||stats.wasted_bytes!=0||
+       resident!=moved||altra.transfer.payload_bytes_owned(e)?!=resident||resident>cache||!program_unchanged(p,path){return 2}
+    let ids="[";for i in 0..routed.route.ids.len(){if i>0{ids.push(",")};ids.push("${routed.route.ids[i]}")};ids.push("]")
+    std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":${std.json.encode(official_sha())},\"actual_routed_layer\":2,\"actual_router_experts\":$ids,\"queue_slots\":8,\"queue_bytes\":25165824,\"reserved_mandatory_slots\":2,\"reserved_mandatory_bytes\":4194304,\"speculative_saturation_pending\":5,\"speculative_saturation_bytes\":$backlog_bytes,\"extra_speculation_refused\":1,\"mandatory_jobs_before_backlog\":6,\"mandatory_exact_bytes\":$mandatory_bytes,\"already_pending_upgrade_dispatched_first\":true,\"pending_cancelled_unpublished\":1,\"dispatch_cancelled_zero_bytes\":1,\"speculation_resumed_after_mandatory\":1,\"expired_unpublished\":1,\"queue_completed\":${stats.completed},\"actual_moved_bytes\":$moved,\"wasted_bytes\":${stats.wasted_bytes},\"resident_bytes\":$resident,\"remaining_queue\":0,\"exact_consumer_digest_and_stale_checkout_refusals\":8,\"controlled_logical_costs_and_deadlines\":true,\"physical_gpu_executed\":false,\"speed_claimed\":false}\n")?
+    0
+}
+
 pub fn step_runtime_planned(program:Program,mut state:State,token:u64,max_range:u64,max_total:u64,
     workers:u64,need_logits:bool,source:altra.transfer.Source,
     mut runtime:altra.expert_runtime.Runtime,mut gpu:altra.gpu.Q8GraphRuntime,

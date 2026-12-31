@@ -45,6 +45,7 @@ Usage:
   altra importance-save <absolute model> <trusted SHA> <new .altra-imatrix> <raw calibration IDs...>
   altra importance-merge <new .altra-imatrix> <matrix A> <SHA A> <matrix B> <SHA B>
   altra importance-show <matrix> <trusted matrix SHA>
+  altra quantize-iq13-importance <absolute input> <new output> <trusted model SHA> allow-lossy <18|19|29> <matrix> <trusted matrix SHA>
   altra quantize-iq2-importance <absolute input> <new output> <trusted model SHA> allow-lossy <16|17|22> <matrix> <trusted matrix SHA>
   altra quantize-iq3s-importance <absolute input> <new output> <trusted model SHA> allow-lossy 21 <matrix> <trusted matrix SHA>
   altra quantize-iq4-importance <absolute input> <new output> <trusted model SHA> allow-lossy <20|23> <matrix> <trusted matrix SHA>
@@ -331,6 +332,8 @@ Usage:
   altra llama-help
   altra lfm-role-audit <official-model.gguf> <trusted SHA>
   altra moe-role-audit <official-model.gguf> <trusted SHA>
+  altra qwen3-ud-role-audit <exact published UD GGUF> <SHA> <context 1..128>
+  altra qwen3-ud-run-ids <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
   altra llama-role-audit <model.gguf> <trusted SHA> <context>
   altra numerical-generate <exact-Tiny> <sha> <context> <steps> <strict|bounded> <scalar|fast|q8a> <K:f32|f16|bf16> <V:f32|f16|bf16> <off|manual|auto> <logit-error-micro> <KV-error-micro> <IDs...>
   altra generate --spec-type off|lookup|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32|f16|bf16 --draft-context <tokens> --draft-threads 1|2 --draft-quant q8-tokenizer-exact|q8-header-exact|q4k-converted-ffn-down --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
@@ -339,6 +342,7 @@ Usage:
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
   altra llama-score-ids <model.gguf> <context> <mode> <IDs...>
+  altra moe-priority-probe <verified-official-Q8_0-model>  # controlled native CPU queue stress
   altra moe-cache-probe <verified-official-Q8_0-model> <layer 2..23> <repeats 4..32> <cache-bytes> <ram-cap-bytes>
   altra moe-run-mode <verified-official-Q8_0-model> <steps> <grouped|grouped-auto|cache|hybrid|hybrid-strict|hybrid-auto> <IDs...>
   altra moe-run-mode <verified-official-Q8_0-model> <steps> cache [--expert-cache 0|4194304..268435456] [--expert-cpu-share 100] [--prefetch 0|1] [--ram-limit <bytes>] [--fit true] [--load-mode read] [--vram-limit 0] [--placement fixed] [--overlap false] [--fallback cpu|refuse] [--audit-equivalence 1] --ids <IDs...>
@@ -358,6 +362,7 @@ Usage:
   altra run-ids <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra run <TinyStories Q8_0.gguf> <steps> <prompt>
   altra run-ids-fast <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
+  altra tiny-blas-output <pinned Tiny model> <model SHA> <system BLAS SHA> <ram-cap-bytes> <steps> <ids|audit> <IDs...>
   altra run-ids-q8a <TinyStories Q8_0.gguf> <steps> <prompt IDs...> (x86-style Q8 activation rounding)
   altra run-fast <TinyStories Q8_0.gguf> <steps> <prompt>
   altra run-auto <TinyStories Q8_0.gguf> <steps> <prompt>
@@ -1277,6 +1282,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             if args[3]!="scalar" && args[3]!="fast" {return 2}
             return altra.phase.run_tiny(args[1],std.num.parse_u64(args[2]) ?? 0,args[4..args.len()],args[3]=="fast")?
         }
+        if args[0]=="moe-priority-probe"&&args.len()==2{return provide {std.os.Libc}{altra.moerun.run_priority_probe(args[1])?}}
         if args[0]=="moe-cache-probe"&&args.len()==6{
             provide {std.os.Libc}{return altra.moerun.run_cache_probe(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0)?}
         }
@@ -1416,6 +1422,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="importance-save"{return altra.llama_dense_cli.importance_save(args[1..args.len()])?}
         if args[0]=="importance-merge"{return altra.importance_store.run_merge(args[1..args.len()])?}
         if args[0]=="importance-show"{return altra.llama_dense_cli.importance_show(args[1..args.len()])?}
+        if args[0]=="quantize-iq13-importance"{return altra.llama_dense_cli.importance_iq13(args[1..args.len()])?}
         if args[0]=="quantize-iq2-importance"{return altra.llama_dense_cli.importance_iq2(args[1..args.len()])?}
         if args[0]=="quantize-iq3s-importance"{return altra.llama_dense_cli.importance_iq3s(args[1..args.len()])?}
         if args[0]=="quantize-iq4-importance"{return altra.llama_dense_cli.importance_iq4(args[1..args.len()])?}
@@ -1433,6 +1440,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}
         if args[0]=="lfm-role-audit"&&args.len()==3{return altra.lfm.role_audit(args[1],args[2])?}
         if args[0]=="moe-role-audit"&&args.len()==3{return altra.moerun.role_audit(args[1],args[2])?}
+        if args[0]=="qwen3-ud-role-audit"&&args.len()==4{return altra.llama_dense_cli.ud_import(args[1],args[2],std.num.parse_u64(args[3])??0,0,[],true)?}
+        if args[0]=="qwen3-ud-run-ids"&&args.len()>=6{return altra.llama_dense_cli.ud_import(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false)?}
         if args[0]=="llama-role-audit"&&args.len()==4{return altra.llama_dense_cli.role_audit(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="numerical-generate"{return altra.llama_dense.numerical_policy(args[1..args.len()])?}
         if args[0]=="tiny-draft-convert"&&args.len()==4{return altra.separate_draft.convert_run(args[1],args[2],args[3])?}
@@ -1458,6 +1467,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="sealed-run"&&args.len()>=5{
             return provide {altra.session.Seals,std.os.Libc}{sealed_reference_run(args[1],args[2],std.num.parse_u64(args[3])??0,args[4..args.len()])?}
         }
+        if args[0]=="tiny-blas-output"{provide {altra.reference.BlasIo}{return altra.reference.blas_run(args[1..args.len()])?}}
         if (args[0] == "run-ids" || args[0] == "run-ids-fast" || args[0] == "run-ids-q8a") && args.len() >= 4 {
             let steps = std.num.parse_u64(args[2]) ?? 0
             let mode: altra.reference.Arithmetic = if args[0] == "run-ids-q8a" { .X86Q8Activation } else if args[0] == "run-ids-fast" { .F32Simd } else { .F32Scalar }

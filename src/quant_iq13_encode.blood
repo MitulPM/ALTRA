@@ -1,0 +1,115 @@
+// Independent native weighted IQ3_XXS, IQ1_S and IQ1_M coordinate fit.
+// GGML b13368 MIT wire/codebook conventions, docs/licenses/llama.cpp-MIT.txt.
+// Distinct search policy, not a port of upstream bulk encoder.
+namespace altra.quant_iq13_encode
+pub fn supported(c:u32)->bool{c==18||c==19||c==29}
+priv fn finite(v:f64)->f64 fails {altra.cpu.CpuError}{if !std.f64.is_finite(v){fail .NonFiniteScale};v}
+priv fn byte(g:u64,j:u64)->u64{(g>>(8*j))&255}
+priv fn mag3(g:u64,j:u64)->f64{byte(g,j).to_f64()}
+priv fn trit(g:u64,j:u64)->f64{let q=byte(g,j);if q==255{-1.0}else{q.to_f64()}}
+@derive(Copy)
+priv struct Half{normal:u64,normal_cost:f64,flipped:u64,flip_cost:f64,flip:u64}
+priv fn half3(x:[f32],w:[f32],scale:f64)->Half fails {altra.cpu.CpuError}{
+    let points:[f64;8]=[4.0,12.0,20.0,28.0,36.0,44.0,52.0,62.0]
+    let cost=Vec.filled<f64>(32,0.0);let penalty=Vec.filled<f64>(32,0.0)
+    for j in 0..4{let a=std.f32.abs(x[j]).to_f64();let wt=w[j].to_f64();for k in 0..8{let y=scale*points[k];let e=a-y;cost[j*8+k]=finite(wt*e*e)?;penalty[j*8+k]=finite(4.0*wt*a*y)?}}
+    let best=Half{normal:0,normal_cost:std.f64.MAX,flipped:0,flip_cost:std.f64.MAX,flip:0}
+    for i in 0..256{
+        let g=altra.quant_codebook.iq3xxs_grid(i);let sum:f64=0.0;let extra=std.f64.MAX;let flip:u64=0
+        for j in 0..4{let k=j*8+(byte(g,j)/8);sum+=cost[k];if penalty[k]<extra{extra=penalty[k];flip=j}}
+        if sum<best.normal_cost{best.normal=i;best.normal_cost=sum}
+        if sum+extra<best.flip_cost{best.flipped=i;best.flip_cost=sum+extra;best.flip=flip}
+    }
+    best
+}
+@derive(Copy)
+priv struct Pair3{a:u64,b:u64,signs:u8}
+priv fn pair3(x:[f32],w:[f32],d:f64)->Pair3 fails {altra.cpu.CpuError}{
+    let a=half3(x[0..4],w[0..4],d)?;let b=half3(x[4..8],w[4..8],d)?
+    let signs:u8=0;let parity:u8=0
+    for i in 0..8{if x[i]<0.0{signs|=1u8<<i.to_u8();parity^=1}}
+    if parity==0{return Pair3{a:a.normal,b:b.normal,signs:signs}}
+    if a.flip_cost+b.normal_cost<=a.normal_cost+b.flip_cost{return Pair3{a:a.flipped,b:b.normal,signs:signs^(1u8<<a.flip.to_u8())}}
+    Pair3{a:a.normal,b:b.flipped,signs:signs^(1u8<<(b.flip+4).to_u8())}
+}
+priv fn fit3(x:[f32],w:[f32])->f64 fails {altra.cpu.CpuError}{
+    let peak:f64=0.0;for v in x{peak=std.num.max(peak,std.f32.abs(v).to_f64())};if peak==0.0{return 0.0}
+    let xy:f64=0.0;let yy:f64=0.0
+    for j in 0..4{
+        let at=j*8;let p=pair3(x[at..at+8],w[at..at+8],peak/62.0)?
+        for k in 0..8{let grid=altra.quant_codebook.iq3xxs_grid(if k<4{p.a}else{p.b});let q=mag3(grid,k%4)*if (p.signs>>k.to_u8())&1==0{1.0}else{-1.0};let wt=w[at+k].to_f64();xy=finite(xy+wt*x[at+k].to_f64()*q)?;yy=finite(yy+wt*q*q)?}
+    }
+    if yy<=0.0{fail .NonFiniteScale};std.num.max(0.0,finite(xy/yy)?)
+}
+@derive(Copy)
+priv struct Pick1{index:u64,negative:bool,cost:f64}
+priv fn pick1(x:[f32],w:[f32],scale:f64,negative:bool)->Pick1 fails {altra.cpu.CpuError}{
+    let delta:f64=if negative{-0.125}else{0.125};let c=Vec.filled<f64>(24,0.0)
+    for j in 0..8{let v=x[j].to_f64();let wt=w[j].to_f64();for k in 0..3{let e=v-scale*(k.to_f64()-1.0+delta);c[j*3+k]=finite(wt*e*e)?}}
+    let best=Pick1{index:0,negative:negative,cost:std.f64.MAX}
+    for i in 0..2048{
+        let g=altra.quant_codebook.iq1s_grid(i);let cost:f64=0.0
+        for j in 0..8{let q=byte(g,j);cost+=c[j*3+if q==255{0}else{q+1}]}
+        if cost<best.cost{best.index=i;best.cost=cost}
+    }
+    best
+}
+priv fn choose1(c:u32,x:[f32],w:[f32],scale:f64)->Vec<Pick1> fails {altra.cpu.CpuError}{
+    let plus=Vec.new<Pick1>();let minus=Vec.new<Pick1>();let p:f64=0.0;let m:f64=0.0
+    for j in 0..x.len()/8{
+        let a=j*8;let z=pick1(x[a..a+8],w[a..a+8],scale,false)?;let n=pick1(x[a..a+8],w[a..a+8],scale,true)?
+        if c==29{plus.push(if z.cost<=n.cost{z}else{n})}else{plus.push(z);minus.push(n);p+=z.cost;m+=n.cost}
+    }
+    if c==19&&m<p{minus}else{plus}
+}
+priv fn fit1(c:u32,x:[f32],w:[f32])->f64 fails {altra.cpu.CpuError}{
+    let peak:f64=0.0;for v in x{peak=std.num.max(peak,std.f32.abs(v).to_f64())};if peak==0.0{return 0.0}
+    let p=choose1(c,x,w,peak/1.125)?;let xy:f64=0.0;let yy:f64=0.0
+    for j in 0..p.len(){let grid=altra.quant_codebook.iq1s_grid(p[j].index);let delta=if p[j].negative{-0.125}else{0.125};for k in 0..8{let q=trit(grid,k)+delta;let at=j*8+k;let wt=w[at].to_f64();xy=finite(xy+wt*q*x[at].to_f64())?;yy=finite(yy+wt*q*q)?}}
+    if yy<=0.0{fail .NonFiniteScale};std.num.max(0.0,finite(xy/yy)?)
+}
+priv fn put16(mut b:[u8],at:u64,v:u16){b[at]=(v&255).to_u8();b[at+1]=(v>>8).to_u8()}
+pub fn encode(c:u32,x:[f32],weights:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
+    if !supported(c){fail .UnsupportedFormat};let size:u64=if c==18{98}else if c==19{50}else{56}
+    if x.len()!=256||out.len()!=size||(weights.len()!=0&&weights.len()!=256){fail .Shape}
+    let w=Vec.filled<f32>(256,1.0)
+    for i in 0..256{if !std.f32.is_finite(x[i]){fail .NonFiniteInput};if weights.len()!=0{if !std.f32.is_finite(weights[i])||weights[i]<=0.0||weights[i]>8192.0{fail .NonFiniteInput};w[i]=weights[i]}}
+    let group:u64=if c==29{16}else{32};let maxk:u64=if c==18{15}else{7}
+    let local=Vec.filled<f64>(256/group,0.0);let peak:f64=0.0
+    for g in 0..local.len(){let at=g*group;let s=if c==18{fit3(x[at..at+group],w[at..at+group])?}else{fit1(c,x[at..at+group],w[at..at+group])?};local[g]=s;peak=std.num.max(peak,s)}
+    let factor:f64=if c==18{4.0}else{1.0}
+    let bits=altra.quant_encode.fp16_bits((peak*factor/(2*maxk+1).to_f64()).to_f32())?
+    let base=altra.cpu.decode_f16(bits)?.to_f64()/factor
+    let b=Vec.filled<u8>(size,0);if c!=29{put16(mut b,0,bits)}
+    let mscale=Vec.filled<u16>(4,0);for j in 0..4{mscale[j]=((bits>>(j*4).to_u16())&15)<<12}
+    for g in 0..local.len(){
+        let k:u64=0;let best=std.f64.MAX;for n in 0..maxk+1{let e=std.f64.abs(local[g]-base*(2*n+1).to_f64());if e<best{k=n;best=e}}
+        let scale=base*(2*k+1).to_f64();let at=g*group
+        if c==18{
+            let aux:u32=k.to_u32()<<28
+            for j in 0..4{let i=at+j*8;let p=pair3(x[i..i+8],w[i..i+8],scale)?;b[2+g*8+j*2]=p.a.to_u8();b[3+g*8+j*2]=p.b.to_u8();aux|=((p.signs&127).to_u32())<<(7*j).to_u32()}
+            for j in 0..4{b[66+g*4+j]=((aux>>(8*j).to_u32())&255).to_u8()}
+        }else{
+            let p=choose1(c,x[at..at+group],w[at..at+group],scale)?
+            if c==19{
+                let flags:u16=(k.to_u16()<<12)|if p[0].negative{32768}else{0}
+                for j in 0..4{b[2+g*4+j]=(p[j].index&255).to_u8();flags|=(p[j].index>>8).to_u16()<<(3*j).to_u16()}
+                put16(mut b,34+g*2,flags)
+            }else{
+                mscale[g/4]|=k.to_u16()<<((g%4)*3).to_u16()
+                for j in 0..2{let row=g*2+j;b[row]=(p[j].index&255).to_u8();let flags=(p[j].index>>8).to_u8()|if p[j].negative{8}else{0};b[32+row/2]|=flags<<((row%2)*4).to_u8()}
+            }
+        }
+    }
+    if c==29{for j in 0..4{put16(mut b,48+j*2,mscale[j])}}
+    for i in 0..size{out[i]=b[i]}
+}
+pub fn encode_weighted_row(c:u32,x:[f32],weights:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
+    if !supported(c){fail .UnsupportedFormat};let .Some(layout)=altra.quant_formats.layout(c) else{fail .UnsupportedFormat}
+    if x.len()==0||x.len()%256!=0||weights.len()!=x.len()||out.len()!=x.len()/256*layout.bytes{fail .Shape}
+    for i in 0..x.len()/256{encode(c,x[i*256..(i+1)*256],weights[i*256..(i+1)*256],mut out[i*layout.bytes..(i+1)*layout.bytes])?}
+}
+test "remaining IQ1 and IQ3_XXS canonical zero blocks and malformed weights refuse"{
+    let x=Vec.filled<f32>(256,0.0)
+    for c in [18u32,19,29]{let b=Vec.filled<u8>(if c==18{98}else if c==19{50}else{56},9);encode(c,x,[],mut b)?;for q in b{assert q==0};let bad=Vec.filled<f32>(256,1.0);bad[5]=-1.0;assert (try encode(c,x,bad,mut b)).is_err();for q in b{assert q==0}}
+}

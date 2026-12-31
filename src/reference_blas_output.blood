@@ -1,0 +1,154 @@
+namespace altra.reference
+// Exact opt-in system CBLAS output projection only. All other graph
+// operations (including RoPE, causal attention, KV and final norm) retain
+// native scalar arithmetic. No automatic dispatch or dependency on BLAS.
+@repr(transparent) @derive(Copy)
+priv struct BlasHandle{priv raw:u64}
+pub extern service BlasIo{
+    @target(os:"linux")
+    fn open(path:std.ffi.CStr,flags:i32)->Option<BlasHandle>="dlopen"
+    @target(os:"linux")
+    fn symbol(handle:BlasHandle,name:std.ffi.CStr)->Option<BlasHandle>="dlsym"
+    @target(os:"linux")
+    fn close(handle:BlasHandle)->i32="dlclose"
+    @indirect fn gemv(fp:u64,layout:i32,trans:i32,m:i32,n:i32,alpha:f32,@ptr weights:[f32],lda:i32,@ptr input:[f32],incx:i32,beta:f32,@ptr mut output:[f32],incy:i32)
+}
+priv const BLAS_PATH:str="/usr/lib/x86_64-linux-gnu/blas/libblas.so.3.12.1"
+priv const BLAS_SHA:str="2b3fdbf8e9daa85ce62e449b9738cad4c8b50ba220342f51501c9ade19670895"
+priv const BLAS_FILE_BYTES:u64=505696
+priv const MATRIX_BYTES:u64=32000*288*4
+priv const EXTRA_WORKSPACE:u64=MATRIX_BYTES+BLAS_FILE_BYTES
+priv const MAX_ABS_LOGIT_ERROR:f64=0.002
+priv fn blas_refuse(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Explicit Tiny BLAS output refused: $reason; no fallback.");2}
+priv fn blas_library_current(fd:std.os.Fd,observed:std.sys.Stat)->bool needs {std.sys.Fs}{
+    (try std.sys.Fs.stat_fd(fd))==.Ok(observed)&&(try std.sys.Fs.lstat(BLAS_PATH))==.Ok(observed)
+}
+priv fn blas_open_pinned(fd:std.os.Fd)->Option<BlasHandle> needs {BlasIo}{
+    // Load only the already admitted exact FD, not a mutable pathname,
+    // system alternatives symlink, ambient search path or caller filename.
+    let raw=fd.borrow().raw_fd()
+    provide {std.mem.Arena} {
+        let .Some(path):Option<std.ffi.CStr>=try std.ffi.CStr.from_str("/proc/self/fd/$raw") else{return .None}
+        BlasIo.open(path,2) // RTLD_NOW; local by default.
+    }
+}
+priv fn blas_activation(data:[u8],header:altra.gguf.ModelHeader,mut state:State,id:u64)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
+    let unused=Vec.new<Vec<f32>>()
+    step_body(data,header,mut state,id,.F32Scalar,false,false,true,mut unused)?
+}
+priv fn blas_matrix(data:[u8],header:altra.gguf.ModelHeader)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
+    let t=tensor(header,"output.weight",288,32000)?
+    let raw=span(data,t)?;let row_bytes:u64=9*34
+    if t.type_code!=8||raw.len()!=32000*row_bytes{fail .BadTensor}
+    let matrix=Vec.filled<f32>(32000*288,0.0)
+    for r in 0..32000{altra.cpu.decode_q8_0_row(raw[r*row_bytes..(r+1)*row_bytes],mut matrix[r*288..(r+1)*288])?}
+    matrix
+}
+priv fn blas_step(function:u64,matrix:[f32],x:[f32])->Vec<f32> needs {BlasIo} fails {ReferenceError}{
+    if function==0||matrix.len()!=32000*288||x.len()!=288{fail .UnsupportedShape}
+    let output=Vec.filled<f32>(32000,0.0)
+    // CblasRowMajor=101, CblasNoTrans=111, exact LP64 CBLAS integer
+    // ABI in this admitted system Netlib reference binary.
+    BlasIo.gemv(function,101,111,32000,288,1.0,matrix,288,x,1,0.0,mut output,1)
+    for y in output{if !std.f32.is_finite(y){fail .NonFinite}}
+    output
+}
+priv fn f32_bytes(x:[f32])->std.bytes.Bytes{
+    let b=std.bytes.Bytes.with_capacity(x.len()*4)
+    for v in x{b.push_u32_le(std.f32.to_bits(v))}
+    b
+}
+priv struct BlasAudit {json:str,pass:bool}
+priv fn blas_audit(data:[u8],header:altra.gguf.ModelHeader,x:[f32],output:[f32],pos:u64)->BlasAudit fails {ReferenceError,altra.cpu.CpuError}{
+    let scalar=multiply(data,header,"output.weight",x,32000,.F32Scalar)?
+    if scalar.len()!=output.len(){fail .UnsupportedShape}
+    let max:f64=0.0
+    for i in 0..scalar.len(){max=std.num.max(max,std.f64.abs(scalar[i].to_f64()-output[i].to_f64()))}
+    let same=greedy(scalar)?==greedy(output)?
+    // Return measured negative gate too; audit caller refuses publication
+    // until the complete requested bounded run has passed.
+    let pass=same&&std.f64.is_finite(max)&&max<=MAX_ABS_LOGIT_ERROR
+    BlasAudit{json:"{\"position\":$pos,\"activation_f32le_hex\":${std.json.encode(std.enc.hex_str(f32_bytes(x).view_of()))},\"blas_logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(f32_bytes(output).view_of())))},\"scalar_logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(f32_bytes(scalar).view_of())))},\"max_abs_logit_error\":$max,\"same_greedy\":$same,\"quality_gate\":$pass}",pass}
+}
+pub fn blas_run(args:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.sys.Env,altra.host.MemoryIo,BlasIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,ReferenceError,altra.cpu.CpuError}{
+    if !std.os.linux()||std.os.host_cpu()!=.X86_64||args.len()<7{return blas_refuse("platform-or-shape")}
+    if args[1]!=altra.openai_subset.official_sha()||args[2]!=BLAS_SHA{return blas_refuse("exact-model-and-system-library-pin")}
+    for key in ["LD_PRELOAD","LD_LIBRARY_PATH","LD_AUDIT"]{if (std.sys.Env.var(key)??"")!=""{return blas_refuse("ambient-library-overrides")}}
+    let ram=std.num.parse_u64(args[3])??0;let steps=std.num.parse_u64(args[4])??0
+    let audit=args[5]=="audit"
+    if steps==0||steps>8||(args[5]!="ids"&&!audit)||args.len()-6+steps>128||ram==0{return blas_refuse("bounded-raw-ids")}
+    let ids=Vec.new<u64>()
+    for t in args[6..args.len()]{let n=std.num.parse_u64(t)??32000;if n>=32000{return blas_refuse("token-id")};ids.push(n)}
+    let .Some(h)=altra.unified.read_header(args[0]) else{return blas_refuse("header")}
+    if h.family!=.Tiny||!(try validate_sampling_header(h.bytes,h.model)).is_ok(){return blas_refuse("model-shape")}
+    let .Some(f)=altra.unified.fit(.Tiny,h.size,128) else{return blas_refuse("fit")}
+    let workspace=f.state_bytes+f.workspace_bytes+EXTRA_WORKSPACE
+    let total=h.size+workspace+f.headroom_bytes
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return blas_refuse("explicit-memory-admission")}
+    let .Some(fd):Option<std.os.Fd>=try std.sys.Fs.open(BLAS_PATH,.ReadNonBlockNoFollow) else{return blas_refuse("system-library-unavailable")}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Some(st):Option<std.sys.Stat>=try std.sys.Fs.stat_fd(fd) else{return 2}
+    if st.kind!=.File||st.len!=BLAS_FILE_BYTES||!blas_library_current(fd,st){return blas_refuse("system-library-changed")}
+    let .Some(digest)=altra.local_artifact.digest_fd(fd,st) else{return blas_refuse("system-library-digest")}
+    if std.enc.hex_str(digest)!=BLAS_SHA||!blas_library_current(fd,st){return blas_refuse("system-library-digest")}
+    let m=altra.session.open(args[0],h.size,workspace)?
+    defer{let _:Option<()>=try altra.session.close(move m)}
+    let .Some(md)=altra.session.digest(m) else{return 2}
+    if std.enc.hex_str(md)!=args[1]{return blas_refuse("model-digest")}
+    let data=altra.session.view_of(m)
+    let .Ok(header)=altra.gguf.inspect(data) else{return 2}
+    validate_model(data,header)?
+    if !blas_library_current(fd,st){return blas_refuse("system-library-changed")}
+    let .Some(lib)=blas_open_pinned(fd) else{return blas_refuse("system-loader")}
+    defer{let _=BlasIo.close(lib)}
+    let .Some(symbol)=BlasIo.symbol(lib,c"cblas_sgemv") else{return blas_refuse("cblas-symbol")}
+    if !blas_library_current(fd,st){return blas_refuse("system-library-changed")}
+    let matrix=blas_matrix(data,header)?
+    if matrix.len()*4!=MATRIX_BYTES{return 2}
+    let account=altra.session.accounting(m)?
+    if account.workspace_reserved!=workspace||account.ledger.ready.host+f.headroom_bytes!=total{return 2}
+    let state=state_new()
+    let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)}
+    let start=std.sys.Clock.now()
+    let logits=Vec.new<f32>();let rows=Vec.new<str>();let quality=true;let calls:u64=0
+    for id in ids{
+        if !altra.session.unchanged(m)||!blas_library_current(fd,st){return blas_refuse("artifact-changed")}
+        if altra.cancel.inspect(watch,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"blas-prefill",0)}
+        let x=blas_activation(data,header,mut state,id)?
+        logits=blas_step(symbol.raw,matrix,x)?;calls+=1
+        if audit{let row=blas_audit(data,header,x,logits,state.position)?;if !row.pass{quality=false};rows.push(row.json)}
+    }
+    let out=Vec.new<u64>()
+    for i in 0..steps{
+        if !altra.session.unchanged(m)||!blas_library_current(fd,st){return blas_refuse("artifact-changed")}
+        if altra.cancel.inspect(watch,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"blas-decode",0)}
+        let id=greedy(logits)?;out.push(id)
+        if id==2||i+1==steps{break}
+        let x=blas_activation(data,header,mut state,id)?
+        logits=blas_step(symbol.raw,matrix,x)?;calls+=1
+        if audit{let row=blas_audit(data,header,x,logits,state.position)?;if !row.pass{quality=false};rows.push(row.json)}
+    }
+    if !altra.session.unchanged(m)||!blas_library_current(fd,st){return blas_refuse("artifact-changed")}
+    if altra.cancel.inspect(watch,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"blas-decode",0)}
+    let emitted=Vec.new<str>();for id in out{emitted.push("$id")}
+    let payload="["
+    for i in 0..emitted.len(){if i>0{payload.push(",")};payload.push(emitted[i])}
+    payload.push("]")
+    if audit{
+        let trace="["
+        for i in 0..rows.len(){if i>0{trace.push(",")};trace.push(rows[i])}
+        trace.push("]")
+        std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":${std.json.encode(args[1])},\"system_library_sha256\":${std.json.encode(BLAS_SHA)},\"actual_blas_calls\":$calls,\"actual_f32_output_matrix_bytes\":$MATRIX_BYTES,\"extra_workspace_reserved_bytes\":$EXTRA_WORKSPACE,\"workspace_reserved_bytes\":$workspace,\"joint_admitted_bytes\":$total,\"actual_ready_lease_bytes\":${account.ledger.ready.host},\"max_logit_tolerance\":$MAX_ABS_LOGIT_ERROR,\"quality_gate\":$quality,\"actual_audit_native_output_comparison\":true,\"token_ids\":$payload,\"trace\":$trace,\"speed_claimed\":false,\"fallback\":false}\n")?
+        return if quality{0}else{2}
+    }
+    std.sys.Stdio.eprintln("ALTRA tiny-blas-output {\"schema\":1,\"model_sha256\":${std.json.encode(args[1])},\"system_library_sha256\":${std.json.encode(BLAS_SHA)},\"actual_blas_calls\":$calls,\"actual_f32_output_matrix_bytes\":$MATRIX_BYTES,\"extra_workspace_reserved_bytes\":$EXTRA_WORKSPACE,\"joint_admitted_bytes\":$total,\"native_output_projection_executed\":false,\"fallback\":false,\"speed_claimed\":false}")
+    let line=""
+    for i in 0..emitted.len(){if i>0{line.push(" ")};line.push(emitted[i].clone())}
+    line.push("\n");std.sys.Stdio.write_out(line)?
+    0
+}
+test "BLAS output matrix budget and frozen numerical threshold"{
+    assert MATRIX_BYTES==36864000&&EXTRA_WORKSPACE==37369696&&MAX_ABS_LOGIT_ERROR==0.002
+}

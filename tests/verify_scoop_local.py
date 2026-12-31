@@ -176,7 +176,12 @@ def verify(a):
         assert "hash check failed" in refusal_log and re.search(r"expected:\s*"+("0"*64)+r"\b",refusal_log) and re.search(r"actual:\s*"+archsha+r"\b",refusal_log),(refusal.returncode,refusal_log[-3000:])
         assert not bad_cache.exists() # pinned downloader deletes rejected cached file
         assert not (scoop/"apps"/BAD/VERSION/"install.json").exists() and not (scoop/"apps"/BAD/VERSION/"bin"/"altra.exe").exists()
-        assert BAD not in txt(manager("list"))
+        failed_listing=txt(manager("list"))
+        # Pinned list.ps1 explicitly retains failed installs in its table
+        # with Info="Install failed"; do not misclassify as installed.
+        assert BAD in failed_listing and "Install failed" in failed_listing,failed_listing
+        manager("uninstall",BAD)
+        assert not (scoop/"apps"/BAD).exists() and BAD not in txt(manager("list"))
         assert sha(archive)==archsha
         wanted=manifest(md,archive,archsha)
         seed_cache(NAME,wanted)
@@ -209,7 +214,7 @@ def verify(a):
                     scoop_version_banner_kind=banner_kind,scoop_release_tag="v0.5.3",
                     runner="GitHub-hosted Windows x64",binary_sha256=binary_sha,archive_sha256=archsha,model_sha256=SHA,
                     runtime_floor=floor,installed_payload_hashes=contents,install_receipt_sha256=receipt_sha,native_ids=ids,
-                    wrong_archive_digest_refused=True,wrong_digest_cli_exit_status=refusal.returncode,missing_prefix_cli_exit_status=missing.returncode,actual_scoop_install=True,actual_scoop_uninstall=True,empty_buckets=True,
+                    wrong_archive_digest_refused=True,wrong_digest_cli_exit_status=refusal.returncode,failed_install_record_reported_and_removed=True,missing_prefix_cli_exit_status=missing.returncode,actual_scoop_install=True,actual_scoop_uninstall=True,empty_buckets=True,
                     no_shim_or_path_registration=True,user_machine_environment_unchanged=True,original_inputs_unchanged=True,
                     owner_sentinel_unchanged=True,sudo_used=False,global_install=False,public_bucket=False,published=False)
 if __name__=="__main__":

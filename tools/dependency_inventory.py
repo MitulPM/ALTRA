@@ -13,6 +13,7 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/233b3855f89029f46416b3e8fe5970c79b2ad25d/Qwen3-0.6B-UD-Q4_K_XL.gguf": ("b9c5cabd4572a8baa0025d40692f92c6bc16f1898f425438be292fb625b246f0","Apache-2.0 publisher model card; no bundled weights","optional hosted exact publisher UD artifact import and native raw inference; not official recipe generation"),
     "https://github.com/NixOS/patchelf/releases/download/0.19.2/patchelf-0.19.2-x86_64.tar.gz": ("2abdc34fbe949c995a1baa4ec310896a085588a45a99cd0d726851bdfac2a4bb","GPL-3.0-or-later; upstream static artifact, no redistribution by ALTRA","optional hosted Nix ELF relocation test only"),
     "https://snapshot.ubuntu.com/ubuntu/20260710T000000Z/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1.18_amd64.deb": ("5bb397f66063efa349f6fd5cb3b68cd96f29edd0994e4ba5115cf0859a716bf0","QEMU GPL-2.0 upstream; bundled distro components separately licensed, not redistributed","optional hosted rootless emulated ISA qualification only"),
     # Official pinned source license: https://github.com/openai/codex/blob/rust-v0.180.0/LICENSE
@@ -326,6 +327,7 @@ def inventory(root):
             "runtime":{"engine":"BLOOD 0.0.28","native_external_packages":[],
                        "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
                        "optional_linux_process_filter":"system libseccomp.so.2 (LGPL-2.1); dynamically loaded only for explicit offline sandbox; not bundled or required for ordinary inference",
+                       "optional_linux_blas_output":"preinstalled exact Linux x86-64 /usr/lib/x86_64-linux-gnu/blas/libblas.so.3.12.1 SHA-256 2b3fdbf8e9daa85ce62e449b9738cad4c8b50ba220342f51501c9ade19670895; explicit Tiny CBLAS output projection only; system library not bundled or required for ordinary inference",
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
             "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],"unigram_reference_test_only":[unigram_pin],"jsonschema_test_only":schema_pins,"upstream_sdk_optional_test_only":upstream_sdk_pins,
