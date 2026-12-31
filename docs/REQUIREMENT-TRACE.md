@@ -190,3 +190,5 @@ tracked in [ACCEPTANCE.md](expansion/ACCEPTANCE.md).
   receipt](evidence/sprint-11-moe-comparator-raw.json) is retained. The
   five measured pairs per case, matched timing, physical GPU and broader
   matrix requirements remain separate.
+
+- The [full official LFM2-MoE frozen quality gate](https://github.com/MitulPM/ALTRA/actions/runs/52916488339) passed 10/10 measured token comparisons, two frozen prompts with five measured pairs each and matching warmups. The raw [receipt](evidence/sprint-13-moe-five-pair.json) records unmatched timing boundaries; performance gate remains false. [Windows x64](https://github.com/MitulPM/ALTRA/actions/runs/52916488336) native TinyStories generation and capacity refusal/recovery passed. [macOS ARM64](https://github.com/MitulPM/ALTRA/actions/runs/52916488296) real generation matched all eight expected tokens; later session regression failed. No uniform platform acceptance, physical GPU or comparative speed claim.

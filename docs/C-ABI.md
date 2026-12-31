@@ -94,3 +94,31 @@ headers for shared and static modes are byte-identical. This is an ABI
 source/local artifact qualification, not a model/session API or a published
 release. No raw model handles, generation, asynchronous callbacks, Python
 SDK, cross-OS packages, or cross-version ABI stability trials are claimed.
+
+## Experimental desktop build paths
+
+For native macOS ARM64, with the pinned compiler and SDK:
+
+```sh
+bash scripts/build-c-abi-macos.sh /absolute/altra-shared shared
+bash scripts/verify-c-abi-macos.sh /absolute/altra-shared /official/stories15M-q8_0.gguf
+bash scripts/build-c-abi-macos.sh /absolute/altra-static static
+bash scripts/verify-c-abi-macos.sh /absolute/altra-static /official/stories15M-q8_0.gguf
+```
+
+On Windows x64, use a native developer shell (LLVM and Windows SDK):
+
+```powershell
+./scripts/build-c-abi-windows.ps1 -OutputDirectory C:/altra-shared
+python tests/verify_c_abi_shared.py C:/altra-shared/lib/altra.dll C:/models/stories15M-q8_0.gguf
+```
+
+The independent shared-library verifier requires exactly the twelve
+documented function/runtime exports, the exact official model digest,
+version negotiation, strict row shapes, transactional invalid-input
+refusal, both nonempty-null and overlapping pointer traps, and 80 threaded
+Q8_0/K-block codec roundtrips across four foreign threads. It implements no
+engine operations. The Linux shared build passes this check; the desktop
+build and verification workflows establish separate operating-system
+qualification. Windows static output is unsupported by the pinned
+compiler. No new model generation ABI or published package is inferred.

@@ -1,0 +1,96 @@
+name: Native desktop C ABI qualification
+on:
+  push:
+    branches: [develop]
+    paths: [.github/workflows/desktop-c-abi.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pin official BLOOD ARM64 macOS compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          toolchain="$RUNNER_TEMP/blood-macos"
+          mkdir "$toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz \
+            -o "$RUNNER_TEMP/blood-macos.tar.gz"
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  $RUNNER_TEMP/blood-macos.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood-macos.tar.gz" -C "$toolchain"
+          echo "$toolchain" >> "$GITHUB_PATH"
+          "$toolchain/blood" --version
+          clang --version
+      - name: Verify native shared and static C ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | shasum -a 256 -c -
+          for mode in shared static; do
+            bash scripts/build-c-abi-macos.sh "$RUNNER_TEMP/altra-$mode" "$mode"
+            bash scripts/verify-c-abi-macos.sh "$RUNNER_TEMP/altra-$mode" "$model"
+          done
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_WIN_DIRECT_LLD: '1'
+    steps:
+      - name: Preserve LF and native paths
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned official BLOOD and locate runner native SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "Not x64" }
+          $archive = Join-Path $env:RUNNER_TEMP "blood-win.zip"
+          $root = Join-Path $env:RUNNER_TEMP "blood-win"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip' -o $archive
+          if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b") { throw "Compiler archive hash mismatch" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $blood = Join-Path $root "bin\blood.exe"
+          if (-not (Test-Path $blood)) { throw "Missing official compiler" }
+          & $blood --version
+          if ($LASTEXITCODE -ne 0) { throw "Compiler startup failed" }
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Missing native SDK" }
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $clang = Get-Command clang.exe -ErrorAction Stop
+          $lld = Get-Command lld-link.exe -ErrorAction Stop
+          $env:BLOOD_CC = $clang.Source
+          & $clang.Source --version
+          if ($LASTEXITCODE -ne 0) { throw "LLVM unavailable" }
+          & $lld.Source --version
+          if ($LASTEXITCODE -ne 0) { throw "LLD unavailable" }
+          $model = Join-Path $env:RUNNER_TEMP "stories15M-q8_0.gguf"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o $model
+          if ($LASTEXITCODE -ne 0) { throw "Official model download failed" }
+          $out = Join-Path $env:RUNNER_TEMP "altra-shared"
+          & ./scripts/build-c-abi-windows.ps1 -OutputDirectory $out -Blood $blood
+          if (-not (Test-Path (Join-Path $out "lib/altra.dll"))) { throw "DLL missing" }
+          python tests/verify_c_abi_shared.py (Join-Path $out "lib/altra.dll") $model
+          if ($LASTEXITCODE -ne 0) { throw "Foreign DLL verification failed" }
+# Windows staticlib is unsupported by pinned BLOOD; macOS x64 is not natively qualified.

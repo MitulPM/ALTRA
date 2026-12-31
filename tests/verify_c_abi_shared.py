@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Independent ctypes consumer of ALTRA's generated C ABI, not engine code."""
+import argparse
+import ctypes as C
+import hashlib
+import json
+import math
+import platform
+import re
+import subprocess
+from pathlib import Path
+import queue
+import threading
+
+SHA = "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+U8, U32, U64, F32, SZ = C.c_uint8, C.c_uint32, C.c_uint64, C.c_float, C.c_size_t
+P8, PF = C.POINTER(U8), C.POINTER(F32)
+
+def bind(lib, name, result, args):
+    fn = getattr(lib, name)
+    fn.restype, fn.argtypes = result, args
+    return fn
+
+def check_exports(path):
+    expected = {"altra_abi_version_v1","altra_engine_version_v1","altra_codec_flags_v1",
+                "altra_row_bytes_v1","altra_decode_row_v1","altra_encode_row_v1",
+                "altra_gguf_preflight_v1","altra_v1_thread_enter","altra_v1_thread_leave",
+                "altra_v1_last_trap_code","altra_v1_last_trap_msg","altra_v1_cdylib_last_trap"}
+    system=platform.system()
+    if system=="Windows":
+        output=subprocess.check_output(["dumpbin.exe","/exports",str(path)],text=True,errors="replace")
+        symbols=set(re.findall(r"^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]{8}\s+(\S+)\s*$",output,re.M))
+    elif system=="Darwin":
+        output=subprocess.check_output(["nm","-gU",str(path)],text=True)
+        symbols={line.split()[-1].removeprefix("_") for line in output.splitlines() if len(line.split())==3}
+    elif system=="Linux":
+        output=subprocess.check_output(["nm","-D","--defined-only",str(path)],text=True)
+        symbols={line.split()[-1] for line in output.splitlines() if len(line.split())==3}
+    else:
+        raise ValueError(f"Unqualified export inspector for {system}")
+    if symbols != expected:
+        raise AssertionError(f"ABI exports differ: missing={expected-symbols}, unexpected={symbols-expected}")
+    return sorted(symbols)
+
+def verify(path, model):
+    exports=check_exports(path.resolve(strict=True))
+    with model.open("rb") as source:
+        if hashlib.file_digest(source,"sha256").hexdigest()!=SHA:
+            raise ValueError("Pinned official model required")
+        source.seek(0)
+        prefix=source.read(16*1024*1024)
+        size=source.seek(0,2)
+    lib=C.CDLL(str(path.resolve(strict=True)))
+    v=bind(lib,"altra_abi_version_v1",U32,[])
+    engine=bind(lib,"altra_engine_version_v1",U32,[])
+    flags=bind(lib,"altra_codec_flags_v1",U32,[U32])
+    row=bind(lib,"altra_row_bytes_v1",U64,[U32,U64])
+    enc=bind(lib,"altra_encode_row_v1",U32,[U32,PF,SZ,P8,SZ])
+    dec=bind(lib,"altra_decode_row_v1",U32,[U32,P8,SZ,PF,SZ])
+    pre=bind(lib,"altra_gguf_preflight_v1",U32,[P8,SZ,U64])
+    enter=bind(lib,"altra_v1_thread_enter",C.c_int32,[])
+    leave=bind(lib,"altra_v1_thread_leave",None,[])
+    trap=bind(lib,"altra_v1_last_trap_code",C.c_int32,[])
+    msg=bind(lib,"altra_v1_last_trap_msg",C.c_char_p,[])
+    bind(lib,"altra_v1_cdylib_last_trap",C.c_int32,[])
+    def roundtrip():
+        for code,n,b in [(8,64,68),(12,256,144)]:
+            src=(F32*n)(*([1.0]*n))
+            packed=(U8*b)()
+            dst=(F32*n)(*([-321.0]*n))
+            assert row(code,n)==b and flags(code)==3
+            assert enc(code,src,n,packed,b)==1 and trap()==0
+            assert dec(code,packed,b,dst,n)==1 and trap()==0
+            assert all(abs(x-1)<0.05 for x in dst)
+            assert dec(code,packed,b-1,dst,n)==2
+            src[n-1]=math.nan
+            before=bytes(packed)
+            assert enc(code,src,n,packed,b)==4 and bytes(packed)==before
+        assert flags(20)==1 and flags(4)==0 and row(8,63)==0
+    assert enter()==0
+    try:
+        assert v()==0x10000 and engine()==1
+        roundtrip()
+        buf=(U8*len(prefix)).from_buffer_copy(prefix)
+        assert pre(buf,len(prefix),size)==1
+        assert pre(buf,4,size)==6 and pre(buf,len(prefix),len(prefix)-1)==2
+        buf[0]=0
+        assert pre(buf,len(prefix),size)==6
+        output=(F32*32)()
+        assert dec(8,None,34,output,32)==0 and trap()!=0 and msg()
+        # The next independent valid call must reset the trap.
+        roundtrip()
+        assert trap()==0
+        shared=(F32*64)()
+        assert dec(8,C.cast(shared,P8),34,shared,32)==0 and trap()!=0 and msg()
+        roundtrip()
+        failures=queue.Queue()
+        def worker():
+            try:
+                assert enter()==0
+                try:
+                    for _ in range(10):
+                        roundtrip()
+                finally:
+                    leave()
+            except BaseException as exc:
+                failures.put(repr(exc))
+        threads=[threading.Thread(target=worker) for _ in range(4)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        if not failures.empty():
+            raise AssertionError(failures.get())
+        assert trap()==0
+    finally:
+        leave()
+    return {"schema":1,"library_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),
+            "model_sha256":SHA,"version":"1.0","threaded_codec_roundtrips":80,
+            "exact_gguf_preflight":True,"transactional_refusal":True,"pointer_traps":True,"exports":exports}
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("library",type=Path);p.add_argument("model",type=Path)
+    a=p.parse_args()
+    print(json.dumps(verify(a.library,a.model),sort_keys=True))
