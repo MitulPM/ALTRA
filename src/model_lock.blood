@@ -34,6 +34,7 @@ pub fn capacity(bytes:u64)->bool needs {std.sys.Fs}{
     rounded<=max-used
 }
 pub fn acquire(bytes:[u8])->Option<u64> needs {std.sys.Fs,LockIo}{
+    if !std.os.linux(){return .None}
     if !capacity(bytes.len()){return .None}
     let .Some(before)=locked_bytes() else{return .None}
     if LockIo.lock(bytes,std.ffi.CSize.from_u64(bytes.len()))!=0{return .None}

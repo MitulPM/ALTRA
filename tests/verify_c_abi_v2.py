@@ -119,7 +119,7 @@ def verify(libpath,model,cli):
            "context_reset","token_count","tokenize","detokenize","generate","capabilities",
            "sampler_open","sampler_close","sampler_reset","sampler_config",
            "sequence_open","sequence_close","sequence_reset","sequence_cancel",
-           "sequence_position","sequence_config","sequence_generate","sequence_generate_callback","sequence_generate_batch","encoder_open","encoder_close","encoder_config","encoder_embed","chat_template_open","chat_template_close","chat_template_config","chat_template_count","chat_template_render","chat_template_metadata_bytes"}
+           "sequence_position","sequence_config","sequence_generate","sequence_generate_callback","sequence_generate_batch","encoder_open","encoder_close","encoder_config","encoder_embed","chat_template_open","chat_template_close","chat_template_config","chat_template_count","chat_template_render","chat_template_metadata_bytes","provider_open","provider_close","provider_config","provider_describe","provider_project"}
     export={line.split()[-1] for line in subprocess.check_output(["nm","-D","--defined-only",str(libpath)],text=True).splitlines() if len(line.split())==3}
     assert export=={"altra_"+s+"_v2" for s in names}|{"altra_v2_"+s for s in
         ("thread_enter","thread_leave","last_trap_code","last_trap_msg","cdylib_last_trap")}
@@ -208,7 +208,7 @@ def verify(libpath,model,cli):
         assert co(m,B(cfg),B(h))==1 and h.value!=stale
         assert cp(stale,B(n))==6
         # Additive independent sequence/sampler lifecycle and pull streaming.
-        assert cap()==511 and C.sizeof(SamplerConfig)==64
+        assert cap()==1023 and C.sizeof(SamplerConfig)==64
         sequence=U64(987);sequence2=U64(987);sampler=U64(987);sampler2=U64(987)
         gcfg=SamplerConfig(64,0x20000,42,0,0.,1.,0.,1.,64,0)
         bad=SamplerConfig(64,0x20000,42,0,float("nan"),1.,0.,1.,64,0)

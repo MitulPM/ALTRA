@@ -35,8 +35,8 @@ pub fn run(raw:[str])->u8
         else if k=="--overlap"{if v!="false"{return reject("overlap-unqualified")}}
     }
     if !fit{return reject("disabling-admission-not-supported")}
-    if mode=="direct"{return reject("load-mode-unqualified")}
-    if (mode=="read"||mode=="mlock")&&std.os.target()!=.Linux{return reject("sealed-read-linux-only")}
+    if mode=="direct"&&!altra.session.direct_supported(){return reject("direct-load-linux-x86-64-only")}
+    if (mode=="read"||mode=="direct"||mode=="mlock")&&std.os.target()!=.Linux{return reject("sealed-read-linux-only")}
     if ram<=HEAD{return reject("ram-limit-below-required-headroom-before-model-io")}
     if altra.generate_input.requested(rest)||!altra.cli_help.generate_shape(rest){return reject("raw-id-ordinary-scope-only")}
     let path:Option<str>=.None
@@ -54,13 +54,13 @@ pub fn run(raw:[str])->u8
             if q.expected_sha!=.Some(altra.llama_dense.qwen_official_sha())||q.context>1024{return 2}
             let d=altra.llama_dense.Dimensions{embedding:896,feed_forward:4864,layers:24,heads:14,kv_heads:2,head_dim:64,rotary_dim:64,context:32768,vocab:151936,eos:151645,theta:1000000.0,epsilon:0.000001}
             let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.fit(d,q.context) else{return 2}
-            let total=HEAD+st.len+f.workspace_bytes+if mode=="read"{st.len+1024*1024}else{0}
+            let total=HEAD+st.len+f.workspace_bytes+if (mode=="read"||mode=="direct"){st.len+1024*1024}else{0}
             if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return reject("ram-fit-refused-before-model-content-io")}
         }
         let .Some(expanded)=altra.profile_registry.expand(rest) else{return 2};let .Some(q)=altra.unified.parse(expanded) else{return 2}
         return altra.llama_dense.manual_qwen(q,mode,ram,vram,placement,fallback)?
     }
-    let initial_total=HEAD+st.len+6*128*288*8+16*1024*1024+(if mode=="read"{st.len+1024*1024}else{0})
+    let initial_total=HEAD+st.len+6*128*288*8+16*1024*1024+(if (mode=="read"||mode=="direct"){st.len+1024*1024}else{0})
     if initial_total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<initial_total{return reject("ram-fit-refused-before-model-content-io")}
     let .Some(expanded)=altra.profile_registry.expand(rest) else{return reject("profile-invalid")}
     let .Some(config)=altra.unified.parse(expanded) else{return reject("invalid-generation")}
@@ -69,16 +69,16 @@ pub fn run(raw:[str])->u8
     let .Some(h)=altra.unified.read_header(config.model) else{return reject("model-header-invalid")}
     if h.family!=.Tiny||h.size!=st.len{return reject("family-or-size-unqualified")}
     let .Some(p)=altra.unified.fit(h.family,h.size,config.context) else{return reject("shape-unqualified")}
-    let total=if mode=="read"{p.total_bytes+h.size+1024*1024}else{p.total_bytes}
+    let total=if (mode=="read"||mode=="direct"){p.total_bytes+h.size+1024*1024}else{p.total_bytes}
     if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return reject("ram-fit-refused-before-weights-mapped")}
     let workspace=p.state_bytes+p.workspace_bytes
-    let model=if mode=="read"{altra.session.open_sealed_limit(config.model,altra.openai_subset.official_sha(),workspace,h.size)?}else{altra.session.open(config.model,h.size,workspace)?}
+    let model=if mode=="direct"{altra.session.open_direct_limit(config.model,altra.openai_subset.official_sha(),workspace,h.size)?}else if mode=="read"{altra.session.open_sealed_limit(config.model,altra.openai_subset.official_sha(),workspace,h.size)?}else{altra.session.open(config.model,h.size,workspace)?}
     defer{let _:Option<()>=try altra.session.close(move model)}
     let .Some(actual)=altra.session.digest(model) else{return 2}
     if std.enc.hex_str(actual)!=altra.openai_subset.official_sha(){return 2}
     let bytes=altra.session.view_of(model);let .Ok(header)=altra.gguf.inspect(bytes) else{return 2}
     altra.reference.validate_model(bytes,header)?
-    if mode=="read"&&(!altra.session.is_sealed(model)||!altra.session.sealed_current(model)){return 2}
+    if (mode=="read"||mode=="direct")&&(!altra.session.is_sealed(model)||!altra.session.sealed_current(model)){return 2}
     let lock_delta:u64=0;let held=false
     if mode=="mlock"{let .Some(d)=altra.model_lock.acquire(bytes) else{return reject("full-model-mlock-kernel-refused")};lock_delta=d;held=true}
     defer{if held{let _=altra.model_lock.release(bytes)}}
@@ -88,12 +88,12 @@ pub fn run(raw:[str])->u8
         let id=altra.reference.greedy(logits)?;if !altra.session.unchanged(model){return 2};output.push(id)
         if id==2||j+1==config.steps{break};logits=altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar)?
     }
-    if mode=="read"&&!altra.session.sealed_current(model){return 2}
+    if (mode=="read"||mode=="direct")&&!altra.session.sealed_current(model){return 2}
     let acc=altra.session.accounting(model)?
     if acc.ledger.ready.host+HEAD!=total||total>ram{return 2}
     let line="";for i in 0..output.len(){if i>0{line.push(" ")};line.push("${output[i]}")};line.push("\n")
     if held{if !altra.model_lock.release(bytes){return 2};held=false}
     std.sys.Stdio.write_out(line)?
-    std.sys.Stdio.eprintln("ALTRA manual-memory-state {\"schema\":1,\"requested_load_mode\":${std.json.encode(mode)},\"effective_load_mode\":${std.json.encode(if mode=="read"{"sealed-read-copy"}else{mode.clone()})},\"requested_placement\":${std.json.encode(placement)},\"effective_placement\":\"cpu-fixed\",\"requested_fallback\":${std.json.encode(fallback)},\"fallback_occurred\":false,\"fit_enforced\":true,\"ram_limit_bytes\":${ram},\"vram_limit_bytes\":$vram,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"headroom_bytes\":$HEAD,\"admitted_total_bytes\":$total,\"effective_vram_bytes\":0,\"expert_cache_bytes\":0,\"expert_cpu_share\":null,\"prefetch\":0,\"overlap\":false,\"actual_locked_delta_bytes\":$lock_delta,\"rss_measured\":false}")
+    std.sys.Stdio.eprintln("ALTRA manual-memory-state {\"schema\":1,\"requested_load_mode\":${std.json.encode(mode)},\"effective_load_mode\":${std.json.encode(if mode=="direct"{"direct-sealed-copy"}else if mode=="read"{"sealed-read-copy"}else{mode.clone()})},\"requested_placement\":${std.json.encode(placement)},\"effective_placement\":\"cpu-fixed\",\"requested_fallback\":${std.json.encode(fallback)},\"fallback_occurred\":false,\"fit_enforced\":true,\"ram_limit_bytes\":${ram},\"vram_limit_bytes\":$vram,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"headroom_bytes\":$HEAD,\"admitted_total_bytes\":$total,\"effective_vram_bytes\":0,\"expert_cache_bytes\":0,\"expert_cpu_share\":null,\"prefetch\":0,\"overlap\":false,\"immutable_kernel_seals\":${altra.session.is_sealed(model)},\"actual_locked_delta_bytes\":$lock_delta,\"direct_fd_flag_verified\":${mode=="direct"},\"direct_copy_alignment_bytes\":${if mode=="direct"{65536u64}else{0u64}},\"direct_copy_bytes\":${if mode=="direct"{st.len}else{0}},\"direct_copy_window_bytes\":${if mode=="direct"{1048576u64}else{0u64}},\"direct_page_cache_bypass_measured\":false,\"rss_measured\":false}")
     0
 }

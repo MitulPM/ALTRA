@@ -68,6 +68,25 @@ static void exercise_chat_template(const char *path,uint64_t tiny_model) {
     nt=999;ni=999;
     assert(altra_chat_template_count_v2(chat,request,sizeof(request)-1,&nt,&ni)==6 && nt==999 && ni==999);
 }
+static void exercise_provider(const uint8_t *model_bytes,size_t length,uint64_t tiny_model) {
+    uint8_t manifest[]="ALTRA_ADAPTER_V1:gguf-scalar-metadata-projection\nid=abi_inventory\nfield=architecture:general.architecture\nfield=context:llama.context_length\n";
+    const uint8_t manifest_sha[]="786fe028b242097b1affcd26d90e522e9dfa5d16d98db86cfb98a3415cd0ce7d";
+    const uint8_t model_sha[]="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6";
+    uint64_t provider=999,count=999;
+    assert(altra_provider_open_v2(manifest,sizeof(manifest)-1,manifest_sha,64,&provider)==1 && provider!=999);
+    memset(manifest,0,sizeof(manifest));
+    altra_c_abi_v2_ProviderConfig cfg={0};cfg.size=sizeof(cfg);cfg.version=0x20000u;
+    assert(altra_provider_config_v2(provider,&cfg)==1 && cfg.provider_abi==1 && cfg.kind==1 && cfg.field_count==2 && cfg.flags==1);
+    assert(altra_provider_close_v2(tiny_model)==6 && altra_model_close_v2(provider)==6);
+    uint8_t out[4096];memset(out,177,sizeof(out));
+    assert(altra_provider_describe_v2(provider,out,sizeof(out),&count)==1 && count<sizeof(out) && out[count]==177);
+    out[count]=0;assert(strstr((const char *)out,"abi_inventory") && strstr((const char *)out,"\"executable_extension\":false"));
+    memset(out,177,sizeof(out));count=999;
+    assert(altra_provider_project_v2(provider,model_bytes,length,model_sha,64,out,1,&count)==8 && count==999 && out[0]==177);
+    assert(altra_provider_project_v2(provider,model_bytes,length,model_sha,64,out,sizeof(out),&count)==1 && count<sizeof(out) && out[count]==177);
+    out[count]=0;assert(strstr((const char *)out,"\"adapter_abi\":1") && strstr((const char *)out,"general.architecture") && strstr((const char *)out,"llama.context_length"));
+    assert(altra_provider_close_v2(provider)==1 && altra_provider_close_v2(provider)==6);
+}
 int main(int argc, char **argv) {
     assert(argc >= 2 && argc <= 4);
     assert(altra_v2_thread_enter() == 0);
@@ -78,6 +97,7 @@ int main(int argc, char **argv) {
     assert(fread(bytes,1,(size_t)n,f)==(size_t)n);assert(fclose(f)==0);
     uint64_t model=0,context=0,count=999,pos=999;
     assert(altra_model_open_v2(bytes,(size_t)n,&model)==1 && model);
+    exercise_provider(bytes,(size_t)n,model);
     if(argc>=3) exercise_encoder(argv[2],model);
     if(argc==4) exercise_chat_template(argv[3],model);
     memset(bytes,0,(size_t)n);free(bytes);
@@ -101,7 +121,7 @@ int main(int argc, char **argv) {
     assert(altra_context_reset_v2(context)==1);
     assert(altra_context_position_v2(context,&pos)==1 && pos==0);
     assert(altra_context_close_v2(context)==1 && altra_context_close_v2(context)==6);
-    assert(altra_capabilities_v2()==511);
+    assert(altra_capabilities_v2()==1023);
     uint64_t seq=0,seq2=0,sampler=0,sampler2=0;
     altra_c_abi_v2_SamplerConfig sample_cfg={sizeof(sample_cfg),0x20000u,42,40,2.5,.98,.01,1.1,64,0};
     assert(altra_sequence_open_v2(model,&cfg,&seq)==1);

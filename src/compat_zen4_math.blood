@@ -238,3 +238,100 @@ test "zen4 attention reproduces actual independent head and probability vectors"
     assert rope_head([0.0f32],0).is_none()
     assert softmax_short([0.0f32,-81.0]).is_none()
 }
+
+// Longer explicit comparator policy, bounded to the exact 128-token native
+// context. Preserve short diagnostic admission as a separate public operation.
+pub fn rope_head_long(x:[f32],position:u64)->Option<Vec<f32>>{
+    if x.len()!=64||position>=128{return .None}
+    let out=Vec.filled<f32>(64,0.0);let angle=position.to_f32()
+    let scale=std.f32.from_bits(0x3f1ab32b)
+    for i in 0..32{
+        let c=std.f32.cos(angle);let s=std.f32.sin(angle)
+        let a=x[i];let b=x[i+32]
+        if !std.f32.is_finite(a)||!std.f32.is_finite(b){return .None}
+        out[i]=fused(a,c,-b*s);out[i+32]=fused(a,s,b*c);angle*=scale
+    }
+    .Some(move out)
+}
+// Observed GGML padded mask semantics: fully masked lanes contribute zero.
+// Accumulate each exact 16-lane sum into F64, then F32 reciprocal scaling.
+pub fn softmax_long(scores:[f32])->Option<Vec<f32>>{
+    if scores.len()==0||scores.len()>128{return .None}
+    let high=scores[0]
+    for v in scores{if !std.f32.is_finite(v){return .None};high=std.num.max(high,v)}
+    let out=Vec.filled<f32>(scores.len(),0.0);let total:f64=0.0
+    let lanes=Vec.filled<f32>(16,0.0)
+    for start in 0..((scores.len()+15)/16){
+        for j in 0..16{
+            let i=start*16+j
+            if i<scores.len(){
+                let .Some(v)=exp_bounded(scores[i]-high) else{return .None}
+                out[i]=v;lanes[j]=v
+            }else{lanes[j]=0.0}
+        }
+        total+=reduce16(lanes).to_f64()
+    }
+    if total<=0.0||!std.f64.is_finite(total){return .None}
+    let scale=(1.0/total).to_f32()
+    for i in 0..out.len(){out[i]*=scale}
+    .Some(move out)
+}
+// Padded reference value dot has a 64-element outer stride and four
+// 16-lane partials. FMA subsequent blocks before the fixed reduction.
+pub fn value_dot_long(p:[f32],v:[f32])->Option<f32>{
+    if p.len()==0||p.len()>128||p.len()!=v.len(){return .None}
+    let a=Vec.filled<f32>(64,0.0)
+    for i in 0..p.len(){let j=i%64;a[j]=fused(p[i],v[i],a[j])}
+    let lane=Vec.filled<f32>(16,0.0)
+    for i in 0..16{lane[i]=(a[i]+a[i+32])+(a[i+16]+a[i+48])}
+    let out=reduce16(lane)
+    if !std.f32.is_finite(out){return .None}
+    .Some(out)
+}
+
+priv fn bits_sha(x:[f32])->str{let out=Vec.new<u8>();for v in x{let b=std.f32.to_bits(v);for i in 0..4{out.push(((b>>(i*8).to_u32())&255).to_u8())}};std.enc.hex_str(std.crypto.sha256(out))}
+// Exact 256-lane padded independent b13368 zen4 kernel boundary vectors.
+test "long masked arithmetic matches independent comparator across tile boundaries"{
+    let score9=Vec.filled<f32>(9,0.0);let v9=Vec.filled<f32>(9,0.0)
+    for i in 0..9{score9[i]=((i%29).to_f32()-14.0)/8.0;v9[i]=(((i*7)%31).to_f32()-15.0)/32.0}
+    let .Some(p9)=softmax_long(score9) else{assert false;return}
+    assert bits_sha(p9)=="c28e73cdce1dce2c98cbcd1952025ca22797b90e7c959885ca36fd9b34e31791"
+    assert value_dot_long(p9,v9)==.Some(std.f32.from_bits(0x3ca6b914))
+    let score16=Vec.filled<f32>(16,0.0);let v16=Vec.filled<f32>(16,0.0)
+    for i in 0..16{score16[i]=((i%29).to_f32()-14.0)/8.0;v16[i]=(((i*7)%31).to_f32()-15.0)/32.0}
+    let .Some(p16)=softmax_long(score16) else{assert false;return}
+    assert bits_sha(p16)=="97821c5f43784466cdc513cbd4a5990ed26068f1acb7c93f24a69c2b701d63e9"
+    assert value_dot_long(p16,v16)==.Some(std.f32.from_bits(0xbcaad34a))
+    let score17=Vec.filled<f32>(17,0.0);let v17=Vec.filled<f32>(17,0.0)
+    for i in 0..17{score17[i]=((i%29).to_f32()-14.0)/8.0;v17[i]=(((i*7)%31).to_f32()-15.0)/32.0}
+    let .Some(p17)=softmax_long(score17) else{assert false;return}
+    assert bits_sha(p17)=="69fe659d39477aff019d78489794d8697e96880f64823b062d21cff465271c14"
+    assert value_dot_long(p17,v17)==.Some(std.f32.from_bits(0xbab63304))
+    let score32=Vec.filled<f32>(32,0.0);let v32=Vec.filled<f32>(32,0.0)
+    for i in 0..32{score32[i]=((i%29).to_f32()-14.0)/8.0;v32[i]=(((i*7)%31).to_f32()-15.0)/32.0}
+    let .Some(p32)=softmax_long(score32) else{assert false;return}
+    assert bits_sha(p32)=="a535f218fcd18c93b9377c2f340a611e7c1adf390898d6ed08cb936ae9f4a65c"
+    assert value_dot_long(p32,v32)==.Some(std.f32.from_bits(0xbb960c30))
+    let score33=Vec.filled<f32>(33,0.0);let v33=Vec.filled<f32>(33,0.0)
+    for i in 0..33{score33[i]=((i%29).to_f32()-14.0)/8.0;v33[i]=(((i*7)%31).to_f32()-15.0)/32.0}
+    let .Some(p33)=softmax_long(score33) else{assert false;return}
+    assert bits_sha(p33)=="d307388abc9591d15de2681a53b72fa809551ca76f39d2b533cc07e779f6df3d"
+    assert value_dot_long(p33,v33)==.Some(std.f32.from_bits(0xbbbff550))
+    let score64=Vec.filled<f32>(64,0.0);let v64=Vec.filled<f32>(64,0.0)
+    for i in 0..64{score64[i]=((i%29).to_f32()-14.0)/8.0;v64[i]=(((i*7)%31).to_f32()-15.0)/32.0}
+    let .Some(p64)=softmax_long(score64) else{assert false;return}
+    assert bits_sha(p64)=="bdb6e7b2a8168bb7d28892c464ee7b5b94ecf919a2ca75712a9bb53eecc82906"
+    assert value_dot_long(p64,v64)==.Some(std.f32.from_bits(0x3cffce67))
+    let score65=Vec.filled<f32>(65,0.0);let v65=Vec.filled<f32>(65,0.0)
+    for i in 0..65{score65[i]=((i%29).to_f32()-14.0)/8.0;v65[i]=(((i*7)%31).to_f32()-15.0)/32.0}
+    let .Some(p65)=softmax_long(score65) else{assert false;return}
+    assert bits_sha(p65)=="b052e9eafb4a354f83e1defe338e0b63549ce49768552a5f8303745e988e6084"
+    assert value_dot_long(p65,v65)==.Some(std.f32.from_bits(0x3cfdde54))
+    let score128=Vec.filled<f32>(128,0.0);let v128=Vec.filled<f32>(128,0.0)
+    for i in 0..128{score128[i]=((i%29).to_f32()-14.0)/8.0;v128[i]=(((i*7)%31).to_f32()-15.0)/32.0}
+    let .Some(p128)=softmax_long(score128) else{assert false;return}
+    assert bits_sha(p128)=="5ee7fc45ad57c70eb122bcfa53b1f48048ad0ba566d4bed37f4cc89d6886da5d"
+    assert value_dot_long(p128,v128)==.Some(std.f32.from_bits(0x3d0b5016))
+    assert softmax_long(Vec.filled<f32>(129,0.0)).is_none()
+    assert value_dot_long(Vec.filled<f32>(129,0.0),Vec.filled<f32>(129,0.0)).is_none()
+}

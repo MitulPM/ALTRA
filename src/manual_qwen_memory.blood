@@ -9,11 +9,11 @@ pub fn manual_qwen(c:altra.unified.Config,load_mode:str,ram:u64,vram:u64,placeme
     let .Ok(st)=try std.sys.Fs.lstat(c.model) else{return 2}
     if st.kind!=.File||st.len!=675710816{return 2}
     let f=preflight(c.model,c.context)?
-    let total=st.len+f.workspace_bytes+256*1024*1024+if load_mode=="read"{st.len+1024*1024}else{0}
+    let total=st.len+f.workspace_bytes+256*1024*1024+if (load_mode=="read"||load_mode=="direct"){st.len+1024*1024}else{0}
     if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{std.sys.Stdio.eprintln("Manual memory refused: ram-fit-refused-before-weights-mapped; no fallback.");return 2}
     if load_mode=="mlock"&&!altra.model_lock.capacity(st.len){std.sys.Stdio.eprintln("Manual memory refused: full-model RLIMIT_MEMLOCK insufficient; no fallback.");return 2}
-    let map=if load_mode=="read"{altra.session.open_sealed_limit(c.model,qwen_official_sha(),f.workspace_bytes,st.len)?}else{altra.session.open(c.model,st.len,f.workspace_bytes)?}
-    if load_mode=="read"&&(!altra.session.is_sealed(map)||!altra.session.sealed_current(map)){let _:Option<()>=try altra.session.close(move map);return 2}
+    let map=if load_mode=="direct"{altra.session.open_direct_limit(c.model,qwen_official_sha(),f.workspace_bytes,st.len)?}else if load_mode=="read"{altra.session.open_sealed_limit(c.model,qwen_official_sha(),f.workspace_bytes,st.len)?}else{altra.session.open(c.model,st.len,f.workspace_bytes)?}
+    if (load_mode=="read"||load_mode=="direct")&&(!altra.session.is_sealed(map)||!altra.session.sealed_current(map)){let _:Option<()>=try altra.session.close(move map);return 2}
     let p=compile(move map,c.context)?;defer{let _:Option<()>=try close(move p)}
     if !p.graph.qwen2||std.enc.hex_32(p.identity)!=qwen_official_sha(){return 2}
     let bytes=altra.session.view_of(p.model);let delta:u64=0;let held=false
@@ -27,10 +27,10 @@ pub fn manual_qwen(c:altra.unified.Config,load_mode:str,ram:u64,vram:u64,placeme
     for id in c.ids{if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"manual-memory-prefill",0)};logits=kv_step_checked(p,mut state,id)?}
     for i in 0..c.steps{if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"manual-memory-decode",output.len())};let id=kv_argmax(logits)?;output.push(id);if id==p.graph.dims.eos||i+1==c.steps{break};logits=kv_step_checked(p,mut state,id)?}
     if !altra.session.unchanged(p.model){return 2}
-    if load_mode=="read"&&!altra.session.sealed_current(p.model){return 2}
+    if (load_mode=="read"||load_mode=="direct")&&!altra.session.sealed_current(p.model){return 2}
     let line="";for i in 0..output.len(){if i>0{line.push(" ")};line.push("${output[i]}")};line.push("\n")
     if held{if !altra.model_lock.release(bytes){return 2};held=false}
     std.sys.Stdio.write_out(line)?
-    std.sys.Stdio.eprintln("ALTRA manual-memory-state {\"schema\":1,\"requested_load_mode\":${std.json.encode(load_mode)},\"effective_load_mode\":${std.json.encode(if load_mode=="read"{"sealed-read-copy"}else{load_mode.clone()})},\"requested_placement\":${std.json.encode(placement)},\"effective_placement\":\"cpu-fixed\",\"requested_fallback\":${std.json.encode(fallback)},\"fallback_occurred\":false,\"fit_enforced\":true,\"ram_limit_bytes\":$ram,\"vram_limit_bytes\":$vram,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"headroom_bytes\":268435456,\"admitted_total_bytes\":$total,\"effective_vram_bytes\":0,\"model_sha256\":${std.json.encode(qwen_official_sha())},\"immutable_kernel_seals\":${load_mode=="read"},\"actual_locked_delta_bytes\":$delta,\"rss_measured\":false}")
+    std.sys.Stdio.eprintln("ALTRA manual-memory-state {\"schema\":1,\"requested_load_mode\":${std.json.encode(load_mode)},\"effective_load_mode\":${std.json.encode(if load_mode=="direct"{"direct-sealed-copy"}else if load_mode=="read"{"sealed-read-copy"}else{load_mode.clone()})},\"requested_placement\":${std.json.encode(placement)},\"effective_placement\":\"cpu-fixed\",\"requested_fallback\":${std.json.encode(fallback)},\"fallback_occurred\":false,\"fit_enforced\":true,\"ram_limit_bytes\":$ram,\"vram_limit_bytes\":$vram,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"headroom_bytes\":268435456,\"admitted_total_bytes\":$total,\"effective_vram_bytes\":0,\"model_sha256\":${std.json.encode(qwen_official_sha())},\"immutable_kernel_seals\":${(load_mode=="read"||load_mode=="direct")},\"actual_locked_delta_bytes\":$delta,\"direct_fd_flag_verified\":${load_mode=="direct"},\"direct_copy_alignment_bytes\":${if load_mode=="direct"{65536u64}else{0u64}},\"direct_copy_bytes\":${if load_mode=="direct"{st.len}else{0}},\"direct_copy_window_bytes\":${if load_mode=="direct"{1048576u64}else{0u64}},\"direct_page_cache_bypass_measured\":false,\"rss_measured\":false}")
     0
 }

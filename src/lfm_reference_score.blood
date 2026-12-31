@@ -80,3 +80,43 @@ test "dense reference score rank ties are ordered by token ID and F32 bits are e
     let .Some(raw)=bits([1.0f32,0.0,-2.0]) else{assert false;return}
     assert std.enc.hex_str(raw)=="0000803f00000000000000c0"
 }
+
+// Explicit pinned CPU token-ID generation; same long state for prefill and
+// autoregressive generation. Optional JSON exposes actual first-step full
+// logits for independent held-out qualification, not a broad quality flag.
+pub fn run_zen4_long(args:[str])->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError}{
+    if args.len()<5||args[1]!="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"||(args[3]!="ids"&&args[3]!="json"){return 2}
+    let .Some(steps):Option<u64>=try std.num.parse_u64(args[2]) else{return 2}
+    let count=args.len()-4
+    if steps==0||steps>128||count==0||count>128||count+steps>129{return 2}
+    let ids=Vec.new<u64>()
+    for raw in args[4..args.len()]{let .Some(id):Option<u64>=try std.num.parse_u64(raw) else{return 2};if id>=128000{return 2};ids.push(id)}
+    let model=altra.session.open(args[0],3*1024*1024*1024,256*1024*1024)?
+    let program=altra.lfm.program_compile(move model)?
+    defer{let _:Option<()>=try altra.lfm.program_close(move program)}
+    let .Some(initial)=altra.lfm.program_digest(program) else{return 2}
+    if std.enc.hex_str(initial)!=args[1]{return 2}
+    let state=altra.lfm.compat_zen4_long_state_new(128)?
+    let logits=Vec.new<f32>()
+    for i in 0..ids.len(){logits=altra.lfm.step_compat_zen4_long_compiled(program,mut state,ids[i],i+1==ids.len())?}
+    let .Some(first)=bits(logits) else{return 2}
+    let generated=Vec.new<u64>()
+    for i in 0..steps{
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
+        generated.push(next)
+        if next==124900||i+1==steps{break}
+        logits=altra.lfm.step_compat_zen4_long_compiled(program,mut state,next,true)?
+    }
+    let .Some(final)=altra.lfm.program_digest(program) else{return 2}
+    if initial!=final||!altra.lfm.program_unchanged(program){return 2}
+    if args[3]=="ids"{
+        for id in generated{std.sys.Stdio.write_out("$id\n")?}
+        return 0
+    }
+    let out="{\"schema\":1,\"mode\":\"explicit-bounded-comparator-cpu\",\"artifact_sha256\":${std.json.encode(args[1])},\"context\":128,\"prompt_tokens\":$count,\"requested_tokens\":$steps,\"default_changed\":false,\"whole_model_quality_gate_passed\":false,\"first_logits_f32le_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(first)))},\"first_logits_f32le_hex\":${std.json.encode(std.enc.hex_str(first))},\"generated_ids\":["
+    for i in 0..generated.len(){if i>0{out.push(",")};out.push("${generated[i]}")}
+    out.push("],\"finish_reason\":${std.json.encode(if generated[generated.len()-1]==124900{"eos"}else{"length"})}}\n")
+    std.sys.Stdio.write_out(out)?;0
+}

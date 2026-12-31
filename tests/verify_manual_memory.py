@@ -17,7 +17,7 @@ for mode,total in [('mmap',size+workspace+head),('read',2*size+1024*1024+workspa
  assert state['effective_load_mode']==('sealed-read-copy' if mode=='read' else 'mmap') and state['actual_ready_lease_bytes']==total-head and state['admitted_total_bytes']==total and not state['fallback_occurred'] and not state['rss_measured']
  r=cmd('generate',*base,'--load-mode',mode,'--ram-limit',total-1,*ids,code=2)
  assert not r.stdout and b'before-model-content-io' in r.stderr
-for options in [['--load-mode','mlock'],['--load-mode','direct'],['--fit','false'],['--expert-cache','1'],['--expert-cpu-share','1'],['--prefetch','1'],['--overlap','true'],['--fallback','bad'],['--ram-limit','1'],['--ram-limit','1','--ram-limit','2']]:
+for options in [['--load-mode','mlock'],['--load-mode','invalid'],['--fit','false'],['--expert-cache','1'],['--expert-cpu-share','1'],['--prefetch','1'],['--overlap','true'],['--fallback','bad'],['--ram-limit','1'],['--ram-limit','1','--ram-limit','2']]:
  r=cmd('generate',*base,*options,*ids,code=2);assert not r.stdout and b'no fallback' in r.stderr
 with tempfile.TemporaryDirectory() as td:
  root=pathlib.Path(td);profile=root/'profile.altra-profile';reg=root/'registry'

@@ -68,6 +68,11 @@ priv fn projection(m:Manifest,model:str,sha:str,extension_sha:str)->Option<str> 
     if std.enc.hex_str(digest)!=sha{return .None}
     let .Ok(last)=try std.sys.Fs.read_exact_at(fd,0,n) else{return .None}
     if last!=prefix||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+    let .Some(out)=project_gguf_fields(m,prefix,h,sha,extension_sha) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+    .Some(out)
+}
+priv fn project_gguf_fields(m:Manifest,prefix:[u8],h:altra.gguf.ModelHeader,sha:str,extension_sha:str)->Option<str>{
     let out="{\"schema\":1,\"adapter_abi\":$ABI,\"adapter_id\":${std.json.encode(m.id)},\"adapter_sha256\":${std.json.encode(extension_sha)},\"model_sha256\":${std.json.encode(sha)},\"metadata_only\":true,\"runtime_admission\":false,\"fields\":{"
     for i in 0..m.fields.len(){
         let f=m.fields[i]
@@ -79,7 +84,6 @@ priv fn projection(m:Manifest,model:str,sha:str,extension_sha:str)->Option<str> 
         out.push("${std.json.encode(f.alias)}:${value.trim()}")
         if out.len()>CAP-4{return .None}
     }
-    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
     out.push("}}\n");.Some(out)
 }
 priv fn project_safetensors(m:Manifest,fd:std.os.Fd,st:std.sys.Stat,model:str,sha:str,extension_sha:str)->Option<str> needs {std.sys.Fs}{
@@ -90,6 +94,9 @@ priv fn project_safetensors(m:Manifest,fd:std.os.Fd,st:std.sys.Stat,model:str,sh
     let .Some(after):Option<altra.safetensors.ModelInfo>=try altra.safetensors.inspect_fd(fd,st) else{return .None}
     let .Ok(again)=try std.sys.Fs.read_exact_at(fd,0,after.data_offset) else{return .None}
     if again!=proof||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+    project_safe_fields(m,after,sha,extension_sha)
+}
+priv fn project_safe_fields(m:Manifest,after:altra.safetensors.ModelInfo,sha:str,extension_sha:str)->Option<str>{
     let out="{\"schema\":1,\"adapter_abi\":$ABI,\"adapter_id\":${std.json.encode(m.id)},\"adapter_sha256\":${std.json.encode(extension_sha)},\"model_sha256\":${std.json.encode(sha)},\"metadata_only\":true,\"runtime_admission\":false,\"fields\":{"
     for i in 0..m.fields.len(){
         let f=m.fields[i]
@@ -99,6 +106,37 @@ priv fn project_safetensors(m:Manifest,fd:std.os.Fd,st:std.sys.Stat,model:str,sh
     }
     out.push("}}\n");.Some(out)
 }
+// ABI data-only capability provider; exact same allowlisted manifest and
+// projections as the isolated CLI worker. No executable plugin or paths.
+pub const PROVIDER_ABI:u32=1
+pub const PROVIDER_MAX_MANIFEST:u64=4096
+pub const PROVIDER_MAX_ARTIFACT:u64=128*1024*1024
+pub const PROVIDER_MAX_OUTPUT:u64=65536
+pub struct PreparedProvider {priv manifest:Manifest,priv identity:str}
+pub fn provider_prepare(raw:[u8],expected:str)->Option<PreparedProvider>{
+    if raw.len()==0||raw.len()>PROVIDER_MAX_MANIFEST||!altra.local_artifact.valid_sha(expected)||std.enc.hex_str(std.crypto.sha256(raw))!=expected{return .None}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
+    let .Some(m)=parse(text) else{return .None}
+    .Some(PreparedProvider{manifest:move m,identity:expected.clone()})
+}
+pub fn provider_kind(p:PreparedProvider)->u32{if p.manifest.safe{2}else{1}}
+pub fn provider_fields(p:PreparedProvider)->u32{p.manifest.fields.len().to_u32()}
+pub fn provider_description(p:PreparedProvider)->str{
+    let m=p.manifest
+    let out="{\"schema\":1,\"provider_abi\":1,\"id\":${std.json.encode(m.id)},\"manifest_sha256\":${std.json.encode(p.identity)},\"kind\":${std.json.encode(if m.safe{"safetensors-structure-projection"}else{"gguf-scalar-metadata-projection"})},\"metadata_only\":true,\"executable_extension\":false,\"runtime_admission\":false,\"private_owner_handle\":true,\"artifact_retained\":false,\"fields\":["
+    for i in 0..m.fields.len(){if i>0{out.push(",")};let f=m.fields[i];out.push("{\"alias\":${std.json.encode(f.alias)},\"key\":${std.json.encode(f.key)}}")}
+    out.push("]}\n");out
+}
+pub fn provider_project(p:PreparedProvider,data:[u8],sha:str)->Option<str>{
+    if data.len()==0||data.len()>PROVIDER_MAX_ARTIFACT||!altra.local_artifact.valid_sha(sha)||std.enc.hex_str(std.crypto.sha256(data))!=sha{return .None}
+    if p.manifest.safe{
+        let .Ok(h)=altra.safetensors.inspect_header(data,data.len()) else{return .None}
+        return project_safe_fields(p.manifest,h,sha,p.identity)
+    }
+    let .Ok(h)=altra.gguf.inspect(data) else{return .None}
+    project_gguf_fields(p.manifest,data,h,sha,p.identity)
+}
+
 pub fn register(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     if args.len()!=2{return 2}
     let .Some(m)=manifest(args[0],args[1]) else{return 2}

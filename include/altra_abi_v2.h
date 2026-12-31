@@ -70,6 +70,25 @@ _Static_assert(sizeof(altra_c_abi_v2_EncoderConfig) == 24, "altra_c_abi_v2_Encod
 _Static_assert(_Alignof(altra_c_abi_v2_EncoderConfig) == 4, "altra_c_abi_v2_EncoderConfig alignment mismatch");
 #endif
 
+typedef struct altra_c_abi_v2_ProviderConfig {
+    uint32_t size;
+    uint32_t version;
+    uint32_t provider_abi;
+    uint32_t kind;
+    uint32_t field_count;
+    uint32_t max_manifest_bytes;
+    uint32_t max_output_bytes;
+    uint32_t flags;
+    uint64_t max_artifact_bytes;
+} altra_c_abi_v2_ProviderConfig;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(altra_c_abi_v2_ProviderConfig) == 40, "altra_c_abi_v2_ProviderConfig size mismatch");
+static_assert(alignof(altra_c_abi_v2_ProviderConfig) == 8, "altra_c_abi_v2_ProviderConfig alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(altra_c_abi_v2_ProviderConfig) == 40, "altra_c_abi_v2_ProviderConfig size mismatch");
+_Static_assert(_Alignof(altra_c_abi_v2_ProviderConfig) == 8, "altra_c_abi_v2_ProviderConfig alignment mismatch");
+#endif
+
 typedef struct altra_c_abi_v2_SamplerConfig {
     uint32_t size;
     uint32_t version;
@@ -110,6 +129,11 @@ extern uint32_t altra_encoder_open_v2(const uint8_t *data_ptr, size_t data_len, 
 extern uint32_t altra_generate_v2(uint64_t h, const uint64_t *prompt_ptr, size_t prompt_len, uint32_t n, uint64_t *output_ptr, size_t output_len, uint64_t *count);
 extern uint32_t altra_model_close_v2(uint64_t h);
 extern uint32_t altra_model_open_v2(const uint8_t *data_ptr, size_t data_len, uint64_t *out);
+extern uint32_t altra_provider_close_v2(uint64_t h);
+extern uint32_t altra_provider_config_v2(uint64_t h, altra_c_abi_v2_ProviderConfig *c);
+extern uint32_t altra_provider_describe_v2(uint64_t h, uint8_t *output_ptr, size_t output_len, uint64_t *count);
+extern uint32_t altra_provider_open_v2(const uint8_t *manifest_ptr, size_t manifest_len, const uint8_t *expected_sha_ptr, size_t expected_sha_len, uint64_t *out);
+extern uint32_t altra_provider_project_v2(uint64_t h, const uint8_t *artifact_ptr, size_t artifact_len, const uint8_t *expected_sha_ptr, size_t expected_sha_len, uint8_t *output_ptr, size_t output_len, uint64_t *count);
 extern uint32_t altra_sampler_close_v2(uint64_t h);
 extern uint32_t altra_sampler_config_v2(uint64_t h, altra_c_abi_v2_SamplerConfig *c);
 extern uint32_t altra_sampler_open_v2(const altra_c_abi_v2_SamplerConfig *c, uint64_t *out);

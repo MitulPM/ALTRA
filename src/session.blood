@@ -48,7 +48,23 @@ pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
 // Explicit, bounded Linux kernel-sealed anonymous memfd snapshot. This is
 // not a general filesystem promise: we copy only eligible small artifacts,
 // never change the source, and reserve both source/cache and copy capacity.
+// Pointer remains opaque to BLOOD; allocation is bounded, freed on every
+// exit, and passed only to POSIX read/write functions. Linux LP64 x86-64
+// is the explicitly admitted ABI for these direct flag constants.
+@repr(transparent) @derive(Copy)
+priv struct DirectBuffer{priv raw:u64}
 pub extern service Seals {
+    @target(os:"linux")
+    fn system_name(@ptr mut out:[u8])->i32="uname"
+    @target(os:"linux")
+    fn aligned_alloc(mut out:Option<DirectBuffer>,alignment:std.ffi.CSize,size:std.ffi.CSize)->i32="posix_memalign"
+    @target(os:"linux")
+    fn free_buffer(p:DirectBuffer)="free"
+    @target(os:"linux")
+    fn direct_read(fd:i32,p:DirectBuffer,size:std.ffi.CSize,offset:i64)->i64="pread"
+    @target(os:"linux")
+    fn direct_write(fd:i32,p:DirectBuffer,size:std.ffi.CSize,offset:i64)->i64="pwrite"
+
     @target(os:"linux")
     fn create(name:std.ffi.CStr,flags:u32)->i32 = "memfd_create"
 }
@@ -94,10 +110,60 @@ priv fn sealed_digest_fd(fd:std.os.Fd,observed:std.sys.Stat)->Option<[u8;32]> ne
     if !sealed_current_fd(fd,observed){return .None}
     .Some(sha.finish())
 }
+pub fn direct_supported()->bool needs {Seals}{
+    if std.os.target() is .Linux{
+    // Linux utsname ABI: six NUL-terminated 65-byte fields; machine is
+    // field four. Admit only x86-64 (the direct flag's exact ABI).
+    let out=Vec.new<u8>();for i in 0..390{out.push(0u8)}
+    if Seals.system_name(mut out)!=0{return false}
+    return out[260..267]==[120u8,56u8,54u8,95u8,54u8,52u8,0u8]
+    };false
+}
+priv fn direct_copy(source:std.os.Fd,fd:std.os.Fd,size:u64)->bool needs {std.os.Libc,Seals,std.sys.Fs}{
+    if std.os.target() is .Linux{
+    if !direct_supported()||size==0||size>SEALED_MAX_EXPLICIT{return false}
+    let raw=source.borrow().raw_fd()
+    let to=fd.borrow().raw_fd()
+    let .Ok(flags)=try std.os.Libc.fcntl(raw,3,0) else{return false}
+    // F_SETFL preserves existing status flags and adds O_DIRECT (x86-64).
+    let .Ok(_)=try std.os.Libc.fcntl(raw,4,flags|16384) else{return false}
+    let .Ok(actual)=try std.os.Libc.fcntl(raw,3,0) else{return false}
+    if actual&16384==0{return false}
+    let p:Option<DirectBuffer>=.None
+    if Seals.aligned_alloc(mut p,std.ffi.CSize.from_u64(65536),std.ffi.CSize.from_u64(COPY_CHUNK))!=0{return false}
+    let .Some(buf)=p else{return false}
+    defer{Seals.free_buffer(buf)}
+    if buf.raw==0||buf.raw%65536!=0{return false}
+    let at:u64=0
+    while at<size{
+        if std.tasks.scope_cancelled(){return false}
+        // Request full aligned windows including final tail. A short read
+        // is accepted solely at the stat-bound EOF; no padded bytes written.
+        let expected=std.num.min(size-at,COPY_CHUNK)
+        let n=Seals.direct_read(raw,buf,std.ffi.CSize.from_u64(COPY_CHUNK),at.to_i64())
+        if n!=expected.to_i64(){return false}
+        if Seals.direct_write(to,buf,std.ffi.CSize.from_u64(expected),at.to_i64())!=n{return false}
+        at+=expected
+    }
+    let .Ok(after)=try std.os.Libc.fcntl(raw,3,0) else{return false}
+    return after&16384!=0&&at==size
+    };false
+}
 pub fn open_sealed(path:str,expected:str,workspace:u64)->MappedModel
     needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo,Seals,std.os.Libc}
     fails {std.sys.IoError,altra.policy.AdmissionError}{open_sealed_limit(path,expected,workspace,SEALED_CAP)?}
 pub fn open_sealed_limit(path:str,expected:str,workspace:u64,limit:u64)->MappedModel
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo,Seals,std.os.Libc}
+    fails {std.sys.IoError,altra.policy.AdmissionError}{
+    open_sealed_mode(path,expected,workspace,limit,false)?
+}
+pub fn open_direct_limit(path:str,expected:str,workspace:u64,limit:u64)->MappedModel
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo,Seals,std.os.Libc}
+    fails {std.sys.IoError,altra.policy.AdmissionError}{
+    if !direct_supported(){fail .Stale}
+    open_sealed_mode(path,expected,workspace,limit,true)?
+}
+priv fn open_sealed_mode(path:str,expected:str,workspace:u64,limit:u64,direct:bool)->MappedModel
     needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo,Seals,std.os.Libc}
     fails {std.sys.IoError,altra.policy.AdmissionError}{
     if std.os.target()!=.Linux||!altra.local_artifact.valid_sha(expected){fail .Stale}
@@ -119,6 +185,7 @@ pub fn open_sealed_limit(path:str,expected:str,workspace:u64,limit:u64)->MappedM
     let lease=altra.policy.reserve(mut ledger,claim,.Mandatory)?
     let .Some(fd)=create_sealed() else{fail .NoCapacity}
     errdefer{std.sys.Fs.close_quiet(move fd)}
+    if direct{if !direct_copy(source,fd,st.len){fail .Stale}}else{
     let at:u64=0
     while at<st.len{
         if std.tasks.scope_cancelled(){fail .Stale}
@@ -126,7 +193,7 @@ pub fn open_sealed_limit(path:str,expected:str,workspace:u64,limit:u64)->MappedM
         let bytes=std.sys.Fs.read_exact_at(source,at,count)?
         if bytes.len()!=count||std.sys.Fs.write_at(fd,at,bytes)?!=count{fail .Stale}
         at+=count
-    }
+    }}
     if (try std.sys.Fs.stat_fd(source))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
     let raw=fd.borrow().raw_fd()
     // Seal before any map is created; verify all four seal bits on the

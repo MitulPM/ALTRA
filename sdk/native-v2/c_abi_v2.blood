@@ -249,13 +249,14 @@ priv fn context_config(c:Context)->ContextConfig{
 }
 
 @export("altra_capabilities_v2")
-pub fn capabilities()->u64{511}
+pub fn capabilities()->u64{1023}
 // Bit 0 core model/context; bit 1 tokenize/decode; bit 2 sequence/sampler;
 // bit 3 pull stream with synchronous cancel; bit 4 config introspection;
 // bit 5 synchronous bounded foreign callback with transactional prefix;
 // bit 6 bounded independent-sequence transactional batch (serial compute);
 // bit 7 exact MiniLM raw-ID native encoder and mean/mean-L2 embeddings;
-// bit 8 exact Qwen3 metadata-only native chat render and token count/IDs.
+// bit 8 exact Qwen3 metadata-only native chat render and token count/IDs;
+// bit 9 bounded versioned declarative metadata provider, no code loaded.
 
 @export("altra_sampler_open_v2")
 pub fn sampler_open(c:SamplerConfig,mut out:u64)->u32{
@@ -609,4 +610,65 @@ pub fn chat_template_render(h:u64,request:[u8],mut text:[u8],mut ids:[u64],mut r
     for i in 0..bytes.len(){text[i]=bytes[i]}
     for i in 0..r.ids.len(){ids[i]=r.ids[i]}
     rendered_bytes=bytes.len();token_count=r.ids.len();OK
+}
+
+// Manifest-defined, data-only provider ABI 1. Each owner handle holds only
+// private validated declarative fields; caller artifact bytes are borrowed
+// read-only for one call and never retained. No dynamic executable loading.
+@repr(C)
+pub struct ProviderConfig {
+    pub size:u32
+    pub version:u32
+    pub provider_abi:u32
+    pub kind:u32
+    pub field_count:u32
+    pub max_manifest_bytes:u32
+    pub max_output_bytes:u32
+    pub flags:u32
+    pub max_artifact_bytes:u64
+}
+@export("altra_provider_open_v2")
+pub fn provider_open(manifest:[u8],expected_sha:[u8],mut out:u64)->u32{
+    if manifest.len()==0||expected_sha.len()!=64{return SHAPE}
+    if manifest.len()>altra.extension_adapter.PROVIDER_MAX_MANIFEST{return LIMIT}
+    let .Ok(sha)=try std.bytes.to_str(expected_sha) else{return INVALID}
+    if !altra.local_artifact.valid_sha(sha){return INVALID}
+    if std.enc.hex_str(std.crypto.sha256(manifest))!=sha{return UNSUPPORTED}
+    let .Some(p)=altra.extension_adapter.provider_prepare(manifest,sha) else{return INVALID}
+    let .Ok(h)=std.hot.try_box_new(move p) else{return RESOURCE}
+    out=h;OK
+}
+@export("altra_provider_close_v2")
+pub fn provider_close(h:u64)->u32{
+    if std.hot.try_box_drop<altra.extension_adapter.PreparedProvider>(h){OK}else{STALE}
+}
+@export("altra_provider_config_v2")
+pub fn provider_config(h:u64,mut c:ProviderConfig)->u32{
+    if c.size!=40||c.version!=VERSION{return SHAPE}
+    let .Some(v)=std.hot.try_with_box<altra.extension_adapter.PreparedProvider,ProviderConfig>(h,|p|->ProviderConfig{
+        ProviderConfig{size:40,version:VERSION,provider_abi:altra.extension_adapter.PROVIDER_ABI,kind:altra.extension_adapter.provider_kind(p),field_count:altra.extension_adapter.provider_fields(p),max_manifest_bytes:4096,max_output_bytes:65536,flags:1,max_artifact_bytes:altra.extension_adapter.PROVIDER_MAX_ARTIFACT}
+    }) else{return STALE}
+    c=v;OK
+}
+@export("altra_provider_describe_v2")
+pub fn provider_describe(h:u64,mut output:[u8],mut count:u64)->u32{
+    if output.len()>altra.extension_adapter.PROVIDER_MAX_OUTPUT{return LIMIT}
+    let .Some(text)=std.hot.try_with_box<altra.extension_adapter.PreparedProvider,str>(h,|p|->str{altra.extension_adapter.provider_description(p)}) else{return STALE}
+    let bytes=std.bytes.of_str(text)
+    if output.len()<bytes.len(){return BUFFER}
+    for i in 0..bytes.len(){output[i]=bytes[i]}
+    count=bytes.len();OK
+}
+@export("altra_provider_project_v2")
+pub fn provider_project(h:u64,artifact:[u8],expected_sha:[u8],mut output:[u8],mut count:u64)->u32{
+    if artifact.len()==0||expected_sha.len()!=64{return SHAPE}
+    if artifact.len()>altra.extension_adapter.PROVIDER_MAX_ARTIFACT||output.len()>altra.extension_adapter.PROVIDER_MAX_OUTPUT{return LIMIT}
+    let .Ok(sha)=try std.bytes.to_str(expected_sha) else{return INVALID}
+    if !altra.local_artifact.valid_sha(sha){return INVALID}
+    let .Some(value)=std.hot.try_with_box<altra.extension_adapter.PreparedProvider,Option<str>>(h,|p|->Option<str>{altra.extension_adapter.provider_project(p,artifact,sha)}) else{return STALE}
+    let .Some(text)=value else{return INVALID}
+    let bytes=std.bytes.of_str(text)
+    if output.len()<bytes.len(){return BUFFER}
+    for i in 0..bytes.len(){output[i]=bytes[i]}
+    count=bytes.len();OK
 }

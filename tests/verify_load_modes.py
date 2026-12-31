@@ -35,14 +35,44 @@ head=256*1024*1024
 qbase=['--model',qwen,'--sha256',qs,'--context',context,'--max-tokens',1,'--mode','q8zen4','--threads',1]
 standard=list(map(int,cli('generate',*qbase,'--ids',9707).stdout.split()));assert standard==[271]
 results={}
-for mode,total in [('mmap',size+workspace+head),('read',2*size+1024*1024+workspace+head)]:
+for mode,total in [('mmap',size+workspace+head),('read',2*size+1024*1024+workspace+head),('direct',2*size+1024*1024+workspace+head)]:
  r=cli('generate',*qbase,'--load-mode',mode,'--ram-limit',total,'--ids',9707);state=receipt(r)
  assert list(map(int,r.stdout.split()))==standard and state['admitted_total_bytes']==total and state['actual_ready_lease_bytes']==total-head
- assert state['immutable_kernel_seals']==(mode=='read') and not state['fallback_occurred']
+ assert state['immutable_kernel_seals']==(mode in ('read','direct')) and not state['fallback_occurred']
+ if mode=='direct':
+  assert state['direct_fd_flag_verified'] and state['direct_copy_alignment_bytes']==65536 and state['direct_copy_window_bytes']==1024*1024 and state['direct_copy_bytes']==size and state['effective_load_mode']=='direct-sealed-copy' and not state['direct_page_cache_bypass_measured']
  bad=cli('generate',*qbase,'--load-mode',mode,'--ram-limit',total-1,'--ids',9707,code=2);assert not bad.stdout and b'before-model-content-io' in bad.stderr
  results[mode]=state
-assert not cli('generate',*qbase,'--load-mode','direct','--ids',9707,code=2).stdout
+# Independently check same paths and original EOF with actual O_DIRECT
+# descriptor and aligned buffer. No physical disk/cache bypass assertion.
+import fcntl,mmap
+direct_eof={}
+for artifact in (tiny,qwen):
+ fd=os.open(artifact,os.O_RDONLY|os.O_DIRECT|os.O_NOFOLLOW)
+ try:
+  flags=fcntl.fcntl(fd,fcntl.F_GETFL);assert flags&os.O_DIRECT
+  with mmap.mmap(-1,1024*1024) as buf:
+   tail=artifact.stat().st_size%(1024*1024);off=artifact.stat().st_size-tail
+   assert tail>0 and os.preadv(fd,[buf],off)==tail
+   with artifact.open('rb') as f:
+    f.seek(off);assert buf[:tail]==f.read()
+   direct_eof[artifact.name]={'fd_flags':flags,'tail_bytes':tail}
+ finally:os.close(fd)
+# Standard ordinary Tiny output remains exact.
+tiny_standard=cli('generate',*base,'--ids',1).stdout
+tiny_direct=cli('generate',*base,'--load-mode','direct','--ids',1)
+tdr=receipt(tiny_direct);assert tiny_direct.stdout==tiny_standard and tdr['direct_fd_flag_verified'] and tdr['immutable_kernel_seals'] and tdr['direct_copy_bytes']==tiny.stat().st_size
+with tempfile.TemporaryDirectory(prefix='altra-direct-refuse-') as td:
+ path=pathlib.Path(td)/'link.gguf';path.symlink_to(tiny)
+ bad=base.copy();bad[1]=path;assert not cli('generate',*bad,'--load-mode','direct','--ids',1,code=2).stdout
+ bad=base.copy();bad[3]='0'*64;assert not cli('generate',*bad,'--load-mode','direct','--ids',1,code=2).stdout
+ # Wrong size/truncated and malformed metadata fail closed.
+ path=pathlib.Path(td)/'bad.gguf'
+ path.write_bytes(b'GGUF'+bytes(128))
+ bad=base.copy();bad[1]=path
+ assert not cli('generate',*bad,'--load-mode','direct','--ids',1,code=2).stdout
+
 # Wrong full artifact identity fails before output, no fallback.
 bad=qbase.copy();bad[3]='0'*64;assert not cli('generate',*bad,'--load-mode','read','--ids',9707,code=2).stdout
 assert digest(tiny)==ts and digest(qwen)==qs
-print(json.dumps({'status':'passed','binary_sha256':digest(b),'tiny_sha256':ts,'qwen_sha256':qs,'actual_small_file_mlock':lock,'full_tiny_mlock_qualified':locked_full,'observed_soft_limit_bytes':lim,'full_model_zero_limit_refused':True,'qwen_actual_mmap':results['mmap'],'qwen_actual_sealed_read':results['read'],'exact_qwen_output':standard,'one_byte_under_cap_precontent_refusals':2,'direct_io_qualified':False,'model_files_unchanged':True}))
+print(json.dumps({'status':'passed','binary_sha256':digest(b),'tiny_sha256':ts,'qwen_sha256':qs,'actual_small_file_mlock':lock,'full_tiny_mlock_qualified':locked_full,'observed_soft_limit_bytes':lim,'full_model_zero_limit_refused':True,'qwen_actual_mmap':results['mmap'],'qwen_actual_sealed_read':results['read'],'exact_qwen_output':standard,'one_byte_under_cap_precontent_refusals':3,'direct_io_qualified':True,'actual_qwen_direct':results['direct'],'actual_tiny_direct':tdr,'independent_aligned_eof':direct_eof,'direct_symlink_digest_malformed_refused':True,'physical_cache_bypass_measured':False,'model_files_unchanged':True}))

@@ -15,7 +15,7 @@ class InventoryTests(unittest.TestCase):
     def test_mutations(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td)
-            for file in [*dep.LICENSES,"package.blood","sdk/python/pyproject.toml","sdk/python/build-requirements.lock","tests/reference-oracle-requirements.lock","tests/unigram-reference-requirements.lock","tests/jsonschema-requirements.lock"]:
+            for file in [*dep.LICENSES,"package.blood","sdk/python/pyproject.toml","sdk/python/build-requirements.lock","tests/reference-oracle-requirements.lock","tests/unigram-reference-requirements.lock","tests/jsonschema-requirements.lock","tests/upstream-sdk-requirements.lock","docs/upstream-sdk-wheel-lock.json"]:
                 f=p/file;f.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/file,f)
             shutil.copytree(ROOT/".github/workflows",p/".github/workflows")
             f=p/".github/workflows/native-ci.yml"
@@ -44,6 +44,10 @@ class InventoryTests(unittest.TestCase):
             schema.write_text(schema_original.replace("jsonschema==4.26.0","jsonschema==4.26.1"))
             with self.assertRaises(ValueError):dep.inventory(p)
             schema.write_text(schema_original)
+            upstream=p/"tests/upstream-sdk-requirements.lock"; upstream_original=upstream.read_text()
+            upstream.write_text(upstream_original.replace("openai==3.77.0","openai==3.77.1"))
+            with self.assertRaises(ValueError):dep.inventory(p)
+            upstream.write_text(upstream_original)
             f=p/"sdk/python/pyproject.toml";f.write_text(f.read_text().replace("dependencies = []",'dependencies = ["torch"]'))
             with self.assertRaises(ValueError):dep.inventory(p)
     def test_metadata(self):
