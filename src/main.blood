@@ -152,7 +152,7 @@ Usage:
   altra sandbox-probe <absolute disposable readable file>
   altra cpu-topology
   altra process-isa-check <baseline|sse4|avx|avx2|v3>
-  altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19|win-below-normal|win-lowest> <backend:cpu> <device:cpu> <generate raw-ID options...>
+  altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19|sched-batch|sched-idle|win-below-normal|win-lowest> <backend:cpu> <device:cpu> <generate raw-ID options...>
   altra host-memory-probe
   altra windows-job-probe  # explicit current immediate read-only job controls
   altra host-session-proof
@@ -334,6 +334,10 @@ Usage:
   altra verify-split <first shard.gguf>
   altra inspect-safetensors <model.safetensors>
   altra inspect-hf-import <absolute local bundle directory> <absolute manifest JSON> <expected manifest SHA> <max total bytes>
+  altra nf4-project <owner-pinned projection.safetensors> <bundle SHA> <new partial.gguf>
+  altra vlm-project-sample <publisher header> <config> <connector range> <new sidecar.gguf>
+  altra vlm-project <official model.safetensors> <publisher SHA> <config> <new sidecar.gguf>
+  altra vlm-connector-run <sidecar.gguf> <sidecar SHA> <hidden-f32le-file> <input SHA> <4|8>
   altra fp8-inspect <publisher header prefix> <publisher config>
   altra fp8-sample <header prefix> <config> <weight range> <scale range> <new partial.gguf>
   altra fp8-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
@@ -361,9 +365,10 @@ Usage:
   altra llama-help
   altra lfm-role-audit <official-model.gguf> <trusted SHA>
   altra moe-role-audit <official-model.gguf> <trusted SHA>
+  altra qwen3-ud-run-ids-haswell <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
   altra qwen3-ud-run-ids-contract <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
-  altra qwen3-ud-fixed-trace <exact published UD GGUF> <SHA> <q8k-generic|q8k-contract>
-  altra qwen3-ud-score-ids <exact published UD GGUF> <SHA> <context 1..128> <scalar|q8k-generic|q8k-contract> <IDs...>
+  altra qwen3-ud-fixed-trace <exact published UD GGUF> <SHA> <q8k-generic|q8k-contract|q8k-haswell>
+  altra qwen3-ud-score-ids <exact published UD GGUF> <SHA> <context 1..128> <scalar|q8k-generic|q8k-contract|q8k-haswell> <IDs...>
   altra qwen3-ud-run-ids-q8k <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
   altra qwen3-ud-role-audit <exact published UD GGUF> <SHA> <context 1..128>
   altra qwen3-ud-run-ids <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
@@ -415,7 +420,7 @@ Usage:
   altra llama-kv-block-run <model> <SHA> <context> <steps> <K> <V> <IDs...>
   altra llama-kv-block-range <model> <SHA> <context> 1 <K> <V> <exact context IDs...>
   altra llama-kv-block-compare <model> <SHA> <context> <steps> <K> <V> <IDs...>
-  altra kv-block-codec <kv-q8-block32|kv-q4-block32> <f32-bits...>
+  altra kv-block-codec <kv-q8-block32|kv-q4-block32|kv-q8-block8-mse> <f32-bits...>
   altra llama-kv-run-ids <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
   altra llama-kv-compare <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
   altra kv-precision-codec <f16|bf16> <decimal FP32 bit words...>
@@ -1498,10 +1503,11 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="lfm-role-audit"&&args.len()==3{return altra.lfm.role_audit(args[1],args[2])?}
         if args[0]=="moe-role-audit"&&args.len()==3{return altra.moerun.role_audit(args[1],args[2])?}
         if args[0]=="qwen3-ud-role-audit"&&args.len()==4{return altra.llama_dense_cli.ud_import(args[1],args[2],std.num.parse_u64(args[3])??0,0,[],true)?}
-        if args[0]=="qwen3-ud-score-ids"&&args.len()>=6&&(args[4]=="scalar"||args[4]=="q8k-generic"||args[4]=="q8k-contract"){return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,0,args[5..args.len()],false,args[4]=="q8k-generic",true,args[4]=="q8k-contract")?}
-        if args[0]=="qwen3-ud-run-ids-q8k"&&args.len()>=6{return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false,true,false,false)?}
-        if args[0]=="qwen3-ud-run-ids-contract"&&args.len()>=6{return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false,false,false,true)?}
-        if args[0]=="qwen3-ud-fixed-trace"&&args.len()==4&&(args[3]=="q8k-generic"||args[3]=="q8k-contract"){return altra.llama_dense.ud_fixed_trace(args[1],args[2],args[3]=="q8k-contract")?}
+        if args[0]=="qwen3-ud-score-ids"&&args.len()>=6&&(args[4]=="scalar"||args[4]=="q8k-generic"||args[4]=="q8k-contract"||args[4]=="q8k-haswell"){return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,0,args[5..args.len()],false,args[4]=="q8k-generic",true,args[4]=="q8k-contract",args[4]=="q8k-haswell")?}
+        if args[0]=="qwen3-ud-run-ids-q8k"&&args.len()>=6{return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false,true,false,false,false)?}
+        if args[0]=="qwen3-ud-run-ids-contract"&&args.len()>=6{return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false,false,false,true,false)?}
+        if args[0]=="qwen3-ud-run-ids-haswell"&&args.len()>=6{return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false,false,false,false,true)?}
+        if args[0]=="qwen3-ud-fixed-trace"&&args.len()==4&&(args[3]=="q8k-generic"||args[3]=="q8k-contract"||args[3]=="q8k-haswell"){return altra.llama_dense.ud_fixed_trace(args[1],args[2],args[3])?}
         if args[0]=="qwen3-ud-run-ids"&&args.len()>=6{return altra.llama_dense_cli.ud_import(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false)?}
         if args[0]=="llama-role-audit"&&args.len()==4{return altra.llama_dense_cli.role_audit(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="numerical-generate"{return altra.llama_dense.numerical_policy(args[1..args.len()])?}
@@ -1510,6 +1516,10 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
         if args[0]=="llama-model-probe" && args.len()==3{return altra.llama_dense_cli.probe(args[1],std.num.parse_u64(args[2])??0)?}
+        if args[0]=="nf4-project"{return altra.hf_import.nf4_project(args[1..args.len()])?}
+        if args[0]=="vlm-project-sample"{return altra.hf_import.vlm_project_sample(args[1..args.len()])?}
+        if args[0]=="vlm-project"{return altra.hf_import.vlm_project(args[1..args.len()])?}
+        if args[0]=="vlm-connector-run"{return altra.hf_import.vlm_connector_run(args[1..args.len()])?}
         if args[0]=="fp8-inspect"{return altra.hf_import.fp8_inspect(args[1..args.len()])?}
         if args[0]=="fp8-sample"{return altra.hf_import.fp8_sample(args[1..args.len()])?}
         if args[0]=="fp8-project"{return altra.hf_import.fp8_project(args[1..args.len()])?}

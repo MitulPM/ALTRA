@@ -13,6 +13,8 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/model.safetensors": ("74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e","Apache-2.0 publisher model card; no bundled weights","optional exact publisher BF16 auxiliary connector qualification, not VLM inference"),
+    "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/config.json": ("b70fb4bfde88df9eeebc9d8ff523733b8bf70d6c9b06c610325960e06ae9db52","Apache-2.0 publisher model card","qualification metadata only"),
     "https://huggingface.co/allenai/OLMo-2-0425-1B-GGUF/resolve/d4cd762e4f991e42421f5340290afeff8c5ff146/OLMo-2-0425-1B-Q4_K_M.gguf": ("ba60879f11e0beeea54027ba1ccb9cd1485aa0d822f563cc611b48a53e227c0d","Apache-2.0 publisher model card; no bundled weights","exact official OLMo2 1B native raw CPU qualification"),
     "https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/e9eb7109c8415b16669bb0a2207c151babc4d18a/granite-4.0-350m-Q8_0.gguf": ("9595dafb4ed15aa02512c8ea26188744192a6f09530eae0a2747bd3ada96cd36","Apache-2.0 publisher model card; no bundled weights","exact official Granite 4.0 350M native raw CPU qualification"),
     "https://huggingface.co/Qwen/Qwen3-0.6B-FP8/resolve/e5be08033360965ceca7b0ffd72d521a51331ce0/config.json": ("06cfd761f687dc74c366a546949c2896b18854a647dac9ea6e43b849d57dbd47","Apache-2.0 publisher model card","qualification metadata only"),
@@ -196,6 +198,53 @@ def reviewed_nix_oci(root):
     for workflow in NIX_OCI["workflows"]:
         if not re.search(r"(?m)^\s*python3\s+tests/verify_nix_local\.py\s+--patcher\s",(root/workflow).read_text()):raise ValueError("Review Nix invocation")
     return NIX_OCI.copy()
+AIDER_OCI = {**OPENCODE_OCI,
+    "scope":"optional hosted disposable nonroot network-none Aider named-host qualification only; no bundled runtime",
+    "script":"tests/verify_aider_docker.py","workflows":[".github/workflows/aider-docker-qualification.yml"],
+}
+FULL_MLOCK_OCI = {**OPENCODE_OCI,
+    "scope":"optional hosted disposable nonroot full Tiny model mlock qualification only; no bundled runtime or host resource mutation",
+    "script":"tests/verify_full_model_mlock.py","workflows":[".github/workflows/full-model-mlock-qualification.yml"],"pin_location":"workflow",
+}
+AIDER_RELEASE = {"requirement":"aider-chat==0.86.2","sha256":"64f6a0c66c9f4633ad9f479bca3e64ebcba02b9da03c6b604b74a44736b2416e","license":"Apache-2.0 upstream release classifier; bundled/transitive wheel notices not independently qualified","scope":"optional hosted actual Aider named-host witness only; no runtime dependency or redistribution","official_wheel_url":"https://files.pythonhosted.org/packages/75/f7/e20749d9a510673e7adf910b005e3efe4ceaf9c194f1dd40d6931a3f34b9/aider_chat-0.86.2-py3-none-any.whl"}
+AIDER_METADATA = {"file":"docs/aider-official-metadata.json","sha256":"b5af877917d9b97c16af26552521b0a0f1642ca3e6c386f8616d3df1ac63f3ef","metadata_url":"https://pypi.org/pypi/aider-chat/0.86.2/json","requires_dist_entries":301,"scope":"exact publisher release requirement metadata; platform-applicable wheels resolved from official PyPI exact declared versions and digest-verified during hosted witness; full selected wheel lock and pip check receipt are per-run evidence, not pre-reviewed wheel hashes, complete advisory coverage, license SBOM or runtime dependency","transitive_wheel_hashes_pre_reviewed":False,"advisory_coverage_guaranteed":False}
+def reviewed_aider_release(root):
+    raw=(root/AIDER_METADATA["file"]).read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=AIDER_METADATA["sha256"]:raise ValueError("Review changed Aider publisher metadata")
+    md=json.loads(raw)
+    if md["project"]!="aider-chat" or md["version"]!="0.86.2" or len(md["requires_dist"])!=AIDER_METADATA["requires_dist_entries"]:raise ValueError("Review changed Aider release requirements")
+    matches=[x for x in md["official_files"] if x["packagetype"]=="bdist_wheel"] if "official_files" in md else []
+    if len(matches)!=1 or matches[0]["url"]!=AIDER_RELEASE["official_wheel_url"] or matches[0]["digests"]["sha256"]!=AIDER_RELEASE["sha256"]:raise ValueError("Review changed Aider official wheel identity")
+    parsed=ast.parse((root/"tests/prepare_aider_wheelhouse.py").read_text());values={}
+    for node in parsed.body:
+        if isinstance(node,ast.Assign):
+            for target in node.targets:
+                if isinstance(target,ast.Name) and target.id in ("VERSION","AIDER_SHA"):
+                    if target.id in values:raise ValueError("Review duplicate Aider pin")
+                    values[target.id]=ast.literal_eval(node.value)
+    if values!={"VERSION":"0.86.2","AIDER_SHA":AIDER_RELEASE["sha256"]}:raise ValueError("Review changed Aider wheelhouse pin")
+    flow=(root/AIDER_OCI["workflows"][0]).read_text()
+    if "tests/prepare_aider_wheelhouse.py docs/aider-official-metadata.json" not in flow or not re.search(r"(?m)^\s*python3\s+tests/verify_aider_docker\.py\s+--inputs\s",flow):raise ValueError("Review changed Aider hosted witness invocation")
+    return AIDER_RELEASE.copy(),AIDER_METADATA.copy()
+def reviewed_aider_oci(root):
+    parsed=ast.parse((root/AIDER_OCI["script"]).read_text());values={}
+    for node in parsed.body:
+        if isinstance(node,ast.Assign):
+            for target in node.targets:
+                if isinstance(target,ast.Name) and target.id in ("IMAGE","IMAGE_ID"):
+                    if target.id in values:raise ValueError("Review duplicate Aider OCI pin")
+                    values[target.id]=ast.literal_eval(node.value)
+    if values!={"IMAGE":AIDER_OCI["image"],"IMAGE_ID":"sha256:"+AIDER_OCI["config_sha256"]}:raise ValueError("Review changed official Aider qualification OCI pin")
+    flow=(root/AIDER_OCI["workflows"][0]).read_text()
+    if not re.search(r"(?m)^\s*python3\s+tests/verify_aider_docker\.py\s+--inputs\s",flow):raise ValueError("Review changed Aider OCI invocation")
+    return AIDER_OCI.copy()
+def reviewed_mlock_oci(root):
+    x=FULL_MLOCK_OCI;flow=(root/x["workflows"][0]).read_text()
+    if not re.search(r"(?m)^\s*image="+re.escape(x["image"])+r"\s*$",flow) or ('test "$(docker image inspect "$image" --format \'{{.Id}}\')" = sha256:'+x["config_sha256"]) not in flow:raise ValueError("Review changed full-model mlock OCI pin")
+    if not (root/x["script"]).is_file():raise ValueError("Missing mlock qualification script")
+    for fragment in ("docker run --rm --platform linux/amd64 --network none --cgroupns private","--ulimit memlock=67108864:67108864","--read-only --cap-drop ALL","--security-opt no-new-privileges","python3 -u /repo/tests/verify_full_model_mlock.py --binary /inputs/altra --tiny /inputs/tiny.gguf --output /evidence/result.json"):
+        if fragment not in flow:raise ValueError("Review changed mlock OCI qualification invocation")
+    return x.copy()
 def reviewed_oci_images(root):
     path=root/ARCH_OCI["script"]
     source=ast.parse(path.read_text(encoding="utf-8"),filename=str(path))
@@ -242,7 +291,24 @@ def reviewed_oci_images(root):
     for workflow in CODEX_OCI["workflows"]:
         if not re.search(r"(?m)^\s*python3\s+tests/verify_codex_docker\.py\s+--inputs\s",(root/workflow).read_text()):
             raise ValueError("Review changed hosted Codex Docker qualification invocation")
-    return [ARCH_OCI.copy(),OPENCODE_OCI.copy(),reviewed_fedora_oci(root),CODEX_OCI.copy(),reviewed_nix_oci(root)]
+    return [ARCH_OCI.copy(),OPENCODE_OCI.copy(),reviewed_fedora_oci(root),CODEX_OCI.copy(),reviewed_nix_oci(root),reviewed_aider_oci(root),reviewed_mlock_oci(root)]
+
+# Optional exact official CPU NF4 oracle wheel pins. The +cpu wheel is
+# not an exact PyPI ecosystem coordinate; keep it separate from queried pins.
+BNB_CPU_PINS = [{'requirement': 'filelock==4.7.0', 'sha256': '4683ff145006a0a568ae9ebcacedab5b7c36974ff1852beb8d24eb543b68769b', 'license': 'MIT', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'typing-extensions==4.15.0', 'sha256': 'f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548', 'license': 'PSF-2.0', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'sympy==1.14.0', 'sha256': 'e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5', 'license': 'BSD-3-Clause', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'mpmath==1.3.0', 'sha256': 'a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c', 'license': 'BSD-3-Clause', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'networkx==3.6', 'sha256': 'cdb395b105806062473d3be36458d8f1459a4e4b98e236a66c3a48996e07684f', 'license': 'BSD-3-Clause', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'jinja2==3.1.6', 'sha256': '85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67', 'license': 'BSD-3-Clause', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'markupsafe==3.0.3', 'sha256': 'd6dd0be5b5b189d31db7cda48b91d7e0a9795f31430b7f271219ab30f1d3ac9d', 'license': 'BSD-3-Clause', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'fsspec==2026.9.0', 'sha256': '8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f', 'license': 'BSD-3-Clause', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'setuptools==84.2.1', 'sha256': 'ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2', 'license': 'MIT', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'packaging==25.0', 'sha256': '29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484', 'license': 'Apache-2.0 OR BSD-2-Clause', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'numpy==2.3.5', 'sha256': '0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28', 'license': 'BSD-3-Clause plus bundled wheel notices', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine'}, {'requirement': 'bitsandbytes==0.51.0', 'sha256': '9ba3e1fdb5744408447501cdd47f65a348fe32701f4e93dc15e4896bff678fe4', 'license': 'MIT; native wheel notices not independently qualified', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine', 'official_wheel_url': 'https://files.pythonhosted.org/packages/e8/15/89ced4ff66a257326286e1bc0e95066d880fb468c3d376dbbec6300745bf/bitsandbytes-0.51.0-py3-none-manylinux_2_24_x86_64.whl'}]
+BNB_TORCH_CPU = {'requirement': 'torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.16.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl', 'version': '2.16.0+cpu', 'sha256': '3fbb45061f100b1ecc181ae0f4cae84f485569b51b59d069dff1127e2afb199e', 'license': 'Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND Zlib (official CPU wheel metadata)', 'scope': 'optional hosted actual CPU NF4 quantizer oracle only; no bundled runtime, no external package required by native engine', 'advisory_coordinate': None, 'upstream_candidate': {'package': {'ecosystem': 'PyPI', 'name': 'torch'}, 'version': '2.16.0'}, 'coverage_guaranteed': False}
+
+def reviewed_bnb_cpu(root):
+    expected=[f"{x['requirement']} --hash=sha256:{x['sha256']}" for x in BNB_CPU_PINS[:-1]]
+    expected.append(f"{BNB_TORCH_CPU['requirement']} --hash=sha256:{BNB_TORCH_CPU['sha256']}")
+    b=BNB_CPU_PINS[-1]
+    expected.append(f"bitsandbytes @ {b['official_wheel_url']} --hash=sha256:{b['sha256']}")
+    actual=(root/"tests/bnb-cpu-oracle-requirements.lock").read_text().splitlines()
+    if actual!=expected:raise ValueError("Review changed optional BNB CPU oracle pin")
+    workflow=(root/".github/workflows/bnb-nf4-qualification.yml").read_text()
+    for command in ("--no-deps --only-binary=:all: --require-hashes -r tests/bnb-cpu-oracle-requirements.lock",'-m pip check','tests/verify_bnb_nf4.py --binary'):
+        if command not in workflow:raise ValueError("Review changed hosted BNB CPU qualification invocation")
+    return BNB_CPU_PINS,BNB_TORCH_CPU
 
 def inventory(root):
     root = pathlib.Path(root)
@@ -346,6 +412,8 @@ def inventory(root):
     browser_ui_wheels=json.loads((root/"docs/catalog-ui-browser-wheel-lock.json").read_text())
     if len(browser_ui_wheels)!=len(browser_ui_pins) or any(y["project"]+"=="+y["version"]!=x["requirement"] or y["sha256"]!=x["sha256"] or y["license"]!=x["license"] or not y["url"].startswith("https://files.pythonhosted.org/") or y["metadata_url"]!=f"https://pypi.org/pypi/{y['project']}/{y['version']}/json" for x,y in zip(browser_ui_pins,browser_ui_wheels)):raise ValueError("Catalog UI browser wheel metadata mismatch")
     if (root/"tests/catalog-ui-browser-requirements.lock").read_text().splitlines()!=[f"{x['requirement']} --hash=sha256:{x['sha256']}" for x in browser_ui_pins]:raise ValueError("Catalog UI browser wheel lock mismatch")
+    bnb_pins,bnb_torch=reviewed_bnb_cpu(root)
+    aider_release,aider_metadata=reviewed_aider_release(root)
     return {"schema":1,"scope":"repository-declared dependencies, source attribution and direct CI qualification inputs",
             "runtime":{"engine":"BLOOD 0.0.28","native_external_packages":[],
                        "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
@@ -354,7 +422,7 @@ def inventory(root):
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
             "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],"unigram_reference_test_only":[unigram_pin],"jsonschema_test_only":schema_pins,"upstream_sdk_optional_test_only":upstream_sdk_pins,
-                     "catalog_ui_browser_optional_test_only":browser_ui_pins,"jinja_oracle_optional_test_only":jinja_pins,"langchain_optional_wheel_pins":langchain_pins,
+                     "catalog_ui_browser_optional_test_only":browser_ui_pins,"bnb_cpu_optional_test_only":bnb_pins,"bnb_torch_cpu_optional_wheel":bnb_torch,"aider_optional_release_pin":[aider_release],"aider_dynamic_wheelhouse_metadata":aider_metadata,"jinja_oracle_optional_test_only":jinja_pins,"langchain_optional_wheel_pins":langchain_pins,
                      "llamaindex_optional_wheel_pins":llamaindex_pins,"llamaindex_optional_witness":{"files":llamaindex_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "langchain_optional_witness":{"files":langchain_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "optional_local_signing":"system OpenSSL Ed25519 signature creation only when explicitly provided a private local key; native BLOOD verifies detached signature; no key bundled, no release publishing",

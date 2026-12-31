@@ -1,0 +1,55 @@
+name: Exact SmolVLM 256M publisher BF16 connector auxiliary conversion
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - src/hf_vlm_projector.blood
+      - src/hf_gptq_exact.blood
+      - src/hf_import.blood
+      - tests/verify_vlm_connector.py
+      - .github/workflows/vlm-connector-qualification.yml
+permissions:
+  contents: read
+jobs:
+  vlm-connector:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned compiler and exact official SmolVLM author checkpoint/config
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          tool="$RUNNER_TEMP/blood"
+          mkdir "$tool"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$tool"
+          "$tool/blood" build -o "$RUNNER_TEMP/altra"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/model.safetensors' -o "$RUNNER_TEMP/model.safetensors"
+          echo "74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e  $RUNNER_TEMP/model.safetensors" | sha256sum -c -
+          test "$(stat -c %s "$RUNNER_TEMP/model.safetensors")" = 513028808
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/config.json' -o "$RUNNER_TEMP/config.json"
+          echo "b70fb4bfde88df9eeebc9d8ff523733b8bf70d6c9b06c610325960e06ae9db52  $RUNNER_TEMP/config.json" | sha256sum -c -
+          python3.12 -m venv "$RUNNER_TEMP/oracle"
+          "$RUNNER_TEMP/oracle/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/reference-oracle-requirements.lock
+          "$RUNNER_TEMP/oracle/bin/python" tests/verify_vlm_connector.py --binary "$RUNNER_TEMP/altra" --config "$RUNNER_TEMP/config.json" --full-source "$RUNNER_TEMP/model.safetensors" --output "$RUNNER_TEMP/vlm-connector.json"
+      - name: Retain exact outcome including held quality
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vlm-connector-reference
+          path: ${{ runner.temp }}/vlm-connector.json
+          if-no-files-found: warn

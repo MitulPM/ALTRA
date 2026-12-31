@@ -70,3 +70,47 @@ A successful native answer would establish a narrow real Aider read-only
 local workflow; a provider schema or context refusal would instead
 identify the actual adapter gap. General named-host compatibility remains
 partial until real external harnesses are qualified.
+
+## Disposable hosted offline install and exact wire witness
+
+The separate workflow `.github/workflows/aider-docker-qualification.yml`
+prepares actual official wheel data for the frozen Aider release and all
+107 applicable CPython 3.12/Linux dependency requirements (108 distributions
+including Aider). It compares the main release metadata with the tracked
+publisher record; every selected non-yanked wheel must have compatible
+Python/ABI/platform tags, an exact pinned version, a files.pythonhosted.org
+HTTPS URL, byte count and publisher SHA-256 from the official PyPI release
+endpoint. Redirects, source distributions, extra unpinned dependencies and
+oversized wheelhouses are refused. The completed wheel lock is retained,
+not the packages themselves. Package acquisition is not installation,
+runtime qualification, or vulnerability clearance.
+
+The runner separately proves the same freshly built native Qwen binary and
+exact model on the 481-token no-head prefill workflow. The nonroot Docker
+container rechecks that receipt and model/binary identity before offline
+wheel installation and `pip check`. Its official Python 3.12.16 image
+manifest/configuration are the reviewed exact pins from the OpenCode
+qualification. Root and input mounts are read-only, capability set empty,
+NNP enabled and real network isolation verified. A bounded disposable
+runtime tmpfs permits loading the official native Python wheel libraries;
+there is no host home, repository or credential mount.
+
+The existing official Aider `--chat-mode ask --no-git --no-stream --read`
+attachment workflow runs through the stricter 768-token ALTRA profile only
+after the same-build proof. The actual provider request is never rewritten;
+model, auth, route, declared tools and stream mode remain guarded, and
+native parser constraints are authoritative. A bounded handler drain
+distinguishes a delivered response before actual CLI exit from a late
+diagnostic result. Acceptance requires actual successful native HTTP,
+native prompt/usage agreement, actual CLI exit zero and visible answer 7,
+unchanged public canary, zero audit refusals, and no tools or fallback.
+The hook is still defense in depth, not an OS security boundary.
+
+This is a prepared hosted witness, not a claim of Aider operation. A
+missing compatible publisher wheel, inconsistent dependency closure,
+startup/ABI refusal, actual unsupported provider request, deadline or
+answer mismatch remains a material held result. No named-host write/tool
+qualification, broader model support, package redistribution, or release
+trust claim follows from a passing read-only fixture.
+
+Security qualification note (S75): the actual exact top-level `aider-chat==0.86.2` OSV response has four active advisory IDs representing two CVEs ([receipt](evidence/aider-s75-osv-single.json)); GitHub advisory records identify [architect-mode code injection](https://github.com/advisories/GHSA-7w7m-v5vp-w699) and [AWS metadata SSRF](https://github.com/advisories/GHSA-hchg-qm84-cj9p), with no patched version reported. This historical compatibility witness is confined to isolated read-only ask mode, synthetic fixture data, no credentials, network-none, no architect mode or cloud fallback. The external client and its dynamically resolved wheel closure are not a security-qualified or bundled ALTRA dependency, nor a recommendation for use on owner repositories.

@@ -265,9 +265,9 @@ pub fn importance_iq13(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {s
 pub fn ud_import(path:str,expected:str,capacity:u64,steps:u64,raw:[str],audit:bool)->u8
     needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
     fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.cpu.CpuError,altra.kv.Error}{
-    ud_candidate(path,expected,capacity,steps,raw,audit,false,false,false)?
+    ud_candidate(path,expected,capacity,steps,raw,audit,false,false,false,false)?
 }
-pub fn ud_candidate(path:str,expected:str,capacity:u64,steps:u64,raw:[str],audit:bool,q8k:bool,score:bool,contract:bool)->u8
+pub fn ud_candidate(path:str,expected:str,capacity:u64,steps:u64,raw:[str],audit:bool,q8k:bool,score:bool,contract:bool,haswell:bool)->u8
     needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
     fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.cpu.CpuError,altra.kv.Error}{
     if expected!=altra.llama_dense.qwen3_ud_sha()||capacity==0||capacity>128||(!audit&&(raw.len()==0||raw.len()>capacity||(!score&&(steps==0||steps>8||steps>capacity-raw.len())))){return 2}
@@ -283,7 +283,7 @@ pub fn ud_candidate(path:str,expected:str,capacity:u64,steps:u64,raw:[str],audit
         return 0
     }
     let eos=altra.llama_dense.shape(p).eos
-    let r=if contract{altra.llama_dense.start_ud_q8k_contract(move p)?}else if q8k{altra.llama_dense.start_ud_q8k(move p)?}else{altra.llama_dense.start(move p,.Scalar)?}
+    let r=if haswell{altra.llama_dense.start_ud_q8k_haswell(move p)?}else if contract{altra.llama_dense.start_ud_q8k_contract(move p)?}else if q8k{altra.llama_dense.start_ud_q8k(move p)?}else{altra.llama_dense.start(move p,.Scalar)?}
     defer{let _:Option<()>=try altra.llama_dense.runtime_close(move r)}
     let logits=Vec.new<f32>()
     for t in ids{logits=altra.llama_dense.step(mut r,t)?}

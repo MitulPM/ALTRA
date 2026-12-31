@@ -2,33 +2,50 @@ namespace altra.kv
 // Symmetric native block32 KV payload (NOT GGML weight encoding).
 // Unsigned codes offset by 127/7; unused top code is never emitted.
 pub struct BlockEncoding{pub packed:Vec<u8>,pub scales:Vec<f32>}
+// Candidate-specific deterministic F32 reconstruction loss in f64.
+// Original range scale wins ties; the LS refit cannot worsen this objective.
+priv fn q8_code(x:f32,d:f32)->f32{std.num.max(-127.0,std.num.min(127.0,std.f32.round(x/d)))}
+priv fn q8_loss(x:[f32],d:f32)->f64{
+    let loss:f64=0.0;for v in x{let e=v.to_f64()-(q8_code(v,d)*d).to_f64();loss+=e*e};loss
+}
+priv fn q8_mse_scale(x:[f32],initial:f32)->f32{
+    let xy:f64=0.0;let xx:f64=0.0
+    for v in x{let q=q8_code(v,initial).to_f64();xy+=q*v.to_f64();xx+=q*q}
+    if xx==0.0{return initial}
+    let d=(xy/xx).to_f32()
+    if !std.f32.is_finite(d)||d<=0.0{return initial}
+    if q8_loss(x,d)<q8_loss(x,initial){d}else{initial}
+}
 pub fn block_encode(x:[f32],p:Precision)->BlockEncoding fails {Error}{
-    if !is_block(p)||x.len()==0||x.len()%32!=0||x.len()>8192{fail .Shape}
-    let limit=if p==.Q8Block{127.0f32}else{7.0f32}
+    let width=block_width(p)
+    if !is_block(p)||x.len()==0||x.len()%width!=0||x.len()>8192{fail .Shape}
+    let limit=if p!=.Q4Block{127.0f32}else{7.0f32}
     let packed=Vec.new<u8>();let scales=Vec.new<f32>()
-    for block in 0..x.len()/32{
+    for block in 0..x.len()/width{
         let high=0.0f32
-        for i in 0..32{let v=x[block*32+i];if !std.f32.is_finite(v){fail .NonFinite};high=std.num.max(high,std.f32.abs(v))}
-        let scale=if high==0.0{1.0}else{high/limit}
+        for i in 0..width{let v=x[block*width+i];if !std.f32.is_finite(v){fail .NonFinite};high=std.num.max(high,std.f32.abs(v))}
+        let initial=if high==0.0{1.0}else{high/limit}
+        let scale=if p==.Q8Block8Mse&&std.f32.is_finite(initial)&&initial>0.0{q8_mse_scale(x[block*width..(block+1)*width],initial)}else{initial}
         if !std.f32.is_finite(scale)||scale<=0.0{fail .NonFinite}
         scales.push(scale)
         let low:u8=0
-        for i in 0..32{
-            let v=std.num.max(-limit,std.num.min(limit,std.f32.round(x[block*32+i]/scale)))
+        for i in 0..width{
+            let v=std.num.max(-limit,std.num.min(limit,std.f32.round(x[block*width+i]/scale)))
             let code=(v.to_i32()+limit.to_i32()).to_u8()
-            if p==.Q8Block{packed.push(code)}else if i%2==0{low=code}else{packed.push(low|code<<4)}
+            if p!=.Q4Block{packed.push(code)}else if i%2==0{low=code}else{packed.push(low|code<<4)}
         }
     }
     BlockEncoding{packed:move packed,scales:move scales}
 }
 pub fn block_decode_part(packed:[u8],scales:[f32],offset:u64,count:u64,p:Precision)->Vec<f32> fails {Error}{
-    if !is_block(p)||count==0||offset>scales.len()*32||count>scales.len()*32-offset||packed.len()!=block_packed(p,scales.len()*32){fail .Shape}
+    let width=block_width(p)
+    if !is_block(p)||count==0||offset>scales.len()*width||count>scales.len()*width-offset||packed.len()!=block_packed(p,scales.len()*width){fail .Shape}
     let out=Vec.new<f32>()
-    let limit=if p==.Q8Block{127i32}else{7i32}
+    let limit=if p!=.Q4Block{127i32}else{7i32}
     for j in offset..offset+count{
-        let code=if p==.Q8Block{packed[j]}else if j%2==0{packed[j/2]&15}else{packed[j/2]>>4}
+        let code=if p!=.Q4Block{packed[j]}else if j%2==0{packed[j/2]&15}else{packed[j/2]>>4}
         if code.to_i32()>limit*2{fail .Shape}
-        let scale=scales[j/32]
+        let scale=scales[j/width]
         if !std.f32.is_finite(scale)||scale<=0.0{fail .NonFinite}
         let v=(code.to_i32()-limit).to_f32()*scale
         if !std.f32.is_finite(v){fail .NonFinite}
@@ -47,4 +64,17 @@ test "native block KV stores actual packed payload with separate scales and exac
     assert s.pages[0].k.len()==0&&s.pages[0].v.len()==0&&s.pages[0].k16.len()==0
     assert (try copy_prefix_as(s,17,17,.Q4Block,.Q8Block)).is_err()
     assert key_decoded(s,0,16)?==key_decoded(c,0,16)?
+}
+
+test "block8 refit precision independent pages, exact prefix and no full shadow"{
+    let p=Precision.Q8Block8Mse
+    let a=Vec.filled<f32>(32,0.0);for i in 0..32{a[i]=((i*17%41).to_f32()-21.0)/13.0}
+    let s=new_typed(2,32,17,p,.F32)?
+    for i in 0..17{ensure(mut s,i)?;write(mut s,0,i,a,a)?;write(mut s,1,i,a,a)?}
+    assert reserved_bytes(s)==2*2*16*(32+4*4+32*4)&&allocated_payload_bytes(s)==reserved_bytes(s)
+    assert s.pages[0].k.is_empty()&&s.pages[0].k16.is_empty()&&s.pages[0].ks.len()==2*16*4
+    let c=copy_prefix(s,17,17)?
+    assert raw_payload_digest(c)==raw_payload_digest(s)
+    assert key_part_decoded(c,1,16,6,12)?==key_decoded(s,1,16)?[6..18]
+    assert (try copy_prefix_as(s,17,17,.Q8Block,.F32)).is_err()
 }

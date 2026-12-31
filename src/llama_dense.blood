@@ -492,6 +492,7 @@ priv struct State {
     priv identity:[u8;32]
     priv mode:Mode
     priv ud_q8k:bool
+    priv ud_haswell:bool
     priv comparator_swiglu:bool
     priv comparator_avx2:bool
     priv grouped_attention:bool
@@ -513,7 +514,7 @@ priv fn state_for_precision(g:Graph,identity:[u8;32],capacity:u64,mode:Mode,kt:a
     if (mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4) && !g.q8_only{fail Error.UnsupportedEncoding}
     if mode==.Q8Zen4 && g.dims.head_dim!=64 && !g.qwen3{fail Error.UnsupportedMetadata}
     let store=altra.kv.new_typed(g.dims.layers,g.dims.kv_heads*g.dims.head_dim,capacity,kt,vt)?
-    State{identity:identity,mode:mode,ud_q8k:false,comparator_swiglu:false,comparator_avx2:false,grouped_attention:false,avx2_fault_stage:0,rope_factor:g.rope_factor,kv:move store,position:0,capacity:capacity,valid:true}
+    State{identity:identity,mode:mode,ud_q8k:false,ud_haswell:false,comparator_swiglu:false,comparator_avx2:false,grouped_attention:false,avx2_fault_stage:0,rope_factor:g.rope_factor,kv:move store,position:0,capacity:capacity,valid:true}
 }
 priv fn position(s:State)->u64 {s.position}
 priv fn resident_state_bytes(s:State)->u64 {altra.kv.resident_bytes(s.kv)}
@@ -543,6 +544,11 @@ pub fn start_ud_q8k_contract(move p:Program)->Runtime needs {std.sys.Fs} fails {
     state.ud_q8k=true
     state.comparator_avx2=true
     Runtime{program:move p,state:move state}
+}
+pub fn start_ud_q8k_haswell(move p:Program)->Runtime needs {std.sys.Fs} fails {Error,altra.kv.Error}{
+    let r=start_ud_q8k_contract(move p)?
+    r.state.ud_haswell=true
+    r
 }
 pub fn start_qwen_grouped_attention(move p:Program)->Runtime needs {std.sys.Fs} fails {Error,altra.kv.Error,altra.policy.AdmissionError}{
     errdefer {let _:Option<()>=try close(move p)}
@@ -613,7 +619,9 @@ pub fn role_audit(p:Program,expected:str)->str needs {std.sys.Fs} fails {Error,a
                 for block in 0..cols/256{altra.quant_kencode.encode_block(15,activation[block*256..(block+1)*256],mut q8[block*292..(block+1)*292])?}
                 let dot=Vec.filled<f32>(1,0.0)
                 altra.quant_formats.ud_q8k_matvec(t.type_code,packed,activation,mut dot)?
-                extra=",\"q8k_activation_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(q8)))},\"q8k_dot\":${dot[0]}"
+                let exact=Vec.filled<f32>(1,0.0)
+                altra.quant_formats.ud_q8k_matvec_haswell(t.type_code,packed,activation,mut exact)?
+                extra=",\"q8k_activation_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(q8)))},\"q8k_dot\":${dot[0]},\"q8k_haswell_bits\":${std.f32.to_bits(exact[0])}"
             }
             out.push("{\"row\":$row,\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(packed)))},\"decoded_f32_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(wire))))}$extra}")
         }
@@ -650,12 +658,12 @@ priv fn span(data:[u8],t:Span)->[u8] fails {Error} {
     if t.offset>data.len() || t.len>data.len()-t.offset{fail .BadTensor}
     data[t.offset..t.offset+t.len]
 }
-priv fn multiply(data:[u8],t:Span,input:[f32],mode:Mode,ud_q8k:bool)->Vec<f32> fails {Error,altra.cpu.CpuError} {
+priv fn multiply(data:[u8],t:Span,input:[f32],mode:Mode,ud_q8k:bool,ud_haswell:bool)->Vec<f32> fails {Error,altra.cpu.CpuError} {
     if input.len()!=t.cols {fail Error.Shape}
     let out=Vec.filled<f32>(t.rows,0.0)
     let w=span(data,t)?
     if ud_q8k&&t.code!=0{
-        altra.quant_formats.ud_q8k_matvec(t.code,w,input,mut out)?
+        if ud_haswell{altra.quant_formats.ud_q8k_matvec_haswell(t.code,w,input,mut out)?}else{altra.quant_formats.ud_q8k_matvec(t.code,w,input,mut out)?}
     }else if mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4 {
         if t.code!=8{fail Error.UnsupportedEncoding}
         if mode==.Q8Compat || mode==.Q8Zen4 {altra.tiny_quant.matvec_q8_0_activations_lanes(w,input,mut out)?}
@@ -1015,9 +1023,9 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
         if state.comparator_avx2{state.avx2_fault_stage=i*100+1}
         let z=if g.olmo{let v=Vec.with_capacity<f32>(x.len());for a in x{v.push(a)};v}else{norm(data,g.layers[i].attn_norm,x,g.dims.epsilon,math_mode)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"attn-norm",z)}
-        let q=multiply(data,g.layers[i].q,z,state.mode,state.ud_q8k)?
-        let k=multiply(data,g.layers[i].k,z,state.mode,state.ud_q8k)?
-        let v=multiply(data,g.layers[i].v,z,state.mode,state.ud_q8k)?
+        let q=multiply(data,g.layers[i].q,z,state.mode,state.ud_q8k,state.ud_haswell)?
+        let k=multiply(data,g.layers[i].k,z,state.mode,state.ud_q8k,state.ud_haswell)?
+        let v=multiply(data,g.layers[i].v,z,state.mode,state.ud_q8k,state.ud_haswell)?
         if trace_on{avx2_trace_tensor(mut trace,i,"q-proj",q);avx2_trace_tensor(mut trace,i,"k-proj",k);avx2_trace_tensor(mut trace,i,"v-proj",v)}
         if g.qwen2 {
             add_bias(data,g.layers[i].q_bias,mut q)?
@@ -1038,15 +1046,15 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
         if trace_on{avx2_trace_tensor(mut trace,i,"q-rope",q);avx2_trace_tensor(mut trace,i,"k-rope",k)}
         altra.kv.write(mut state.kv,i,pos,k,v)?
         let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage,mut trace,trace_on)?}else if state.grouped_attention {attention_grouped_qwen(q,state.kv,i,pos,g.dims)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention_scope(q,state.kv,i,pos,g.dims,g.granite)?}
-        let ao=multiply(data,g.layers[i].out,a,state.mode,state.ud_q8k)?
+        let ao=multiply(data,g.layers[i].out,a,state.mode,state.ud_q8k,state.ud_haswell)?
         if g.olmo{ao=norm(data,g.layers[i].attn_norm,ao,g.dims.epsilon,math_mode)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"attn-out",ao)}
         for j in 0..x.len(){x[j]+=if g.granite{ao[j]*0.263}else{ao[j]}}
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-inp",x)}
         let zz=if g.olmo{let v=Vec.with_capacity<f32>(x.len());for a in x{v.push(a)};v}else{norm(data,g.layers[i].ffn_norm,x,g.dims.epsilon,math_mode)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-norm",zz)}
-        let gate=multiply(data,g.layers[i].gate,zz,state.mode,state.ud_q8k)?
-        let up=multiply(data,g.layers[i].up,zz,state.mode,state.ud_q8k)?
+        let gate=multiply(data,g.layers[i].gate,zz,state.mode,state.ud_q8k,state.ud_haswell)?
+        let up=multiply(data,g.layers[i].up,zz,state.mode,state.ud_q8k,state.ud_haswell)?
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-gate",gate);avx2_trace_tensor(mut trace,i,"ffn-up",up)}
         // Match the original frozen scalar order for the historical witness.
         for j in 0..gate.len(){
@@ -1068,7 +1076,7 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
             }
         }
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-swiglu",gate)}
-        let down=multiply(data,g.layers[i].down,gate,state.mode,state.ud_q8k)?
+        let down=multiply(data,g.layers[i].down,gate,state.mode,state.ud_q8k,state.ud_haswell)?
         if g.olmo{down=norm(data,g.layers[i].ffn_norm,down,g.dims.epsilon,math_mode)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-down",down)}
         for j in 0..x.len(){x[j]+=if g.granite{down[j]*0.263}else{down[j]}}
@@ -1083,7 +1091,7 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
     if state.comparator_avx2{state.avx2_fault_stage=g.layers.len()*100+7}
     let final=norm(data,g.final_norm,x,g.dims.epsilon,math_mode)?
     if trace_on{avx2_trace_tensor(mut trace,g.layers.len(),"final-norm",final)}
-    let logits=multiply(data,g.output,final,state.mode,state.ud_q8k)?
+    let logits=multiply(data,g.output,final,state.mode,state.ud_q8k,state.ud_haswell)?
     if g.granite{for j in 0..logits.len(){logits[j]*=0.25}}
     for x in logits{if !std.f32.is_finite(x){fail Error.NonFinite}}
     // Only this position is tentative; retries overwrite every current
@@ -1180,14 +1188,14 @@ pub fn qwen3_avx2_distinct_trace(path:str,expected:str)->u8
 // Fixed public synthetic decisive prefix, never arbitrary prompt tracing.
 // Exact stage samples/digests localize arithmetic-mode divergence; no
 // intermediate upstream graph equivalence is implied by matching shapes.
-pub fn ud_fixed_trace(path:str,expected:str,contract:bool)->u8
+pub fn ud_fixed_trace(path:str,expected:str,mode:str)->u8
     needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo}
     fails {Error,altra.cpu.CpuError,altra.kv.Error,altra.policy.AdmissionError,std.sys.IoError}{
-    if expected!=qwen3_ud_sha(){return 2}
+    if expected!=qwen3_ud_sha()||(mode!="q8k-generic"&&mode!="q8k-contract"&&mode!="q8k-haswell"){return 2}
     let fit=preflight_verified_ud(path,expected,16)?
     let model=altra.session.open(path,405372608,fit.workspace_bytes)?
     let p=compile_verified_ud(move model,16,expected)?
-    let r=if contract{start_ud_q8k_contract(move p)?}else{start_ud_q8k(move p)?}
+    let r=if mode=="q8k-haswell"{start_ud_q8k_haswell(move p)?}else if mode=="q8k-contract"{start_ud_q8k_contract(move p)?}else{start_ud_q8k(move p)?}
     defer{let _:Option<()>=try runtime_close(move r)}
     let _:Vec<f32>=step(mut r,9707)?
     let trace=Vec.new<str>();let empty=Vec.new<f64>()
@@ -1196,7 +1204,6 @@ pub fn ud_fixed_trace(path:str,expected:str,contract:bool)->u8
     let .Ok(best)=altra.model.greedy_argmax(logits) else{return 2}
     let raw=std.bytes.Bytes.with_capacity(logits.len()*4)
     for a in logits{raw.push_u32_le(std.f32.to_bits(a))}
-    let mode=if contract{"q8k-contract"}else{"q8k-generic"}
     let text="{\"schema\":1,\"kind\":\"fixed-public-ud-trace\",\"mode\":\"$mode\",\"model_sha256\":\"$expected\",\"position\":2,\"greedy\":$best,\"logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(raw.view_of())))},\"trace\":["
     for i in 0..trace.len(){if i>0{text.push(",")};text.push(trace[i])};text.push("]}\n")
     std.sys.Stdio.write_out(text)?
@@ -1512,7 +1519,7 @@ pub fn kv_precision_compare(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precisio
         if n==p.graph.dims.eos||i+1==steps{break}
         if i==0{
             let copy=altra.kv.copy_prefix_as(typed.kv,typed.position,p.capacity,kt,vt)?
-            let cached=State{identity:typed.identity,mode:typed.mode,ud_q8k:typed.ud_q8k,comparator_swiglu:typed.comparator_swiglu,comparator_avx2:typed.comparator_avx2,grouped_attention:typed.grouped_attention,avx2_fault_stage:typed.avx2_fault_stage,rope_factor:typed.rope_factor,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
+            let cached=State{identity:typed.identity,mode:typed.mode,ud_q8k:typed.ud_q8k,ud_haswell:typed.ud_haswell,comparator_swiglu:typed.comparator_swiglu,comparator_avx2:typed.comparator_avx2,grouped_attention:typed.grouped_attention,avx2_fault_stage:typed.avx2_fault_stage,rope_factor:typed.rope_factor,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
             let bad=typed.identity
             bad[0]=bad[0]^1
             let denied:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,bad,mut cached,n)

@@ -9,6 +9,12 @@ pub extern service PriorityIo{
     fn get(which:i32,who:u32)->i32="getpriority"
     @target(os:"linux",os:"macos")
     fn set(which:i32,who:u32,nice:i32)->i32="setpriority"
+    @target(os:"linux")
+    fn sched_get(pid:i32)->i32="sched_getscheduler"
+    @target(os:"linux")
+    fn sched_param(pid:i32,mut priority:i32)->i32="sched_getparam"
+    @target(os:"linux")
+    fn sched_set(pid:i32,policy:i32,@ptr priority:[i32])->i32="sched_setscheduler"
     @target(os:"windows")
     fn win_thread()->Option<WinPriorityHandle>="GetCurrentThread"
     @target(os:"windows")
@@ -95,4 +101,58 @@ test "priority syntax, exact bounded monotonic lowering and proc comm parsing"{
     assert target(0,5)==.Some(5)&&target(18,1)==.Some(19)&&target(18,2).is_none()&&target(-2,1).is_none()&&target(-1,2).is_none()
     let .Some(v)=parse_stat("123 (a name) with ) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 20 7 0") else{assert false;return}
     assert v.tid==123&&v.nice==7
+}
+
+
+// Non-real-time policy classes only, exact single caller, no system-wide
+// tuning. Linux SCHED_BATCH=3; SCHED_IDLE=5. Reset-on-fork bits and any
+// unknown/real-time inherited mode are refused instead of altering them.
+// SCHED_IDLE -> SCHED_BATCH is an increase and never permitted here.
+pub fn schedule_mode(raw:str)->Option<i32>{
+    if raw=="sched-batch"{.Some(3)}else if raw=="sched-idle"{.Some(5)}else{.None}
+}
+priv fn sched_transition(before:i32,after:i32)->bool{
+    (after==3&&(before==0||before==3))||(after==5&&(before==0||before==3||before==5))
+}
+priv fn sched_class()->Option<(i32,i32)> needs {PriorityIo}{
+    if std.os.target() is .Linux {
+        let mode=PriorityIo.sched_get(0);let priority:i32= -1
+        if mode<0||PriorityIo.sched_param(0,mut priority)!=0||priority!=0{return .None}
+        return .Some((mode,priority))
+    }else{.None}
+}
+pub fn run_schedule(c:altra.unified.Config,mode:i32)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo,PriorityIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if std.os.target() is .Linux {
+        if c.expected_sha!=.Some(altra.openai_subset.official_sha())||c.mode!=.Scalar||c.workers!=1||altra.unified.alternate_policy(c)||c.context>128{return 2}
+        let .Some(before)=sched_class() else{return 2}
+        if !sched_transition(before.0,mode){return 2}
+        let .Some(nice)=observe() else{return 2}
+        for id in c.ids{if id>=32000{return 2}}
+        let .Some(h)=altra.unified.read_header(c.model) else{return 2}
+        if h.family!=.Tiny||h.size>64*1024*1024||!(try altra.reference.validate_sampling_header(h.bytes,h.model)).is_ok(){return 2}
+        let .Some(f)=altra.local_artifact.fingerprint(c.model) else{return 2}
+        if f.sha256!=altra.openai_subset.official_sha()||f.bytes!=h.size{return 2}
+        // A one-field struct sched_param (int sched_priority=0).
+        // Only pid=0 (the Linux calling thread) is writable.
+        let param:[i32;1]=[0]
+        if before.0!=mode&&PriorityIo.sched_set(0,mode,param)!=0{return 2}
+        let .Some(after)=sched_class() else{return 2}
+        let .Some(now)=observe() else{return 2}
+        if after.0!=mode||now.tid!=nice.tid||now.nice!=nice.nice{return 2}
+        std.sys.Stdio.eprintln("ALTRA cpu-schedule-applied {\"schema\":1,\"scope\":\"calling-thread-linux-tiny-scalar\",\"tid\":${nice.tid},\"before_policy\":${before.0},\"effective_policy\":$mode,\"static_priority\":0,\"nice_unchanged\":true,\"os_readback_verified\":true,\"other_threads_or_processes_changed\":false,\"host_settings_changed\":false,\"energy_measurement\":null,\"fallback\":false}")
+        let status=altra.unified.generate(c)?
+        if status!=0{return status}
+        let .Some(end)=sched_class() else{return 2};let .Some(last)=observe() else{return 2}
+        if end.0!=mode||last.tid!=nice.tid||last.nice!=nice.nice{return 2}
+        std.sys.Stdio.eprintln("ALTRA cpu-schedule-complete {\"schema\":1,\"tid\":${last.tid},\"effective_policy\":$mode,\"static_priority\":0,\"verified_after_generation\":true,\"restore_attempted\":false,\"expires_with_cli_process\":true}")
+        0
+    }else{2}
+}
+test "Linux non-real-time scheduling transition refuses elevation and flagged modes"{
+    assert schedule_mode("sched-batch")==.Some(3)&&schedule_mode("sched-idle")==.Some(5)
+    assert schedule_mode("sched-other").is_none()&&schedule_mode("sched-fifo").is_none()
+    assert sched_transition(0,3)&&sched_transition(0,5)&&sched_transition(3,5)&&sched_transition(5,5)
+    assert !sched_transition(5,3)&&!sched_transition(1,5)&&!sched_transition(1073741824,3)&&!sched_transition(3,0)
 }

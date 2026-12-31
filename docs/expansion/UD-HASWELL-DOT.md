@@ -1,0 +1,13 @@
+# Explicit Haswell packed-dot arithmetic diagnostic
+
+S73 completed all pinned artifact import and actual row audits, but both explicit UD Q8_K paths only matched short argmax sequences. The full normalized distributions remain held. Actual generic native dots differed in binary32 results from the pinned Haswell exports on 337 of 394 selected rows (maximum observed absolute difference below 6.4e-7). Native graph math improvements were nonuniform.
+
+This additional experimental mode independently expresses the b13368 AVX2/FMA row numerical order in BLOOD scalar arithmetic, **not SIMD acceleration**. It keeps the same Q8_K activation encoding and exact model/shape/token/context bounds. Each lane accumulates the documented four contiguous integer products, with the distinct Q4_K affine-minimum lanes, Q5_K affine scalar FMA, Q6_K signed zero offset reduction, and IQ4_XS group scale. The fixed binary32 FMA and horizontal reduction order follows the pinned x86 kernel contract; source review: ggml-org/llama.cpp tag b13368, ggml/src/ggml-cpu/arch/x86/quants.c (MIT). No copied upstream C or binary dependency in the engine.
+
+- `qwen3-ud-run-ids-haswell MODEL SHA CONTEXT STEPS IDS...`
+- `qwen3-ud-score-ids MODEL SHA CONTEXT q8k-haswell IDS...`
+- `qwen3-ud-fixed-trace MODEL SHA q8k-haswell`
+
+Same existing reference graph arithmetic as q8k-contract; only packed projection reduction changes. Prior scalar, generic and contract modes remain available and unchanged. No default switches or new serving support. Real direct official Haswell DSO row test vectors (36 synthetic wire inputs, 4 formats ×3 lengths ×3 fixed seeds) are frozen as native output-bit unit checks. The actual hosted witness additionally compares every one of 394 real packed rows to the direct exact official DSO output bits on identical Q8_K activations and preserves stage, full-vocabulary and token observations for all four graph modes. Candidate bit-level row equality does not guarantee whole-model equality or the dynamically selected comparator backend. Original quality gate and historic negative observations remain intact. No proprietary UD recipe or general quality acceptance claimed.
+
+Actual isolated native targeted regression reproduced 36/36 output bit patterns from independently invoked exact pinned official Haswell DSO across Q4_K/Q5_K/Q6_K/IQ4_XS, widths256/1024/3072 and three seeds; two malformed/unsupported refusals. [Independent row fixture receipt](../evidence/ud-haswell-s75-isolated-oracle.json). The integrated native 564-test suite passes; actual full publisher-model strict distribution gate still held, no performance/default promotion.

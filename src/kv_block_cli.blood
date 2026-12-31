@@ -5,7 +5,7 @@ pub fn run(path:str,sha:str,capacity:u64,steps:u64,k:str,v:str,raw:[str],compare
     if sha!=altra.openai_subset.official_sha()||capacity==0||capacity>128||steps==0||steps>16||raw.len()==0||raw.len()>capacity||steps-1>capacity-raw.len(){return 2}
     let .Some(kt)=altra.kv.block_precision(k) else{return 2}
     let .Some(vt)=altra.kv.block_precision(v) else{return 2}
-    if kt!=.Q8Block&&kt!=.Q4Block&&vt!=.Q8Block&&vt!=.Q4Block{return 2}
+    if !altra.kv.is_block(kt)&&!altra.kv.is_block(vt){return 2}
     let ids=Vec.new<u64>()
     for t in raw{let .Some(i):Option<u64>=try std.num.parse_u64(t) else{return 2};if i>=32000{return 2};ids.push(i)}
     if range&&(raw.len()!=capacity||steps!=1){return 2}
@@ -19,7 +19,7 @@ pub fn run(path:str,sha:str,capacity:u64,steps:u64,k:str,v:str,raw:[str],compare
 }
 pub fn codec(kind:str,raw:[str])->u8 needs {std.sys.Stdio} fails {std.sys.IoError,altra.kv.Error}{
     let .Some(p)=altra.kv.block_precision(kind) else{return 2}
-    if (p!=.Q8Block&&p!=.Q4Block)||raw.len()==0||raw.len()>256||raw.len()%32!=0{return 2}
+    if !altra.kv.is_block(p)||raw.len()==0||raw.len()>256||raw.len()%32!=0{return 2}
     let values=Vec.new<f32>()
     for t in raw{let .Some(n):Option<u64>=try std.num.parse_u64(t) else{return 2};if n>4294967295{return 2};values.push(std.f32.from_bits(n.to_u32()))}
     let q=altra.kv.block_encode(values,p)?

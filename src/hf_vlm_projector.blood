@@ -1,0 +1,74 @@
+// Exact public SmolVLM-256M-Instruct Idefics3 connector, not an image model.
+namespace altra.hf_import
+priv const VLM_MODEL_SHA:str="74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e"
+priv const VLM_HEAD_SHA:str="aa10d06ce394f9f1ba247ab6445e44eb96993a1ec453be663deadb53292e0c75"
+priv const VLM_PREFIX_SHA:str="6b54020c760777288962861d35c442b113f2b524b5f64e71a9494fd3afe4a083"
+priv const VLM_CFG_SHA:str="b70fb4bfde88df9eeebc9d8ff523733b8bf70d6c9b06c610325960e06ae9db52"
+priv const VLM_ROLE_SHA:str="10621da122bbc6fcce7523947a603f47fc0a629063f181cea8ef6bdb932f92d8"
+priv fn vlm_config(path:str)->bool needs {std.sys.Fs}{
+    let .Some(raw)=gptq_read(path,VLM_CFG_SHA,7353) else{return false};let .Some(doc)=json_doc(raw) else{return false};let n=doc.root()
+    let .Some(v)=n.get("vision_config") else{return false};let .Some(t)=n.get("text_config") else{return false}
+    field(n,"model_type")==.Some("idefics3")&&number(n,"scale_factor")==.Some(4)&&number(v,"hidden_size")==.Some(768)&&number(v,"image_size")==.Some(512)&&number(v,"patch_size")==.Some(16)&&number(t,"hidden_size")==.Some(576)&&field(t,"model_type")==.Some("llama")
+}
+priv fn vlm_header(raw:[u8])->altra.safetensors.Tensor fails {Error}{
+    if raw.len()<58952||std.enc.hex_str(std.crypto.sha256(raw[0..58952]))!=VLM_HEAD_SHA{fail .Identity}
+    let .Ok(h)=altra.safetensors.inspect_header(raw[0..58952],513028808) else{fail .Shard}
+    if h.tensors.len()!=471||h.data_offset!=58952{fail .Architecture}
+    let t=gptq_tensor(h,"model.connector.modality_projection.proj.weight","BF16",[576u64,12288])?
+    if t.begin+58952!=56829512||t.end+58952!=70985288{fail .Identity};t
+}
+priv fn vlm_partial(w:[u8],full:bool)->Vec<u8> fails {Error}{
+    if w.len()!=14155776||std.enc.hex_str(std.crypto.sha256(w))!=VLM_ROLE_SHA{fail .Identity}
+    for i in 0..w.len()/2{let bits=w[2*i].to_u32()|(w[2*i+1].to_u32()<<8);if !std.f32.is_finite(std.f32.from_bits(bits<<16)){fail .Quantization}}
+    let header=std.bytes.Bytes.new();header.push_str("GGUF");header.push_u32_le(3);header.push_u64_le(1);header.push_u64_le(11)
+    lineage(mut header,"general.architecture","altra-idefics3-projector");lineage(mut header,"general.name","SmolVLM 256M verified connector; not an image/token model")
+    uint_wire(mut header,"general.alignment",32);lineage(mut header,"altra.import.scope",if full{"full-source-verified-bf16-connector-only"}else{"publisher-range-verified-bf16-connector-only"});lineage(mut header,"altra.import.publisher_source_sha256",VLM_MODEL_SHA);lineage(mut header,"altra.import.role_sha256",VLM_ROLE_SHA);lineage(mut header,"altra.import.config_sha256",VLM_CFG_SHA);lineage(mut header,"altra.import.source_revision","d039ab0d4b9311b617e8ffec1d06c8464364aeb3");uint_wire(mut header,"altra.connector.scale",4);uint_wire(mut header,"altra.connector.vision_hidden",768);uint_wire(mut header,"altra.connector.text_hidden",576)
+    string_wire(mut header,"connector.modality_projection.weight");header.push_u32_le(2);header.push_u64_le(12288);header.push_u64_le(576);header.push_u32_le(30);header.push_u64_le(0)
+    while header.len()%32!=0{header.push_byte(0)};header.push_bytes(w)
+    let bytes=std.bytes.Bytes.into_vec(move header);let .Ok(h)=altra.gguf.inspect(bytes) else{fail .Shard};if h.tensor_count!=1||h.tensors[0].dims!=[12288u64,576]||h.tensors[0].type_code!=30||h.tensors[0].byte_len!=w.len(){fail .Shard};bytes
+}
+pub fn vlm_project_sample(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=4||!vlm_config(args[1]){return 2};let .Some(prefix)=gptq_read(args[0],VLM_PREFIX_SHA,131072) else{return 2};let .Ok(_)=try vlm_header(prefix) else{return 2}
+    let .Some(w)=gptq_read(args[2],VLM_ROLE_SHA,14155776) else{return 2};let .Ok(out)=try vlm_partial(w,false) else{return 2};let result:Option<str>=try gptq_publish(args[3],out);let .Some(sha)=result else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"publisher-range-verified-bf16-connector-only\",\"output_sha256\":\"$sha\",\"role_sha256\":\"$VLM_ROLE_SHA\",\"full_source_verified\":false,\"image_inference_qualified\":false}\n")?;0
+}
+priv fn vlm_project_full(path:str,config:str,output:str)->str needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    if path==output||!vlm_config(config)||!altra.model_catalog.plain_ancestors(path){fail Error.Path}
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move fd)};let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.len!=513028808||!same_path(path,st){fail .Identity}
+    let t=vlm_header(std.sys.Fs.read_exact_at(fd,0,58952)?)?;let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{fail .Identity};if std.enc.hex_str(hash)!=VLM_MODEL_SHA{fail .Identity}
+    let w=std.sys.Fs.read_exact_at(fd,58952+t.begin,t.end-t.begin)?;let out=vlm_partial(w,true)?
+    let .Some(after)=altra.local_artifact.digest_fd(fd,st) else{fail .Changed};if std.enc.hex_str(after)!=VLM_MODEL_SHA||!same_path(path,st){fail .Changed};gptq_publish(output,out)?
+}
+pub fn vlm_project(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=4||args[1]!=VLM_MODEL_SHA{return 2};let result:Option<str>=try vlm_project_full(args[0],args[2],args[3]);let .Some(sha)=result else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"full-source-verified-bf16-connector-only\",\"output_sha256\":\"$sha\",\"role_sha256\":\"$VLM_ROLE_SHA\",\"full_source_verified\":true,\"image_inference_qualified\":false}\n")?;0
+}
+// Small explicit square hidden-state inputs only, F32 little-endian. The
+// official reshape/permute orders a 4x4 spatial block row-major then channels.
+// Widen BF16 bit-exactly and accumulate in deterministic F64, output F32.
+priv fn vlm_connector(w:[u8],input:[u8],grid:u64)->Vec<u8> fails {Error}{
+    if (grid!=4&&grid!=8)||w.len()!=14155776||input.len()!=grid*grid*768*4{fail .Shard}
+    let x=Vec.filled<f32>(grid*grid*768,0.0);for i in 0..x.len(){let a=std.f32.from_bits(gptq_u32(input,4*i));if !std.f32.is_finite(a)||std.f32.abs(a)>1000.0{fail .Quantization};x[i]=a}
+    let out=std.bytes.Bytes.with_capacity(grid*grid/16*576*4)
+    for gy in 0..grid/4{for gx in 0..grid/4{
+        for row in 0..576{let sum:f64=0.0
+            for py in 0..4{for px in 0..4{for ch in 0..768{
+                let i=((gy*4+py)*grid+gx*4+px)*768+ch;let j=row*12288+(py*4+px)*768+ch
+                let bits=w[2*j].to_u32()|(w[2*j+1].to_u32()<<8);let v=std.f32.from_bits(bits<<16)
+                sum+=x[i].to_f64()*v.to_f64()
+            }}}
+            let y=sum.to_f32();if !std.f32.is_finite(y){fail .Quantization};out.push_u32_le(std.f32.to_bits(y))
+        }
+    }};std.bytes.Bytes.into_vec(move out)
+}
+pub fn vlm_connector_run(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=5||!altra.local_artifact.valid_sha(args[1])||!altra.local_artifact.valid_sha(args[3]){return 2}
+    let .Some(grid):Option<u64>=try std.num.parse_u64(args[4]) else{return 2};if grid!=4&&grid!=8{return 2}
+    let .Some(raw)=gptq_read(args[0],args[1],15*1024*1024) else{return 2};let .Ok(h)=altra.gguf.inspect(raw) else{return 2};if h.tensor_count!=1{return 2}
+    let t=h.tensors[0];if t.name!="connector.modality_projection.weight"||t.dims!=[12288u64,576]||t.type_code!=30||t.byte_len!=14155776||t.offset>raw.len()||t.byte_len>raw.len()-t.offset{return 2}
+    let w=raw[t.offset..t.offset+t.byte_len];let scope=altra.gguf.metadata_string(raw,h,"altra.import.scope");let full=scope==.Ok("full-source-verified-bf16-connector-only")
+    if !full&&scope!=.Ok("publisher-range-verified-bf16-connector-only"){return 2};let .Ok(rebuilt)=try vlm_partial(w,full) else{return 2};if raw!=rebuilt{return 2}
+    let .Some(input)=gptq_read(args[2],args[3],grid*grid*768*4) else{return 2};let .Ok(out)=try vlm_connector(w,input,grid) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"numeric-connector-only\",\"input_grid\":$grid,\"input_channels\":768,\"output_tokens\":${grid*grid/16},\"output_channels\":576,\"output_f32le_hex\":\"${std.enc.hex_str(out)}\",\"output_sha256\":\"${std.enc.hex_str(std.crypto.sha256(out))}\",\"image_inference_qualified\":false}\n")?;0
+}

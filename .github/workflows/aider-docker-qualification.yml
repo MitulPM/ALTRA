@@ -1,0 +1,72 @@
+name: Official Aider isolated Docker qualification
+on:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/aider-docker-qualification.yml
+      - tests/prepare_aider_wheelhouse.py
+      - tests/verify_aider_docker.py
+      - tests/qualify_aider_local.py
+      - tests/verify_opencode_hosted.py
+      - tests/verify_qwen_http_prefill_768.py
+      - docs/aider-official-metadata.json
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-aider:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build exact model candidate and obtain official release wheel data only
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 python3-packaging
+          td="$RUNNER_TEMP/altra-aider-docker"
+          mkdir -p "$td/toolchain" "$td/inputs/wheelhouse"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$td/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $td/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
+          "$td/toolchain/blood" build -o "$td/inputs/altra"
+          q="$td/inputs/qwen.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf -o "$q"
+          test "$(stat -c %s "$q")" = 675710816
+          echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $q" | sha256sum -c -
+          # No package imports/installation outside disposable container.
+          /usr/bin/python3 tests/prepare_aider_wheelhouse.py docs/aider-official-metadata.json "$td/inputs/wheelhouse" "$td/inputs/wheel-lock.json" "$td/inputs/requirements.txt"
+          cp docs/aider-official-metadata.json tests/qualify_aider_local.py tests/verify_opencode_hosted.py tests/verify_aider_docker.py "$td/inputs/"
+          chmod 755 "$td/inputs" "$td/inputs/wheelhouse" "$td/inputs/altra"
+          chmod 444 "$td/inputs/"*.py "$td/inputs/"*.json "$td/inputs/requirements.txt" "$q" "$td/inputs/wheelhouse/"*.whl
+      - name: Exact native 481-token proof for the same candidate before agency
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-aider-docker"
+          python3 tests/verify_qwen_http_prefill_768.py --binary "$td/inputs/altra" --model "$td/inputs/qwen.gguf" --output "$td/inputs/qwen-prefill-proof.json"
+          chmod 444 "$td/inputs/qwen-prefill-proof.json"
+      - name: Verified offline wheel install and actual restricted named host
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-aider-docker"
+          python3 tests/verify_aider_docker.py --inputs "$td/inputs" | tee "$td/receipt.json"
+      - name: Retain only exact package lock, proof and qualification observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aider-isolated-qualification-observations
+          path: |
+            ${{ runner.temp }}/altra-aider-docker/inputs/wheel-lock.json
+            ${{ runner.temp }}/altra-aider-docker/inputs/requirements.txt
+            ${{ runner.temp }}/altra-aider-docker/inputs/qwen-prefill-proof.json
+            ${{ runner.temp }}/altra-aider-docker/receipt.json
+          if-no-files-found: warn
+          retention-days: 7

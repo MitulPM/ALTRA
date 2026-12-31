@@ -49,4 +49,16 @@ class AdvisoryCheck(unittest.TestCase):
         self.assertEqual(held[0]["status"],"no-reviewed-exact-advisory-coordinate")
         with self.assertRaises(ValueError):a.targets({**base,"git_sources":[{**scoop,**change}]})
         with self.assertRaises(ValueError):a.targets({'build':{'test':[{'requirement':'numpy>=2'}]},'actions':[],'artifacts':[]})
+    def test_cpu_local_wheel_unmapped_upstream_candidate(self):
+        cpu={"version":"2.16.0+cpu","advisory_coordinate":None,"coverage_guaranteed":False,"scope":"optional CPU oracle","sha256":"a"*64,"requirement":"torch @ https://example.invalid/cpu.whl","upstream_candidate":{"package":{"ecosystem":"PyPI","name":"torch"},"version":"2.16.0"}}
+        o,u=a.targets({"build":{"bnb_torch_cpu_optional_wheel":cpu},"actions":[],"artifacts":[]})
+        self.assertEqual(o[0]["query"],cpu["upstream_candidate"])
+        self.assertEqual(u[0]["status"],"no-reviewed-exact-advisory-coordinate")
+        self.assertIn("candidate only",o[0]["scope"])
+    def test_aider_dynamic_wheelhouse_remains_unmapped(self):
+        md={"transitive_wheel_hashes_pre_reviewed":False,"advisory_coverage_guaranteed":False,"scope":"dynamic wheels","sha256":"a"*64,"metadata_url":"https://pypi.org/pypi/aider-chat/0.86.2/json"}
+        o,u=a.targets({"build":{"aider_optional_release_pin":[{"requirement":"aider-chat==0.86.2"}],"aider_dynamic_wheelhouse_metadata":md},"actions":[],"artifacts":[]})
+        self.assertEqual(o[0]["query"]["version"],"0.86.2")
+        self.assertEqual(u[0]["status"],"dynamic-selected-wheel-lock-not-yet-reviewed")
+        with self.assertRaises(ValueError):a.targets({"build":{"aider_dynamic_wheelhouse_metadata":{**md,"transitive_wheel_hashes_pre_reviewed":True}},"actions":[],"artifacts":[]})
 if __name__=='__main__':unittest.main()

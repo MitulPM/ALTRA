@@ -1,0 +1,75 @@
+name: Disposable Linux native full-model mlock qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/full-model-mlock-qualification.yml
+      - tests/verify_full_model_mlock.py
+      - src/model_lock.blood
+      - src/manual_memory.blood
+permissions:
+  contents: read
+jobs:
+  actual-full-tiny-mlock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exact official compiler and pinned Tiny artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          td="$RUNNER_TEMP/altra-full-mlock"
+          mkdir -p "$td/toolchain" "$td/inputs" "$td/evidence"
+          git rev-parse HEAD > "$td/evidence/commit.txt"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$td/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $td/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
+          "$td/toolchain/blood" check
+          "$td/toolchain/blood" build -o "$td/inputs/altra"
+          sha256sum "$td/inputs/altra"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$td/inputs/tiny.gguf"
+          test "$(stat -c %s "$td/inputs/tiny.gguf")" = 26671328
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $td/inputs/tiny.gguf" | sha256sum -c -
+      - name: Actual native full-model lock with disposable resource allowance
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-full-mlock"
+          image=docker.io/library/python@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
+          docker pull --platform linux/amd64 "$image"
+          test "$(docker image inspect "$image" --format '{{.Id}}')" = sha256:723f5e668f1236dad0dddf33cafd94cf6761ae91d42885cc04213133fb41d6d9
+          test -O "$td/evidence" && test -w "$td/evidence" && test "$(id -u)" -ne 0
+          before="$(ulimit -Sl):$(ulimit -Hl)"
+          # Docker grants the bounded memlock hard/soft limit to this private
+          # process tree only; the native CLI has no capabilities, no network,
+          # no host/shell limit mutation and no policy relaxation.
+          set +e
+          docker run --rm --platform linux/amd64 --network none --cgroupns private             --user "$(id -u):$(id -g)" --memory 1g --memory-swap 1g --pids-limit 64             --ulimit memlock=67108864:67108864 --read-only --cap-drop ALL             --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=32m             --mount "type=bind,source=$td/inputs,target=/inputs,readonly"             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly"             --mount "type=bind,source=$td/evidence,target=/evidence"             --env PYTHONDONTWRITEBYTECODE=1 --env HOME=/tmp --env ALTRA_DISPOSABLE_MLOCK_WITNESS=1             "$image" python3 -u /repo/tests/verify_full_model_mlock.py --binary /inputs/altra --tiny /inputs/tiny.gguf --output /evidence/result.json
+          rc=$?
+          set -e
+          after="$(ulimit -Sl):$(ulimit -Hl)"
+          if [ ! -e "$td/evidence/result.json" ]; then
+            printf '{"schema":1,"kind":"actual-disposable-linux-full-tiny-model-mlock","passed":false,"full_model_mlock_qualified":false,"held_before_receipt":true,"docker_exit":%s,"requested_child_memlock":67108864}\n' "$rc" > "$td/evidence/result.json"
+          fi
+          test "$before" = "$after"
+          printf '%s\n' '{"runner_parent_memlock_unchanged":true,"native_container_capabilities_dropped":true}' > "$td/evidence/runner-isolation.json"
+          test "$rc" = 0
+      - name: Retain exact positive or held evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: actual-full-model-mlock-receipt
+          path: ${{ runner.temp }}/altra-full-mlock/evidence/
+          if-no-files-found: warn
+          retention-days: 7

@@ -17,6 +17,17 @@ def targets(lock):
         for item in entries:
             m=PIN.fullmatch(item["requirement"]);require(m,"unreviewed dependency coordinate")
             name,version=m.groups();out.append({"scope":group,"name":name,"version":version,"query":{"package":{"ecosystem":"PyPI","name":name},"version":version}})
+    cpu=lock["build"].get("bnb_torch_cpu_optional_wheel")
+    if cpu is not None:
+        require(cpu["version"].endswith("+cpu") and cpu["advisory_coordinate"] is None and cpu["coverage_guaranteed"] is False,"unreviewed CPU-local wheel coordinate")
+        unmapped.append({"scope":cpu["scope"],"artifact_sha256":cpu["sha256"],"wheel":cpu["requirement"],"status":"no-reviewed-exact-advisory-coordinate"})
+        c=cpu["upstream_candidate"]
+        require(c=={"package":{"ecosystem":"PyPI","name":"torch"},"version":cpu["version"].removesuffix("+cpu")},"unreviewed upstream Torch candidate")
+        out.append({"scope":"upstream PyPI Torch candidate only; CPU-local wheel advisory equivalence not established","name":"torch","version":c["version"],"query":c})
+    aider=lock["build"].get("aider_dynamic_wheelhouse_metadata")
+    if aider is not None:
+        require(aider["transitive_wheel_hashes_pre_reviewed"] is False and aider["advisory_coverage_guaranteed"] is False,"unreviewed Aider dynamic wheelhouse coverage")
+        unmapped.append({"scope":aider["scope"],"publisher_metadata_sha256":aider["sha256"],"metadata_url":aider["metadata_url"],"status":"dynamic-selected-wheel-lock-not-yet-reviewed"})
     for action in lock["actions"]:
         name,commit=action["pin"].rsplit("@",1);require(HEX40.fullmatch(commit),"floating action")
         out.append({"scope":"CI action commit; negative result does not establish ecosystem coverage","name":name,"version":commit,"query":{"commit":commit}})

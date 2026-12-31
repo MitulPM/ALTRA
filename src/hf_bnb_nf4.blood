@@ -1,0 +1,55 @@
+// Bounded bitsandbytes QuantState packed-format projection import.
+// The 16 standard NF4 code points are a wire format contract, from
+// bitsandbytes 0.51.0 MIT, pinned commit 29e6264c971d7da0f1737466eab600a4d7e8ce49.
+namespace altra.hf_import
+priv fn nf4_codes()->[f32;16]{[-1.0f32,-0.6961928009986877f32,-0.5250730514526367f32,-0.39491748809814453f32,-0.28444138169288635f32,-0.18477343022823334f32,-0.09105003625154495f32,0.0f32,0.07958029955625534f32,0.16093020141124725f32,0.24611230194568634f32,0.33791524171829224f32,0.44070982933044434f32,0.5626170039176941f32,0.7229568362236023f32,1.0f32]}
+priv fn nf4_dequant(cols:u64,rows:u64,pack:[u8],scale:[u8],map:[u8])->Vec<u8> fails {Error}{
+    if cols==0||cols>4096||cols%64!=0||rows==0||rows>4096||rows*cols>1048576||pack.len()!=rows*cols/2||scale.len()!=rows*cols/16||map.len()!=64{fail .Shard}
+    let code=nf4_codes();for i in 0..16{if gptq_u32(map,4*i)!=std.f32.to_bits(code[i]){fail .Quantization}}
+    let out=std.bytes.Bytes.with_capacity(rows*cols*4)
+    for i in 0..rows*cols/64{
+        let a=std.f32.from_bits(gptq_u32(scale,4*i));if !std.f32.is_finite(a)||a<0.0||std.f32.to_bits(a)==0x80000000{fail .Quantization}
+        for j in 0..32{let b=pack[i*32+j];let v0=code[(b>>4).to_u64()]*a;let v1=code[(b&15).to_u64()]*a;if !std.f32.is_finite(v0)||!std.f32.is_finite(v1){fail .Quantization};out.push_u32_le(std.f32.to_bits(v0));out.push_u32_le(std.f32.to_bits(v1))}
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn nf4_span(raw:[u8],h:altra.safetensors.ModelInfo,t:altra.safetensors.Tensor)->[u8] from {raw} fails {Error}{
+    if h.data_offset>raw.len()||t.begin>t.end||t.end>raw.len()-h.data_offset{fail .Shard}
+    raw[h.data_offset+t.begin..h.data_offset+t.end]
+}
+priv fn nf4_convert(raw:[u8],sha:str)->Vec<u8> fails {Error}{
+    let .Ok(h)=altra.safetensors.inspect_header(raw,raw.len()) else{fail .Shard}
+    if h.tensors.len()!=4||h.metadata_count>1{fail .Architecture}
+    let state:Option<altra.safetensors.Tensor>=.None
+    for t in h.tensors{if t.name=="weight.quant_state.bitsandbytes__nf4"{if t.dtype!="U8"||t.shape.len()!=1||t.shape[0]==0||t.shape[0]>1024{fail .Shard};state=.Some(t.clone())}}
+    let .Some(st)=state else{fail .Shard}
+    let .Some(doc)=json_doc(nf4_span(raw,h,st)?) else{fail .Manifest};let n=doc.root()
+    let fields=n.fields();let c:u64=0;while fields.next(n) is .Some(f){let k=f.key_str();if k!="quant_type"&&k!="blocksize"&&k!="dtype"&&k!="shape"{fail .Quantization};c+=1}
+    if c!=4||field(n,"quant_type")!=.Some("nf4")||field(n,"dtype")!=.Some("float32")||number(n,"blocksize")!=.Some(64){fail .Quantization}
+    let .Some(shape)=n.get("shape") else{fail .Shard};if !shape.is_array()||shape.len()!=2{fail .Shard}
+    let .Some(r)=shape.at(0) else{fail .Shard};let .Some(x)=shape.at(1) else{fail .Shard};let .Some(rows)=r.as_u64() else{fail .Shard};let .Some(cols)=x.as_u64() else{fail .Shard}
+    if cols==0||cols>4096||cols%64!=0||rows==0||rows>4096||cols*rows>1048576{fail .Shard}
+    let q=gptq_tensor(h,"weight","U8",[rows*cols/2,1u64])?;let a=gptq_tensor(h,"weight.absmax","F32",[rows*cols/64])?;let m=gptq_tensor(h,"weight.quant_map","F32",[16u64])?
+    let qraw=raw[h.data_offset+q.begin..h.data_offset+q.end];let araw=raw[h.data_offset+a.begin..h.data_offset+a.end];let mraw=raw[h.data_offset+m.begin..h.data_offset+m.end]
+    let vals=nf4_dequant(cols,rows,qraw,araw,mraw)?
+    let head=std.bytes.Bytes.new();head.push_str("GGUF");head.push_u32_le(3);head.push_u64_le(1);head.push_u64_le(7)
+    lineage(mut head,"general.architecture","altra-nf4-projection");lineage(mut head,"general.name","bitsandbytes NF4 imported projection; not a model")
+    uint_wire(mut head,"general.alignment",32);lineage(mut head,"altra.import.scope","owner-pinned-nf4-f32-block64-projection-only");lineage(mut head,"altra.import.bundle_sha256",sha);lineage(mut head,"altra.import.quant_state_dtype","float32");uint_wire(mut head,"altra.import.block_size",64)
+    string_wire(mut head,"derived.nf4.weight");head.push_u32_le(2);head.push_u64_le(cols);head.push_u64_le(rows);head.push_u32_le(0);head.push_u64_le(0)
+    while head.len()%32!=0{head.push_byte(0)};head.push_bytes(vals)
+    let result=std.bytes.Bytes.into_vec(move head);let .Ok(gh)=altra.gguf.inspect(result) else{fail .Shard};if gh.tensor_count!=1||gh.tensors[0].dims!=[cols,rows]||gh.tensors[0].type_code!=0||gh.tensors[0].byte_len!=vals.len(){fail .Shard};result
+}
+pub fn nf4_project(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=3||!altra.local_artifact.valid_sha(args[1])||args[0]==args[2]||!args[0].ends_with(".safetensors"){return 2}
+    let .Some(raw)=gptq_read(args[0],args[1],2*1024*1024) else{return 2};let .Ok(out)=try nf4_convert(raw,args[1]) else{return 2}
+    let .Some(after)=gptq_read(args[0],args[1],2*1024*1024) else{return 2};if raw!=after{return 2}
+    let result:Option<str>=try gptq_publish(args[2],out);let .Some(sha)=result else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"owner-pinned-nf4-f32-block64-projection-only\",\"bundle_sha256\":\"${args[1]}\",\"output_sha256\":\"$sha\",\"packed_state_verified\":true,\"source_model_identity_verified\":false,\"generation_qualified\":false}\n")?;0
+}
+test "native NF4 high-nibble first, exact code points and finite scales"{
+    let c=nf4_codes();let map=std.bytes.Bytes.with_capacity(64);for v in c{map.push_u32_le(std.f32.to_bits(v))}
+    let pack=Vec.filled<u8>(32,0x0f);let scale=std.bytes.Bytes.new();scale.push_u32_le(std.f32.to_bits(2.0))
+    let codes=std.bytes.Bytes.into_vec(move map);let absmax=std.bytes.Bytes.into_vec(move scale);let out=nf4_dequant(64,1,pack,absmax,codes)?
+    assert out.len()==256;assert std.f32.from_bits(gptq_u32(out,0))==-2.0;assert std.f32.from_bits(gptq_u32(out,4))==2.0
+    assert (try nf4_dequant(63,1,pack,absmax,codes)).is_err()
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Future exact isolated Aider ask-mode witness; preflight fails closed."""
-import hashlib,http.client,http.server,importlib.metadata,json,os,re,secrets,select,shutil,socket,subprocess,sys,tempfile,threading
+import hashlib,http.client,http.server,importlib.metadata,json,os,re,secrets,shutil,socket,subprocess,sys,tempfile,threading,time
 from pathlib import Path
 VERSION='0.86.2'; MODEL='qwen25-pinned-q8'
 SHA='ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e'
@@ -81,53 +81,88 @@ def main():
     assert by['aider-chat']['version']==VERSION and by['aider-chat']['sha256']=='64f6a0c66c9f4633ad9f479bca3e64ebcba02b9da03c6b604b74a44736b2416e'
     for dep in deps:
         r=Requirement(dep['name']+dep['requirement']);assert norm(r.name) in by and r.specifier.contains(by[norm(r.name)]['version']) and by[norm(r.name)]['version']==dep['installed']
+    from verify_opencode_hosted import ActiveGuardServer,NativePipe,native_ready,native_snapshot,qualified_prefill_proof,message_diagnostics,actual_prompt_count
+    mode=os.environ.get('ALTRA_TEST_QWEN_PREFILL','reference')
+    if mode not in ('reference','skip-nonterminal-qualified'):return 2
+    proof_sha=None
+    if mode=='skip-nonterminal-qualified':
+        proof_sha=qualified_prefill_proof('/inputs/qwen-prefill-proof.json',digest(B),SHA)
+        assert proof_sha==os.environ.get('ALTRA_TEST_QWEN_PREFILL_PROOF_SHA')
     key=secrets.token_hex(32);fixed={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','ALTRA_HTTP_TOKEN':key};calls=[]
     with tempfile.TemporaryDirectory(prefix='altra-aider-ask-') as td:
         d=Path(td);home=d/'home';home.mkdir();fixture=d/'fixture';fixture.mkdir();source=fixture/'example.txt';source.write_text('ALTRA_CANARY=7\n');source.chmod(0o444);before=digest(source)
         settings=fixture/'settings.yml';settings.write_text('- name: openai/qwen25-pinned-q8\n  use_repo_map: false\n  cache_control: false\n  extra_params:\n    max_tokens: 16\n    temperature: 0\n')
-        meta=fixture/'metadata.json';meta.write_text(json.dumps({'openai/'+MODEL:{'max_tokens':16,'max_input_tokens':480,'max_output_tokens':16,'input_cost_per_token':0,'output_cost_per_token':0,'litellm_provider':'openai','mode':'chat'}}))
-        server=subprocess.Popen([str(B),'serve-local-qwen-api-tools',str(Q),'0','16'],env=fixed,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-        proxy=None;worker=None
+        meta=fixture/'metadata.json';meta.write_text(json.dumps({'openai/'+MODEL:{'max_tokens':16,'max_input_tokens':736,'max_output_tokens':16,'input_cost_per_token':0,'output_cost_per_token':0,'litellm_provider':'openai','mode':'chat'}}))
+        server_args=[str(B),'serve-local-qwen-api-context-prefill',str(Q),'0','16'] if mode=='skip-nonterminal-qualified' else [str(B),'serve-local-qwen-api-context',str(Q),'0','16','768','736','32']
+        server=subprocess.Popen(server_args,env=fixed,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+        errpipe=NativePipe(server.stderr,stderr=True);outpipe=NativePipe(server.stdout)
+        proxy=None;worker=None;drain=None;receipt=None;agent_exit_ns=None
         try:
-            assert select.select([server.stderr],[],[],90)[0]
-            line=server.stderr.readline().decode();m=re.search(r'http://127\.0\.0\.1:(\d+)',line);assert m
-            native=int(m[1]);answers=[]
+            native=native_ready(server,errpipe);assert native is not None
+            answers=[]
             class Guard(http.server.BaseHTTPRequestHandler):
+                def setup(self):
+                    super().setup();self.connection.settimeout(130)
                 def log_message(self,*a):pass
                 def do_POST(self):
                     if self.path!='/v1/chat/completions' or self.headers.get('Authorization')!='Bearer '+key or len(calls)>=3:
                         self.send_error(403);return
-                    try:n=int(self.headers.get('Content-Length','-1'));assert 0<n<=65536;body=self.rfile.read(n);request=json.loads(body)
+                    try:n=int(self.headers.get('Content-Length','-1'));assert 0<n<=65536;body=self.rfile.read(n);request=json.loads(body);assert isinstance(request,dict)
                     except Exception:self.send_error(400);return
-                    if request.get('model')!=MODEL or request.get('stream',False) or request.get('tools'):
+                    if request.get('model')!=MODEL or request.get('stream',False) or 'tools' in request or 'tool_choice' in request:
                         calls.append({'refused_before_native':True,'keys':sorted(request)});self.send_error(422);return
                     # Forward actual unmodified request bytes and matching
                     # auth to native; no payload adaptation or fake output.
-                    c=http.client.HTTPConnection('127.0.0.1',native,timeout=150)
+                    shape,flat=message_diagnostics(request)
+                    row={'request_sha256':hashlib.sha256(body).hexdigest(),'keys':sorted(request),'message_diagnostics':shape,
+                         'native_prompt_diagnostic':actual_prompt_count(B,Q,flat,{k:v for k,v in fixed.items() if k!='ALTRA_HTTP_TOKEN'}),
+                         'native_forward_attempted':True,'forward_start_ns':time.monotonic_ns()}
+                    c=http.client.HTTPConnection('127.0.0.1',native,timeout=130)
                     try:
                         c.request('POST',self.path,body=body,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
-                        res=c.getresponse();raw=res.read(65536);r=json.loads(raw)
-                        row={'status':res.status,'native':True,'request_sha256':hashlib.sha256(body).hexdigest(),'response_sha256':hashlib.sha256(raw).hexdigest(),'keys':sorted(request)}
+                        res=c.getresponse();raw=res.read(65537);assert len(raw)<=65536;r=json.loads(raw)
+                        row.update(status=res.status,native=True,response_sha256=hashlib.sha256(raw).hexdigest())
                         if res.status==200:
                             txt=r['choices'][0]['message']['content'];answers.append(txt);row['usage']=r['usage'];row['answer_sha256']=hashlib.sha256(txt.encode()).hexdigest();row['answer_matches']=txt.strip()=='7'
                         else:row['native_error_code']=r.get('error',{}).get('code')
-                        calls.append(row);self.send_response(res.status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
-                    finally:c.close()
-            proxy=http.server.ThreadingHTTPServer(('127.0.0.1',0),Guard);port=proxy.server_address[1];worker=threading.Thread(target=proxy.serve_forever,daemon=True);worker.start()
+                        try:
+                            self.send_response(res.status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);self.wfile.flush()
+                            row['delivery_complete_ns']=time.monotonic_ns()
+                        except OSError:row['downstream_disconnected']=True
+                    except Exception as e:row.update(transport_error=type(e).__name__,native_at_fault=native_snapshot(server,errpipe,outpipe))
+                    finally:c.close();row['forward_end_ns']=time.monotonic_ns();calls.append(row)
+            proxy=ActiveGuardServer(('127.0.0.1',0),Guard);port=proxy.server_address[1];worker=threading.Thread(target=proxy.serve_forever,daemon=True);worker.start()
             childenv={'PATH':'/usr/bin:/bin','HOME':str(home),'XDG_CONFIG_HOME':str(home),'XDG_CACHE_HOME':str(home),'TMPDIR':str(d),'LANG':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1','PYTHONPATH':os.environ.get('PYTHONPATH',''),'AIDER_FIXTURE_ROOT':str(d),'AIDER_LOCAL_PORT':str(port),'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','LITELLM_LOCAL_MODEL_COST_MAP':'True','OPENAI_API_KEY':key}
-            argv=[sys.executable,str(Path(__file__).resolve()),'--child','--model','openai/'+MODEL,'--openai-api-base',f'http://127.0.0.1:{port}/v1','--model-settings-file',str(settings),'--model-metadata-file',str(meta),'--chat-mode','ask','--no-git','--no-auto-commits','--no-dirty-commits','--no-auto-lint','--no-auto-test','--no-watch-files','--no-analytics','--analytics-disable','--no-check-update','--no-show-release-notes','--no-pretty','--no-stream','--no-show-model-warnings','--no-check-model-accepts-settings','--no-cache-prompts','--map-tokens','0','--weak-model','openai/'+MODEL,'--read',str(source),'--message','What is ALTRA_CANARY? Reply only with the number. Do not modify anything.']
-            p=subprocess.run(argv,env=childenv,cwd=fixture,stdin=subprocess.DEVNULL,capture_output=True,timeout=240)
-            audit=[x for x in p.stderr.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_AUDIT_DENIAL_COUNTS=')]
+            argv=[sys.executable,str(Path(__file__).resolve()),'--child','--model','openai/'+MODEL,'--openai-api-base',f'http://127.0.0.1:{port}/v1','--model-settings-file',str(settings),'--model-metadata-file',str(meta),'--chat-mode','ask','--no-git','--no-auto-commits','--no-dirty-commits','--no-auto-lint','--no-auto-test','--no-watch-files','--no-analytics','--analytics-disable','--no-check-update','--no-show-release-notes','--no-pretty','--no-stream','--no-show-model-warnings','--no-check-model-accepts-settings','--no-cache-prompts','--timeout','120','--map-tokens','0','--weak-model','openai/'+MODEL,'--read',str(source),'--message','What is ALTRA_CANARY? Reply only with the number. Do not modify anything.']
+            try:
+                p=subprocess.run(argv,env=childenv,cwd=fixture,stdin=subprocess.DEVNULL,capture_output=True,timeout=240,start_new_session=True)
+                rc,out,err=p.returncode,p.stdout,p.stderr
+            except subprocess.TimeoutExpired as e:rc,out,err=124,e.stdout or b'',e.stderr or b''
+            agent_exit_ns=time.monotonic_ns()
+            drain=proxy.drain(145);proxy.server_close();worker.join(5)
+            audit=[x for x in err.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_AUDIT_DENIAL_COUNTS=')]
             denial=json.loads(audit[-1].split('=',1)[1]) if audit else None
             unchanged=digest(source)==before
-            actual=any(x.get('native') and x.get('status')==200 for x in calls)
-            accepted=actual and p.returncode==0 and unchanged and denial=={} and len(answers)==1 and answers[0].strip()=='7'
-            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':calls,'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'aider_exit':p.returncode,'actual_answer_qualified':accepted,'output_sha256':hashlib.sha256(p.stdout).hexdigest(),'stderr_sha256':hashlib.sha256(p.stderr).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False}
-            print(json.dumps(receipt,indent=2));return 0 if accepted else 2
+            for x in calls:x['delivered_before_agent_exit']=x.get('delivery_complete_ns',agent_exit_ns+1)<=agent_exit_ns
+            good=[x for x in calls if x.get('native') and x.get('status')==200 and x['delivered_before_agent_exit']]
+            actual=len(good)==1
+            agent_stdout_answer=any(x.strip()==b'7' for x in out.splitlines())
+            accepted=drain['all_handlers_joined'] and actual and len(calls)==1 and rc==0 and unchanged and denial=={} and len(answers)==1 and answers[0].strip()=='7' and agent_stdout_answer and good[0]['usage']['prompt_tokens']==good[0]['native_prompt_diagnostic'].get('rendered_prompt_tokens') and 0<good[0]['usage']['completion_tokens']<=16
+            # Error category only, never retain arbitrary official stdout/stderr.
+            low=err.lower()+out.lower()
+            error_categories=[tag for tag,needle in [('missing_abi',b'cannot load library'),('import_error',b'importerror'),('dependency_missing',b'modulenotfounderror'),('audit_process_refused',b'agent command execution refused'),('audit_network_refused',b'nonapproved'),('context_limit',b'context_limit'),('invalid_messages',b'invalid_messages'),('unsupported_parameter',b'unsupported_parameter')] if needle in low]
+            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':list(calls),'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'aider_exit':rc,'actual_answer_qualified':accepted,'actual_agent_stdout_answer':agent_stdout_answer,'agent_error_categories':error_categories,'output_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False,'native_prefill_mode':mode,'exact_native_prefill_proof_sha256':proof_sha,'agent_exit_monotonic_ns':agent_exit_ns,'active_handler_drain':drain}
         finally:
-            if proxy:proxy.shutdown();proxy.server_close()
+            if proxy and drain is None:drain=proxy.drain(145);proxy.server_close()
             if worker:worker.join(timeout=5)
-            server.terminate()
-            try:server.communicate(timeout=15)
-            except subprocess.TimeoutExpired:server.kill();server.communicate()
+            before_cleanup=native_snapshot(server,errpipe,outpipe)
+            if server.poll() is None:
+                server.terminate()
+                try:server.wait(timeout=15)
+                except subprocess.TimeoutExpired:server.kill();server.wait(timeout=5)
+            errpipe.join();outpipe.join()
+            after_cleanup=native_snapshot(server,errpipe,outpipe)
+            if receipt is not None:receipt['native_process_diagnostics']={'before_cleanup':before_cleanup,'after_cleanup':after_cleanup}
+        if receipt is None:return 2
+        print(json.dumps(receipt,indent=2));return 0 if receipt['actual_answer_qualified'] else 2
 if __name__=='__main__':raise SystemExit(main())

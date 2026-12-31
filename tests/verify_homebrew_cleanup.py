@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent policy fixtures: never invoke a local brew or modify its state."""
-import hashlib,json,pathlib,subprocess,tempfile,unittest
+import hashlib,json,os,pathlib,subprocess,sys,tempfile,unittest
 from unittest.mock import patch
 import verify_homebrew_local as m
 class Cleanup(unittest.TestCase):
@@ -26,8 +26,12 @@ class Cleanup(unittest.TestCase):
             assert args==[m.BREW,'untap',self.tap] and not self.keg.exists()
             self.taps=self.oldt[:]
         else:raise AssertionError(args)
+    def uninstall(self,args,env,keg,opt):
+        assert keg==self.keg and opt==self.opt
+        self.call(args,env,timeout=300)
+        return {"type":"completed"}
     def cleanup(self):
-        with patch.object(m,'text',self.text),patch.object(m,'call',self.call):
+        with patch.object(m,'text',self.text),patch.object(m,'call',self.call),patch.object(m,'uninstall_observed',self.uninstall):
             m.cleanup_owned(self.keg,self.opt,self.fq,self.tap,self.old,self.oldt,self.sha,{})
     def test_own_only(self):
         self.cleanup();self.assertEqual([x[1] for x in self.commands],['uninstall','untap'])
@@ -43,6 +47,10 @@ class Cleanup(unittest.TestCase):
         self.exe.write_bytes(b'tampered')
         with self.assertRaises(AssertionError):self.cleanup()
         self.assertEqual(self.commands,[])
+    def test_foreign_opt_refused(self):
+        alien=self.root/'other';alien.mkdir();self.opt.symlink_to(alien)
+        with self.assertRaises(AssertionError):self.cleanup()
+        self.assertEqual(self.commands,[])
     def test_stale_opt_no_untap(self):
         self.opt.symlink_to(self.keg/'0.0.1')
         with self.assertRaises(AssertionError):self.cleanup()
@@ -56,4 +64,20 @@ class Cleanup(unittest.TestCase):
             with self.assertRaises(AssertionError):m.wait_native(self.exe,model,{},attempts,deadline_seconds=0)
             run.assert_not_called()
         self.assertEqual(len(attempts),1);self.assertFalse(attempts[0]['executed'])
+    def test_observed_command_output_privacy(self):
+        payload=b"SECRET-NOT-FOR-RECEIPT unlink warning "+b"x"*90000
+        code="import sys;sys.stdout.buffer.write("+repr(payload)+")"
+        # Avoid excessive argv; pass a small script file as an independent
+        # actual process, not a fake Homebrew acceptance.
+        script=self.root/'normal.py';script.write_text(code)
+        row=m.uninstall_observed([sys.executable,script],dict(os.environ),self.keg,self.opt,timeout=4,interval=.1)
+        self.assertEqual(row['type'],'completed');self.assertEqual(row['stdout']['bytes'],len(payload))
+        self.assertEqual(row['stdout']['sha256'],hashlib.sha256(payload).hexdigest())
+        self.assertIn('link',row['stdout']['categories']);self.assertNotIn('SECRET-NOT-FOR-RECEIPT',json.dumps(row))
+    def test_actual_owned_process_timeout(self):
+        script=self.root/'wait.py';script.write_text("import subprocess,sys,time;subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);print('uninstall started',flush=True);time.sleep(60)")
+        with self.assertRaises(m.UninstallHeld) as caught:
+            m.uninstall_observed([sys.executable,script],dict(os.environ),self.keg,self.opt,timeout=.65,interval=.2)
+        row=caught.exception.receipt;self.assertTrue(row['timed_out']);self.assertTrue(row['own_group_termination_sent'])
+        self.assertIn('uninstall',row['stdout']['categories']);self.assertTrue(self.keg.exists())
 if __name__=='__main__':unittest.main()

@@ -271,8 +271,9 @@ pub fn run_policy(args:[str])->u8
             if std.os.target()==.Windows{return altra.cpu_priority.run_windows(c,args[3])?}
             return 2
         }
-        let .Some(add)=altra.cpu_priority.delta(args[3]) else{return 2}
         if !validate_policy(args[0],batch,args[2],"inherit",args[4],args[5],c.workers)||batch!=1||c.workers!=1{return 2}
+        if altra.cpu_priority.schedule_mode(args[3]) is .Some(mode){return altra.cpu_priority.run_schedule(c,mode)?}
+        let .Some(add)=altra.cpu_priority.delta(args[3]) else{return 2}
         return altra.cpu_priority.run(c,add)?
     }
     if c.expected_sha==.Some(altra.cpu_phase_workers.official_sha())&&c.mode==.Fast&&!altra.unified.alternate_policy(c){

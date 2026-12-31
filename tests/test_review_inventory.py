@@ -31,7 +31,7 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):dep.reviewed_git_sources(root)
     def test_reviewed_arch_oci_pin(self):
         images=dep.reviewed_oci_images(ROOT)
-        self.assertEqual(len(images),5)
+        self.assertEqual(len(images),7)
         for src in images:
             self.assertTrue(src["image"].endswith(src["manifest_sha256"]))
             self.assertIsNone(src["archive_sha256"])
@@ -43,7 +43,7 @@ class InventoryTests(unittest.TestCase):
                     dst=root/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
             self.assertEqual(dep.reviewed_oci_images(root),images)
             for src in images:
-                p=root/src["script"];old=p.read_text()
+                p=root/(src["workflows"][0] if src.get("pin_location")=="workflow" else src["script"]);old=p.read_text()
                 p.write_text(old.replace(src["manifest_sha256"],"0"*64))
                 with self.assertRaises(ValueError):dep.reviewed_oci_images(root)
                 p.write_text(old)
@@ -56,6 +56,33 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(dep.reviewed_fedora_oci(root),src)
             p=root/src["script"];p.write_text(p.read_text().replace(src["provisioned_direct_nevras"][0],"rpm-build-latest"))
             with self.assertRaises(ValueError):dep.reviewed_fedora_oci(root)
+    def test_reviewed_aider_release_metadata(self):
+        release,metadata=dep.reviewed_aider_release(ROOT)
+        self.assertEqual(release["requirement"],"aider-chat==0.86.2")
+        self.assertFalse(metadata["transitive_wheel_hashes_pre_reviewed"])
+        self.assertFalse(metadata["advisory_coverage_guaranteed"])
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            for name in (metadata["file"],"tests/prepare_aider_wheelhouse.py",dep.AIDER_OCI["workflows"][0]):
+                p=root/name;p.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,p)
+            self.assertEqual(dep.reviewed_aider_release(root),(release,metadata))
+            p=root/metadata["file"];p.write_bytes(p.read_bytes()+b" ")
+            with self.assertRaises(ValueError):dep.reviewed_aider_release(root)
+    def test_reviewed_bnb_cpu_oracle(self):
+        pins,cpu=dep.reviewed_bnb_cpu(ROOT)
+        self.assertEqual(len(pins),12)
+        self.assertEqual(cpu["version"],"2.16.0+cpu")
+        self.assertIsNone(cpu["advisory_coordinate"])
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            for name in ("tests/bnb-cpu-oracle-requirements.lock",".github/workflows/bnb-nf4-qualification.yml"):
+                dst=root/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
+            self.assertEqual(dep.reviewed_bnb_cpu(root),(pins,cpu))
+            lock=root/"tests/bnb-cpu-oracle-requirements.lock";original=lock.read_text();lock.write_text(original.replace("filelock==4.7.0","filelock==3.20.0"))
+            with self.assertRaises(ValueError):dep.reviewed_bnb_cpu(root)
+            lock.write_text(original)
+            flow=root/".github/workflows/bnb-nf4-qualification.yml";flow.write_text(flow.read_text().replace("--require-hashes",""))
+            with self.assertRaises(ValueError):dep.reviewed_bnb_cpu(root)
     def test_mutations(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td)

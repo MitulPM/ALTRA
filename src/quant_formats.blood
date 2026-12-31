@@ -436,3 +436,104 @@ test "UD packed Q8K activation exact nonzero constant wire examples" {
         assert std.f32.abs(y[0]-expected)<0.001
     }
 }
+
+// Explicit scalar emulation of the pinned b13368 x86 AVX2/FMA packed-dot
+// reduction order. Same wire layout and Q8_K activation quantizer as the
+// generic UD diagnostic; deliberately no intrinsic/ISA acceleration claim.
+// The order is independently expressed from the four documented row
+// kernels: groups of four contiguous inputs per integer lane, separate
+// affine minima, signed Q6 offset lane and fixed horizontal tree.
+priv fn ud_fma(a:f32,b:f32,c:f32)->f32{(a.to_f64()*b.to_f64()+c.to_f64()).to_f32()}
+priv fn ud_reduce4(a:[f32])->f32{(a[0]+a[2])+(a[1]+a[3])}
+priv fn ud_reduce8(a:[f32])->f32{
+    let p=[a[0]+a[4],a[1]+a[5],a[2]+a[6],a[3]+a[7]]
+    ud_reduce4(p)
+}
+pub fn ud_q8k_matvec_haswell(code:u32,weights:[u8],input:[f32],mut output:[f32]) fails {altra.cpu.CpuError}{
+    if code!=12&&code!=13&&code!=14&&code!=23{fail .UnsupportedFormat}
+    let .Some(l)=layout(code) else{fail .UnsupportedFormat}
+    if input.len()==0||input.len()%256!=0||output.len()==0{fail .Shape}
+    let blocks=input.len()/256;let stride=blocks*l.bytes
+    if stride>std.u64.MAX/output.len()||weights.len()!=output.len()*stride{fail .Shape}
+    let packed=Vec.filled<u8>(blocks*292,0)
+    for block in 0..blocks{altra.quant_kencode.encode_block(15,input[block*256..(block+1)*256],mut packed[block*292..(block+1)*292])?}
+    for row in 0..output.len(){
+        let acc=Vec.filled<f32>(8,0.0);let mins=Vec.filled<f32>(4,0.0);let summin:f32=0.0
+        for block in 0..blocks{
+            let off=row*stride+block*l.bytes;let w=weights[off..off+l.bytes]
+            let q=packed[block*292..(block+1)*292];let dy=fp32(u32_at(q,0))?
+            let ints=Vec.filled<i32>(8,0);let m=Vec.filled<i32>(4,0)
+            for i in 0..256{
+                let lane=(i%32)/4;let qi=signed(q[4+i]);let scale:i32=0;let value:i32=0
+                if code==23{
+                    let g=i/32
+                    scale=nibble(w[4+g/2],g%2!=0).to_i32()+16*((u16_at(w,2)>>(g*2).to_u16())&3).to_i32()-32
+                    value=iq4(nibble(w[8+g*16+i%16],i%32>=16)).to_i32()
+                }else if code==14{
+                    let h=i/128;let ch=(i%128)/32
+                    let lo=nibble(w[h*64+(ch%2)*32+i%32],ch>=2).to_i32()
+                    let hi=((w[128+h*32+i%32]>>(ch*2).to_u8())&3).to_i32()
+                    scale=signed(w[192+i/16]);value=lo+16*hi
+                    // The signed offset correction is reduced by original
+                    // 32-wide group, not the interleaved projection lane.
+                    ints[i/32]-=32*scale*qi
+                }else{
+                    let g=i/32;let at:u64=if code==13{48}else{16}
+                    value=nibble(w[at+(g/2)*32+i%32],g%2!=0).to_i32()
+                    if code==13{value+=16*((w[16+i%32]>>g.to_u8())&1).to_i32()}
+                    scale=kscale(w[4..16],g).to_i32()
+                    m[g/2]+=kmin(w[4..16],g).to_i32()*qi
+                }
+                ints[lane]+=scale*value*qi
+            }
+            let factor=half(w,if code==14{208}else{0})?*dy
+            for j in 0..8{acc[j]=ud_fma(factor,ints[j].to_f32(),acc[j])}
+            if code==12{
+                let factor=-half(w,2)?*dy
+                for j in 0..4{mins[j]=ud_fma(factor,m[j].to_f32(),mins[j])}
+            }else if code==13{
+                let factor=-half(w,2)?*dy
+                summin=ud_fma(factor,(m[0]+m[1]+m[2]+m[3]).to_f32(),summin)
+            }
+        }
+        let result=ud_reduce8(acc)
+        if code==12{result+=ud_reduce4(mins)}else if code==13{result+=summin}
+        if !std.f32.is_finite(result){fail .NonFiniteScale}
+        output[row]=result
+    }
+}
+
+// Expected output bits captured from actual pinned Haswell DSO direct row
+// exports on the exact wire/activation generators below; not model parity.
+test "UD Haswell packed reduction matches 36 independent x86 row oracle bits"{
+    let expected=[0xc48336f7u32,0x44c3be47,0xc4977354,0x43b0c9b0,0x44ab5518,0xc4b3f2e2,0x4418f073,0x42f55e34,0x44180bf2,0xc38d655c,0x44c4126e,0xc49149c2,0x43889c30,0xc4682432,0xc4c62f5d,0x44eab0f4,0xc5a2b107,0xc469364e,0x462ac022,0xc484c5a0,0xc5399d0c,0xc3988d00,0x445594e0,0xc6b2b2c1,0xc7070dd8,0xc618660a,0xc4f1fc00,0xc5f460cc,0xc5453613,0xc64faf98,0xc50590de,0xc659b318,0xc61eb908,0x46215ab6,0x46aaa7d8,0xc716d60e]
+    let at:u64=0
+    for code in [12u32,13,14,23]{
+        let .Some(l)=layout(code) else{assert false;return}
+        for n in [256u64,1024,3072]{
+            for seed in [1u64,7,19]{
+                let weights=Vec.filled<u8>(n/256*l.bytes,0)
+                for block in 0..n/256{
+                    for i in 0..l.bytes{weights[block*l.bytes+i]=((i*37+block*13+seed)%256).to_u8()}
+                    let off=block*l.bytes+(if code==14{208}else{0})
+                    let a:u16=0x3400+(((block+seed)%7)*0x40).to_u16()
+                    weights[off]=(a&255).to_u8();weights[off+1]=(a>>8).to_u8()
+                    if code==12||code==13{
+                        let m:u16=0x2800+(((block+seed)%5)*0x80).to_u16()
+                        weights[block*l.bytes+2]=(m&255).to_u8();weights[block*l.bytes+3]=(m>>8).to_u8()
+                    }
+                }
+                let input=Vec.filled<f32>(n,0.0)
+                for i in 0..n{input[i]=(((i*37+seed*13)%509).to_i32()-254).to_f32()/128.0}
+                let output=Vec.filled<f32>(1,0.0)
+                ud_q8k_matvec_haswell(code,weights,input,mut output)?
+                assert std.f32.to_bits(output[0])==expected[at]
+                at+=1
+            }
+        }
+    }
+    assert at==36
+    let output=Vec.filled<f32>(1,0.0)
+    assert (try ud_q8k_matvec_haswell(12,[0u8],[1.0f32],mut output)).is_err()
+    assert (try ud_q8k_matvec_haswell(8,[0u8],[1.0f32],mut output)).is_err()
+}

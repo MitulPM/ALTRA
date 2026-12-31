@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Isolated official Aider wheel install and read-only native ask witness."""
+import hashlib,json,os,platform,secrets,subprocess,sys,tempfile
+from pathlib import Path
+IMAGE="docker.io/library/python@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd"
+IMAGE_ID="sha256:723f5e668f1236dad0dddf33cafd94cf6761ae91d42885cc04213133fb41d6d9"
+def hs(raw):return hashlib.sha256(raw).hexdigest()
+def sha(path):
+    with open(path,'rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def inside():
+    from verify_opencode_hosted import preflight,qualified_prefill_proof,QSHA
+    base={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'named_host_accepted':False,'actual_agent_started':False,'native_requests':0,'cloud_fallback':False,'real_credentials_used':False}
+    inputs=Path('/inputs');runtime=Path('/runtime/packages');wheelhouse=inputs/'wheelhouse'
+    try:
+        assert os.geteuid()==65534 and sys.version_info[:3]==(3,12,16)
+        rows=dict(x.split(':',1) for x in Path('/proc/self/status').read_text().splitlines() if ':' in x)
+        assert rows['NoNewPrivs'].strip()=='1' and int(rows['CapEff'].strip(),16)==0
+        assert os.statvfs('/').f_flag&os.ST_RDONLY and os.statvfs(inputs).f_flag&os.ST_RDONLY
+        assert not Path('/var/run/docker.sock').exists()
+        base['isolation']={**preflight(),'nonroot_uid':os.geteuid(),'root_read_only':True,'input_read_only':True,'no_new_privileges':True}
+        proof_sha=qualified_prefill_proof(inputs/'qwen-prefill-proof.json',sha(inputs/'altra'),sha(inputs/'qwen.gguf'))
+        assert proof_sha==os.environ.get('ALTRA_TEST_QWEN_PREFILL_PROOF_SHA') and os.environ.get('ALTRA_TEST_QWEN_PREFILL')=='skip-nonterminal-qualified'
+        base['exact_native_prefill_proof_sha256']=proof_sha
+        lock=json.loads((inputs/'wheel-lock.json').read_text())
+        assert len(lock)>=100 and len(lock)<=150
+        assert {x.name for x in wheelhouse.iterdir()}=={r['filename'] for r in lock}
+        for row in lock:
+            f=wheelhouse/row['filename'];assert f.parent==wheelhouse and f.is_file() and not f.is_symlink() and f.stat().st_size==row['bytes'] and sha(f)==row['sha256']
+        req=''.join(f'{r["project"]}=={r["version"]} --hash=sha256:{r["sha256"]}\n' for r in lock)
+        assert (inputs/'requirements.txt').read_text()==req
+        base.update(wheelhouse_count=len(lock),wheelhouse_bytes=sum(r['bytes'] for r in lock),wheel_lock_sha256=sha(inputs/'wheel-lock.json'),requirements_sha256=sha(inputs/'requirements.txt'))
+    except Exception as e:return {**base,'status':'blocked_isolation_or_exact_proof','failure_type':type(e).__name__}
+    # No package installation, imports or executable outside this isolation.
+    # Only wheel data; pip source builds and network indexes disallowed.
+    env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':'/home/test','LANG':'C.UTF-8','PIP_NO_INDEX':'1','PIP_DISABLE_PIP_VERSION_CHECK':'1','PYTHONDONTWRITEBYTECODE':'1','TMPDIR':'/tmp'}
+    cmd=[sys.executable,'-m','pip','install','--no-index','--no-cache-dir','--no-compile','--only-binary=:all:','--require-hashes','--find-links',str(wheelhouse),'--target',str(runtime),'-r',str(inputs/'requirements.txt')]
+    def run(args,timeout,extra=None):return subprocess.run(args,env={**env,**(extra or {})},stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
+    install=run(cmd,240);base.update(offline_install_exit=install.returncode,offline_install_output_sha256=hs(install.stdout+install.stderr))
+    if install.returncode:return {**base,'status':'blocked_exact_offline_wheel_install','diagnostic_category':'missing_or_incompatible_exact_dependency'}
+    extra={'PYTHONPATH':str(runtime),'ALTRA_TEST_QWEN_PREFILL':'skip-nonterminal-qualified','ALTRA_TEST_QWEN_PREFILL_PROOF_SHA':proof_sha}
+    check=run([sys.executable,'-m','pip','check'],60,extra)
+    base.update(pip_check_exit=check.returncode,pip_check_output_sha256=hs(check.stdout+check.stderr))
+    if check.returncode:return {**base,'status':'blocked_dependency_consistency'}
+    command=[sys.executable,str(inputs/'qualify_aider_local.py'),'--run',str(inputs/'aider-official-metadata.json'),str(inputs/'altra'),str(inputs/'qwen.gguf'),str(inputs/'wheel-lock.json'),str(wheelhouse)]
+    result=run(command,450,extra)
+    base['agent_harness_exit']=result.returncode;base['agent_harness_stderr_sha256']=hs(result.stderr)
+    try:receipt=json.loads(result.stdout)
+    except Exception:return {**base,'status':'blocked_agent_harness_no_receipt','diagnostic_category':'harness_failure','stdout_sha256':hs(result.stdout),'stderr_sha256':hs(result.stderr)}
+    accepted=result.returncode==0 and receipt.get('actual_answer_qualified') is True and receipt.get('actual_agent_execution') is True
+    return {**base,'status':'accepted_read_only_named_host' if accepted else 'observed_named_host_not_accepted','named_host_accepted':accepted,'actual_agent_started':receipt.get('agent_process_started',False),'native_requests':receipt.get('actual_native_requests',0),'actual':receipt}
+def outside(path):
+    assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('RUNNER_OS')=='Linux' and platform.machine()=='x86_64'
+    runner=Path(os.environ['RUNNER_TEMP']).resolve();inputs=Path(path).resolve(strict=True)
+    assert inputs.is_relative_to(runner) and inputs.is_dir()
+    expected={'altra','qwen.gguf','qwen-prefill-proof.json','wheelhouse','wheel-lock.json','requirements.txt','aider-official-metadata.json','qualify_aider_local.py','verify_opencode_hosted.py','verify_aider_docker.py'}
+    assert {x.name for x in inputs.iterdir()}==expected
+    for f in inputs.iterdir():assert not f.is_symlink() and (f.is_dir() if f.name=='wheelhouse' else f.is_file())
+    from verify_opencode_hosted import qualified_prefill_proof
+    proof_sha=qualified_prefill_proof(inputs/'qwen-prefill-proof.json',sha(inputs/'altra'),sha(inputs/'qwen.gguf'))
+    base={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'named_host_accepted':False,'actual_agent_started':False,'native_requests':0,'cloud_fallback':False}
+    with tempfile.TemporaryDirectory(prefix='altra-aider-docker-',dir=runner) as td:
+        env={k:v for k,v in os.environ.items() if k in ('PATH','LANG','LC_ALL')};env['DOCKER_CONFIG']=td
+        def call(args,timeout):return subprocess.run(args,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
+        r=call(['docker','pull','--platform','linux/amd64',IMAGE],300)
+        if r.returncode:return {**base,'status':'blocked_official_image_pull','stderr_sha256':hs(r.stderr)}
+        r=call(['docker','image','inspect',IMAGE],30)
+        if r.returncode:return {**base,'status':'blocked_official_image_inspect','stderr_sha256':hs(r.stderr)}
+        im=json.loads(r.stdout)[0]
+        if (im.get('Id'),im.get('Os'),im.get('Architecture'))!=(IMAGE_ID,'linux','amd64'):return {**base,'status':'blocked_official_image_identity'}
+        name='altra-aider-proof-'+secrets.token_hex(8)
+        args=['docker','run','--rm','--name',name,'--pull','never','--platform','linux/amd64','--network','none','--user','65534:65534','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--pids-limit','128','--memory','4g',
+              '--tmpfs','/home/test:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=128m','--tmpfs','/work:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=64m','--tmpfs','/runtime:rw,nosuid,nodev,exec,uid=65534,gid=65534,mode=0700,size=2g','--tmpfs','/tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m',
+              '--mount',f'type=bind,source={inputs},target=/inputs,readonly','--workdir','/work',
+              '--env','HOME=/home/test','--env','LANG=C.UTF-8','--env','PYTHONDONTWRITEBYTECODE=1',
+              '--env','ALTRA_TEST_QWEN_PREFILL=skip-nonterminal-qualified','--env','ALTRA_TEST_QWEN_PREFILL_PROOF_SHA='+proof_sha,
+              '--entrypoint','/usr/local/bin/python3',IMAGE,'/inputs/verify_aider_docker.py','--inside']
+        try:r=call(args,800)
+        except subprocess.TimeoutExpired:
+            cleanup=call(['docker','rm','-f',name],30);return {**base,'status':'blocked_container_deadline','cleanup_exit':cleanup.returncode,'actual_agent_started':None,'native_requests':None}
+        try:receipt=json.loads(r.stdout);assert r.returncode==0 and receipt['schema']==1 and receipt['container_image']==IMAGE
+        except Exception:return {**base,'status':'blocked_container_receipt_or_exit','exit':r.returncode,'stdout_sha256':hs(r.stdout),'stderr_sha256':hs(r.stderr),'actual_agent_started':None}
+        return receipt
+if __name__=='__main__':
+    if sys.argv[1:]==['--inside']:
+        try:answer=inside()
+        except Exception as e:answer={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'status':'blocked_inside_harness_exception','named_host_accepted':False,'failure_type':type(e).__name__,'actual_agent_started':None}
+    elif len(sys.argv)==3 and sys.argv[1]=='--inputs':answer=outside(sys.argv[2])
+    else:raise SystemExit('usage: verify_aider_docker.py --inputs <verified runner temp inputs>')
+    print(json.dumps(answer,indent=2))

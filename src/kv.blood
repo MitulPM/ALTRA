@@ -8,17 +8,18 @@ pub const MAX_CONTEXT:u64 = 8192
 @derive(Copy)
 pub enum Error { Shape, Capacity, MissingPage, NonFinite }
 @derive(Copy,Eq)
-pub enum Precision{F32,F16,BF16,Q8Block,Q4Block}
+pub enum Precision{F32,F16,BF16,Q8Block,Q4Block,Q8Block8Mse}
 pub fn precision(raw:str)->Option<Precision>{
     match raw{"f32"=>.Some(.F32),"f16"=>.Some(.F16),"bf16"=>.Some(.BF16),_=>.None}
 }
-pub fn precision_name(p:Precision)->str{match p{.F32=>"f32",.F16=>"f16",.BF16=>"bf16",.Q8Block=>"kv-q8-block32",.Q4Block=>"kv-q4-block32"}}
+pub fn precision_name(p:Precision)->str{match p{.F32=>"f32",.F16=>"f16",.BF16=>"bf16",.Q8Block=>"kv-q8-block32",.Q4Block=>"kv-q4-block32",.Q8Block8Mse=>"kv-q8-block8-mse"}}
 pub fn scalar_bytes(p:Precision)->u64{if p==.F32{4}else{2}}
-pub fn block_precision(raw:str)->Option<Precision>{match raw{"kv-q8-block32"=>.Some(.Q8Block),"kv-q4-block32"=>.Some(.Q4Block),_=>precision(raw)}}
-priv fn is_block(p:Precision)->bool{p==.Q8Block||p==.Q4Block}
+pub fn block_precision(raw:str)->Option<Precision>{match raw{"kv-q8-block32"=>.Some(.Q8Block),"kv-q4-block32"=>.Some(.Q4Block),"kv-q8-block8-mse"=>.Some(.Q8Block8Mse),_=>precision(raw)}}
+pub fn is_block(p:Precision)->bool{p==.Q8Block||p==.Q4Block||p==.Q8Block8Mse}
+priv fn block_width(p:Precision)->u64{if p==.Q8Block8Mse{8}else{32}}
 priv fn is_half(p:Precision)->bool{p==.F16||p==.BF16}
-priv fn block_packed(p:Precision,n:u64)->u64{if p==.Q8Block{n}else if p==.Q4Block{n/2}else{0}}
-priv fn plane_bytes(p:Precision,n:u64)->u64{if is_block(p){block_packed(p,n)+n/32*4}else{n*scalar_bytes(p)}}
+priv fn block_packed(p:Precision,n:u64)->u64{if p==.Q8Block||p==.Q8Block8Mse{n}else if p==.Q4Block{n/2}else{0}}
+priv fn plane_bytes(p:Precision,n:u64)->u64{if is_block(p){block_packed(p,n)+n/block_width(p)*4}else{n*scalar_bytes(p)}}
 
 pub fn encode16(x:f32,p:Precision)->u16 fails {Error}{
     if !is_half(p){fail .Shape}
@@ -88,7 +89,7 @@ pub fn ensure(mut s:Store,position:u64) fails {Error} {
             k16:if is_half(s.kt){Vec.filled<u16>(n,0)}else{[]},
             v16:if is_half(s.vt){Vec.filled<u16>(n,0)}else{[]},
             kq:Vec.filled<u8>(block_packed(s.kt,n),0),vq:Vec.filled<u8>(block_packed(s.vt,n),0),
-            ks:Vec.filled<f32>(if is_block(s.kt){n/32}else{0},1.0),vs:Vec.filled<f32>(if is_block(s.vt){n/32}else{0},1.0)
+            ks:Vec.filled<f32>(if is_block(s.kt){n/block_width(s.kt)}else{0},1.0),vs:Vec.filled<f32>(if is_block(s.vt){n/block_width(s.vt)}else{0},1.0)
         })
     }
 }
@@ -113,8 +114,8 @@ pub fn write(mut s:Store,layer:u64,pos:u64,k:[f32],v:[f32]) fails {Error} {
     if is_half(s.vt){for x in v{v16.push(encode16(x,s.vt)?)}}
     let kb:Option<BlockEncoding>=if is_block(s.kt){.Some(block_encode(k,s.kt)?)}else{.None}
     let vb:Option<BlockEncoding>=if is_block(s.vt){.Some(block_encode(v,s.vt)?)}else{.None}
-    if kb is .Some(b){let at=block_packed(s.kt,off);for i in 0..b.packed.len(){s.pages[p].kq[at+i]=b.packed[i]};for i in 0..b.scales.len(){s.pages[p].ks[off/32+i]=b.scales[i]}}
-    if vb is .Some(b){let at=block_packed(s.vt,off);for i in 0..b.packed.len(){s.pages[p].vq[at+i]=b.packed[i]};for i in 0..b.scales.len(){s.pages[p].vs[off/32+i]=b.scales[i]}}
+    if kb is .Some(b){let at=block_packed(s.kt,off);for i in 0..b.packed.len(){s.pages[p].kq[at+i]=b.packed[i]};for i in 0..b.scales.len(){s.pages[p].ks[off/block_width(s.kt)+i]=b.scales[i]}}
+    if vb is .Some(b){let at=block_packed(s.vt,off);for i in 0..b.packed.len(){s.pages[p].vq[at+i]=b.packed[i]};for i in 0..b.scales.len(){s.pages[p].vs[off/block_width(s.vt)+i]=b.scales[i]}}
     for i in 0..s.width {
         if s.kt==.F32{s.pages[p].k[off+i]=k[i]}else if is_half(s.kt){s.pages[p].k16[off+i]=k16[i]}
         if s.vt==.F32{s.pages[p].v[off+i]=v[i]}else if is_half(s.vt){s.pages[p].v16[off+i]=v16[i]}
@@ -168,8 +169,8 @@ pub fn copy_prefix_as(s:Store,positions:u64,capacity:u64,kt:Precision,vt:Precisi
         for l in 0..s.layers{
             let at=base(s,l,p)?
             let page=p/PAGE_TOKENS
-            if is_block(kt){let q=block_packed(kt,at);for i in 0..block_packed(kt,s.width){out.pages[page].kq[q+i]=s.pages[page].kq[q+i]};for i in 0..s.width/32{out.pages[page].ks[at/32+i]=s.pages[page].ks[at/32+i]}}
-            if is_block(vt){let q=block_packed(vt,at);for i in 0..block_packed(vt,s.width){out.pages[page].vq[q+i]=s.pages[page].vq[q+i]};for i in 0..s.width/32{out.pages[page].vs[at/32+i]=s.pages[page].vs[at/32+i]}}
+            if is_block(kt){let q=block_packed(kt,at);for i in 0..block_packed(kt,s.width){out.pages[page].kq[q+i]=s.pages[page].kq[q+i]};for i in 0..s.width/block_width(kt){out.pages[page].ks[at/block_width(kt)+i]=s.pages[page].ks[at/block_width(kt)+i]}}
+            if is_block(vt){let q=block_packed(vt,at);for i in 0..block_packed(vt,s.width){out.pages[page].vq[q+i]=s.pages[page].vq[q+i]};for i in 0..s.width/block_width(vt){out.pages[page].vs[at/block_width(vt)+i]=s.pages[page].vs[at/block_width(vt)+i]}}
             for i in 0..s.width{
                 if kt==.F32{out.pages[page].k[at+i]=s.pages[page].k[at+i]}else if is_half(kt){out.pages[page].k16[at+i]=s.pages[page].k16[at+i]}
                 if vt==.F32{out.pages[page].v[at+i]=s.pages[page].v[at+i]}else if is_half(vt){out.pages[page].v16[at+i]=s.pages[page].v16[at+i]}
