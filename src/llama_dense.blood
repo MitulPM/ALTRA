@@ -92,11 +92,28 @@ priv fn known_arch_key(k:str,arch:str)->bool {
         _=>false
     }
 }
+// Exact IBM Granite 4.0 dense 350M Q8 author model. The hybrid training
+// config contains no active SSM/MoE layer; exact header and role graph below
+// are required, plus full publisher SHA before any native graph execution.
+pub fn granite_official_sha()->str{"9595dafb4ed15aa02512c8ea26188744192a6f09530eae0a2747bd3ada96cd36"}
+priv fn granite_dimensions(data:[u8],h:altra.gguf.ModelHeader,policy:RopePolicy)->Dimensions fails {Error}{
+    if h.big_endian||policy!=.Original||h.data_offset!=3562912||data.len()<h.data_offset||std.enc.hex_str(std.crypto.sha256(data[0..h.data_offset]))!="a42a5b7c4fe8961fce3f8da7b4f177dfc2fb56dd7f564dd16da47958d60def62"||h.tensor_count!=254{fail .UnsupportedMetadata}
+    let .Ok(kv)=altra.gguf.metadata_i32s(data,h,"granite.attention.head_count_kv") else{fail .UnsupportedMetadata}
+    if kv.len()!=28{fail .UnsupportedMetadata};for v in kv{if v!=4{fail .UnsupportedMetadata}}
+    if uint(data,h,"granite.block_count")?!=28||uint(data,h,"granite.embedding_length")?!=1024||uint(data,h,"granite.feed_forward_length")?!=2048||uint(data,h,"granite.attention.head_count")?!=16||uint(data,h,"granite.rope.dimension_count")?!=64||uint(data,h,"granite.context_length")?!=32768||uint(data,h,"granite.vocab_size")?!=100352||uint(data,h,"granite.expert_count")?!=0||uint(data,h,"granite.expert_used_count")?!=0{fail .UnsupportedMetadata}
+    if uint(data,h,"tokenizer.ggml.bos_token_id")?!=100257||uint(data,h,"tokenizer.ggml.eos_token_id")?!=100257||altra.gguf.metadata_string(data,h,"tokenizer.ggml.model")!=.Ok("gpt2")||altra.gguf.metadata_string(data,h,"tokenizer.ggml.pre")!=.Ok("dbrx")||altra.gguf.metadata_bool(data,h,"granite.rope.scaling.finetuned")!=.Ok(true){fail .UnsupportedMetadata}
+    if altra.gguf.metadata_float(data,h,"granite.embedding_scale")!=.Ok(12.0)||altra.gguf.metadata_float(data,h,"granite.attention.scale")!=.Ok(0.015625)||altra.gguf.metadata_float(data,h,"granite.logit_scale")!=.Ok(4.0)||altra.gguf.metadata_float(data,h,"granite.rope.freq_base")!=.Ok(10000000.0){fail .UnsupportedMetadata}
+    let .Ok(rs)=altra.gguf.metadata_float(data,h,"granite.residual_scale") else{fail .UnsupportedMetadata}
+    let .Ok(eps)=altra.gguf.metadata_float(data,h,"granite.attention.layer_norm_rms_epsilon") else{fail .UnsupportedMetadata}
+    if rs.to_f32()!=0.263f32||eps.to_f32()!=0.00001f32{fail .UnsupportedMetadata}
+    Dimensions{embedding:1024,feed_forward:2048,layers:28,heads:16,kv_heads:4,head_dim:64,rotary_dim:64,context:32768,vocab:100352,eos:100257,theta:10000000.0,epsilon:eps.to_f32()}
+}
 pub fn dimensions(data:[u8],h:altra.gguf.ModelHeader)->Dimensions fails {Error} {
     dimensions_policy(data,h,.Original,false)?
 }
 priv fn dimensions_policy(data:[u8],h:altra.gguf.ModelHeader,policy:RopePolicy,ud:bool)->Dimensions fails {Error}{
     let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{fail .UnsupportedArchitecture}
+    if arch=="granite"{return granite_dimensions(data,h,policy)?}
     if arch!="llama" && arch!="qwen2" && arch!="qwen3"{fail .UnsupportedArchitecture}
     if !altra.gguf.external_semantics_allowed(data,h){fail .UnsupportedMetadata}
     let qwen=arch=="qwen2"
@@ -183,6 +200,7 @@ priv struct Graph {
     output:Span
     tied:bool
     q8_only:bool
+    granite:bool
     qwen2:bool
     qwen_hf:bool
     qwen_gptq:bool
@@ -256,6 +274,8 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
     let dims=dimensions_policy(data,h,policy,ud)?
     let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{fail .UnsupportedArchitecture}
     let rope=checked_rope(data,h,arch,policy)?
+    let granite=altra.gguf.metadata_string(data,h,"general.architecture")==.Ok("granite")
+    if granite&&(file_len!=378138016||hf||ud||policy!=.Original){fail .UnsupportedMetadata}
     let qwen=altra.gguf.metadata_string(data,h,"general.architecture")==.Ok("qwen2")
     let qwen3=altra.gguf.metadata_string(data,h,"general.architecture")==.Ok("qwen3")
     let emb=dims.embedding
@@ -279,7 +299,7 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
         for t in h.tensors{match t.type_code{0=>counts[0]+=1,12=>counts[1]+=1,13=>counts[2]+=1,14=>counts[3]+=1,23=>counts[4]+=1,_=>fail .UnsupportedEncoding}}
         if counts!=[113u64,110u64,30u64,37u64,20u64]{fail .UnsupportedEncoding}
     }
-    if (qwen && tied&&!hf)||(qwen3 && !tied){fail .UnexpectedTensor}
+    if (qwen && tied&&!hf)||(qwen3 && !tied)||(granite&&!tied){fail .UnexpectedTensor}
     if h.tensor_count!=dims.layers*(if qwen{12}else if qwen3{11}else{9}) + if tied{2}else{3}{fail .UnexpectedTensor}
     let embedding=resolve(h,file_len,"token_embd.weight",emb,dims.vocab,false,ud)?
     let final_norm=resolve(h,file_len,"output_norm.weight",emb,1,true,ud)?
@@ -311,8 +331,9 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
             layer.gate.code==8 && layer.up.code==8 && layer.down.code==8
         layers.push(move layer)
     }
+    if granite&&!q8{fail .UnsupportedEncoding}
     if (qwen||qwen3) && !q8&&!hf&&!ud{fail .UnsupportedEncoding}
-    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,qwen2:qwen,qwen_hf:hf,qwen_gptq:gptq,qwen_awq:awq,qwen_ud:ud,qwen3:qwen3,rope_factor:rope.factor,rope_original_context:rope.original,layers:move layers}
+    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,granite:granite,qwen2:qwen,qwen_hf:hf,qwen_gptq:gptq,qwen_awq:awq,qwen_ud:ud,qwen3:qwen3,rope_factor:rope.factor,rope_original_context:rope.original,layers:move layers}
 }
 
 pub struct Fit { pub state_bytes:u64, pub scratch_bytes:u64, pub workspace_bytes:u64 }
@@ -374,6 +395,7 @@ priv fn compile_bound(move model:altra.session.MappedModel,capacity:u64,policy:R
     let accounting=altra.session.accounting(model)?
     if f.workspace_bytes>accounting.workspace_reserved{fail .Budget}
     let hash=std.crypto.sha256(data)
+    if g.granite&&std.enc.hex_32(hash)!=granite_official_sha(){fail .UnsupportedMetadata}
     if fim && (!g.qwen2||data.len()!=675710848||std.enc.hex_32(hash)!=qwen_coder_fim_sha()){fail .UnsupportedMetadata}
     if !fim && g.qwen2 && std.enc.hex_32(hash)!=qwen_official_sha(){fail .UnsupportedMetadata}
     if g.qwen3 && std.enc.hex_32(hash)!=qwen3_official_sha(){fail .UnsupportedMetadata}
@@ -439,7 +461,7 @@ pub fn close(move p:Program) needs {std.sys.Fs} fails {std.os.Errno,altra.policy
     altra.session.close(move model)?
 }
 pub fn shape(p:Program)->view Dimensions from {p} {p.graph.dims}
-pub fn architecture(p:Program)->str {if p.graph.qwen_ud{"qwen3-pinned-unsloth-ud-reference"}else if p.graph.qwen_awq{"qwen2-pinned-awq-derived-f32-reference"}else if p.graph.qwen_gptq{"qwen2-pinned-gptq-derived-f32-reference"}else if p.graph.qwen_hf{"qwen2-pinned-hf-derived-bf16-reference"}else if p.graph.qwen2{"qwen2-pinned-reference"}else if p.graph.qwen3{"qwen3-pinned-reference"}else{"llama-dense-reference"}}
+pub fn architecture(p:Program)->str {if p.graph.granite{"granite4-pinned-dense-350m-reference"}else if p.graph.qwen_ud{"qwen3-pinned-unsloth-ud-reference"}else if p.graph.qwen_awq{"qwen2-pinned-awq-derived-f32-reference"}else if p.graph.qwen_gptq{"qwen2-pinned-gptq-derived-f32-reference"}else if p.graph.qwen_hf{"qwen2-pinned-hf-derived-bf16-reference"}else if p.graph.qwen2{"qwen2-pinned-reference"}else if p.graph.qwen3{"qwen3-pinned-reference"}else{"llama-dense-reference"}}
 pub fn weight_tied(p:Program)->bool {p.graph.tied}
 pub fn q8_activation_eligible(p:Program)->bool {p.graph.q8_only}
 pub fn model_sha256(p:Program)->[u8;32] {p.identity}
@@ -466,6 +488,7 @@ priv fn state_for(g:Graph,identity:[u8;32],capacity:u64,mode:Mode)->State fails 
 }
 priv fn state_for_precision(g:Graph,identity:[u8;32],capacity:u64,mode:Mode,kt:altra.kv.Precision,vt:altra.kv.Precision)->State fails {Error,altra.kv.Error} {
     let _=fit(g.dims,capacity)?
+    if g.granite&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedEncoding}
     if (g.qwen_hf||g.qwen_ud)&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedEncoding}
     if g.rope_factor!=1&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedMetadata}
     if (mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4) && !g.q8_only{fail Error.UnsupportedEncoding}
@@ -489,6 +512,17 @@ pub fn start_ud_q8k(move p:Program)->Runtime needs {std.sys.Fs} fails {Error,alt
     if !p.graph.qwen_ud||std.enc.hex_32(p.identity)!=qwen3_ud_sha()||!altra.session.unchanged(p.model){fail .StaleModel}
     let state=state_for(p.graph,p.identity,p.capacity,.Scalar)?
     state.ud_q8k=true
+    Runtime{program:move p,state:move state}
+}
+// Exact UD artifact only: reuse independently measured Qwen3 reference
+// norm/RoPE/attention/SwiGLU arithmetic while retaining generic mixed Q8_K
+// projection arithmetic. This is not AVX2 packed-dot equivalence.
+pub fn start_ud_q8k_contract(move p:Program)->Runtime needs {std.sys.Fs} fails {Error,altra.kv.Error}{
+    errdefer{let _:Option<()>=try close(move p)}
+    if !p.graph.qwen_ud||!qwen3_dimensions(p.graph.dims)||std.enc.hex_32(p.identity)!=qwen3_ud_sha()||p.capacity>128||p.graph.rope_factor!=1||!altra.session.unchanged(p.model){fail .StaleModel}
+    let state=state_for(p.graph,p.identity,p.capacity,.Scalar)?
+    state.ud_q8k=true
+    state.comparator_avx2=true
     Runtime{program:move p,state:move state}
 }
 pub fn start_qwen_grouped_attention(move p:Program)->Runtime needs {std.sys.Fs} fails {Error,altra.kv.Error,altra.policy.AdmissionError}{
@@ -666,7 +700,8 @@ priv fn rotate_linear(mut q:[f32],head:u64,rot:u64,pos:u64,theta:f64,factor:u64)
 }
 // Contiguous query groups map to a shared K/V head. F32 dot accumulation and
 // softmax/output order match the previous TinyStories reference exactly.
-priv fn attention(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions)->Vec<f32> fails {Error,altra.kv.Error} {
+priv fn attention(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions)->Vec<f32> fails {Error,altra.kv.Error}{attention_scope(q,store,layer,pos,d,false)?}
+priv fn attention_scope(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions,granite:bool)->Vec<f32> fails {Error,altra.kv.Error} {
     if q.len()!=d.heads*d.head_dim{fail Error.Shape}
     let out=Vec.filled<f32>(q.len(),0.0)
     let group=d.heads/d.kv_heads
@@ -684,7 +719,7 @@ priv fn attention(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions)->
                 let key=altra.kv.key_part_decoded(store,layer,at,k0,d.head_dim)?
                 for j in 0..d.head_dim{dot+=q[q0+j]*key[j]}
             }
-            logits[at]=dot/scale
+            logits[at]=if granite{dot*0.015625}else{dot/scale}
         }
         let .Ok(w)=altra.model.softmax(logits) else{fail Error.NonFinite}
         for at in 0..pos+1{
@@ -953,10 +988,12 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
     if pos>=state.capacity{fail Error.ContextFull}
     if token>=g.dims.vocab{fail Error.TokenOutOfRange}
     let x=embedding(data,g.embedding,token)?
+    let math_mode:Mode=if state.ud_q8k&&state.comparator_avx2{.Q8Zen4}else{state.mode}
+    if g.granite{for j in 0..x.len(){x[j]*=12.0}}
     altra.kv.ensure(mut state.kv,pos)?
     for i in 0..g.layers.len(){
         if state.comparator_avx2{state.avx2_fault_stage=i*100+1}
-        let z=norm(data,g.layers[i].attn_norm,x,g.dims.epsilon,state.mode)?
+        let z=norm(data,g.layers[i].attn_norm,x,g.dims.epsilon,math_mode)?
         if trace_on{avx2_trace_tensor(mut trace,i,"attn-norm",z)}
         let q=multiply(data,g.layers[i].q,z,state.mode,state.ud_q8k)?
         let k=multiply(data,g.layers[i].k,z,state.mode,state.ud_q8k)?
@@ -968,20 +1005,20 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
             add_bias(data,g.layers[i].v_bias,mut v)?
         }
         if g.qwen3 {
-            norm_heads(data,g.layers[i].q_norm,mut q,g.dims.head_dim,g.dims.epsilon,state.mode)?
-            norm_heads(data,g.layers[i].k_norm,mut k,g.dims.head_dim,g.dims.epsilon,state.mode)?
+            norm_heads(data,g.layers[i].q_norm,mut q,g.dims.head_dim,g.dims.epsilon,math_mode)?
+            norm_heads(data,g.layers[i].k_norm,mut k,g.dims.head_dim,g.dims.epsilon,math_mode)?
             if trace_on{avx2_trace_tensor(mut trace,i,"q-norm",q);avx2_trace_tensor(mut trace,i,"k-norm",k)}
         }
-        if g.rope_factor!=1{rotate_linear(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if state.mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
-        if g.rope_factor!=1{rotate_linear(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if state.mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
+        if g.rope_factor!=1{rotate_linear(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if math_mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
+        if g.rope_factor!=1{rotate_linear(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if math_mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"q-rope",q);avx2_trace_tensor(mut trace,i,"k-rope",k)}
         altra.kv.write(mut state.kv,i,pos,k,v)?
-        let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage,mut trace,trace_on)?}else if state.grouped_attention {attention_grouped_qwen(q,state.kv,i,pos,g.dims)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention(q,state.kv,i,pos,g.dims)?}
+        let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage,mut trace,trace_on)?}else if state.grouped_attention {attention_grouped_qwen(q,state.kv,i,pos,g.dims)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention_scope(q,state.kv,i,pos,g.dims,g.granite)?}
         let ao=multiply(data,g.layers[i].out,a,state.mode,state.ud_q8k)?
         if trace_on{avx2_trace_tensor(mut trace,i,"attn-out",ao)}
-        for j in 0..x.len(){x[j]+=ao[j]}
+        for j in 0..x.len(){x[j]+=if g.granite{ao[j]*0.263}else{ao[j]}}
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-inp",x)}
-        let zz=norm(data,g.layers[i].ffn_norm,x,g.dims.epsilon,state.mode)?
+        let zz=norm(data,g.layers[i].ffn_norm,x,g.dims.epsilon,math_mode)?
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-norm",zz)}
         let gate=multiply(data,g.layers[i].gate,zz,state.mode,state.ud_q8k)?
         let up=multiply(data,g.layers[i].up,zz,state.mode,state.ud_q8k)?
@@ -1008,7 +1045,7 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-swiglu",gate)}
         let down=multiply(data,g.layers[i].down,gate,state.mode,state.ud_q8k)?
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-down",down)}
-        for j in 0..x.len(){x[j]+=down[j]}
+        for j in 0..x.len(){x[j]+=if g.granite{down[j]*0.263}else{down[j]}}
         if trace_on{avx2_trace_tensor(mut trace,i,"layer-out",x)}
     }
     // Teacher-forced nonterminal prefill does not sample logits. K/V,
@@ -1018,9 +1055,10 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
         return Vec.new<f32>()
     }
     if state.comparator_avx2{state.avx2_fault_stage=g.layers.len()*100+7}
-    let final=norm(data,g.final_norm,x,g.dims.epsilon,state.mode)?
+    let final=norm(data,g.final_norm,x,g.dims.epsilon,math_mode)?
     if trace_on{avx2_trace_tensor(mut trace,g.layers.len(),"final-norm",final)}
     let logits=multiply(data,g.output,final,state.mode,state.ud_q8k)?
+    if g.granite{for j in 0..logits.len(){logits[j]*=0.25}}
     for x in logits{if !std.f32.is_finite(x){fail Error.NonFinite}}
     // Only this position is tentative; retries overwrite every current
     // layer slot and never read a future position. Prior committed slots stay.
@@ -1050,7 +1088,7 @@ pub fn measure_ffn_moments(p:Program,tokens:[u64])->Vec<f64> needs {std.sys.Fs} 
     let g=p.graph
     // Strict bounded ordinary Llama reference path only. Source identity is
     // independently pinned by the caller, no other architecture/role claim.
-    if g.qwen2||g.qwen3||g.rope_factor!=1||g.dims.layers<2||g.dims.layers>32||g.dims.feed_forward>8192||tokens.len()==0||tokens.len()>128||tokens.len()>p.capacity{fail Error.Budget}
+    if g.granite||g.qwen2||g.qwen3||g.rope_factor!=1||g.dims.layers<2||g.dims.layers>32||g.dims.feed_forward>8192||tokens.len()==0||tokens.len()>128||tokens.len()>p.capacity{fail Error.Budget}
     if !altra.session.unchanged(p.model){fail Error.StaleModel}
     let state=state_for(g,p.identity,p.capacity,.Scalar)?
     let moments=Vec.filled<f64>(g.dims.layers*g.dims.feed_forward,0.0)
@@ -1081,7 +1119,7 @@ pub fn step_qwen_prefill(mut r:Runtime,token:u64)
     if !altra.session.unchanged(r.program.model){r.state.valid=false;fail Error.StaleModel}
 }
 pub fn qwen_prefill_state_digest(r:Runtime)->Option<str> needs {std.sys.Fs}{
-    if !qwen_program_unchanged(r.program)||r.state.capacity>384||(r.state.mode!=.Q8Zen4&&r.state.mode!=.Q8Compat)||r.state.comparator_swiglu||r.state.comparator_avx2{return .None}
+    if !qwen_program_unchanged(r.program)||(r.state.capacity>384&&(r.state.capacity!=768||r.state.mode!=.Q8Zen4))||(r.state.mode!=.Q8Zen4&&r.state.mode!=.Q8Compat)||r.state.comparator_swiglu||r.state.comparator_avx2{return .None}
     .Some(altra.kv.raw_payload_digest(r.state.kv))
 }
 // Fixed public synthetic task, exact teacher-forced decisive prefix, no
@@ -1108,6 +1146,32 @@ pub fn qwen3_avx2_distinct_trace(path:str,expected:str)->u8
     for a in logits{raw.push_u32_le(std.f32.to_bits(a))}
     let .Ok(best)=altra.model.greedy_argmax(logits) else{return 2}
     let text="{\"schema\":1,\"mode\":\"q8avx2-ref-fixed-teacher-trace\",\"model_sha256\":\"$expected\",\"position\":40,\"greedy\":$best,\"logit_220_raw\":${logits[220]},\"logit_5256_raw\":${logits[5256]},\"logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(raw.view_of())))},\"logits_f32le_hex\":${std.json.encode(std.enc.hex_str(raw.view_of()))},\"trace\":["
+    for i in 0..trace.len(){if i>0{text.push(",")};text.push(trace[i])};text.push("]}\n")
+    std.sys.Stdio.write_out(text)?
+    0
+}
+
+// Fixed public synthetic decisive prefix, never arbitrary prompt tracing.
+// Exact stage samples/digests localize arithmetic-mode divergence; no
+// intermediate upstream graph equivalence is implied by matching shapes.
+pub fn ud_fixed_trace(path:str,expected:str,contract:bool)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo}
+    fails {Error,altra.cpu.CpuError,altra.kv.Error,altra.policy.AdmissionError,std.sys.IoError}{
+    if expected!=qwen3_ud_sha(){return 2}
+    let fit=preflight_verified_ud(path,expected,16)?
+    let model=altra.session.open(path,405372608,fit.workspace_bytes)?
+    let p=compile_verified_ud(move model,16,expected)?
+    let r=if contract{start_ud_q8k_contract(move p)?}else{start_ud_q8k(move p)?}
+    defer{let _:Option<()>=try runtime_close(move r)}
+    let _:Vec<f32>=step(mut r,9707)?
+    let trace=Vec.new<str>();let empty=Vec.new<f64>()
+    let logits=graph_step_impl_trace(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,45451,mut empty,true,mut trace,true)?
+    if !ud_runtime_current(r)||runtime_position(r)!=2||logits.len()!=151936||trace.len()==0{return 2}
+    let .Ok(best)=altra.model.greedy_argmax(logits) else{return 2}
+    let raw=std.bytes.Bytes.with_capacity(logits.len()*4)
+    for a in logits{raw.push_u32_le(std.f32.to_bits(a))}
+    let mode=if contract{"q8k-contract"}else{"q8k-generic"}
+    let text="{\"schema\":1,\"kind\":\"fixed-public-ud-trace\",\"mode\":\"$mode\",\"model_sha256\":\"$expected\",\"position\":2,\"greedy\":$best,\"logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(raw.view_of())))},\"trace\":["
     for i in 0..trace.len(){if i>0{text.push(",")};text.push(trace[i])};text.push("]}\n")
     std.sys.Stdio.write_out(text)?
     0
@@ -1210,20 +1274,22 @@ pub struct QwenStream {
     priv generated:u64
     priv previous:Option<u64>
     priv ended:bool
+    priv skip_nonterminal_logits:bool
+    priv skipped:u64
 }
 pub fn qwen_stream_open(p:Program,input:u64,steps:u64)->QwenStream
     needs {std.sys.Fs} fails {Error,altra.kv.Error}{
     if !qwen_program_unchanged(p){fail .StaleModel}
     if input==0||input>64||steps==0||steps>16||input+steps>p.capacity{fail .ContextFull}
     QwenStream{state:state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?,logits:[],
-        input:input,steps:steps,generated:0,previous:.None,ended:false}
+        input:input,steps:steps,generated:0,previous:.None,ended:false,skip_nonterminal_logits:false,skipped:0}
 }
 pub fn qwen_stream_open_bounded(p:Program,input:u64,steps:u64,limits:altra.qwen_http_profile.Limits)->QwenStream
     needs {std.sys.Fs} fails {Error,altra.kv.Error}{
     if !qwen_program_unchanged(p){fail .StaleModel}
     if !altra.qwen_http_profile.admits(limits,input,steps)||limits.context!=p.capacity{fail .ContextFull}
     QwenStream{state:state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?,logits:[],
-        input:input,steps:steps,generated:0,previous:.None,ended:false}
+        input:input,steps:steps,generated:0,previous:.None,ended:false,skip_nonterminal_logits:limits.skip_nonterminal_logits,skipped:0}
 }
 priv fn check_qwen_cursor(p:Program,c:QwenStream,deadline:u64) needs {std.sys.Fs,std.sys.Clock} fails {Error}{
     if !qwen_program_unchanged(p){fail .StaleModel}
@@ -1235,13 +1301,20 @@ pub fn qwen_stream_prefill(p:Program,mut c:QwenStream,token:u64,deadline:u64)
     check_qwen_cursor(p,c,deadline)?
     if c.state.position>=c.input||c.generated!=0||c.ended{fail Error.Shape}
     if token>=p.graph.dims.vocab{fail .TokenOutOfRange}
-    c.logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut c.state,token)?
+    if c.skip_nonterminal_logits&&c.state.position+1<c.input{
+        if p.capacity!=768||c.state.comparator_swiglu||c.state.comparator_avx2{fail Error.StateIdentity}
+        let empty=Vec.new<f64>()
+        let skipped=graph_step_impl(altra.session.view_of(p.model),p.graph,p.identity,mut c.state,token,mut empty,false)?
+        if skipped.len()!=0{fail Error.Shape}
+        c.skipped+=1
+    }else{c.logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut c.state,token)?}
     check_qwen_cursor(p,c,deadline)?
 }
+pub fn qwen_stream_skipped(c:QwenStream)->u64{c.skipped}
 pub fn qwen_stream_next(p:Program,mut c:QwenStream,deadline:u64)->u64
     needs {std.sys.Fs,std.sys.Clock} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
     check_qwen_cursor(p,c,deadline)?
-    if c.state.position<c.input||c.ended||c.generated>=c.steps{fail Error.Shape}
+    if c.state.position<c.input||c.ended||c.generated>=c.steps||c.logits.len()!=p.graph.dims.vocab||c.skipped!=(if c.skip_nonterminal_logits{c.input-1}else{0}){fail Error.Shape}
     if c.previous is .Some(token){
         // The previous sampled token is consumed only now, after the caller
         // had a chance to publish it or abandon the whole request.

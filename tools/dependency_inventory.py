@@ -13,6 +13,7 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF/resolve/e9eb7109c8415b16669bb0a2207c151babc4d18a/granite-4.0-350m-Q8_0.gguf": ("9595dafb4ed15aa02512c8ea26188744192a6f09530eae0a2747bd3ada96cd36","Apache-2.0 publisher model card; no bundled weights","exact official Granite 4.0 350M native raw CPU qualification"),
     "https://huggingface.co/Qwen/Qwen3-0.6B-FP8/resolve/e5be08033360965ceca7b0ffd72d521a51331ce0/config.json": ("06cfd761f687dc74c366a546949c2896b18854a647dac9ea6e43b849d57dbd47","Apache-2.0 publisher model card","qualification metadata only"),
     "https://huggingface.co/Qwen/Qwen3-0.6B-FP8/resolve/e5be08033360965ceca7b0ffd72d521a51331ce0/model.safetensors": ("0ea0df1b2e16e0039d33f7381a47a157735963ac201e9dc4780be174a2283510","Apache-2.0; no bundled weights","optional hosted exact FP8 projection dequant qualification"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-AWQ/resolve/db09cd27ead7fee40cdee309693cf83601b9c899/tokenizer.json": ("c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539","Apache-2.0 publisher model card","qualification metadata only"),

@@ -46,3 +46,5 @@ parity, actual active runtime context and KV allocation, smaller-context
 and model cap refusal, changed weights/unsupported RoPE refusal, and
 separate bounded dense compat execution. Omit unavailable model
 arguments; evidence lists only actual exercised profiles.
+
+S73 adds an explicit pinned Qwen 768/736/32 HTTP profile (`serve-local-qwen-api-context-prefill`), which skips the output-head projection only at nonterminal prefill positions. The terminal logits and complete initialized KV state must match the same arithmetic full-head profile. The original ordinary profile and 90-second inference deadline are unchanged. A separate actual 481-token public synthetic test compares complete KV/first logits/one generated token and actual HTTP text, usage, and exact skip count, while refusing an over-limit message. This is a bounded test of native prefill execution; it does not imply successful OpenCode integration or automatically promote the profile.

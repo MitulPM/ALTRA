@@ -1,0 +1,54 @@
+name: Exact Qwen 768-context HTTP nonterminal projection qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/qwen-http-prefill-768-qualification.yml
+      - tests/verify_qwen_http_prefill_768.py
+      - src/http_qwen.blood
+      - src/qwen_http_profile.blood
+      - src/llama_dense.blood
+      - src/qwenchat_cli.blood
+permissions:
+  contents: read
+jobs:
+  qwen-http-prefill-768:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exact toolchain and author model, no model bundled
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          td="$RUNNER_TEMP/altra-http-prefill-768"
+          mkdir -p "$td/toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' -o "$td/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $td/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
+          "$td/toolchain/blood" build -o "$td/altra"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf' -o "$td/qwen.gguf"
+          echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $td/qwen.gguf" | sha256sum -c -
+      - name: Actual 481-token native CLI and HTTP parity, deadline unchanged
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-http-prefill-768"
+          python3 tests/verify_qwen_http_prefill_768.py --binary "$td/altra" --model "$td/qwen.gguf" --output "$td/receipt.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: qwen-http-prefill-768-receipt
+          path: ${{ runner.temp }}/altra-http-prefill-768/receipt.json
+          if-no-files-found: warn
+          retention-days: 7

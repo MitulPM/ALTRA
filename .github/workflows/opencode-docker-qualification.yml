@@ -6,6 +6,7 @@ on:
       - .github/workflows/opencode-docker-qualification.yml
       - tests/verify_opencode_docker.py
       - tests/verify_opencode_hosted.py
+      - tests/verify_qwen_http_prefill_768.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -53,8 +54,16 @@ jobs:
           chmod 755 "$td/inputs" "$td/inputs/altra" "$td/inputs/opencode"
           chmod 644 "$td/inputs/qwen.gguf" "$td/inputs/verify.py" "$td/inputs/docker_verify.py"
           sha256sum "$td/inputs/altra" "$td/inputs/opencode"
+      - name: Prove exact candidate native long prefill before isolated agent use
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-opencode-docker"
+          python3 tests/verify_qwen_http_prefill_768.py --binary "$td/inputs/altra" --model "$td/inputs/qwen.gguf" --output "$td/inputs/qwen-prefill-proof.json"
+          chmod 444 "$td/inputs/qwen-prefill-proof.json"
+          sha256sum "$td/inputs/qwen-prefill-proof.json"
       - name: Isolated pinned image witness (never fallback)
         shell: bash
         run: |
           set -euo pipefail
-          python3 tests/verify_opencode_docker.py --inputs "$RUNNER_TEMP/altra-opencode-docker/inputs" | tee "$RUNNER_TEMP/altra-opencode-docker/receipt.json"
+          python3 tests/verify_opencode_docker.py --inputs "$RUNNER_TEMP/altra-opencode-docker/inputs" --qualified-prefill | tee "$RUNNER_TEMP/altra-opencode-docker/receipt.json"

@@ -62,6 +62,7 @@ Usage:
   altra transport-backpressure-probe  # synthetic loopback diagnostic, no model
   altra serve-local-qwen3-reasoning <official Qwen3 Q8_0.gguf> <port> <connections>
   altra serve-local-qwen-api-tools <official Qwen2.5 Q8_0.gguf> <port> <connections>
+  altra serve-local-qwen-api-context-prefill <official Qwen2.5 Q8_0.gguf> <port> <connections> (explicit 768/736/32, unchanged deadline)
   altra serve-local-qwen-api-context <official Qwen2.5 Q8_0.gguf> <port> <connections> <context> <max-prompt> <max-output>
   altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain Chat, Responses and Messages sync/SSE subsets)
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
@@ -355,7 +356,9 @@ Usage:
   altra llama-help
   altra lfm-role-audit <official-model.gguf> <trusted SHA>
   altra moe-role-audit <official-model.gguf> <trusted SHA>
-  altra qwen3-ud-score-ids <exact published UD GGUF> <SHA> <context 1..128> <scalar|q8k-generic> <IDs...>
+  altra qwen3-ud-run-ids-contract <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
+  altra qwen3-ud-fixed-trace <exact published UD GGUF> <SHA> <q8k-generic|q8k-contract>
+  altra qwen3-ud-score-ids <exact published UD GGUF> <SHA> <context 1..128> <scalar|q8k-generic|q8k-contract> <IDs...>
   altra qwen3-ud-run-ids-q8k <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
   altra qwen3-ud-role-audit <exact published UD GGUF> <SHA> <context 1..128>
   altra qwen3-ud-run-ids <exact published UD GGUF> <SHA> <context 1..128> <steps 1..8> <IDs...>
@@ -1060,6 +1063,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="transport-backpressure-probe"&&args.len()==1{return provide {std.os.Libc}{altra.http_cli.transport_probe()?}}
         if args[0]=="serve-local-qwen3-reasoning"&&args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen3_reasoning_http(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-qwen-api-tools"&&args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_tools(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
+        if args[0]=="serve-local-qwen-api-context-prefill"&&args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_context_prefill(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-qwen-api-context"&&args.len()==7{return provide {std.os.Libc}{altra.http_cli.run_qwen_context(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0)?}}
         if args[0]=="serve-local-qwen-api" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_wire(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true,true)?}}
         if args[0]=="serve-local-moe-compat" && args.len()==4{return altra.http_cli.run_moe_compat(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
@@ -1479,8 +1483,10 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="lfm-role-audit"&&args.len()==3{return altra.lfm.role_audit(args[1],args[2])?}
         if args[0]=="moe-role-audit"&&args.len()==3{return altra.moerun.role_audit(args[1],args[2])?}
         if args[0]=="qwen3-ud-role-audit"&&args.len()==4{return altra.llama_dense_cli.ud_import(args[1],args[2],std.num.parse_u64(args[3])??0,0,[],true)?}
-        if args[0]=="qwen3-ud-score-ids"&&args.len()>=6&&(args[4]=="scalar"||args[4]=="q8k-generic"){return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,0,args[5..args.len()],false,args[4]=="q8k-generic",true)?}
-        if args[0]=="qwen3-ud-run-ids-q8k"&&args.len()>=6{return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false,true,false)?}
+        if args[0]=="qwen3-ud-score-ids"&&args.len()>=6&&(args[4]=="scalar"||args[4]=="q8k-generic"||args[4]=="q8k-contract"){return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,0,args[5..args.len()],false,args[4]=="q8k-generic",true,args[4]=="q8k-contract")?}
+        if args[0]=="qwen3-ud-run-ids-q8k"&&args.len()>=6{return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false,true,false,false)?}
+        if args[0]=="qwen3-ud-run-ids-contract"&&args.len()>=6{return altra.llama_dense_cli.ud_candidate(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false,false,false,true)?}
+        if args[0]=="qwen3-ud-fixed-trace"&&args.len()==4&&(args[3]=="q8k-generic"||args[3]=="q8k-contract"){return altra.llama_dense.ud_fixed_trace(args[1],args[2],args[3]=="q8k-contract")?}
         if args[0]=="qwen3-ud-run-ids"&&args.len()>=6{return altra.llama_dense_cli.ud_import(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()],false)?}
         if args[0]=="llama-role-audit"&&args.len()==4{return altra.llama_dense_cli.role_audit(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="numerical-generate"{return altra.llama_dense.numerical_policy(args[1..args.len()])?}

@@ -27,6 +27,23 @@ def main():
         assert (r.returncode==0)==ok,(args,r.returncode,r.stderr[-2000:],r.stdout[:500])
         if not ok:assert not r.stdout
         return r.stdout
+    # Classify packed-dot differences against the exact exported Haswell
+    # symbols, independently from the existing FP64 dequant reference.
+    # These are row arithmetic observations, not graph parity.
+    cpu=ref.parent/"libggml-cpu-haswell.so"
+    assert sha(cpu)=="7ab1392367056d0cedb1295921cc2ede1008a1a09e737c9145587a2387d4b225"
+    flags=set(next(line.split(":",1)[1] for line in Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("flags")).split())
+    assert {"avx2","fma"}<=flags,"explicit Haswell row oracle requires AVX2/FMA"
+    cpu_lib=ctypes.CDLL(str(cpu));cpu_lib.ggml_cpu_init.argtypes=[];cpu_lib.ggml_cpu_init.restype=None;cpu_lib.ggml_cpu_init()
+    symbols={12:"q4_K",13:"q5_K",14:"q6_K",23:"iq4_xs"}
+    dot_refs={}
+    for code,name in symbols.items():
+        for kind,suffix in (("haswell",""),("generic","_generic")):
+            f=getattr(cpu_lib,"ggml_vec_dot_"+name+"_q8_K"+suffix)
+            f.argtypes=[ctypes.c_int,ctypes.POINTER(ctypes.c_float),ctypes.c_size_t,ctypes.c_void_p,ctypes.c_size_t,ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int];f.restype=None
+            dot_refs[code,kind]=f
+    row_stats={f"{code}/{kind}":{"count":0,"bit_exact":0,"max_abs":0.0} for code,kind in dot_refs}
+    rec["packed_row_reference"]={"cpu_plugin_sha256":sha(cpu),"scope":"explicit Haswell exports and generic exports; same official activation bytes; no assumption of graph backend selection","rows":row_stats}
     try:
         raw=m.read_bytes();md,ts,_,_,base,_=parse(raw)
         assert len(ts)==310 and len(md)==32 and base==5952192
@@ -59,6 +76,14 @@ def main():
                     # Independent decoded dot uses FP64 accumulation; bound
                     # only packed-row arithmetic roundoff, not model quality.
                     assert error<=1e-5+2e-6*math.fsum(map(abs,terms)),(row["name"],r["row"],error)
+                    for kind in ("haswell","generic"):
+                        result=ctypes.c_float()
+                        w=ctypes.create_string_buffer(packed);q=ctypes.create_string_buffer(activation)
+                        dot_refs[c,kind](cols,ctypes.byref(result),0,w,0,q,0,1)
+                        observed=float(result.value);assert math.isfinite(observed)
+                        stat=row_stats[f"{c}/{kind}"];stat["count"]+=1
+                        stat["bit_exact"]+=int(struct.pack("<f",r["q8k_dot"])==struct.pack("<f",observed))
+                        stat["max_abs"]=max(stat["max_abs"],abs(r["q8k_dot"]-observed))
                     dot_rows[c]+=1;dot_max_error=max(dot_max_error,error)
         assert rows_checked==507
         del raw,md,ts
@@ -77,13 +102,34 @@ def main():
             shutil.copyfile(m,bad)
             with bad.open("r+b") as f:f.seek(-1,os.SEEK_END);v=f.read(1);f.seek(-1,os.SEEK_END);f.write(bytes([v[0]^1]))
             call("qwen3-ud-role-audit",bad,SHA,16,ok=False)
-        rec["refusals"]=5;save()
+        call("qwen3-ud-run-ids-contract",m,SHA,129,1,9707,ok=False)
+        call("qwen3-ud-score-ids",m,SHA,128,"q8k-contract",151936,ok=False)
+        call("qwen3-ud-fixed-trace",m,"0"*64,"q8k-contract",ok=False)
+        rec["refusals"]=8;save()
+        traces={}
+        for mode in ("q8k-generic","q8k-contract"):
+            trace=json.loads(call("qwen3-ud-fixed-trace",m,SHA,mode))
+            assert trace["mode"]==mode and trace["position"]==2 and trace["model_sha256"]==SHA
+            stages={(x["layer"],x["stage"]):x for x in trace["trace"]}
+            assert len(stages)==len(trace["trace"]) and all(len(bytes.fromhex(x["sample_hex"]))==min(x["count"],64)*4 and len(x["sha256"])==64 for x in stages.values())
+            traces[mode]=trace
+        generic=traces["q8k-generic"];contract=traces["q8k-contract"]
+        a_stages={(x["layer"],x["stage"]):x for x in generic["trace"]}
+        b_stages={(x["layer"],x["stage"]):x for x in contract["trace"]}
+        assert a_stages.keys()<=b_stages.keys() and len(a_stages)==28*16+1
+        differences=[]
+        for key,old in a_stages.items():
+            new=b_stages[key];assert new["count"]==old["count"]
+            if old["sha256"]!=new["sha256"]:differences.append({"layer":key[0],"stage":key[1],"first64_max_abs":max(abs(x-y) for x,y in zip(struct.unpack("<"+"f"*(len(bytes.fromhex(old["sample_hex"]))//4),bytes.fromhex(old["sample_hex"])),struct.unpack("<"+"f"*(len(bytes.fromhex(new["sample_hex"]))//4),bytes.fromhex(new["sample_hex"]))))})
+        rec["fixed_public_stage_comparison"]={"prefix_ids":[9707,45451],"native_modes_only":True,"common_stage_count":len(a_stages),"divergent_stage_count":len(differences),"first_native_mode_difference":differences[0] if differences else None,"traces":traces};save()
         for ids in PROMPTS:
             native=[int(x) for x in call("qwen3-ud-run-ids",m,SHA,128,2,*ids).splitlines()]
             assert native and len(native)<=2
             candidate=[int(x) for x in call("qwen3-ud-run-ids-q8k",m,SHA,128,2,*ids).splitlines()]
             assert candidate and len(candidate)<=2
-            rec["cases"].append({"ids":ids,"native_ids":native,"q8k_candidate_ids":candidate});save()
+            contract=[int(x) for x in call("qwen3-ud-run-ids-contract",m,SHA,128,2,*ids).splitlines()]
+            assert contract and len(contract)<=2
+            rec["cases"].append({"ids":ids,"native_ids":native,"q8k_candidate_ids":candidate,"q8k_contract_ids":contract});save()
         with tempfile.TemporaryFile() as log:
             sock=socket.socket();sock.bind(("127.0.0.1",0));port=sock.getsockname()[1];sock.close();key=secrets.token_hex(32)
             proc=subprocess.Popen([server,"-m",m,"--host","127.0.0.1","--port",str(port),"--api-key",key,*FLAGS],stdout=log,stderr=log)
@@ -100,7 +146,7 @@ def main():
                 else:raise RuntimeError("comparator startup timeout")
                 for row in rec["cases"]:
                     row["reference_ids"]=query("/completion",{**BASE,"prompt":row["ids"],"n_predict":2})["tokens"];row["exact"]=row["native_ids"]==row["reference_ids"]
-                    row["q8k_candidate_exact"]=row["q8k_candidate_ids"]==row["reference_ids"];save()
+                    row["q8k_candidate_exact"]=row["q8k_candidate_ids"]==row["reference_ids"];row["q8k_contract_exact"]=row["q8k_contract_ids"]==row["reference_ids"];save()
                 # Preserve old divergence and compare full aligned teacher-
                 # forced distributions at each original prompt and the
                 # comparator's first committed continuation for the held case.
@@ -120,7 +166,7 @@ def main():
                         i=e["id"];v=e["logprob"];assert 0<=i<151936 and ref_scores[i] is None and math.isfinite(v);ref_scores[i]=v
                     assert all(x is not None for x in ref_scores);reference_lp=normalize(ref_scores)
                     row={"prefix_ids":prefix,"reference_greedy":response["tokens"][0],"modes":{}}
-                    for mode in ("scalar","q8k-generic"):
+                    for mode in ("scalar","q8k-generic","q8k-contract"):
                         lines=call("qwen3-ud-score-ids",m,SHA,128,mode,*prefix).splitlines()
                         assert len(lines)==151936
                         native=[]
@@ -136,6 +182,7 @@ def main():
         assert sha(m)==SHA
         rec["source_unchanged"]=True
         rec["q8k_candidate_all_exact"]=all(x["q8k_candidate_exact"] for x in rec["cases"])
+        rec["q8k_contract_all_exact"]=all(x["q8k_contract_exact"] for x in rec["cases"])
         rec["status"]="passed" if all(x["exact"] for x in rec["cases"]) else "held"
         return 0 if rec["status"]=="passed" else 2
     finally:save();print(json.dumps(rec,sort_keys=True))

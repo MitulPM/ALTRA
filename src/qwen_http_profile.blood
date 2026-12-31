@@ -1,14 +1,20 @@
 namespace altra.qwen_http_profile
 @derive(Copy)
-pub struct Limits{pub context:u64,pub prompt:u64,pub output:u64,pub token_ids:u64,pub deadline_ns:u64,pub configured:bool}
-pub fn legacy()->Limits{Limits{context:128,prompt:64,output:16,token_ids:128,deadline_ns:30000000000,configured:false}}
+pub struct Limits{pub context:u64,pub prompt:u64,pub output:u64,pub token_ids:u64,pub deadline_ns:u64,pub configured:bool,pub skip_nonterminal_logits:bool}
+pub fn legacy()->Limits{Limits{context:128,prompt:64,output:16,token_ids:128,deadline_ns:30000000000,configured:false,skip_nonterminal_logits:false}}
 pub fn configure(context:u64,prompt:u64,output:u64)->Option<Limits>{
-    if context==768&&prompt==736&&output==32{return .Some(Limits{context:768,prompt:736,output:32,token_ids:256,deadline_ns:90000000000,configured:true})}
+    if context==768&&prompt==736&&output==32{return .Some(Limits{context:768,prompt:736,output:32,token_ids:256,deadline_ns:90000000000,configured:true,skip_nonterminal_logits:false})}
     if context<129||context>256||prompt<65||prompt>240||output==0||output>32||prompt>=context||output>context-prompt{return .None}
-    .Some(Limits{context:context,prompt:prompt,output:output,token_ids:context,deadline_ns:90000000000,configured:true})
+    .Some(Limits{context:context,prompt:prompt,output:output,token_ids:context,deadline_ns:90000000000,configured:true,skip_nonterminal_logits:false})
 }
-pub fn tools()->Limits{Limits{context:512,prompt:480,output:32,token_ids:512,deadline_ns:90000000000,configured:true}}
+// Explicit opt-in only; same admitted bounds, deadline, arithmetic and
+// resource policy. Full output head remains mandatory at terminal prefill.
+pub fn optimized_context()->Limits{
+    Limits{context:768,prompt:736,output:32,token_ids:256,deadline_ns:90000000000,configured:true,skip_nonterminal_logits:true}
+}
+pub fn tools()->Limits{Limits{context:512,prompt:480,output:32,token_ids:512,deadline_ns:90000000000,configured:true,skip_nonterminal_logits:false}}
 pub fn valid(l:Limits)->bool{
+    if l.skip_nonterminal_logits{return l.configured&&l.context==768&&l.prompt==736&&l.output==32&&l.token_ids==256&&l.deadline_ns==90000000000}
     if l.configured&&l.context==512{return l.prompt==480&&l.output==32&&l.token_ids==512&&l.deadline_ns==90000000000}
     if !l.configured{return l.context==128&&l.prompt==64&&l.output==16&&l.token_ids==128&&l.deadline_ns==30000000000}
     let .Some(v)=configure(l.context,l.prompt,l.output) else{return false}
@@ -22,6 +28,7 @@ test "Qwen configured limits and observed memory refusal"{
     assert admits(l,224,32)&&!admits(l,225,1)&&!admits(legacy(),65,1)
     assert configure(256,240,17).is_none()&&configure(257,200,20).is_none()
     let .Some(host)=configure(768,736,32) else{assert false;return}
+    assert valid(optimized_context())&&optimized_context().skip_nonterminal_logits&&!host.skip_nonterminal_logits
     assert valid(host)&&admits(host,481,32)&&!admits(host,737,1)&&chat_message_bytes(host)==2048&&chat_message_bytes(tools())==1024&&chat_message_bytes(l)==1024
     assert configure(768,735,32).is_none()&&configure(768,736,31).is_none()&&configure(769,736,32).is_none()
     assert observed_room(.Some(1024),1024)&&!observed_room(.Some(1023),1024)&&!observed_room(.None,1024)

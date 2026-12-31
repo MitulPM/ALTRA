@@ -40,6 +40,7 @@ priv fn qwen_generate_peer_bounded(fd:std.os.Fd,p:altra.llama_dense.Program,prom
         if std.perf.now_ns()>=deadline{return .Err(504)}
         if result.is_none(){return .Err(500)}
     }
+    if l.skip_nonterminal_logits{std.sys.Stdio.eprintln("ALTRA qwen-prefill positions=${prompt.len()} skipped=${altra.llama_dense.qwen_stream_skipped(cursor)}") }
     let ids=Vec.with_capacity<u64>(steps)
     for i in 0..steps{
         if sync_cancelled(mut poll,"qwen","decode",i,steps){return .Err(400)}
@@ -138,6 +139,7 @@ priv fn stream_qwen_prompt(fd:std.os.Fd,p:altra.llama_dense.Program,v:altra.lfmt
         if std.perf.now_ns()>=deadline{let _=respond(fd,stream_wire_reply(kind,altra.openai_subset.http_error(504)))?;return false}
         if step.is_none(){let _=respond(fd,stream_wire_reply(kind,altra.openai_subset.http_error(500)))?;return false}
     }
+    if l.skip_nonterminal_logits{std.sys.Stdio.eprintln("ALTRA qwen-prefill positions=${prompt.len()} skipped=${altra.llama_dense.qwen_stream_skipped(cursor)}") }
     if !peer_ok(mut poll){return log_stream(stats,"peer-unavailable",false)}
     if !stream_write(fd,mut poll,altra.openai_sse.headers(),deadline){return log_stream(stats,"headers-write-refused",false)}
     if !stream_write(fd,mut poll,altra.qwen_wire_sse.start(mut events),deadline){return log_stream(stats,"role-write-refused",false)}
@@ -239,7 +241,7 @@ priv fn dispatch_qwen(fd:std.os.Fd,p:altra.llama_dense.Program,r:Received,diagno
     match r.head.route{
         .Health=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"status\":\"ready\",\"model_validated\":true,\"workers\":1}"},
         .Models=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"models\":[{\"id\":\"${QWEN_ID}\",\"sha256\":\"${altra.llama_dense.qwen_official_sha()}\",\"backend\":\"cpu-qwen-q8zen4\",\"vocabulary\":151936,\"context\":${l.context},\"evidence\":\"pinned-native-artifact\"}]}"},
-        .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"input\":\"raw-token-ids\",\"max_prompt_tokens\":${l.prompt},\"max_new_tokens\":${l.output},\"streaming\":false,\"openai_compatible\":false,${if chat{ "\"openai_models_subset\":true,\"openai_chat_completions_subset\":true,\"openai_chat_completions_streaming_subset\":true,\"openai_chat_default_temperature\":0,\"openai_chat_default_max_tokens\":${l.output}," }else{""}}${if extended{"\"openai_responses_subset\":true,\"anthropic_messages_subset\":true,\"anthropic_count_tokens_subset\":true,\"responses_streaming\":true,\"messages_streaming\":true,\"previous_response_id\":false,\"tools_supported\":${tools},${if tools{"\"tool_error_result_replay\":true,\"reasoning_channel_supported\":false,"}else{""}}"}else{""}}\"persistent_kv\":false,\"concurrent_inference\":1,\"network_fallback\":false,\"loopback_only\":true,\"active_configuration\":${altra.support_contract.active_bounded(QWEN_ID,altra.llama_dense.qwen_official_sha(),"cpu-qwen-q8zen4","q8zen4",l.context,151936,false,false,l.prompt,l.output,l.deadline_ns/1000000)},\"tokenizer_routes\":${tokenizer.is_some()},\"apply_template\":${tokenizer.is_some()},\"tokenizer_special_decode\":${tokenizer.is_some()},\"diagnostics\":${diagnostics}${qwen_admission_json(l,a)}}"},
+        .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"input\":\"raw-token-ids\",\"max_prompt_tokens\":${l.prompt},\"max_new_tokens\":${l.output},\"streaming\":false,\"openai_compatible\":false,${if chat{ "\"openai_models_subset\":true,\"openai_chat_completions_subset\":true,\"openai_chat_completions_streaming_subset\":true,\"openai_chat_default_temperature\":0,\"openai_chat_default_max_tokens\":${l.output}," }else{""}}${if extended{"\"openai_responses_subset\":true,\"anthropic_messages_subset\":true,\"anthropic_count_tokens_subset\":true,\"responses_streaming\":true,\"messages_streaming\":true,\"previous_response_id\":false,\"tools_supported\":${tools},${if tools{"\"tool_error_result_replay\":true,\"reasoning_channel_supported\":false,"}else{""}}"}else{""}}\"persistent_kv\":false,\"concurrent_inference\":1,\"network_fallback\":false,\"loopback_only\":true,\"active_configuration\":${altra.support_contract.active_bounded(QWEN_ID,altra.llama_dense.qwen_official_sha(),"cpu-qwen-q8zen4","q8zen4",l.context,151936,false,l.skip_nonterminal_logits,l.prompt,l.output,l.deadline_ns/1000000)},\"tokenizer_routes\":${tokenizer.is_some()},\"apply_template\":${tokenizer.is_some()},\"tokenizer_special_decode\":${tokenizer.is_some()},\"diagnostics\":${diagnostics}${qwen_admission_json(l,a)}}"},
         .Generate=>{
             let .Some(request)=altra.local_http.parse_qwen_generation_bounded(r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len],l) else{return altra.local_http.error(400)}
             if !altra.qwen_http_profile.admits(l,request.prompt.len(),request.steps){return altra.local_http.error(400)}
@@ -286,6 +288,11 @@ pub fn run_qwen_context(path:str,requested_port:u64,connections:u64,context:u64,
     fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
     let .Some(l)=altra.qwen_http_profile.configure(context,prompt,output) else{std.sys.Stdio.eprintln("Qwen configured context/prompt/output limits invalid; no listener.");return 2}
     run_qwen_wire_bounded(path,requested_port,connections,true,true,l,false)?
+}
+pub fn run_qwen_context_prefill(path:str,requested_port:u64,connections:u64)->u8
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo,std.sys.Random,std.os.Libc}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    run_qwen_wire_bounded(path,requested_port,connections,true,true,altra.qwen_http_profile.optimized_context(),false)?
 }
 pub fn run_qwen_tools(path:str,requested_port:u64,connections:u64)->u8
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo,std.sys.Random,std.os.Libc}

@@ -1,9 +1,9 @@
-# Current development acceptance (S72)
+# Current development acceptance (S73)
 
 - Expansion: **130/180 accepted (72.2%)**, 35 partial, 15 open; 33 of the original 83-partial cohort remain.
-- Frozen v8: **62/112 scoped criteria**; 17 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
-- S72: 558 native and 66 independent checks. Actual budgeted dynamic importance recipe under exact file size, three native external typed architecture graph topologies and worker recovery, verified owner-run advanced CPU resource plans, measured finite calibrated selector at median277ppm of ordinary scalar step. Actual official FP8 bounded projection independently checked1,048,576 values. S71 hosted whole official AWQ conversion independently matched630,167,424 values and three exact raw reference pairs.
-- No proprietary UD recipe generation, general FP8 inference, unrestricted architecture plugin, OS power mutation, active thermal actuation, or real physical laptop GPU/driver/thermal/competitive-performance claim. The named-host OpenCode integration remains held despite a real forwarded native request and diagnosed deadline.
+- Frozen v8: **64/112 scoped criteria**; 15 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
+- S73: native source includes exact IBM-author Granite 350M dense model scope, explicit mixed UD graph arithmetic candidate and Qwen long HTTP prefill candidate. Actual S70 official MoE depth/buffer/range strategy and S71 static CPU/serial short+long paired runs passed scoped gates. Depth0 retained because prediction depth underperformed/wasted bytes; bounded warmed range read-ahead is individually eligible, default disabled. S72 hosted official FP8 selected full-source projections and browser/resource controls passed.
+- All named-agent and broader quality gates remain evidence-dependent; full Granite/UD reference qualification remains required. The exact pinned Qwen 481-token HTTP opt-in profile passed with unchanged deadline; named-agent qualification remains separate. No physical-laptop GPU/speed or release claim.
 
 # Historical frozen v8 source-scope reconciliation
 

@@ -66,7 +66,7 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
     let measured=prefill_only||rawmode=="q8zen4-measure"||rawmode=="q8compat-measure"
     let compat_measured=attention_measured||rawmode=="q8compat-prefill"||rawmode=="q8compat-measure"
     if attention_measured&&capacity>2048{return 2}
-    if !attention_measured&&(serial||measured)&&capacity>384{return 2}
+    if !attention_measured&&(serial||measured)&&capacity>384&&!(capacity==768&&(rawmode=="q8zen4-measure"||rawmode=="q8zen4-prefill")){return 2}
     let .Some(m)=execution_mode(if compat_measured{"q8compat"}else if serial||measured{"q8zen4"}else{rawmode}) else{return 2}
     let .Some(prepared)=altra.prompt_inspect.chat(path,msgs,true,.Qwen2Experimental) else{
         std.sys.Stdio.eprintln("Chat prompt pre-admission refused: model/template/role/control literal. No weights mapped.")

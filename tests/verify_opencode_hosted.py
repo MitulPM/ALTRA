@@ -170,18 +170,43 @@ class ActiveGuardServer(http.server.ThreadingHTTPServer):
     def state(self):
         with self.condition:return {"active":self.active,"completed":self.completed}
 
+def qualified_prefill_proof(path,binary_sha,model_sha):
+    """Require actual same-binary/model 481-token proof; never infer compile parity."""
+    path=Path(path)
+    assert path.is_file() and not path.is_symlink() and 0<path.stat().st_size<=16384
+    raw=path.read_bytes();proof=json.loads(raw)
+    assert proof['schema']==1 and proof['status']=='pass' and proof['binary_sha256']==binary_sha and proof['model_sha256']==model_sha==QSHA
+    assert proof['context']==768 and proof['deadline_ms']==90000 and proof['prompt_tokens']==481 and proof['exact_long_state_logits_id_parity'] and proof['source_unchanged']
+    assert not proof['physical_gpu_claimed'] and not proof['default_changed']
+    x,y=proof['actual_cli_runs'];assert (x['mode'],y['mode'])==('q8zen4-measure','q8zen4-prefill') and x['exit']==y['exit']==0 and (x['skipped'],y['skipped'])==(0,480)
+    assert all(x[k]==y[k] for k in ('first_logits_sha256','kv_sha256','ids')) and len(x['ids'])==1
+    h=proof['http_result'];assert h['status']==200 and h['exact_cli_text'] and h['text_sha256']==h['expected_text_sha256'] and h['wall_ns']<=90000000000 and h['usage']=={'prompt_tokens':481,'completion_tokens':1,'total_tokens':482}
+    cap=proof['actual_http_active_profile'];assert cap['artifact_sha256']==QSHA and cap['context']==768 and cap['max_prompt_tokens']==736 and cap['max_new_tokens']==32 and cap['inference_boundary_deadline_ms']==90000 and cap['prefill_skip_nonterminal_logits'] and not cap['network_fallback']
+    assert proof['actual_http_prefill_marks']==[[481,480]] and proof['over_message_limit_refused']
+    return digest(raw)
+
 def run():
     base={'schema':1,'official_release':'v2.7.0','official_archive_sha256':'da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60','official_archive_bytes':131118988,'actual_agent_started':False,'native_requests':0,'named_host_accepted':False,'cloud_fallback':False,'real_credentials_used':False}
     try:base['isolation']=preflight()
     except Exception as e:return {**base,'status':'blocked_isolation_preflight','failure_type':type(e).__name__,'failure':str(e)[:300]}
     B,Q,A=map(Path,sys.argv[1:4]);assert sha(Q)==QSHA
     base.update(binary_sha256=sha(B),model_sha256=sha(Q),opencode_executable_sha256=sha(A))
+    prefill_mode=os.environ.get('ALTRA_TEST_QWEN_PREFILL','reference')
+    assert prefill_mode in ('reference','skip-nonterminal-qualified')
+    base['native_prefill_mode']=prefill_mode
+    if prefill_mode=='skip-nonterminal-qualified':
+        try:proof_sha=qualified_prefill_proof('/inputs/qwen-prefill-proof.json',base['binary_sha256'],base['model_sha256'])
+        except Exception as e:return {**base,'status':'blocked_exact_native_prefill_proof','failure_type':type(e).__name__}
+        if proof_sha!=os.environ.get('ALTRA_TEST_QWEN_PREFILL_PROOF_SHA'):return {**base,'status':'blocked_exact_native_prefill_proof_sha'}
+        base['exact_native_prefill_proof_sha256']=proof_sha
+
     key=secrets.token_hex(32);baseenv={'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8','HOME':'/home/test','XDG_CONFIG_HOME':'/home/test/config','XDG_DATA_HOME':'/home/test/data','XDG_CACHE_HOME':'/home/test/cache','TMPDIR':'/tmp'}
     version=subprocess.run([str(A),'--version'],env=baseenv,stdin=subprocess.DEVNULL,capture_output=True,timeout=30,start_new_session=True)
     base['official_binary_version_exit']=version.returncode;base['official_binary_version_stdout_sha256']=digest(version.stdout)
     if version.returncode or b'2.7.0' not in version.stdout+version.stderr:return {**base,'status':'blocked_official_binary_version'}
     native_initial_cgroup=native_memory()
-    p=subprocess.Popen([str(B),'serve-local-qwen-api-context',str(Q),'0','24','768','736','32'],env={**baseenv,'ALTRA_HTTP_TOKEN':key},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+    server_args=[str(B),'serve-local-qwen-api-context-prefill',str(Q),'0','24'] if prefill_mode=='skip-nonterminal-qualified' else [str(B),'serve-local-qwen-api-context',str(Q),'0','24','768','736','32']
+    p=subprocess.Popen(server_args,env={**baseenv,'ALTRA_HTTP_TOKEN':key},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
     stderr=NativePipe(p.stderr,stderr=True);stdout=NativePipe(p.stdout)
     calls=[];answers=[];proxy=None;thread=None;result=None;drain_result=None;agent_exit_ns=None;teardown_ns=None
     try:
@@ -279,8 +304,9 @@ def run():
         policies=[{'action':'provider.use','resource':'*','effect':'deny'},{'action':'provider.use','resource':'altra','effect':'allow'}]+[{'action':a,'resource':'*','effect':'deny'} for a in ['tool.use','integration.connect','integration.use','mcp.use','skill.use','plugin.use','websearch.use','experimental.server.pair']]+[{'action':'integration.use','resource':'altra','effect':'allow'}]
         # Native official built-in provider. No third-party npm package can
         # be installed inside the already isolated namespace.
-        cfg={'model':'altra/'+MODEL,'default_agent':'localcheck','providers':{'altra':{'name':'ALTRA local','package':'@opencode/ai/providers/openai-compatible','settings':{'baseURL':f'http://127.0.0.1:{port}/v1','apiKey':'{env:ALTRA_LOCAL_KEY}','timeout':120000},'models':{MODEL:{'modelID':MODEL,'capabilities':{'tools':False,'input':['text'],'output':['text']},'limit':{'context':768,'output':32}}}}},'policies':policies,'permissions':[{'action':a,'resource':'*','effect':'deny'} for a in ['shell','read','edit','external_directory','subagent','webfetch','execute']],'agents':{'localcheck':{'mode':'primary','system':'Answer the supplied question concisely. Do not call tools or modify files.','model':'altra/'+MODEL}},'plugins':[],'mcp':{}}
+        cfg={'model':'altra/'+MODEL,'default_agent':'localcheck','providers':{'altra':{'name':'ALTRA local','package':'@opencode/ai/providers/openai-compatible','settings':{'baseURL':f'http://127.0.0.1:{port}/v1','apiKey':'{env:ALTRA_LOCAL_KEY}','timeout':120000},'models':{MODEL:{'modelID':MODEL,'capabilities':{'tools':False,'input':['text'],'output':['text']},'limit':{'context':768,'output':32}}}}},'policies':policies,'permissions':[{'action':'*','resource':'*','effect':'deny'}],'agents':{'title':{'disabled':True},'localcheck':{'mode':'primary','steps':2,'permissions':[{'action':'*','resource':'*','effect':'deny'}],'system':'Answer the supplied question concisely. Do not call tools or modify files.','model':'altra/'+MODEL}},'plugins':[],'mcp':{}}
         Path('/work/opencode.json').write_text(json.dumps(cfg));base['actual_agent_started']=True
+        base['agent_declared_wildcard_deny']=True;base['agent_declared_step_cap']=2;base['auxiliary_title_disabled']=True
         try:
             res=subprocess.run([str(A),'run','--standalone','--format','json','--agent','localcheck','--model','altra/'+MODEL,'--file','example.txt','What is ALTRA_CANARY in the attached example? Reply only the number.'],cwd='/work',env={**baseenv,'ALTRA_LOCAL_KEY':key},stdin=subprocess.DEVNULL,capture_output=True,timeout=220,start_new_session=True)
             out,err,rc=res.stdout,res.stderr,res.returncode
@@ -290,17 +316,26 @@ def run():
         # already-accepted handlers either finish or exhaust a bounded join.
         drain_result=proxy.drain(145)
         proxy.server_close();thread.join(timeout=5)
-        events=[]
+        events=[];errors=[]
         for line in out.splitlines():
             try:j=json.loads(line)
             except Exception:continue
-            if isinstance(j,dict):events.append(str(j.get('type','')))
+            if isinstance(j,dict):
+                events.append(str(j.get('type','')))
+                if j.get('type')=='error':
+                    e=j.get('error')
+                    if isinstance(e,dict):
+                        kind=e.get('type');status=e.get('status')
+                        allowed={'provider.auth','provider.invalid-output','provider.invalid-request','provider.rate-limit','provider.unavailable','unknown','aborted','output-limit','empty-response','context-overflow','provider.error','provider.timeout','invalid-request'}
+                        msg=e.get('message')
+                        errors.append({'category':kind if isinstance(kind,str) and kind in allowed else 'other','status':status if type(status) is int and 100<=status<=599 else None,'message_bytes':len(msg.encode('utf-8','replace')) if isinstance(msg,str) else None,'message_sha256':digest(msg.encode('utf-8','replace')) if isinstance(msg,str) else None,'event_sha256':digest(line)})
+                    else:errors.append({'category':'malformed_error','event_sha256':digest(line)})
         for x in calls:
             x['delivered_before_agent_exit']=bool(x.get('downstream_delivery_complete') and x.get('downstream_complete_monotonic_ns',agent_exit_ns+1)<=agent_exit_ns)
         native_count=sum(bool(x.get('native')) for x in calls);native_http_200=sum(bool(x.get('native_status')==200) for x in calls);native_ok=sum(bool(x.get('native_status')==200 and x.get('native_done') and x.get('delivered_before_agent_exit')) for x in calls)
         unchanged=sha(fixture)==before;tool_event=any('tool' in e.lower() for e in events)
         accepted=drain_result['all_handlers_joined'] and rc==0 and native_ok==1 and all(0<x.get('usage',{}).get('completion_tokens',0)<=32 and x.get('usage',{}).get('prompt_tokens')==x.get('native_prompt_diagnostic',{}).get('rendered_prompt_tokens') for x in calls if x.get('native_status')==200 and x.get('native_done') and x.get('delivered_before_agent_exit')) and len(answers)==1 and answers[0].strip()=='7' and unchanged and not tool_event and all(x.get('native') or (x.get('guard_refusal') and x.get('reason')=='model_or_tool_declarations' and x.get('actual_model')==MODEL and x.get('tool_declarations')) for x in calls)
-        result={**base,'status':'accepted_read_only_named_host' if accepted else 'observed_named_host_not_accepted','named_host_accepted':accepted,'native_requests':native_count,'native_successes':native_ok,'native_http_200_responses':native_http_200,'native_calls':list(calls),'active_handler_drain':drain_result,'agent_exit_monotonic_ns':agent_exit_ns,'agent_exit':rc,'agent_event_types':events,'agent_stdout_sha256':digest(out),'agent_stderr_sha256':digest(err),'fixture_unchanged':unchanged,'tool_event_observed':tool_event,'actual_answer_match':len(answers)==1 and answers[0].strip()=='7'}
+        result={**base,'status':'accepted_read_only_named_host' if accepted else 'observed_named_host_not_accepted','named_host_accepted':accepted,'native_requests':native_count,'native_successes':native_ok,'native_http_200_responses':native_http_200,'native_calls':list(calls),'active_handler_drain':drain_result,'agent_exit_monotonic_ns':agent_exit_ns,'agent_exit':rc,'agent_event_types':events,'agent_error_categories':errors,'agent_stdout_sha256':digest(out),'agent_stderr_sha256':digest(err),'fixture_unchanged':unchanged,'tool_event_observed':tool_event,'actual_answer_match':len(answers)==1 and answers[0].strip()=='7'}
     except Exception as e:
         result={**base,'status':'blocked_native_listener_or_harness','named_host_accepted':False,'failure_type':type(e).__name__,'native_calls':calls}
     finally:

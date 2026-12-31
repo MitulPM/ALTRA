@@ -32,14 +32,24 @@ def inside():
     sys.argv=['verify','/inputs/altra','/inputs/qwen.gguf','/inputs/opencode']
     try:return {**base,**shared.run()}
     except Exception as e:return {**base,'status':'blocked_shared_wire_harness','actual_agent_started':None,'native_requests':None,'failure_type':type(e).__name__,'failure_sha256':digest(str(e).encode())}
-def outside(path):
+def outside(path,qualified_prefill=False):
     assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('RUNNER_OS')=='Linux'
     assert platform.machine()=='x86_64'
     runner=Path(os.environ['RUNNER_TEMP']).resolve();inputs=Path(path).resolve(strict=True)
     assert inputs.is_relative_to(runner) and inputs.is_dir()
-    assert set(x.name for x in inputs.iterdir())=={'altra','qwen.gguf','opencode','verify.py','docker_verify.py'}
+    expected={'altra','qwen.gguf','opencode','verify.py','docker_verify.py'}
+    if qualified_prefill:expected.add('qwen-prefill-proof.json')
+    assert set(x.name for x in inputs.iterdir())==expected
     for x in inputs.iterdir():assert x.is_file() and not x.is_symlink()
     base={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'named_host_accepted':False,'actual_agent_started':False,'native_requests':0,'cloud_fallback':False}
+    prefill_env=[]
+    if qualified_prefill:
+        # Import only reviewed checkout's pure proof validator; no official
+        # runner invocation outside the isolated container.
+        from verify_opencode_hosted import qualified_prefill_proof,sha
+        try:proof_sha=qualified_prefill_proof(inputs/'qwen-prefill-proof.json',sha(inputs/'altra'),sha(inputs/'qwen.gguf'))
+        except Exception as e:return {**base,'status':'blocked_exact_native_prefill_proof','failure_type':type(e).__name__}
+        prefill_env=['--env','ALTRA_TEST_QWEN_PREFILL=skip-nonterminal-qualified','--env','ALTRA_TEST_QWEN_PREFILL_PROOF_SHA='+proof_sha]
     with tempfile.TemporaryDirectory(prefix='altra-docker-config-',dir=runner) as td:
         env={k:v for k,v in os.environ.items() if k in ('PATH','LANG','LC_ALL')};env['DOCKER_CONFIG']=td
         def call(args,timeout):return subprocess.run(args,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
@@ -50,7 +60,7 @@ def outside(path):
         im=json.loads(ins.stdout)[0]
         if (im.get('Id'),im.get('Os'),im.get('Architecture'))!=(IMAGE_ID,'linux','amd64'):return {**base,'status':'blocked_official_image_identity'}
         name='altra-opencode-proof-'+secrets.token_hex(8)
-        args=['docker','run','--rm','--name',name,'--pull','never','--platform','linux/amd64','--network','none','--user','65534:65534','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--pids-limit','128','--memory','4g','--tmpfs','/home/test:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=128m','--tmpfs','/work:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=64m','--tmpfs','/tmp:rw,nosuid,nodev,noexec,mode=1777,size=128m','--mount',f'type=bind,source={inputs},target=/inputs,readonly','--workdir','/work','--env','HOME=/home/test','--env','LANG=C.UTF-8','--env','PYTHONDONTWRITEBYTECODE=1','--entrypoint','/usr/local/bin/python3',IMAGE,'/inputs/docker_verify.py','--inside']
+        args=['docker','run','--rm','--name',name,'--pull','never','--platform','linux/amd64','--network','none','--user','65534:65534','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--pids-limit','128','--memory','4g','--tmpfs','/home/test:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=128m','--tmpfs','/work:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=64m','--tmpfs','/tmp:rw,nosuid,nodev,noexec,mode=1777,size=128m','--mount',f'type=bind,source={inputs},target=/inputs,readonly','--workdir','/work','--env','HOME=/home/test','--env','LANG=C.UTF-8','--env','PYTHONDONTWRITEBYTECODE=1',*prefill_env,'--entrypoint','/usr/local/bin/python3',IMAGE,'/inputs/docker_verify.py','--inside']
         try:r=call(args,360)
         except subprocess.TimeoutExpired:
             cleanup=call(['docker','rm','-f',name],30)
@@ -62,5 +72,6 @@ def outside(path):
 if __name__=='__main__':
     if sys.argv[1:]==['--inside']:result=inside()
     elif len(sys.argv)==3 and sys.argv[1]=='--inputs':result=outside(sys.argv[2])
-    else:raise SystemExit('usage: verify_opencode_docker.py --inputs <verified runner temp inputs>')
+    elif len(sys.argv)==4 and sys.argv[1]=='--inputs' and sys.argv[3]=='--qualified-prefill':result=outside(sys.argv[2],qualified_prefill=True)
+    else:raise SystemExit('usage: verify_opencode_docker.py --inputs <verified runner temp inputs> [--qualified-prefill]')
     print(json.dumps(result,indent=2))
