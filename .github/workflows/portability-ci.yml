@@ -1,0 +1,66 @@
+name: Experimental Linux ARM64 CPU qualification
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: portability-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pin actual ARM64 compiler and native toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          toolchain="$RUNNER_TEMP/blood-arm64"
+          mkdir "$toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-arm64.tar.gz \
+            --output "$RUNNER_TEMP/blood-arm64.tar.gz"
+          echo "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce  $RUNNER_TEMP/blood-arm64.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood-arm64.tar.gz" -C "$toolchain"
+          echo "$toolchain" >> "$GITHUB_PATH"
+          "$toolchain/blood" --version
+      - name: ARM64 source and native tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood test --engine native
+          blood build -o "$RUNNER_TEMP/altra"
+          "$RUNNER_TEMP/altra" doctor --json | python3 -m json.tool
+      - name: Actual pinned ARM64 CPU reference generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | sha256sum -c -
+          bin="$RUNNER_TEMP/altra"
+          "$bin" verify-model "$model" 2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6
+          "$bin" run-ids "$model" 8 1 9038 2501 > "$RUNNER_TEMP/tokens"
+          printf '%s\n' 263 931 29892 727 471 263 2217 7826 > "$RUNNER_TEMP/expected"
+          cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"
+          python3 tests/verify_local_http.py "$bin" "$model"
+          python3 tests/verify_cancel.py --binary "$bin" --model "$model" --output "$RUNNER_TEMP/cancel.json"
+# Explicitly does not call x64-only packaging scripts or assert OpenCL/device support.
