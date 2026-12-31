@@ -5,7 +5,7 @@ from pathlib import Path
 DOC=Path(__file__).resolve().parents[1]/"docs/openapi-catalog-v1.json"
 SPEC=json.loads(DOC.read_bytes())
 EXPECTED_PATHS={
-    ("GET","/health"),("GET","/altra/v1/models"),("GET","/altra/v1/capabilities"),
+    ("GET","/health"),("GET","/props/status"),("GET","/v1/models"),("GET","/altra/v1/models"),("GET","/altra/v1/capabilities"),
     ("GET","/altra/v1/lifecycle/status"),("POST","/altra/v1/lifecycle/load"),
     ("POST","/altra/v1/lifecycle/unload"),("POST","/altra/v1/lifecycle/drain"),("POST","/altra/v1/lifecycle/stop"),("POST","/altra/v1/lifecycle/pause"),("POST","/altra/v1/lifecycle/resume"),("POST","/altra/v1/lifecycle/cache-clear"),("POST","/altra/v1/generate")}
 def valid(value,schema):
@@ -32,7 +32,7 @@ def valid(value,schema):
     if type(value) is str and "pattern" in schema and not re.fullmatch(schema["pattern"],value):return False
     return True
 def audit_schema():
-    assert SPEC["openapi"]=="3.1.0" and SPEC["info"]["version"]=="1.2.0"
+    assert SPEC["openapi"]=="3.1.0" and SPEC["info"]["version"]=="1.3.0"
     actual=set(re.findall(r'"(GET|POST) (/[\w/-]+) HTTP/1\.1"=>\.',(DOC.parent.parent/"src/http_lifecycle.blood").read_text()))
     declared={(m.upper(),p) for p,op in SPEC["paths"].items() for m in op}
     assert actual==declared==EXPECTED_PATHS,(actual,declared)
@@ -42,6 +42,7 @@ def audit_schema():
     for name in ("load","unload","drain","stop","pause","resume","cache-clear"):
         req=SPEC["paths"]["/altra/v1/lifecycle/"+name]["post"]["requestBody"]["content"]["application/json"]["schema"]
         assert valid({},req) and not valid({"force":True},req)
+    assert valid({"input_ids":[31999],"max_tokens":16,"model":"tiny"},SPEC["components"]["schemas"]["RawInputTiny"])
     assert valid({"input_ids":[31999],"max_tokens":16},SPEC["components"]["schemas"]["RawInputTiny"])
     assert not valid({"input_ids":[32000],"max_tokens":16},SPEC["components"]["schemas"]["RawInputTiny"])
     assert valid({"input_ids":[151935],"max_tokens":1},SPEC["components"]["schemas"]["RawInputQwen"])
@@ -61,6 +62,12 @@ def validate_wire(path,method,status,payload):
     else:
         schema=operation["responses"][str(status)]["content"]["application/json"]["schema"]
     assert valid(payload,schema),(path,status,payload)
+    if "lifecycle" in payload:
+        inner=payload["lifecycle"]
+        assert payload["live"] is True and payload["ready"]==payload["inference_ready"]==inner["ready"]
+        assert payload["state"]==inner["status"]
+        assert payload["selected_model"]==inner["catalog_alias"]
+        assert payload["expected_model_sha256"]==inner["expected_model_sha256"]
     if "status" in payload:
         assert payload["release_count"]<=payload["load_count"]
         if payload["status"]=="paused":
@@ -82,7 +89,7 @@ class Service:
         self.key=secrets.token_hex(32)
         self.validated_responses=0
         self.log=tempfile.TemporaryFile()
-        self.child=subprocess.Popen([str(binary),"serve-local-catalog",str(catalog),alias,"0","250",str(ttl),mode],env={**os.environ,"ALTRA_HTTP_TOKEN":self.key},stdout=self.log,stderr=self.log)
+        self.child=subprocess.Popen([str(binary),"serve-local-catalog",str(catalog),alias,"0","512",str(ttl),mode],env={**os.environ,"ALTRA_HTTP_TOKEN":self.key},stdout=self.log,stderr=self.log)
         self.op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline=time.monotonic()+10
         while time.monotonic()<deadline:
@@ -114,6 +121,10 @@ class Service:
             if status==401:assert e.headers["WWW-Authenticate"]=="Bearer"
         validate_wire(path,method,status,row);self.validated_responses+=1
         return status,row
+    def props(self):
+        n,row=self.req("/props/status");assert n==200;return row
+    def listed(self):
+        n,row=self.req("/v1/models");assert n==200;return row["data"]
     def status(self):
         n,row=self.req("/altra/v1/lifecycle/status");assert n==200 or (n==503 and row["status"]=="unloading");return row
     def ready(self,observe_loading=False):
@@ -139,9 +150,14 @@ def verify(binary,tiny,qwen):
         witness=root/"tiny.gguf";shutil.copyfile(tiny,witness)
         call(binary,"catalog-add-reference",cat,"tiny",witness,TINY_SHA)
         call(binary,"catalog-add-reference",cat,"qwen",qwen,QWEN_SHA)
-        s=Service(binary,cat,"tiny",700,"lazy")
+        s=Service(binary,cat,"tiny",1500,"lazy")
         try:
             assert s.status()["status"]=="unloaded" and not s.maps_contains(witness)
+            assert s.props()["state"]=="unloaded" and s.props()["live"] and not s.props()["ready"]
+            assert s.listed()==[]
+            assert s.req("/props/status",auth=False)[0]==401 and s.req("/v1/models",auth=False)[0]==401
+            assert s.req("/altra/v1/generate",{"model":"qwen","input_ids":[1],"max_tokens":3})[0]==404
+            assert s.status()["load_count"]==0 and s.status()["generation_dispatches"]==0
             assert s.req("/altra/v1/lifecycle/load",{},auth=False)[0]==401
             assert s.status()["load_count"]==0
             assert s.req("/altra/v1/models")[1]["models"]==[]
@@ -150,12 +166,20 @@ def verify(binary,tiny,qwen):
             for path in ("/altra/v1/tokenize","/altra/v1/apply-template","/v1/completions"):
                 assert s.req(path,{})[0]==404
             assert s.req("/altra/v1/lifecycle/load",{"path":"/forbidden"})[0]==400
-            n,r=s.req("/altra/v1/generate",{"input_ids":[1],"max_tokens":3})
+            n,r=s.req("/altra/v1/generate",{"model":"tiny","input_ids":[1],"max_tokens":3})
             assert n==503 and r["status"]=="loading"
             ready,_=s.ready();assert ready["load_count"]==1 and s.maps_contains(witness) and ready["mapped_model_bytes"]==witness.stat().st_size
+            assert s.props()["ready"] and s.props()["expected_model_sha256"]==TINY_SHA
+            listed=s.listed();assert len(listed)==1 and listed[0]["id"]=="tiny"
+            assert abs(listed[0]["created"]-int(time.time()))<120
+            before=s.status()["generation_dispatches"]
+            assert s.req("/altra/v1/generate",{"model":"qwen","input_ids":[1],"max_tokens":3})[0]==404
+            assert s.req("/altra/v1/generate",{"model":True,"input_ids":[1],"max_tokens":3})[0]==400
+            assert s.req("/altra/v1/generate",raw_body=b'{"model":"tiny","model":"tiny","input_ids":[1],"max_tokens":3}')[0]==400
+            assert s.status()["generation_dispatches"]==before
             seq=[]
             for ids,expected in [([1],[9038,2501,263]),([306,1724],[526,366,2599]),([1],[9038,2501,263])]:
-                n,row=s.req("/altra/v1/generate",{"input_ids":ids,"max_tokens":3})
+                n,row=s.req("/altra/v1/generate",{"model":"tiny","input_ids":ids,"max_tokens":3})
                 assert n==200 and row["token_ids"]==expected,(n,row)
                 seq.append(row["token_ids"])
             assert s.status()["load_count"]==1
@@ -163,14 +187,16 @@ def verify(binary,tiny,qwen):
             assert n==200 and r["status"]=="unloading" and r["mapped_model_bytes"] is None
             unloaded=s.status()
             assert unloaded["status"]=="unloaded" and unloaded["mapped_model_bytes"]==0 and unloaded["release_count"]==1 and not s.maps_contains(witness)
+            assert s.props()["state"]=="unloaded" and s.listed()==[]
             assert unloaded["last_released_mapping_bytes"]==witness.stat().st_size and unloaded["last_released_workspace_reservation_bytes"]>0
             assert s.req("/altra/v1/lifecycle/load",{})[0]==200
             ready,_=s.ready();assert ready["load_count"]==2 and s.maps_contains(witness)
             # Status polling must not postpone the idle eviction.
             deadline=time.monotonic()+4
             while time.monotonic()<deadline:
-                row=s.status()
+                row=s.props()["lifecycle"]
                 if row["status"]=="unloaded":break
+                s.listed()
                 time.sleep(.08)
             assert row["status"]=="unloaded" and row["last_transition"]=="idle-ttl" and row["release_count"]==2 and not s.maps_contains(witness)
             assert s.req("/altra/v1/generate",{"input_ids":[1],"max_tokens":3})[0]==503
@@ -185,6 +211,7 @@ def verify(binary,tiny,qwen):
                 if row["status"]=="faulted":break
                 time.sleep(.03)
             assert row["status"]=="faulted" and row["release_count"]==3 and not s.maps_contains(witness)
+            assert s.props()["state"]=="faulted" and s.props()["live"] and not s.props()["ready"] and s.listed()==[]
             assert s.req("/altra/v1/lifecycle/load",{})[0]==200
             deadline=time.monotonic()+4
             while time.monotonic()<deadline:
@@ -195,13 +222,20 @@ def verify(binary,tiny,qwen):
         finally:s.close()
         # Startup load with a real 675 MB official Qwen file makes observable
         # concurrent loading readiness meaningful; no fixture delay.
-        q=Service(binary,cat,"qwen",1800,"startup")
+        q=Service(binary,cat,"qwen",3000,"startup")
         try:
+            loading=q.props();assert loading["state"]=="loading" and loading["live"] and not loading["ready"]
+            assert q.listed()==[]
+            assert q.req("/altra/v1/generate",{"model":"tiny","input_ids":[9707],"max_tokens":3})[0]==404
             ready,saw_loading=q.ready(True)
             assert saw_loading,"Did not observe actual loading readiness"
             assert ready["load_count"]==1 and q.maps_contains(qwen)
+            assert q.props()["ready"] and q.props()["expected_model_sha256"]==QWEN_SHA
+            assert q.listed()[0]["id"]=="qwen"
+            assert q.req("/altra/v1/generate",{"model":"tiny","input_ids":[9707],"max_tokens":3})[0]==404
+            assert q.status()["generation_dispatches"]==0
             for ids,expected in [([9707],[271,40,1079]),([16,488,220,16,284],[220,17,198]),([9707],[271,40,1079])]:
-                n,row=q.req("/altra/v1/generate",{"input_ids":ids,"max_tokens":3})
+                n,row=q.req("/altra/v1/generate",{"model":"qwen","input_ids":ids,"max_tokens":3})
                 assert n==200 and row["token_ids"]==expected,(n,row)
             assert q.status()["load_count"]==1
             assert q.req("/altra/v1/lifecycle/unload",{})[0]==200
@@ -214,15 +248,17 @@ def verify(binary,tiny,qwen):
             assert q.req("/altra/v1/lifecycle/stop",raw_body=b"{ }")[0]==400
             n,drained=q.req("/altra/v1/lifecycle/drain",{})
             assert n==200 and drained["status"]=="drained" and drained["drain_latched"] and not drained["admission_open"]
+            assert q.props()["state"]=="drained" and q.props()["live"] and not q.props()["ready"] and q.listed()==[]
             assert q.req("/altra/v1/lifecycle/load",{})[0]==503
+            assert q.req("/altra/v1/generate",{"model":"tiny","input_ids":[9707],"max_tokens":3})[0]==404
             assert q.req("/altra/v1/generate",{"input_ids":[9707],"max_tokens":3})[0]==503
             n,stopping=q.req("/altra/v1/lifecycle/stop",{})
             assert n==200 and stopping["status"]=="stopping" and q.child.wait(timeout=5)==0
         finally:q.close()
-    return {"schema":1,"wire_schema":"1.2.0","source_exact_routes":declared,"schema_validated_responses":s.validated_responses+q.validated_responses,"actual_model_sha256":[TINY_SHA,QWEN_SHA],"lazy_startup_both_observed":True,"loading_health_503_observed":True,
+    return {"schema":1,"wire_schema":"1.3.0","source_exact_routes":declared,"schema_validated_responses":s.validated_responses+q.validated_responses,"actual_model_sha256":[TINY_SHA,QWEN_SHA],"lazy_startup_both_observed":True,"loading_health_503_observed":True,
             "tiny_same_mapping_three_requests":True,"qwen_same_mapping_three_requests":True,"A_B_A_exact":True,
             "explicit_unload_reclaimed_mapping_and_reservation":True,"ttl_eviction_with_status_polling":True,"actual_proc_mapping_absence_after_release":True,
-            "lazy_reload_exact":True,"stale_source_refused":True,"private_auth_and_arbitrary_path_refused":True,"no_os_rss_claim":True}
+            "props_live_ready_identity_and_model_list":True,"selected_alias_wrong_rejected_before_load_and_dispatch":True,"props_polling_preserves_ttl":True,"lazy_reload_exact":True,"stale_source_refused":True,"private_auth_and_arbitrary_path_refused":True,"no_os_rss_claim":True}
 if __name__=="__main__":
     p=argparse.ArgumentParser();p.add_argument("binary");p.add_argument("tiny");p.add_argument("qwen");a=p.parse_args()
     print(json.dumps(verify(a.binary,a.tiny,a.qwen),sort_keys=True,indent=2))

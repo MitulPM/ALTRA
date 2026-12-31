@@ -154,7 +154,7 @@ def verify(binary,tiny,qwen):
             a.stop()
         finally:a.close()
         assert fingerprint(cat)==catalog_before
-    return {"schema":1,"wire_schema":"1.2.0","source_exact_routes":declared,"all_actual_responses_schema_checked":True,"exact_tiny_restart":True,"wrong_restart_digest_refused_before_listener":True,
+    return {"schema":1,"wire_schema":"1.3.0","source_exact_routes":declared,"all_actual_responses_schema_checked":True,"exact_tiny_restart":True,"wrong_restart_digest_refused_before_listener":True,
             "faulted_startup_and_same_digest_recovery":True,"drain_during_real_qwen_load":True,"active_qwen_request_completed_before_drain":True,
             "drained_generation_and_load_refused":True,"dispatch_count_unchanged_after_drain":True,
             "actual_native_mapping_release_and_clean_exit":True,"unauthorized_or_malformed_drain_refused":True,

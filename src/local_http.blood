@@ -10,7 +10,7 @@ pub const PROMPT_LIMIT:u64=64
 pub const GENERATION_LIMIT:u64=16
 
 @derive(Copy,Eq)
-pub enum Route { Health, Models, Capabilities, Generate, Tokenize, TokenCount, Detokenize, ApplyTemplate, OpenAIModels, OpenAICompletions, OpenAIChatCompletions }
+pub enum Route { Health, Models, Capabilities, Generate, Tokenize, TokenCount, Detokenize, ApplyTemplate, OpenAIModels, OpenAICompletions, OpenAIChatCompletions, OpenAIResponses, AnthropicMessages, AnthropicCount }
 @derive(Copy)
 pub struct Head {
     pub route:Route
@@ -75,6 +75,16 @@ pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
     parse_head_profile(bytes,port,token,false)
 }
 pub fn parse_head_profile(bytes:[u8],port:u64,token:str,qwen_chat:bool)->Parse {
+    parse_head_wire(bytes,port,token,qwen_chat,false)
+}
+pub fn wants_anthropic(bytes:[u8])->bool {
+    for prefix in ["POST /v1/messages ","POST /v1/messages/count_tokens "]{
+        let p=std.bytes.of_str(prefix)
+        if bytes.len()>=p.len()&&bytes[0..p.len()]==p{return true}
+    }
+    false
+}
+pub fn parse_head_wire(bytes:[u8],port:u64,token:str,qwen_chat:bool,extended:bool)->Parse {
     if bytes.len()>REQUEST_LIMIT{return .Reject{status:413}}
     let .Some(at)=header_at(bytes) else {
         return if bytes.len()>=HEAD_LIMIT{.Reject{status:431}}else{.Incomplete}
@@ -94,8 +104,13 @@ pub fn parse_head_profile(bytes:[u8],port:u64,token:str,qwen_chat:bool)->Parse {
         "POST /altra/v1/apply-template HTTP/1.1"=>.Some(.ApplyTemplate),
         "GET /v1/models HTTP/1.1"=>.Some(.OpenAIModels),
         "POST /v1/completions HTTP/1.1"=>.Some(.OpenAICompletions),
-        _=>if qwen_chat&&lines[0]=="POST /v1/chat/completions HTTP/1.1"{.Some(.OpenAIChatCompletions)}else{.None}
+        _=>if qwen_chat&&lines[0]=="POST /v1/chat/completions HTTP/1.1"{.Some(.OpenAIChatCompletions)}else if extended&&lines[0]=="POST /v1/responses HTTP/1.1"{.Some(.OpenAIResponses)}
+            else if extended&&lines[0]=="POST /v1/messages HTTP/1.1"{.Some(.AnthropicMessages)}
+            else if extended&&lines[0]=="POST /v1/messages/count_tokens HTTP/1.1"{.Some(.AnthropicCount)}
+            else{.None}
     }
+    let anthropic=route==.Some(.AnthropicMessages)||route==.Some(.AnthropicCount)
+    let version_seen=false
     let host_seen=false
     let auth_seen=false
     let authenticated=false
@@ -116,6 +131,15 @@ pub fn parse_head_profile(bytes:[u8],port:u64,token:str,qwen_chat:bool)->Parse {
             if auth_seen{return .Reject{status:400}}
             auth_seen=true
             authenticated=auth_matches(value,token)
+        }else if anthropic&&name=="x-api-key"{
+            if auth_seen{return .Reject{status:400}}
+            auth_seen=true
+            authenticated=auth_matches("Bearer ${value}",token)
+        }else if anthropic&&name=="anthropic-version"{
+            if version_seen||(value!="2023-06-01"&&value!="2026-10-21"){return .Reject{status:400}}
+            version_seen=true
+        }else if anthropic&&name=="anthropic-beta"{
+            return .Reject{status:400}
         }else if name=="content-length"{
             if length.is_some(){return .Reject{status:400}}
             let .Some(n)=decimal(value) else{return .Reject{status:400}}
@@ -133,7 +157,7 @@ pub fn parse_head_profile(bytes:[u8],port:u64,token:str,qwen_chat:bool)->Parse {
     if !host_seen{return .Reject{status:400}}
     if !auth_seen || !authenticated || !valid_token(token){return .Reject{status:401}}
     let .Some(r)=route else{return .Reject{status:404}}
-    if r==.Generate || r==.OpenAICompletions || r==.OpenAIChatCompletions || r==.Tokenize || r==.TokenCount || r==.Detokenize || r==.ApplyTemplate {
+    if r==.Generate || r==.OpenAICompletions || r==.OpenAIChatCompletions || r==.OpenAIResponses || r==.AnthropicMessages || r==.AnthropicCount || r==.Tokenize || r==.TokenCount || r==.Detokenize || r==.ApplyTemplate {
         if length.is_none(){return .Reject{status:411}}
         if length==.Some(0){return .Reject{status:400}}
         if !json_seen{return .Reject{status:415}}
@@ -161,41 +185,52 @@ pub fn parse_qwen_generation(bytes:[u8])->Option<Generation>{
     parse_generation_vocab(bytes,151936)
 }
 priv fn parse_generation_vocab(bytes:[u8],vocabulary:u64)->Option<Generation>{
-    if bytes.len()==0 || bytes.len()>BODY_LIMIT{return .None}
+    parse_generation_policy(bytes,vocabulary,.None).ok()
+}
+pub fn parse_catalog_generation(bytes:[u8],vocabulary:u64,alias:str)->Result<Generation,u64>{
+    parse_generation_policy(bytes,vocabulary,.Some(alias.clone()))
+}
+priv fn parse_generation_policy(bytes:[u8],vocabulary:u64,alias:Option<str>)->Result<Generation,u64>{
+    if bytes.len()==0 || bytes.len()>BODY_LIMIT{return .Err(400)}
     let stream=std.json.Cursor.new(bytes)
-    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
-    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None)){return .None}
-    let .Ok(kind)=try std.json.Cursor.kind(doc) else{return .None}
-    if !(kind is .Object){return .None}
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .Err(400)}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None)){return .Err(400)}
+    let .Ok(kind)=try std.json.Cursor.kind(doc) else{return .Err(400)}
+    if !(kind is .Object){return .Err(400)}
     let prompt:Option<Vec<u64>>=.None
     let steps:Option<u64>=.None
+    let selected:Option<str>=.None
     while true{
-        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .Err(400)}
         let .Some(field)=next else{break}
         let key=try std.json.Field.key_str(field)
         if key==.Ok("input_ids") && prompt.is_none(){
             let value=field.value
-            let .Ok(array_kind)=try std.json.Cursor.kind(value) else{return .None}
-            if !(array_kind is .Array){return .None}
+            let .Ok(array_kind)=try std.json.Cursor.kind(value) else{return .Err(400)}
+            if !(array_kind is .Array){return .Err(400)}
             let ids=Vec.new<u64>()
             while true {
-                let .Ok(elem)=try std.json.Cursor.next_elem(mut value) else{return .None}
+                let .Ok(elem)=try std.json.Cursor.next_elem(mut value) else{return .Err(400)}
                 let .Some(item)=elem else{break}
-                let .Ok(id)=try std.json.Cursor.as_u64(item) else{return .None}
-                if id>=vocabulary || ids.len()>=PROMPT_LIMIT{return .None}
+                let .Ok(id)=try std.json.Cursor.as_u64(item) else{return .Err(400)}
+                if id>=vocabulary || ids.len()>=PROMPT_LIMIT{return .Err(400)}
                 ids.push(id)
             }
-            if ids.len()==0{return .None}
+            if ids.len()==0{return .Err(400)}
             prompt=.Some(move ids)
         }else if key==.Ok("max_tokens") && steps.is_none(){
-            let .Ok(n)=try std.json.Cursor.as_u64(field.value) else{return .None}
-            if n==0 || n>GENERATION_LIMIT{return .None}
+            let .Ok(n)=try std.json.Cursor.as_u64(field.value) else{return .Err(400)}
+            if n==0 || n>GENERATION_LIMIT{return .Err(400)}
             steps=.Some(n)
-        }else{return .None}
+        }else if key==.Ok("model")&&alias.is_some()&&selected.is_none(){
+            let .Ok(name)=try std.json.Cursor.as_str(field.value) else{return .Err(400)}
+            selected=.Some(move name)
+        }else{return .Err(400)}
     }
-    let .Some(ids)=prompt else{return .None}
-    let .Some(n)=steps else{return .None}
-    .Some(Generation{prompt:move ids,steps:n})
+    let .Some(ids)=prompt else{return .Err(400)}
+    let .Some(n)=steps else{return .Err(400)}
+    if selected.is_some()&&selected!=alias{return .Err(404)}
+    .Ok(Generation{prompt:move ids,steps:n})
 }
 
 pub struct Reply {pub status:u64, pub json:str}
@@ -211,7 +246,7 @@ pub fn wire(reply:Reply)->std.bytes.Bytes {
     let reason=match reply.status{
         200=>"OK",400=>"Bad Request",401=>"Unauthorized",403=>"Forbidden",404=>"Not Found",
         408=>"Request Timeout",411=>"Length Required",413=>"Content Too Large",415=>"Unsupported Media Type",
-        431=>"Request Header Fields Too Large",503=>"Service Unavailable",504=>"Gateway Timeout",_=>"Internal Server Error"
+        429=>"Too Many Requests",431=>"Request Header Fields Too Large",503=>"Service Unavailable",504=>"Gateway Timeout",_=>"Internal Server Error"
     }
     let extra=if reply.status==401{"WWW-Authenticate: Bearer\r\n"}else{""}
     let text="HTTP/1.1 ${reply.status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${reply.json.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n${extra}\r\n${reply.json}"

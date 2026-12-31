@@ -81,7 +81,7 @@ JSON native errors contain a string `error`; /v1 wire errors contain an object w
 
 Use the independently versioned [catalog lifecycle OpenAPI 3.1 contract](openapi-catalog-v1.json)
 for `serve-local-catalog`, **not** the preceding fixed-model contract.
-This is a separate native server with twelve explicit method/path pairs (schema 1.2.0),
+This is a separate native server with fourteen explicit method/path pairs (schema 1.3.0),
 one pinned catalog alias per process, and raw generation only:
 
 ```sh
@@ -94,12 +94,14 @@ The same explicit bearer and loopback framing rules apply. The final
 arguments specify finite connection cap, idle TTL in milliseconds
 (100..600000) and mode (`lazy` or `startup`), and optional exact trusted restart SHA. Only exact admitted
 TinyStories/Qwen2.5 reference artifacts are eligible, including a
-valid managed catalog reference. No path/model override is accepted in
-a request.
+valid managed catalog reference. No path or alternate model can be selected by
+a request. The raw generation body may optionally name the exact pinned alias.
 
 | Method/path | Lifecycle profile contract |
 |---|---|
 | GET /health | Ready 200; loading, unloaded, unloading, paused, paused-unloaded, draining, drained or faulted 503 |
+| GET /props/status | Authenticated liveness/ready state, exact selected alias/digest, nested lifecycle snapshot; 200 while listener responds |
+| GET /v1/models | Standard model-list shape, one ready selected alias or empty; no model loading |
 | GET /altra/v1/models | Lifecycle status envelope; actual models list only when ready |
 | GET /altra/v1/capabilities | Lifecycle status envelope, raw-only capability and state |
 | GET /altra/v1/lifecycle/status | Inspect lifecycle state without renewing TTL |
@@ -110,7 +112,7 @@ a request.
 | POST /altra/v1/lifecycle/pause | Exact body `{}`; pause new admission without cancelling dispatched work |
 | POST /altra/v1/lifecycle/resume | Exact body `{}`; resumes retained model or wakes same pinned alias |
 | POST /altra/v1/lifecycle/cache-clear | Exact body `{}`; reports zero because no persistent cross-request KV exists |
-| POST /altra/v1/generate | Exact pinned vocabulary, independent raw token requests; lazy request may initiate load and return 503 |
+| POST /altra/v1/generate | Exact pinned vocabulary, independent raw token requests; optional model equal to launch alias; wrong alias 404; lazy request may initiate load and return 503 |
 
 All administrative control bodies are the literal two bytes `{}`, not arbitrary
 JSON objects with model/path fields or whitespace. For example:
@@ -122,17 +124,30 @@ curl --fail --noproxy '*' -H "Authorization: Bearer $ALTRA_HTTP_TOKEN" \
   http://127.0.0.1:8080/altra/v1/lifecycle/status
 ```
 
-Readiness is distinct from a listening socket. The status envelope
-reports active mapped bytes and reservation only when ready; transitions
+Readiness is distinct from a listening socket. `/props/status` reports
+`live:true` only when the authenticated process actually responds,
+`ready/inference_ready:false` when not admitted, and the corresponding
+current lifecycle state. `/v1/models` lists only the currently ready
+pinned alias, never a physically unloaded or paused model. Its `created`
+is the service start timestamp, not an artifact publication date. Its
+errors retain the catalog's native error shape. Neither endpoint loads
+models, changes selection, resets TTL, or claims metrics.
+
+The status envelope
+reports active mapped bytes and reservation when ready or paused with a retained mapping; transitions
 return null, and unloaded/faulted state returns zero. Release counts and
 last released bytes refer to model mapping and reserved workspace, never
-a measured operating-system RSS decrease. Only successfully completed
-generation renews the idle timer, not status polling. A 503 can contain
+a measured operating-system RSS decrease. In a steady lifecycle phase, only
+successfully completed generation renews the idle timer, not status polling. A 503 can contain
 a lifecycle status envelope or a native error, depending on the operation;
 do not treat it as successful inference or automatically retry an
 ambiguous completed request. Ready native generation returns the
 family-specific model ID and digest, while status uses the exact
-pinned catalog alias. The OpenAI completion/Chat/Responses and native
+pinned catalog alias. Optional `model` on raw generation must match the
+exact launch alias and unknown aliases fail 404 before any load or
+dispatch (including loading, paused and drained). Missing `model`
+retains the legacy bound-alias behavior and exact response schema.
+The OpenAI completion/Chat/Responses and native
 tokenizer/template routes are **not** exposed by this profile. Unsupported
 routes normally return 404; a request during a load or unload transition
 can instead receive 503. See the distinct fixed-model server if token
@@ -144,7 +159,7 @@ Actual native schema and lifecycle regression:
 python3 tests/verify_catalog_lifecycle.py /local/altra /models/stories15M-q8_0.gguf /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf
 ```
 
-The independent verifier audits the exact twelve source routes and
+The independent verifier audits the exact fourteen source routes and
 validates every observed JSON response against this contract while
 exercising real Tiny/Qwen2.5 startup, lazy loading, isolated requests,
 TTL, unload, reload, authentication, stale source and unsupported
@@ -159,7 +174,7 @@ documents a third explicit server profile, `serve-local-tokenizer`.
 It exposes the exact admitted dense LFM2.5 and SmolLM-Q8 tokenizer and
 plain template branches **without loading inference weights or a model
 graph**. It is separate from the fixed 10-route inference server and
-twelve-route catalog lifecycle server.
+fourteen-route catalog lifecycle server.
 
 ```sh
 altra serve-local-tokenizer /absolute/LFM2.5-2.6B-Q8_0.gguf <official-model-sha256> 8080 32
@@ -268,5 +283,75 @@ See `/altra/v1/capabilities` for explicit profile flags.
 
 ```sh
 python3 tests/verify_qwen_chat_http.py --altra /local/altra \
+  --qwen /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf
+```
+
+## Separate exact Qwen plain Responses and Messages profile
+
+`serve qwen-api <exact Qwen2.5 Q8_0 GGUF> <port> <connections>` (equivalent
+`serve-local-qwen-api`) is the explicitly opt-in 13-route profile.
+It includes the existing synchronous chat and native token/raw operations,
+plus `POST /v1/responses`, `POST /v1/messages` and
+`POST /v1/messages/count_tokens`. Use the separate offline
+[OpenAPI contract](openapi-qwen-api-v1.json). The fixed, chat-only,
+metadata-only and catalog lifecycle route inventories are unchanged.
+
+This is a **local plain-text wire subset**, not compatibility with all
+OpenAI/Anthropic features, model behavior, or a vendor-hosted product.
+The exact admitted resident Qwen2.5 model is still `qwen25-pinned-q8`;
+no alternate model or backend can be selected. No downloads, remote
+requests, model fallback, stored conversation, tool execution, media,
+SSE, reasoning, or implicit background work. Unsupported fields and
+duplicate parameters are rejected, including `previous_response_id`,
+`conversation`, `thread`, `tools`, and `stream:true`. No replayed
+buffered tokens are called streaming.
+
+Responses accepts a single input string or typed message items with
+plain string or text content blocks (`input_text`, and `output_text`
+on assistant history). Optional instructions are a single string; a
+leading system item and separate instructions cannot both be supplied.
+One may explicitly replay the generated assistant message item, including
+its local ID/status and empty annotations; the entire supplied text
+transcript is rendered again, with no ID lookup or retained state.
+The actual response includes typed output message/item and text parts,
+distinct response/item IDs, `status:completed` only for admitted end
+token, or `status:incomplete` with `incomplete_details.reason:
+max_output_tokens` on length. Usage counts actual rendered prompt and
+generated token IDs including the admitted end token. Cache/reasoning
+counts are 0 because no such execution exists. `store:false`,
+`background:false`, `stream:false`, greedy temperature 0/top_p 1
+only; max_output_tokens default 16, range 1..16.
+
+Messages accepts alternating user/assistant plain text messages with
+optional top-level system text/string blocks, required max_tokens
+1..16, same explicit greedy policy. Only text content blocks are
+supported. Response has `type:message`, assistant role, unique local
+message ID, text block, actual usage and `stop_reason:end_turn` or
+`max_tokens`, null stop_sequence. Count Tokens accepts the same
+text conversation sans generation controls, renders the exact Qwen
+template including generation prefix and returns actual input_tokens;
+no inference dispatch. Limit 16 total messages, 1024 UTF-8 bytes per
+message, and at most 64 rendered input IDs; no truncation. Actual
+generated text may be inaccurate as a model behavior, even when
+byte/token protocol parity is exact.
+
+Authentication and refusal: all routes require the same random local
+64-hex secret. On Messages/Count only, `x-api-key` may replace bearer;
+both together are refused. Optional `anthropic-version` must be
+`2023-06-01` or `2026-10-21` for this plain-text subset only;
+`anthropic-beta` is refused. Messages/Count emit the native Anthropic
+error object shape, with request_id null for unissued error IDs.
+OpenAI Responses uses the existing local structured OpenAI error
+envelope. All routes remain loopback-only and bounded.
+
+Protocol shape sources (research only, no external API requests by ALTRA):
+[OpenAI generated Response type](https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response.py),
+[output message](https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response_output_message.py),
+[token usage](https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response_usage.py),
+[Anthropic Create Message](https://platform.claude.com/docs/en/api/messages/create)
+and [Count Tokens](https://platform.claude.com/docs/en/api/messages/count_tokens).
+
+```sh
+python3 tests/verify_qwen_wire_api.py --altra /local/altra \
   --qwen /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf
 ```

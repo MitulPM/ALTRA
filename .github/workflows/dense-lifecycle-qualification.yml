@@ -14,6 +14,8 @@ on:
       - src/prompt_inspect.blood
       - src/generate_input.blood
       - src/http_metadata.blood
+      - src/interactive_cli.blood
+      - tests/verify_interactive.py
       - src/http_tokens.blood
       - src/lfmtokenizer_cli.blood
       - src/resource_estimate.blood
@@ -89,4 +91,8 @@ jobs:
           "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --no-index --no-deps --target "$RUNNER_TEMP/token-client" "$RUNNER_TEMP/token-wheel/"*.whl
           PYTHONPATH="$RUNNER_TEMP/token-client" "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_metadata_tokenizer.py --altra "$bin" --dense "$model" --smol "$smol"
           python3 tests/verify_resource_estimate.py --binary "$bin" --dense "$model"
+          tiny="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$tiny"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $tiny" | sha256sum -c -
+          python3 tests/verify_interactive.py "$bin" "$tiny" --lfm "$model"
 # Actual CPU lifecycle only; no portability, physical GPU or performance gate claim.

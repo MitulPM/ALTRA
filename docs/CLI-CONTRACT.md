@@ -212,3 +212,9 @@ path with explicit supported encoding code, selected tensors and
 the resident plain synchronous Chat Completions profile with mandatory local
 bearer and no SSE. `serve-local-qwen-chat` is the equivalent verb. Existing
 `serve qwen` remains native raw generation and tokenizer/template only.
+
+`serve qwen-api <exact Qwen2.5 GGUF> <port> <connections>` or
+`serve-local-qwen-api` enables the separate synchronous plain chat,
+Responses, Messages and Count Tokens wire subsets. State, SSE, tools,
+media and vendor fallback are not implemented. Other serve profiles
+retain their prior exact route inventory.

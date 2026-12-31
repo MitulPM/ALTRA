@@ -31,6 +31,12 @@ chosen alias is fixed for the process. The existing bearer is a local
 single-owner scope, not distinct admin/inference keys.
 
 - GET /health: 200 only if ready, otherwise 503 with state.
+- GET /props/status: authenticated liveness (a responding process), readiness,
+  exact alias and expected digest plus nested actual lifecycle status;
+  false readiness during transitions, pause, unload, drain and faults.
+- GET /v1/models: one ready pinned alias or an empty list; the created
+  value is service start time. Both new reads are side-effect-free and
+  never renew TTL or wake a model.
 - GET /altra/v1/lifecycle/status: actual lifecycle state, observed loaded
   model, exact digest, count of successful loads/releases, mapped bytes,
   reserved workspace and last released model mapping/reservation.
@@ -42,7 +48,9 @@ single-owner scope, not distinct admin/inference keys.
   requests while foreground load executes; during loading, readiness is
   false and mapped/reservation bytes are unknown, never zero by inference.
 - POST /altra/v1/generate with ordinary raw token IDs and max_tokens:
-  one fresh KV/recurrent state per request. Loads remain resident until
+  optional exact launch alias in `model`; a different alias is refused
+  404 before load/dispatch in any state. Omission preserves existing
+  request and response semantics. One fresh KV/recurrent state per request. Loads remain resident until
   explicit unload or idle TTL. Cross-request token state is not shared.
 - POST /altra/v1/lifecycle/unload with `{}`: accepts transition, then
   native linear mapping/compiled Program is closed and policy reservation
@@ -67,5 +75,5 @@ readiness, and Linux /proc/PID/maps inspection before and after release.
 No claim about physical OS page residency, actual RSS reclaimed, parallel
 inference, dynamic multi-model routing or broad model coverage.
 
-For the additive drain/stop routes and optional exact restart SHA, see [catalog graceful drain](CATALOG-GRACEFUL-DRAIN.md) and the version 1.2.0 [OpenAPI contract](../openapi-catalog-v1.json).
+For the additive drain/stop routes and optional exact restart SHA, see [catalog graceful drain](CATALOG-GRACEFUL-DRAIN.md) and the version 1.3.0 [OpenAPI contract](../openapi-catalog-v1.json).
 For owner pause/resume and explicit zero-cache semantics, see [catalog admin controls](CATALOG-ADMIN-CONTROLS.md).

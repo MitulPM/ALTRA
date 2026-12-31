@@ -19,7 +19,7 @@ Usage:
   altra chat dense <model> <steps> <role> <text>...
   altra chat qwen <model> <context> <steps> <mode> <role> <text>...
   altra chat smol <model> <context> <steps> <mode> <role> <text>...
-  altra serve <tiny|qwen|qwen-chat|moe-compat> <model> <port> <connections>
+  altra serve <tiny|qwen|qwen-chat|qwen-api|moe-compat> <model> <port> <connections>
   altra serve tokenizer <model> <SHA> <port> <connections>
   altra serve catalog <dir> <alias> <port> <connections> <ttl-ms> <lazy|startup> [SHA]
   altra check <model> <trusted SHA>
@@ -38,7 +38,10 @@ Usage:
   altra serve-local-q8a <TinyStories model> <port> <max-connections> (explicit raw comparator arithmetic)
   altra serve-local-qwen <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra serve-local-qwen-chat <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (synchronous plain chat)
+  altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain chat, Responses, Messages subsets)
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
+  altra serve-local-router-scoped <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms> <rate-window-ms> <admin-limit> <inference-limit>
+  altra serve-local-router <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms>
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
@@ -75,6 +78,7 @@ Usage:
   altra quantize-row <type-code> <values...>
   altra aux-row <model.gguf> <tensor-name> <row-index>  # integer/F64 inspection only
   altra quant-row <model.gguf> <tensor-name> <row-index>
+  altra artifact-roles <absolute manifest.json>  # read-only separate artifact identity, no execution
   altra verify-model <local file> <trusted lowercase SHA-256>
   altra doctor [--json [--model <path>]]
   altra host-memory-probe
@@ -115,6 +119,7 @@ Usage:
   altra constrain-json <TinyStories model> <boolean|string-enum JSON schema> -- <prompt IDs...>
   altra logit-compare <reference logits> <candidate logits> <vocabulary-size>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
+  altra interactive <tiny|lfm-chat> <model.gguf> <sha256> <max-new-tokens> <exact|fast> [--history] [--system TEXT]
   altra sample-ids-help
   altra sample-ids <tiny|lfm> <model> <steps> <options and IDs...> (see sample-ids-help)
   altra profiles-init <new private registry dir>
@@ -179,6 +184,7 @@ Usage:
   altra verify-split <first shard.gguf>
   altra inspect-safetensors <model.safetensors>
   altra merge-gguf <any shard> <new output.gguf>
+  altra convert-gguf-endian <absolute v3 BE input.gguf> <absolute new LE output.gguf> <expected source SHA> <max output bytes>
   altra split-identity <absolute shard>
   altra inspect-tensor-range <GGUF or any shard> <tensor-name> <relative byte offset> <bytes 1..1048576>
   altra generate-split <absolute shard> <private stage directory> <ordered set SHA> <max staged bytes> <generate options without model/SHA>
@@ -786,9 +792,12 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-q8a" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_mode(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,.X86Q8Activation)?}}
         if args[0]=="serve-local-tokenizer"&&args.len()==5{return altra.http_cli.run_metadata(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
+        if args[0]=="serve-local-router-scoped"&&args.len()==12{return altra.http_cli.run_scoped_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,std.num.parse_u64(args[11])??0)?}
+        if args[0]=="serve-local-router"&&args.len()==9{return altra.http_cli.run_local_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0)?}
         if args[0]=="serve-local-catalog"&&(args.len()==7||args.len()==8){return altra.http_cli.run_catalog_lifecycle(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,args[6],if args.len()==8{.Some(args[7].clone())}else{.None})?}
         if args[0]=="serve-local-qwen" && args.len()==4{return altra.http_cli.run_qwen(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
         if args[0]=="serve-local-qwen-chat" && args.len()==4{return altra.http_cli.run_qwen_profile(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true)?}
+        if args[0]=="serve-local-qwen-api" && args.len()==4{return altra.http_cli.run_qwen_wire(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true,true)?}
         if args[0]=="serve-local-moe-compat" && args.len()==4{return altra.http_cli.run_moe_compat(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
         if args[0] == "status" && args.len()==1 {
             std.sys.Stdio.write_out(readiness_text())?
@@ -817,6 +826,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="catalog-discover"&&(args.len()==3||args.len()==4){return altra.catalog_discovery.discover(args[1],args[2],if args.len()==4{.Some(args[3].clone())}else{.None})?}
         if args[0]=="catalog-cache"&&args.len()==7{return altra.catalog_discovery.cache(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="catalog-official"||args[0]=="catalog-init"||args[0]=="catalog-add-reference"||args[0]=="catalog-list"||args[0]=="catalog-show"{return altra.model_catalog.run(args[0],args[1..args.len()])?}
+        if args[0]=="artifact-roles"&&args.len()==2{return altra.artifact_roles.run(args[1])?}
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
         if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
         if args[0]=="host-session-proof" && args.len()==1{
@@ -865,6 +875,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
         if args[0]=="tokenize-model" && args.len()==3{return altra.unified.tokenize(args[1],args[2])?}
         if args[0]=="detokenize" && args.len()>=3{return altra.unified.detokenize(args[1],args[2..args.len()])?}
+        if args[0]=="interactive" {return altra.interactive_cli.run(args[1..args.len()])?}
         if args[0]=="sample-ids-help" && args.len()==1{std.sys.Stdio.write_out(altra.sampling_cli.usage())?;return 0}
         if args[0]=="sample-ids" && args.len()>=6{return altra.sampling_cli.run(args[1],args[2],std.num.parse_u64(args[3]) ?? 0,args[4..args.len()])?}
         if args[0]=="constrain-ids" && args.len()>=6{return altra.constraint_cli.raw(args[1],args[2],args[3],args[4..args.len()])?}
@@ -1066,6 +1077,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="inspect-tensor-range"&&args.len()==5{return altra.gguf_byte_range.run(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX,std.num.parse_u64(args[4])??0)?}
         if args[0]=="split-identity"&&args.len()==2{return altra.split_generation.identify(args[1])?}
         if args[0]=="generate-split"&&args.len()>=9{return altra.split_generation.generate(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5..args.len()])?}
+        if args[0]=="convert-gguf-endian"&&args.len()==5{return altra.gguf_merge.run_endian(args[1],args[2],args[3],std.num.parse_u64(args[4])??0)?}
         if args[0]=="merge-gguf" && args.len()==3{return altra.gguf_merge.run(args[1],args[2])?}
         if args[0]=="split-gguf" && args.len()==4{return altra.gguf_merge.run_split(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}

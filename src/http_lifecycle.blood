@@ -4,7 +4,7 @@ namespace altra.http_cli
 // bounded HTTP parser, socket deadlines and native generation routines;
 // no changes to the ordinary static Tiny/Qwen/MoE route contracts.
 @derive(Copy,Eq)
-priv enum LifeOp{Health,Models,Status,Capabilities,Load,Unload,Pause,Resume,CacheClear,Drain,Stop,Generate,Other}
+priv enum LifeOp{Health,Models,Status,Props,OpenAIModels,Capabilities,Load,Unload,Pause,Resume,CacheClear,Drain,Stop,Generate,Other}
 priv struct LifeHead{op:LifeOp,head:altra.local_http.Head}
 priv enum LifeParse{Incomplete,Reject{status:u64},Ready{info:LifeHead}}
 priv enum LifeIncoming{Closed,Reject{status:u64},Request{op:LifeOp,value:Received}}
@@ -20,6 +20,8 @@ priv fn parse_life(bytes:[u8],port:u64,token:str)->LifeParse{
     let .Ok(line)=try std.bytes.to_str_ascii(bytes[0..first]) else{return .Reject{status:400}}
     let op:LifeOp=match line{
         "GET /health HTTP/1.1"=>.Health,
+        "GET /props/status HTTP/1.1"=>.Props,
+        "GET /v1/models HTTP/1.1"=>.OpenAIModels,
         "GET /altra/v1/models HTTP/1.1"=>.Models,
         "GET /altra/v1/capabilities HTTP/1.1"=>.Capabilities,
         "GET /altra/v1/lifecycle/status HTTP/1.1"=>.Status,
@@ -35,7 +37,7 @@ priv fn parse_life(bytes:[u8],port:u64,token:str)->LifeParse{
     }
     // Only the fixed control routes are mapped for the existing strict
     // header authentication/framing rules. Preserve original body offsets.
-    let mapped=if op==.Load||op==.Unload||op==.Pause||op==.Resume||op==.CacheClear||op==.Drain||op==.Stop{"POST /altra/v1/generate HTTP/1.1"}else if op==.Status{"GET /health HTTP/1.1"}else{line.clone()}
+    let mapped=if op==.Load||op==.Unload||op==.Pause||op==.Resume||op==.CacheClear||op==.Drain||op==.Stop{"POST /altra/v1/generate HTTP/1.1"}else if op==.Status||op==.Props{"GET /health HTTP/1.1"}else{line.clone()}
     let transformed=std.bytes.Bytes.new()
     transformed.push_str(mapped);transformed.push_bytes(bytes[first..bytes.len()])
     match altra.local_http.parse_head(transformed.view_of(),port,token){
@@ -127,20 +129,24 @@ priv fn workspace(r:Resident)->u64{
         .Qwen{program}=>altra.llama_dense.model_fit(program).workspace_bytes
     }
 }
-priv fn raw_ids(r:Resident,p:Pinned,value:Received)->altra.local_http.Reply
+priv fn selected_request(p:Pinned,value:Received)->Result<altra.local_http.Generation,u64>{
+    let bytes=value.data.view_of()[value.head.body_at..value.head.body_at+value.head.body_len]
+    altra.local_http.parse_catalog_generation(bytes,if p.family==.Tiny{32000}else{151936},p.alias)
+}
+priv fn wrong_alias(p:Pinned,value:Received)->bool{
+    selected_request(p,value) is .Err(404)
+}
+priv fn raw_ids(r:Resident,p:Pinned,req:altra.local_http.Generation)->altra.local_http.Reply
     needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
     if !valid_resident(r,p){return altra.local_http.error(503)}
-    let bytes=value.data.view_of()[value.head.body_at..value.head.body_at+value.head.body_len]
     match r{
         .Tiny{model,header}=>{
-            let .Some(req)=altra.local_http.parse_generation(bytes) else{return altra.local_http.error(400)}
             match move generate(model,header,req.prompt,req.steps,.F32Scalar,false){
                 .Ok(g)=>if current(p){altra.local_http.Reply{status:200,json:result_json(g.ids,p.sha,g.eos)}}else{altra.local_http.error(503)},
                 .Err(status)=>altra.local_http.error(status)
             }
         },
         .Qwen{program}=>{
-            let .Some(req)=altra.local_http.parse_qwen_generation(bytes) else{return altra.local_http.error(400)}
             if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(program).workspace_bytes{return altra.local_http.error(503)}
             let .Some(ids):Option<Vec<u64>>=try altra.llama_dense.qwen_generate(program,req.prompt,req.steps,std.perf.now_ns()+INFER_NS) else{return altra.local_http.error(500)}
             if !valid_resident(r,p){return altra.local_http.error(503)}
@@ -158,10 +164,22 @@ priv fn status(p:Pinned,state:str,s:LifeState,workspace_bytes:u64,ttl:u64,code:u
     let models=if ready{"[{\"id\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"context\":128,\"backend\":\"cpu\"}]"}else{"[]"}
     altra.local_http.Reply{status:code,json:"{\"schema\":1,\"status\":${std.json.encode(state)},\"ready\":$ready,\"catalog_alias\":${std.json.encode(p.alias)},\"expected_model_sha256\":${std.json.encode(p.sha)},\"mapped_model_bytes\":$mapped,\"workspace_reserved_bytes\":$ws,\"load_count\":${s.loads},\"release_count\":${s.releases},\"last_released_mapping_bytes\":${s.last_bytes},\"last_released_workspace_reservation_bytes\":${s.last_workspace},\"last_transition\":${std.json.encode(s.reason)},\"idle_ttl_ms\":$ttl,\"actual_os_rss_reclaimed_bytes\":null,\"network_fallback\":false,\"models\":$models,\"raw_tokens_only\":true,\"concurrent_inference\":1,\"persistent_kv\":false,\"generation_dispatches\":${s.dispatches},\"admission_open\":$ready,\"request_limits\":{\"max_prompt_tokens\":64,\"max_output_tokens\":16,\"context\":128,\"inference_boundary_deadline_ms\":30000},\"drain_latched\":${state=="draining"||state=="drained"||state=="stopping"},\"stop_requires_drain\":true}"}
 }
+priv fn props_status(p:Pinned,state:str,s:LifeState,workspace_bytes:u64,ttl:u64)->altra.local_http.Reply{
+    let receipt=status(p,state,s,workspace_bytes,ttl,200)
+    altra.local_http.Reply{status:200,json:"{\"schema\":1,\"profile\":\"catalog-resident\",\"live\":true,\"ready\":${state=="ready"},\"inference_ready\":${state=="ready"},\"state\":${std.json.encode(state)},\"selected_model\":${std.json.encode(p.alias)},\"expected_model_sha256\":${std.json.encode(p.sha)},\"tokenizer_routes\":false,\"native_generation\":true,\"metrics_available\":false,\"lifecycle\":${receipt.json}}"}
+}
+priv fn catalog_openai_models(p:Pinned,state:str,registered:u64)->altra.local_http.Reply{
+    let entry=if state=="ready"{"{\"id\":${std.json.encode(p.alias)},\"object\":\"model\",\"created\":$registered,\"owned_by\":\"altra\"}"}else{""}
+    altra.local_http.Reply{status:200,json:"{\"object\":\"list\",\"data\":[${entry}]}"}
+}
+priv fn model_status(op:LifeOp,p:Pinned,state:str,s:LifeState,workspace_bytes:u64,ttl:u64,registered:u64)->altra.local_http.Reply{
+    if op==.Props{return props_status(p,state,s,workspace_bytes,ttl)}
+    catalog_openai_models(p,state,registered)
+}
 priv fn cache_clear()->altra.local_http.Reply{
     altra.local_http.Reply{status:200,json:"{\"schema\":1,\"result\":\"no-persistent-cache\",\"cleared_entries\":0,\"cleared_bytes\":0,\"persistent_kv\":false,\"resident_mapping_released\":false}"}
 }
-priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeState,ttl:u64,cap:u64,done:std.sync.WaitFlag,drain:std.sync.WaitFlag)->u64
+priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeState,ttl:u64,cap:u64,done:std.sync.WaitFlag,drain:std.sync.WaitFlag,registered:u64)->u64
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
     let count:u64=0
     let .Ok(poll)=try std.sys.Poll.open() else{return count}
@@ -176,7 +194,9 @@ priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeSta
         if incoming is .Ok(.Request{op,value}){
             if op==.Drain&&body_empty(value){std.sync.WaitFlag.notify_all(drain)}
             let phase=if std.sync.WaitFlag.is_set(drain){"draining"}else{"loading"}
-            let reply=if op==.Status||op==.Models||op==.Capabilities||(op==.Drain&&body_empty(value)){status(p,phase,s,0,ttl,200)}
+            let reply=if op==.Props||op==.OpenAIModels{model_status(op,p,phase,s,0,ttl,registered)}
+                else if op==.Generate&&wrong_alias(p,value){altra.local_http.error(404)}
+                else if op==.Status||op==.Models||op==.Capabilities||(op==.Drain&&body_empty(value)){status(p,phase,s,0,ttl,200)}
                 else if op==.Health||op==.Generate||op==.Load||op==.Stop{status(p,phase,s,0,ttl,503)}
                 else if op==.Drain||((op==.Pause||op==.Resume||op==.CacheClear)&&!body_empty(value)){altra.local_http.error(400)}
                 else{altra.local_http.error(503)}
@@ -187,7 +207,7 @@ priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeSta
     count
 }
 priv struct Cycle{completed:u64,dispatches:u64,reason:str}
-priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s:LifeState,ttl:u64,completed:u64,maximum:u64)->Cycle
+priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s:LifeState,ttl:u64,completed:u64,maximum:u64,registered:u64)->Cycle
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,altra.host.MemoryIo}{
     let count=completed
     let dispatches=s.dispatches
@@ -208,11 +228,11 @@ priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s
             .Ok(.Reject{status:code})=>{let _=try respond(client,altra.local_http.error(code))},
             .Ok(.Request{op,value})=>{
                 if !valid_resident(r,p){
-                    let _=try respond(client,status(p,"unloading",s,0,ttl,503))
+                    let _=try respond(client,if op==.Props||op==.OpenAIModels{model_status(op,p,"unloading",s,0,ttl,registered)}else{status(p,"unloading",s,0,ttl,503)})
                     return Cycle{completed:count,dispatches:dispatches,reason:if paused{"paused-stale-source"}else{"stale-source"}}
                 }
                 if std.perf.now_ns()>=due{
-                    let _=try respond(client,status(p,"unloading",s,0,ttl,503))
+                    let _=try respond(client,if op==.Props||op==.OpenAIModels{model_status(op,p,"unloading",s,0,ttl,registered)}else{status(p,"unloading",s,0,ttl,503)})
                     return Cycle{completed:count,dispatches:dispatches,reason:if paused{"paused-idle-ttl"}else{"idle-ttl"}}
                 }
                 if op==.Drain&&body_empty(value){
@@ -238,16 +258,19 @@ priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s
                 }
                 let latest_state=LifeState{loads:s.loads,releases:s.releases,last_bytes:s.last_bytes,last_workspace:s.last_workspace,dispatches:dispatches,reason:reason.clone()}
                 let phase=if paused{"paused"}else{"ready"}
-                let reply=if op==.CacheClear{
+                let reply=if op==.Props||op==.OpenAIModels{model_status(op,p,phase,latest_state,workspace(r),ttl,registered)}
+                else if op==.CacheClear{
                     if body_empty(value){cache_clear()}else{altra.local_http.error(400)}
                 }else if op==.Generate{
-                    if paused{status(p,phase,latest_state,workspace(r),ttl,503)}
-                    else{
+                    let parsed=selected_request(p,value)
+                    if parsed is .Err(404){altra.local_http.error(404)}
+                    else if paused{status(p,phase,latest_state,workspace(r),ttl,503)}
+                    else if parsed is .Ok(req){
                         dispatches+=1
-                        let a=raw_ids(r,p,value)
+                        let a=raw_ids(r,p,req)
                         if a.status==200{last=std.perf.now_ns()}
                         a
-                    }
+                    }else{altra.local_http.error(400)}
                 }else if op==.Health||op==.Status||op==.Models||op==.Capabilities||(op==.Load&&body_empty(value)){
                     status(p,phase,latest_state,workspace(r),ttl,if paused&&(op==.Health||op==.Load){503}else{200})
                 }else if op==.Load||op==.Unload||op==.Drain{altra.local_http.error(400)}
@@ -273,6 +296,7 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
     std.sys.Net.set_nonblocking(listener,true)?
     let port=std.sys.Net.local_port(listener)?.to_u64()
     std.sys.Stdio.eprintln("ALTRA catalog lifecycle listening at http://127.0.0.1:$port; bearer required; readiness via /health.")
+    let registered=wall_seconds()
     let count:u64=0
     let pending=mode=="startup"
     let s=LifeState{loads:0,releases:0,last_bytes:0,last_workspace:0,dispatches:0,reason:"startup"}
@@ -283,7 +307,7 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
             let done=std.sync.WaitFlag.new()
             let drain=std.sync.WaitFlag.new()
             let result=scope {
-                let task=fork{loading_health(listener,port,secret,p,s,ttl,maximum-count,done,drain)}
+                let task=fork{loading_health(listener,port,secret,p,s,ttl,maximum-count,done,drain,registered)}
                 let resident=acquire(p)
                 std.sync.WaitFlag.notify_all(done)
                 let served=std.tasks.Task.join_ok(move task)
@@ -299,7 +323,7 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
               .Some(r)=>{
                 s.loads+=1;s.reason="load-complete"
                 let ws=workspace(r)
-                let cycle=if drain_requested{Cycle{completed:count,dispatches:s.dispatches,reason:"owner-drain-during-load"}}else{loaded_loop(listener,port,secret,p,r,s,ttl,count,maximum)}
+                let cycle=if drain_requested{Cycle{completed:count,dispatches:s.dispatches,reason:"owner-drain-during-load"}}else{loaded_loop(listener,port,secret,p,r,s,ttl,count,maximum,registered)}
                 count=cycle.completed
                 s.dispatches=cycle.dispatches
                 if !release(move r){return 2}
@@ -321,6 +345,11 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
         match (try receive_life(client,port,secret)){
             .Ok(.Reject{status:code})=>{let _=try respond(client,altra.local_http.error(code))},
             .Ok(.Request{op,value})=>{
+                if op==.Props||op==.OpenAIModels{
+                    let _=try respond(client,model_status(op,p,state,s,0,ttl,registered))
+                    continue
+                }
+                if op==.Generate&&wrong_alias(p,value){let _=try respond(client,altra.local_http.error(404));continue}
                 if op==.Drain{
                     if body_empty(value){
                         if !drained{drained=true;state="drained";s.reason="owner-drain"}
@@ -365,9 +394,7 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
                     let _=try respond(client,reply)
                     continue
                 }
-                let payload=value.data.view_of()[value.head.body_at..value.head.body_at+value.head.body_len]
-                let parsed=if p.family==.Tiny{altra.local_http.parse_generation(payload)}else{altra.local_http.parse_qwen_generation(payload)}
-                let go=(op==.Load&&body_empty(value))||(op==.Generate&&parsed.is_some())
+                let go=(op==.Load&&body_empty(value))||(op==.Generate&&selected_request(p,value).is_ok())
                 if go&&current(p){
                     pending=true
                     let _=try respond(client,status(p,"loading",s,0,ttl,if op==.Generate{503}else{200}))

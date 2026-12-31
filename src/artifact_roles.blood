@@ -1,0 +1,216 @@
+namespace altra.artifact_roles
+// Read-only manifest of separately stored artifact roles. These records
+// never feed generation admission. A parent SHA is an exact identity
+// binding, not a claim of verified mathematical/runtime compatibility.
+priv const MAX_MANIFEST:u64=65536
+priv const MAX_ARTIFACT:u64=64*1024*1024*1024
+priv struct Entry{id:str,role:str,format:str,path:str,sha:str,size:u64,parent:str,source:str,revision:str,license:str}
+priv struct Detail{format:str,arch:str,signal:str,tensors:u64,header_license:str,header_source:str}
+priv fn clean(s:str,max:u64)->bool{
+    if s.len()==0||s.len()>max{return false}
+    for b in std.bytes.of_str(s){if b<32||b==127{return false}}
+    true
+}
+priv fn field(n:std.json.DocNode,k:str)->Option<str>{
+    let .Some(v)=n.get(k) else{return .None}
+    v.as_str()
+}
+priv fn has(rows:[str],value:str)->bool{for x in rows{if x==value{return true}};false}
+priv fn keys(n:std.json.DocNode,allowed:[str])->bool{
+    if !n.is_object()||n.len()!=allowed.len(){return false}
+    let seen=Vec.new<str>()
+    let it=n.fields()
+    while it.next(n) is .Some(f){
+        let k=f.key_str()
+        if seen.contains(k)||!has(allowed,k){return false}
+        seen.push(k)
+    }
+    seen.len()==allowed.len()
+}
+priv fn supported(role:str,format:str)->bool{
+    if role=="base"{return format=="gguf"||format=="safetensors"}
+    if role=="auxiliary-table"{return format=="opaque-table"}
+    (role=="lora"||role=="adapter"||role=="draft-head"||role=="vision-projector"||role=="audio-projector")&&(format=="gguf"||format=="safetensors")
+}
+priv fn entry(n:std.json.DocNode)->Option<Entry>{
+    if !keys(n,["id","role","format","path","sha256","bytes","parent_sha256","source","revision","license"]){return .None}
+    let .Some(id)=field(n,"id") else{return .None}
+    let .Some(role)=field(n,"role") else{return .None}
+    let .Some(format)=field(n,"format") else{return .None}
+    let .Some(path)=field(n,"path") else{return .None}
+    let .Some(sha)=field(n,"sha256") else{return .None}
+    let .Some(v)=n.get("bytes") else{return .None}
+    let .Some(size)=v.as_u64() else{return .None}
+    let .Some(parent)=field(n,"parent_sha256") else{return .None}
+    let .Some(source)=field(n,"source") else{return .None}
+    let .Some(revision)=field(n,"revision") else{return .None}
+    let .Some(license)=field(n,"license") else{return .None}
+    if !altra.model_catalog.valid_alias(id)||!supported(role,format)||!altra.model_catalog.valid_path(path)||!altra.local_artifact.valid_sha(sha)||size==0||size>MAX_ARTIFACT||!clean(source,512)||!clean(revision,128)||!clean(license,256){return .None}
+    if role=="base"{if parent!=""{return .None}}else{if !altra.local_artifact.valid_sha(parent)||parent==sha{return .None}}
+    if format=="opaque-table"&&size>64*1024*1024{return .None}
+    .Some(Entry{id:move id,role:move role,format:move format,path:move path,sha:move sha,size:size,parent:move parent,source:move source,revision:move revision,license:move license})
+}
+priv fn parse(raw:[u8])->Option<Vec<Entry>>{
+    if raw.len()==0||raw.len()>MAX_MANIFEST||!std.bytes.is_valid_utf8_range(raw,0,raw.len()){return .None}
+    let .Ok(doc)=try std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions{max_depth:8,surrogates:.Reject}) else{return .None}
+    let root=doc.root()
+    if !keys(root,["schema","artifacts"]){return .None}
+    let .Some(schema)=root.get("schema") else{return .None}
+    if schema.as_u64()!=.Some(1){return .None}
+    let .Some(rows)=root.get("artifacts") else{return .None}
+    if !rows.is_array()||rows.len()==0||rows.len()>64{return .None}
+    let ids=Vec.new<str>();let hashes=Vec.new<str>();let paths=Vec.new<str>()
+    let out=Vec.new<Entry>();let total:u64=0
+    for i in 0..rows.len(){
+        let .Some(n)=rows.at(i) else{return .None}
+        let .Some(e)=entry(n) else{return .None}
+        if ids.contains(e.id)||hashes.contains(e.sha)||paths.contains(e.path)||e.size>MAX_ARTIFACT-total{return .None}
+        if i==0{if e.role!="base"{return .None}}
+        else{if e.role=="base"||e.parent!=out[0].sha{return .None}}
+        ids.push(e.id.clone());hashes.push(e.sha.clone());paths.push(e.path.clone());total+=e.size
+        out.push(move e)
+    }
+    .Some(move out)
+}
+priv fn lora_a(n:str)->bool{n.ends_with(".lora_a")||n.ends_with(".lora_A.weight")||n.ends_with(".lora_a.weight")}
+priv fn lora_b(n:str)->bool{n.ends_with(".lora_b")||n.ends_with(".lora_B.weight")||n.ends_with(".lora_b.weight")}
+priv fn role_marker(n:str,role:str)->bool{
+    if role=="adapter"{return n.contains("adapter.")||n.contains("adapter_")||n.contains(".adapter")}
+    if role=="draft-head"{return n.contains("draft_head")||n.contains("draft.head")||n.contains("mtp.")||n.contains("medusa_head")}
+    if role=="vision-projector"{return n.contains("vision_projector")||n.contains("vision.projector")||n.contains("mm_projector")||n.starts_with("mm.")}
+    if role=="audio-projector"{return n.contains("audio_projector")||n.contains("audio.projector")||n.starts_with("audio.")}
+    false
+}
+priv fn role_from_names(names:[str],role:str)->bool{
+    if names.len()==0{return false}
+    if role=="lora"{
+        // O(n log n) exact stem pairs: no unrelated ordinary model tensors,
+        // duplicate A/B variants or quadratic scan on large hostile headers.
+        let pairs=std.BTreeMap.new<str,u64>()
+        for n in names{
+            let a=lora_a(n)
+            if !a&&!lora_b(n){return false}
+            let suffix=if a{
+                if n.ends_with(".lora_a"){".lora_a"}else if n.ends_with(".lora_A.weight"){".lora_A.weight"}else{".lora_a.weight"}
+            }else{
+                if n.ends_with(".lora_b"){".lora_b"}else if n.ends_with(".lora_B.weight"){".lora_B.weight"}else{".lora_b.weight"}
+            }
+            let stem=n[0..n.len()-suffix.len()].clone()
+            if stem.len()==0{return false}
+            let bit=if a{1u64}else{2u64}
+            let mask=pairs.get_cloned(stem.clone())??0
+            if mask&bit!=0{return false}
+            pairs.insert(stem,mask|bit)
+        }
+        for stem in pairs.keys_cloned(){if pairs.get_cloned(stem)!=.Some(3){return false}}
+        return pairs.len()>0
+    }
+    for n in names{
+        if lora_a(n)||lora_b(n){return false}
+        if role=="base"{
+            if role_marker(n,"adapter")||role_marker(n,"draft-head")||role_marker(n,"vision-projector")||role_marker(n,"audio-projector"){return false}
+        }else{
+            if !role_marker(n,role){return false}
+            for other in ["adapter","draft-head","vision-projector","audio-projector"]{
+                if other!=role&&role_marker(n,other){return false}
+            }
+        }
+    }
+    true
+}
+priv fn gguf_detail(fd:std.os.Fd,st:std.sys.Stat,role:str)->Option<Detail> needs {std.sys.Fs}{
+    let cap=std.num.min(st.len,64*1024*1024)
+    let n=std.num.min(cap,65536)
+    while n>0{
+        let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,n) else{return .None}
+        let result=altra.gguf.inspect_portable_header(prefix,st.len)
+        if result is .Err(.Truncated){
+            if n==cap{return .None}
+            n=std.num.min(cap,n*2);continue
+        }
+        let .Some(h)=std.Result.ok(move result) else{return .None}
+        if altra.gguf.metadata_index(h,"split.count").is_some(){return .None}
+        let kind=if altra.gguf.metadata_string(prefix,h,"general.type") is .Ok(v){v}else{""}
+        if altra.gguf.metadata_index(h,"general.type").is_some()&&kind==""{return .None}
+        let arch=if altra.gguf.metadata_string(prefix,h,"general.architecture") is .Ok(v){v}else{""}
+        if role=="base"&&(arch==""||arch=="clip"||arch=="audio"||(kind!=""&&kind!="model")){return .None}
+        if role=="lora"&&(kind!="adapter"||altra.gguf.metadata_string(prefix,h,"adapter.type")!=.Ok("lora")){return .None}
+        if role=="adapter"&&kind!="adapter"{return .None}
+        if role=="vision-projector"&&arch!="clip"&&kind!="projector"{return .None}
+        if role=="audio-projector"&&arch!="audio"&&arch!="clip"&&kind!="projector"{return .None}
+        let names=Vec.new<str>();for t in h.tensors{names.push(t.name.clone())}
+        if !role_from_names(names,role){return .None}
+        let license=if altra.gguf.metadata_string(prefix,h,"general.license") is .Ok(v){v}else{""}
+        let source=if altra.gguf.metadata_string(prefix,h,"general.source.url") is .Ok(v){v}else{""}
+        return .Some(Detail{format:"gguf",arch:arch,signal:if role=="base"{"base-header-and-names"}else{"role-header-and-names"},tensors:h.tensor_count,header_license:if clean(license,256){license}else{""},header_source:if clean(source,512){source}else{""}})
+    }
+    .None
+}
+priv fn safe_detail(fd:std.os.Fd,st:std.sys.Stat,role:str)->Option<Detail> needs {std.sys.Fs}{
+    if st.len<8{return .None}
+    let .Ok(first)=try std.sys.Fs.read_exact_at(fd,0,8) else{return .None}
+    let n:u64=0;for i in 0..8{n|=first[i].to_u64()<<(8*i)}
+    if n<2||n>32*1024*1024||n>st.len-8{return .None}
+    let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,n+8) else{return .None}
+    let .Ok(h)=altra.safetensors.inspect_header(prefix,st.len) else{return .None}
+    let names=Vec.new<str>();for t in h.tensors{names.push(t.name.clone())}
+    if !role_from_names(names,role){return .None}
+    .Some(Detail{format:"safetensors",arch:"",signal:if role=="base"{"base-compatible-names"}else{"role-name-pattern-only"},tensors:h.tensors.len(),header_license:"",header_source:""})
+}
+priv fn inspect(e:Entry)->Option<Detail> needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(e.path){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(e.path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len!=e.size||(try std.sys.Fs.lstat(e.path))!=.Ok(st){return .None}
+    let detail:Option<Detail>=match e.format{
+        "gguf"=>gguf_detail(fd,st,e.role)
+        "safetensors"=>safe_detail(fd,st,e.role)
+        "opaque-table"=>.Some(Detail{format:"opaque-table",arch:"",signal:"declared-only-not-parsed",tensors:0,header_license:"",header_source:""})
+        _=>.None
+    }
+    let .Some(d)=detail else{return .None}
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{return .None}
+    if std.enc.hex_str(hash)!=e.sha||(try std.sys.Fs.lstat(e.path))!=.Ok(st){return .None}
+    if e.role!="base"&&altra.model_catalog.matched_official(e.sha,e.size).is_some(){return .None}
+    .Some(move d)
+}
+priv fn nullable(s:str)->str{if s==""{"null"}else{std.json.encode(s)}}
+priv fn render(e:Entry,d:Detail)->str{
+    let pinned="null";let catalog_license="null";let declared_origin_matches=false
+    for official in altra.model_catalog.official(){
+        if official.sha256==e.sha&&official.bytes==e.size{
+            pinned="{\"id\":${std.json.encode(official.id)},\"repo\":${std.json.encode(official.repo)},\"revision\":${std.json.encode(official.revision)},\"file\":${std.json.encode(official.file)}}"
+            catalog_license=std.json.encode(official.license)
+            declared_origin_matches=e.source==official.repo&&e.revision==official.revision
+        }
+    }
+    "{\"id\":${std.json.encode(e.id)},\"role\":${std.json.encode(e.role)},\"format\":${std.json.encode(d.format)},\"sha256\":${std.json.encode(e.sha)},\"bytes\":${e.size},\"byte_identity_verified\":true,\"parent_sha256\":${nullable(e.parent)},\"parent_identity_bound\":${e.role!="base"},\"structural_role_signal\":${std.json.encode(d.signal)},\"tensor_count\":${d.tensors},\"architecture_declared_in_header\":${nullable(d.arch)},\"source_declared_by_owner\":${std.json.encode(e.source)},\"revision_declared_by_owner\":${std.json.encode(e.revision)},\"license_declared_by_owner\":${std.json.encode(e.license)},\"license_declared_in_header\":${nullable(d.header_license)},\"source_declared_in_header\":${nullable(d.header_source)},\"exact_pinned_catalog_byte_identity\":${pinned},\"catalog_license_evidence\":${catalog_license},\"declared_origin_matches_pinned_catalog\":${declared_origin_matches},\"provenance_independently_verified\":false,\"redistribution_authorized\":false,\"runtime_compatibility_verified\":false,\"runtime_admitted\":false}"
+}
+pub fn run(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !altra.model_catalog.plain_ancestors(path){return 2}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return 2}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.len==0||st.len>MAX_MANIFEST||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    let raw=std.sys.Fs.read_exact_at(fd,0,st.len)?
+    let .Some(rows)=parse(raw) else{std.sys.Stdio.eprintln("Artifact manifest refused: schema, bounds, exact parent or duplicate identity.");return 2}
+    let records=Vec.new<str>()
+    for e in rows{
+        let .Some(d)=inspect(e) else{std.sys.Stdio.eprintln("Artifact refused: exact bytes, declared format/role, source identity or structural bounds.");return 2}
+        records.push(render(e,d))
+    }
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    let out="{\"schema\":1,\"status\":\"role-inspection-only\",\"manifest_sha256\":\"${std.enc.hex_str(std.crypto.sha256(raw))}\",\"role_records\":["
+    for i in 0..records.len(){if i>0{out.push(",")};out.push(records[i])}
+    out.push("],\"network_requests\":false,\"source_files_modified\":false,\"weights_copied_or_bundled\":false,\"runtime_admitted\":false,\"compatibility_policy\":\"parent-digest-bound-no-execution\",\"redistribution_authorized\":false}\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+test "artifact role markers fail closed for mismatched LORA or base names"{
+    assert role_from_names(["x.lora_A.weight","x.lora_B.weight"],"lora")
+    assert !role_from_names(["x.lora_A.weight","y.lora_B.weight"],"lora")
+    assert !role_from_names(["x.lora_A.weight","x.lora_B.weight"],"base")
+    assert role_from_names(["vision_projector.weight"],"vision-projector")
+    assert !role_from_names(["vision_projector.weight"],"audio-projector")
+}

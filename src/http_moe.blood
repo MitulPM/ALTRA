@@ -56,7 +56,7 @@ priv fn serve_moe_one(fd:std.os.Fd,port:u64,secret:str,program:altra.moerun.Prog
     let req=receive(fd,port,secret)?
     match req{
         .Closed=>false,
-        .Reject{status,openai}=>respond(fd,if openai{altra.openai_subset.http_error(status)}else{altra.local_http.error(status)})?,
+        .Reject{status,openai,anthropic:_}=>respond(fd,if openai{altra.openai_subset.http_error(status)}else{altra.local_http.error(status)})?,
         .Request{value}=>respond(fd,dispatch_moe(program,path,value,diagnostics))?
     }
 }

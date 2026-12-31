@@ -74,3 +74,7 @@ checks. Windows ordinary admission remains disabled, including on a platform
 where the standalone probe can observe a value, until actual native proof
 and fail-closed installed admission are verified. The Mac native generation
 workflow and Windows native probe are separate platform qualifications.
+
+## Laptop package independence
+
+The mandatory local CPU archive must not import or bundle MPI, NCCL, a distributed scheduler or a second inference runtime. The actual installed x86-64 package witness `tests/verify_laptop_runtime_independence.py` checks exact binary/manifest, native ELF dependencies/imports and real Tiny inference with an empty executable PATH and clean private HOME. It observed `libc.so.6` only; no model or distributed module was shipped or invoked. This is an installation boundary, not distributed execution evidence. Any future cluster component must be an explicit optional separate package with independent permission and qualification.

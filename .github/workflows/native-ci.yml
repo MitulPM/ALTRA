@@ -70,6 +70,7 @@ jobs:
           "$bin" verify-model "$model" 2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6
           "$bin" inspect-gguf "$model" | python3 -m json.tool >/dev/null
           python3 tests/verify_token_api.py --binary "$bin" --tiny "$model"
+          python3 tests/verify_artifact_roles.py "$bin" "$model"
           python3 tests/verify_cpu_presets.py --altra "$bin" --tiny "$model"
           python3 tests/verify_resource_estimate.py --binary "$bin" --tiny "$model"
           python3 tests/verify_debug_snapshot.py "$bin" "$model"
@@ -90,6 +91,7 @@ jobs:
           python3 tests/verify_plan_receipt.py "$bin" "$model"
           python3 tests/verify_gguf_inspector.py --altra "$bin" --tiny "$model"
           python3 tests/verify_gguf_defensive_admission.py --binary "$bin" --tiny "$model"
+          python3 tests/verify_gguf_endian_conversion.py --altra "$bin" --tiny "$model"
           python3 tests/verify_split_generation.py --altra "$bin" --tiny "$model"
           python3 tests/verify_sealed_mapping.py "$bin" "$model"
           python3 tests/verify_approved_preset.py "$bin" "$model"
@@ -98,6 +100,7 @@ jobs:
           python3 tests/verify_redacted_developer.py --binary "$bin" --tiny "$model"
           python3 tests/verify_cli_contract.py "$bin" "$model"
           python3 tests/verify_user_cli.py "$bin" "$model"
+          python3 tests/verify_interactive.py "$bin" "$model"
           python3 tests/verify_cli_help.py "$bin" "$model"
           python3 tests/verify_capabilities.py --altra "$bin" --model "$model"
           python3 tests/verify_openapi_contract.py --altra "$bin" --tiny "$model"
@@ -133,6 +136,7 @@ jobs:
           cmp "$RUNNER_TEMP/requant.expected" "$RUNNER_TEMP/requant.ids"
           python3 tests/verify_cancel.py --binary "$bin" --model "$model" --output "$RUNNER_TEMP/cancel.json"
           python3 tests/verify_package.py --package-script scripts/package-linux.sh --binary "$bin" --model "$model" --output "$RUNNER_TEMP/package.json"
+          python3 tests/verify_laptop_runtime_independence.py --binary "$bin" --tiny "$model"
           for kind in shared static; do
             bash scripts/build-c-abi-linux.sh "$RUNNER_TEMP/altra-abi-$kind" "$kind"
             bash scripts/verify-c-abi-linux.sh "$RUNNER_TEMP/altra-abi-$kind" "$model"

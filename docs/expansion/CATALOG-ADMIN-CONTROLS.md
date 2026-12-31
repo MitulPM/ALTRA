@@ -8,4 +8,4 @@ The authenticated loopback catalog profile now exposes its original nine routes 
 - `cache-clear` is an explicit no-persistent-cache result with zero entries and bytes cleared, because this raw-input catalog profile never retains cross-request KV/cache state. It does not pretend to evict tokens or unmap weights. Loading/drained calls refuse. Separate private session files are not silently deleted.
 - Idle sleep/wake here means model mapping/reservation lifetime, **not physical GPU sleep or an OS process suspend**. The process remains bounded by its existing connection and inactivity limits. No force eviction exists.
 
-See the exact version 1.2.0 [OpenAPI contract](../openapi-catalog-v1.json). Existing fixed-model and metadata-only services keep their separate unchanged contracts.
+The v1.3.0 additive read-only `/props/status` and `/v1/models` routes report paused readiness and empty inventory without waking or resetting the idle timer. See the current version 1.3.0 [OpenAPI contract](../openapi-catalog-v1.json). Existing fixed-model and metadata-only services keep their separate unchanged contracts.

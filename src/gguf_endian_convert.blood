@@ -1,0 +1,114 @@
+namespace altra.gguf
+
+// Bit-exact endian normalization for validated v3 header data. The original
+// parser admits every field and complete spans first, then this second pass
+// reverses only integer/floating scalar storage (not string bytes).
+priv fn swap_int_field(data:[u8],mut c:Cursor,mut out:Vec<u8>,width:u64)->u64 fails {ParseError}{
+    let start=c.pos
+    let value=read_int(data,mut c,width)?
+    for i in 0..width{out[start+i]=data[start+width-1-i]}
+    value
+}
+priv fn swap_string(data:[u8],mut c:Cursor,mut out:Vec<u8>) fails {ParseError}{
+    let count=swap_int_field(data,mut c,mut out,8)?
+    let _=take(data,mut c,count)?
+}
+priv fn swap_value(data:[u8],mut c:Cursor,mut out:Vec<u8>,code:u32,depth:u64) fails {ParseError}{
+    if fixed_metadata_size(code) is .Some(width){let _=swap_int_field(data,mut c,mut out,width)?;return}
+    if code==7{let _=take(data,mut c,1)?;return}
+    if code==8{swap_string(data,mut c,mut out)?;return}
+    if code!=9{fail .UnsupportedMetadataType}
+    if depth>=4{fail .LimitExceeded}
+    let item=swap_int_field(data,mut c,mut out,4)?.to_u32()
+    let n=swap_int_field(data,mut c,mut out,8)?
+    if n>MAX_ARRAY_ELEMENTS-c.array_work{fail .LimitExceeded};c.array_work+=n
+    for _ in 0..n{swap_value(data,mut c,mut out,item,depth+1)?}
+}
+
+pub fn little_endian_header(data:[u8],len:u64)->Vec<u8> fails {ParseError}{
+    let h=parse(data,len,false,true)?
+    if h.version!=3||!h.big_endian{fail .UnsupportedVersion}
+    if h.data_offset>data.len()||h.data_offset>len{fail .Truncated}
+    let out=data[0..h.data_offset].to_vec()
+    let c=Cursor{pos:4,big_endian:true}
+    if swap_int_field(data,mut c,mut out,4)?!=3{fail .UnsupportedVersion}
+    let nt=swap_int_field(data,mut c,mut out,8)?
+    let nm=swap_int_field(data,mut c,mut out,8)?
+    for _ in 0..nm{
+        swap_string(data,mut c,mut out)?
+        let code=swap_int_field(data,mut c,mut out,4)?.to_u32()
+        swap_value(data,mut c,mut out,code,0)?
+    }
+    for _ in 0..nt{
+        swap_string(data,mut c,mut out)?
+        let rank=swap_int_field(data,mut c,mut out,4)?
+        for _ in 0..rank{let _=swap_int_field(data,mut c,mut out,8)?}
+        let _=swap_int_field(data,mut c,mut out,4)?
+        let _=swap_int_field(data,mut c,mut out,8)?
+    }
+    // The original padding bytes are retained exactly; the independently
+    // parsed target must have the same logical layout and offsets.
+    let le=parse(out,len,false,false)?
+    if le.big_endian||le.version!=h.version||le.tensor_count!=nt||le.metadata_count!=nm||le.data_offset!=h.data_offset||le.alignment!=h.alignment{fail .InvalidShape}
+    for i in 0..nt{
+        let a=h.tensors[i];let b=le.tensors[i]
+        if a.name!=b.name||a.dims!=b.dims||a.type_code!=b.type_code||a.offset!=b.offset||a.byte_len!=b.byte_len{fail .InvalidShape}
+    }
+    for i in 0..nm{
+        let a=h.metadata[i];let b=le.metadata[i]
+        if a.key!=b.key||a.type_code!=b.type_code||a.value_offset!=b.value_offset||a.value_len!=b.value_len{fail .InvalidShape}
+    }
+    out
+}
+
+@derive(Copy)
+pub struct SwapField{pub offset:u64,pub width:u64}
+priv fn field(at:u64,n:u64)->SwapField{SwapField{offset:at,width:n}}
+// Explicit wire fields reviewed against ggml-org/llama.cpp b13368
+// GGMLQuantizationType and gguf-py/gguf/quants.py BYTESWAP_FIELDS. Scalar
+// types and byte-only blocks are distinct; never reverse packed nibble/byte
+// arrays or assume a recognized container type implies endian support.
+pub fn endian_fields(code:u32)->Option<Vec<SwapField>>{
+    match code{
+        0|26=>.Some([field(0,4)])
+        1|2|8|20|25|30|41|42=>.Some([field(0,2)])
+        27|28=>.Some([field(0,8)])
+        3|12|13|23=>.Some([field(0,2),field(2,2)])
+        6=>.Some([field(0,2),field(2,4)])
+        7=>.Some([field(0,2),field(2,2),field(4,4)])
+        10=>.Some([field(80,2),field(82,2)])
+        11=>.Some([field(108,2)])
+        14=>.Some([field(208,2)])
+        34=>.Some([field(52,2)])
+        35=>.Some([field(64,2)])
+        143=>.Some([field(26,2)])
+        24|39|40|43=>.Some([])
+        _=>.None
+    }
+}
+
+pub fn endian_swap_payload(mut data:Vec<u8>,code:u32)->bool{
+    let .Some(layout)=block_layout(code) else{return false}
+    let .Some(fields)=endian_fields(code) else{return false}
+    if data.len()%layout.bytes!=0{return false}
+    for f in fields{if f.width==0||f.offset>layout.bytes||f.width>layout.bytes-f.offset{return false}}
+    for i in 0..data.len()/layout.bytes{
+        let start=i*layout.bytes
+        for f in fields{
+            for j in 0..f.width/2{
+                let lo=start+f.offset+j;let hi=start+f.offset+f.width-1-j
+                let byte=data[lo];data[lo]=data[hi];data[hi]=byte
+            }
+        }
+    }
+    true
+}
+
+test "endian field swap only reverses multibyte quant fields and refuses unsupported types"{
+    let b=Vec.filled<u8>(34,77);b[0]=11;b[1]=22;b[2]=33
+    let old=b.clone()
+    assert endian_swap_payload(mut b,8)&&b[0]==22&&b[1]==11&&b[2]==33&&b[33]==77
+    assert endian_swap_payload(mut b,8)&&b==old
+    assert !endian_swap_payload(mut b,15)
+    assert !endian_swap_payload(mut b,0)
+}

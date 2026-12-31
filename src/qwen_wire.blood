@@ -1,0 +1,189 @@
+namespace altra.qwen_wire
+
+// Strict stateless plain-message subset of two public wire formats.
+@derive(Copy,Eq)
+pub enum Protocol {Responses,Messages,Count}
+@derive(Copy)
+pub enum Error {Malformed,Unsupported,Duplicate,ModelRequired,ModelNotFound,Messages,Limit,Stream,Greedy,State}
+pub struct Request{pub messages:Vec<altra.lfmtokenizer.ChatMessage>,pub steps:u64,pub instructions:Option<str>}
+priv fn valid(s:str)->bool{s.len()<=1024&&!s.contains("\0")}
+priv fn empty_array(c:std.json.Cursor)->bool{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return false}
+    let value=c
+    (try std.json.Cursor.next_elem(mut value)) is .Ok(.None)
+}
+priv fn blocks(c:std.json.Cursor,p:Protocol,assistant:bool)->Option<str>{
+    if (try std.json.Cursor.kind(c))==.Ok(.Str){
+        let .Ok(text)=try std.json.Cursor.as_str(c) else{return .None}
+        if !valid(text){return .None}
+        return .Some(move text)
+    }
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let items=c;let out="";let count:u64=0
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_elem(mut items) else{return .None}
+        let .Some(item)=next else{break}
+        if count>=16||(try std.json.Cursor.kind(item))!=.Ok(.Object){return .None}
+        let kind:Option<str>=.None;let content:Option<str>=.None;let annotated=false
+        while true{
+            let .Ok(f)=try std.json.Cursor.next_field(mut item) else{return .None}
+            let .Some(field)=f else{break}
+            let .Ok(key)=try std.json.Field.key_str(field) else{return .None}
+            if key=="type"&&kind.is_none(){
+                let .Ok(v)=try std.json.Cursor.as_str(field.value) else{return .None}
+                kind=.Some(move v)
+            }else if key=="text"&&content.is_none(){
+                let .Ok(v)=try std.json.Cursor.as_str(field.value) else{return .None}
+                if !valid(v){return .None}
+                content=.Some(move v)
+            }else if p==.Responses&&assistant&&key=="annotations"&&!annotated&&empty_array(field.value){
+                annotated=true
+            }else{return .None}
+        }
+        let .Some(k)=kind else{return .None};let .Some(t)=content else{return .None}
+        if p==.Responses{
+            if k!="input_text"&&!(assistant&&k=="output_text"){return .None}
+            if annotated&&k!="output_text"{return .None}
+        }else if k!="text"{return .None}
+        if t.len()>1024-out.len(){return .None}
+        out.push(t);count+=1
+    }
+    if count==0{return .None}
+    .Some(out)
+}
+priv fn messages(c:std.json.Cursor,p:Protocol)->Option<Vec<altra.lfmtokenizer.ChatMessage>>{
+    if p==.Responses&&(try std.json.Cursor.kind(c))==.Ok(.Str){
+        let .Ok(text)=try std.json.Cursor.as_str(c) else{return .None}
+        if !valid(text){return .None}
+        return .Some([altra.lfmtokenizer.ChatMessage{role:.User,content:move text}])
+    }
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let array=c;let out=Vec.new<altra.lfmtokenizer.ChatMessage>()
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_elem(mut array) else{return .None}
+        let .Some(item)=next else{break}
+        if out.len()>=16||(try std.json.Cursor.kind(item))!=.Ok(.Object){return .None}
+        let fields=item
+        let role:Option<altra.lfmtokenizer.ChatRole>=.None;let kind_seen=false
+        let payload:Option<std.json.Cursor>=.None
+        let id_seen=false;let status_seen=false
+        while true{
+            let .Ok(n)=try std.json.Cursor.next_field(mut fields) else{return .None}
+            let .Some(f)=n else{break}
+            let .Ok(k)=try std.json.Field.key_str(f) else{return .None}
+            if k=="role"&&role.is_none(){
+                let .Ok(v)=try std.json.Cursor.as_str(f.value) else{return .None}
+                role=match v{"user"=>.Some(.User),"assistant"=>.Some(.Assistant),"system"=>if p==.Responses{.Some(.System)}else{.None},_=>.None}
+                if role.is_none(){return .None}
+            }else if k=="content"&&payload.is_none(){payload=.Some(f.value)}
+            else if p==.Responses&&k=="type"&&!kind_seen{
+                if (try std.json.Cursor.as_str(f.value))!=.Ok("message"){return .None}
+                kind_seen=true
+            }else if p==.Responses&&k=="id"&&!id_seen{
+                // IDs only permitted for explicit replay of a prior message
+                // item. No lookup or continuation state is performed.
+                let .Ok(id)=try std.json.Cursor.as_str(f.value) else{return .None}
+                if !id.starts_with("msg_altra_")||id.len()!=42{return .None}
+                for i in 10..id.len(){let b=id.byte(i);if !((b>=48&&b<=57)||(b>=97&&b<=102)){return .None}}
+                id_seen=true
+            }else if p==.Responses&&k=="status"&&!status_seen{
+                let .Ok(v)=try std.json.Cursor.as_str(f.value) else{return .None}
+                if v!="completed"&&v!="incomplete"{return .None}
+                status_seen=true
+            }else{return .None}
+        }
+        let .Some(r)=role else{return .None}
+        let .Some(v)=payload else{return .None}
+        if (id_seen||status_seen)&&(r!=.Assistant||!kind_seen||!id_seen||!status_seen){return .None}
+        let .Some(text)=blocks(v,p,r==.Assistant) else{return .None}
+        out.push(altra.lfmtokenizer.ChatMessage{role:r,content:move text})
+    }
+    if out.len()==0{return .None}
+    .Some(move out)
+}
+pub fn parse(bytes:[u8],p:Protocol)->Request fails {Error}{
+    if bytes.len()==0||bytes.len()>altra.local_http.BODY_LIMIT{fail .Malformed}
+    let cursor=std.json.Cursor.new(bytes)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{fail .Malformed}
+    if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){fail .Malformed}
+    let seen=Vec.new<str>();let model=false;let input:Option<Vec<altra.lfmtokenizer.ChatMessage>>=.None
+    let system:Option<str>=.None;let steps:Option<u64>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{fail .Malformed}
+        let .Some(f)=n else{break}
+        let .Ok(k)=try std.json.Field.key_str(f) else{fail .Malformed}
+        if seen.contains(k){fail .Duplicate}
+        seen.push(k.clone())
+        if k=="model"{
+            let .Ok(s)=try std.json.Cursor.as_str(f.value) else{fail .ModelRequired}
+            if s!=altra.openai_qwen_chat.model_id(){fail .ModelNotFound}
+            model=true
+        }else if (p==.Responses&&k=="input")||(p!=.Responses&&k=="messages"){
+            let .Some(m)=messages(f.value,p) else{fail .Messages}
+            input=.Some(move m)
+        }else if (p==.Responses&&k=="instructions")||(p!=.Responses&&k=="system"){
+            if p==.Responses&&(try std.json.Cursor.kind(f.value))!=.Ok(.Str){fail .Messages}
+            let .Some(s)=blocks(f.value,p,false) else{fail .Messages}
+            system=.Some(move s)
+        }else if (p==.Responses&&k=="max_output_tokens")||(p==.Messages&&k=="max_tokens"){
+            let .Ok(s)=try std.json.Cursor.as_u64(f.value) else{fail .Limit}
+            if s==0||s>altra.local_http.GENERATION_LIMIT{fail .Limit}
+            steps=.Some(s)
+        }else if p!=.Count&&k=="stream"{
+            if (try std.json.Cursor.as_bool(f.value))!=.Ok(false){fail .Stream}
+        }else if p!=.Count&&k=="temperature"{
+            if (try std.json.Cursor.as_f64(f.value))!=.Ok(0.0){fail .Greedy}
+        }else if p!=.Count&&k=="top_p"{
+            if (try std.json.Cursor.as_f64(f.value))!=.Ok(1.0){fail .Greedy}
+        }else if p==.Responses&&(k=="store"||k=="background"){
+            if (try std.json.Cursor.as_bool(f.value))!=.Ok(false){fail .State}
+        }else if k=="previous_response_id"||k=="conversation"||k=="thread"||k=="previous_message_id"{fail .State}
+        else{fail .Unsupported}
+    }
+    if !model{fail .ModelRequired}
+    if p==.Messages&&steps.is_none(){fail .Limit}
+    let .Some(m)=input else{fail .Messages}
+    let applied:Option<str>=if system is .Some(t){.Some(t.clone())}else{.None}
+    let out=Vec.new<altra.lfmtokenizer.ChatMessage>()
+    if system is .Some(s){
+        if m[0].role==.System||m.len()>=16{fail .Messages}
+        out.push(altra.lfmtokenizer.ChatMessage{role:.System,content:move s})
+    }
+    for e in m{out.push(altra.lfmtokenizer.ChatMessage{role:e.role,content:e.content.clone()})}
+    Request{messages:move out,steps:if p==.Count{0}else{steps??altra.local_http.GENERATION_LIMIT},instructions:move applied}
+}
+pub fn error(p:Protocol,e:Error)->altra.local_http.Reply{
+    let status:u64=if e is .ModelNotFound{404}else{400}
+    let code=match e{.Malformed=>"invalid_request",.Unsupported=>"unsupported_parameter",.Duplicate=>"duplicate_parameter",
+        .ModelRequired=>"model_required",.ModelNotFound=>"model_not_found",.Messages=>"invalid_messages",.Limit=>"max_tokens_out_of_range",.Stream=>"stream_unsupported",.Greedy=>"greedy_only",.State=>"state_unsupported"}
+    if p==.Responses{return altra.openai_subset.error(status,code,"Unsupported or invalid local plain-message request: ${code}.",.None)}
+    anthropic_error(status,"Unsupported or invalid local plain-message request: ${code}.")
+}
+pub fn anthropic_error(status:u64,message:str)->altra.local_http.Reply{
+    let kind=match status{401=>"authentication_error",403=>"permission_error",404=>"not_found_error",413=>"request_too_large",_=>if status>=500{"api_error"}else{"invalid_request_error"}}
+    altra.local_http.Reply{status:status,json:"{\"type\":\"error\",\"error\":{\"type\":${std.json.encode(kind)},\"message\":${std.json.encode(message)}},\"request_id\":null}"}
+}
+pub fn anthropic_http_error(status:u64)->altra.local_http.Reply{
+    anthropic_error(status,if status==401{"A valid local bearer or x-api-key is required."}else{"Local request refused (HTTP ${status})."})
+}
+pub fn responses(id:str,item:str,created:u64,text:str,input:u64,output:u64,stop:bool,limit:u64,instructions:Option<str>)->altra.local_http.Reply{
+    let status=if stop{"completed"}else{"incomplete"}
+    let detail=if stop{"null"}else{"{\"reason\":\"max_output_tokens\"}"}
+    let instruction=if instructions is .Some(s){std.json.encode(s)}else{"null"}
+    altra.local_http.Reply{status:200,json:"{\"id\":${std.json.encode(id)},\"object\":\"response\",\"created_at\":$created,\"status\":\"$status\",\"error\":null,\"incomplete_details\":$detail,\"model\":${std.json.encode(altra.openai_qwen_chat.model_id())},\"output\":[{\"id\":${std.json.encode(item)},\"type\":\"message\",\"role\":\"assistant\",\"status\":\"$status\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(text)},\"annotations\":[]}]}],\"usage\":{\"input_tokens\":$input,\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0},\"output_tokens\":$output,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":${input+output}},\"store\":false,\"background\":false,\"max_output_tokens\":$limit,\"temperature\":0,\"top_p\":1,\"tools\":[],\"tool_choice\":\"none\",\"parallel_tool_calls\":false,\"instructions\":$instruction,\"metadata\":{},\"previous_response_id\":null}"}
+}
+pub fn message(id:str,text:str,input:u64,output:u64,stop:bool)->altra.local_http.Reply{
+    altra.local_http.Reply{status:200,json:"{\"id\":${std.json.encode(id)},\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(altra.openai_qwen_chat.model_id())},\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"stop_reason\":\"${if stop{"end_turn"}else{"max_tokens"}}\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":$input,\"output_tokens\":$output,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}"}
+}
+pub fn count(input:u64)->altra.local_http.Reply{
+    altra.local_http.Reply{status:200,json:"{\"input_tokens\":$input}"}
+}
+test "Plain wire request strict unsupported state and streaming"{
+    let req=parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Hello\"}]}],\"store\":false}"),.Responses)?
+    assert req.messages.len()==1&&req.messages[0].content=="Hello"
+    let a=parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"system\":[{\"type\":\"text\",\"text\":\"strict\"}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"),.Count)?
+    assert a.messages.len()==2&&a.steps==0
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"input\":\"Hi\",\"previous_response_id\":\"x\"}"),.Responses)) is .Err(.State)
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"input\":\"Hi\",\"stream\":true}"),.Responses)) is .Err(.Stream)
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"),.Messages)) is .Err(.Limit)
+}

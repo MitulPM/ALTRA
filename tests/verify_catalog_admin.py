@@ -36,6 +36,8 @@ def verify(binary,tiny,qwen):
                     assert control(s,op,{"force":True})[0]==400
                     assert s.req(BASE+op,raw_body=b"{ }")[0]==400
                 assert control(s,"pause")[1]["status"]=="paused-unloaded"
+                assert s.props()["state"]=="paused-unloaded" and s.props()["live"] and not s.props()["ready"] and s.listed()==[]
+                assert s.req("/altra/v1/generate",{"model":"other","input_ids":ids,"max_tokens":3})[0]==404
                 assert s.req("/altra/v1/generate",{"input_ids":ids,"max_tokens":3})[0]==503
                 assert control(s,"load")[0]==503
                 assert s.status()["load_count"]==0 and not s.maps_contains(model)
@@ -55,6 +57,8 @@ def verify(binary,tiny,qwen):
                     finally:conn.close()
                 t=threading.Thread(target=active);t.start();assert started.wait(2);time.sleep(.04)
                 n,paused=control(s,"pause");assert n==200 and paused["status"]=="paused",paused
+                assert s.props()["state"]=="paused" and s.props()["live"] and not s.props()["ready"] and s.listed()==[]
+                assert s.req("/altra/v1/generate",{"model":"other","input_ids":ids,"max_tokens":3})[0]==404
                 t.join(40);assert len(result)==1 and result[0][0]==200 and result[0][1]["token_ids"]==expected
                 assert paused["generation_dispatches"]==1 and not paused["admission_open"]
                 assert paused["load_count"]==1 and paused["release_count"]==0 and s.maps_contains(model)
@@ -110,6 +114,6 @@ def verify(binary,tiny,qwen):
             n,r=s.req("/altra/v1/generate",{"input_ids":[1],"max_tokens":3});assert n==503 and r["status"]=="loading"
             s.ready();n,out=s.req("/altra/v1/generate",{"input_ids":[1],"max_tokens":3});assert n==200 and out["token_ids"]==[9038,2501,263]
         finally:s.close()
-    return {"schema":1,"wire_schema":"1.2.0","source_exact_routes":declared,"binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),"actual_models":rows,"paused_idle_ttl_releases_without_implicit_wake":True,"ordinary_idle_sleep_and_request_wake":True,"loading_controls_truthfully_refused":True,"exact_empty_control_body_authentication":True,"persistent_cache_exists":False}
+    return {"schema":1,"wire_schema":"1.3.0","source_exact_routes":declared,"binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),"actual_models":rows,"paused_idle_ttl_releases_without_implicit_wake":True,"ordinary_idle_sleep_and_request_wake":True,"loading_controls_truthfully_refused":True,"exact_empty_control_body_authentication":True,"props_paused_and_empty_list":True,"paused_wrong_alias_refused":True,"persistent_cache_exists":False}
 if __name__=="__main__":
     print(json.dumps(verify(*sys.argv[1:]),indent=2))

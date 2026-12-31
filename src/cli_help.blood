@@ -33,10 +33,14 @@ pub fn command_help(help:str,verb:str)->Option<str>{
     if verb=="generate"||verb=="catalog-generate"||verb=="profiles-effective"{
         out.push("Defaults: scalar CPU, one thread, context=prompt IDs+max-tokens. Explicit flags override profile fields, then ordinary defaults apply. --model and --ids are required (catalog supplies verified model identity); --max-tokens required unless profile supplies it. --ids must be last; all IDs are decimal. Context 1..8192, threads 1..64, output 1..8192; exact model may impose narrower limits. Use support-matrix and plan before generation. Expected SHA optional for ordinary models but required by pinned admission policy where applicable.\n")
         if verb=="generate"{out.push("Choose exactly one prompt source: --prompt <text>, --prompt-file <file>, --stdin, --ids-file <file>, --ids-stdin, --interactive or --ids <IDs...>. Text/ID files and stdin are bounded to 64 KiB. --output ids|text|json|jsonl goes before --ids. Interactive prompts are independent; :quit exits. Text generation requires a qualified tokenizer.\n")}
-    }else if verb=="serve-local"||verb=="serve-local-q8a"||verb=="serve-local-qwen"||verb=="serve-local-qwen-chat"||verb=="serve-local-moe-compat"{
+    }else if verb=="serve-local"||verb=="serve-local-q8a"||verb=="serve-local-qwen"||verb=="serve-local-qwen-chat"||verb=="serve-local-qwen-api"||verb=="serve-local-moe-compat"{
         out.push("No implicit listener, model or connection budget. Use port 0 for an ephemeral loopback port; connections must be 1..1024. ALTRA_HTTP_TOKEN must be an explicit random 64-character lowercase hex secret. Check model digest and support matrix. No cloud fallback.\n")
     }else if verb=="serve-local-tokenizer"{
         out.push("Metadata-only exact dense LFM2.5/SmolLM official artifact. Supply its trusted SHA-256, loopback port 0..65535 and cap 1..1024. ALTRA_HTTP_TOKEN mandatory. Full file SHA streamed before listening; header-only tokenizer, no model mapping/inference. See docs/openapi-tokenizer-v1.json.\n")
+    }else if verb=="serve-local-router-scoped"{
+        out.push("Explicit env-only distinct random hex ALTRA_ROUTER_ADMIN_TOKEN and ALTRA_ROUTER_INFERENCE_TOKEN; admin controls, inference generation, either read-only status. Independent fixed-window authenticated request budgets (1000..60000 ms, 1..1024 per key), connection cap 1..1024, zero application queue, no CORS or network fallback. See docs/openapi-router-scoped-v1.json.\n")
+    }else if verb=="serve-local-router"{
+        out.push("Two distinct pinned Tiny/Qwen catalog aliases and exact SHA-256 digests, explicit authenticated selection, one resident map at a time. Port 0..65535, cap 1..1024, TTL 100..600000 ms. Generate requires exact selected alias and SHA. No implicit substitution, no concurrent model scheduling, no network. See docs/openapi-router-v1.json.\n")
     }else if verb=="serve-local-catalog"{
         out.push("Pinned local catalog alias only. Loopback port 0..65535, cap 1..1024, idle TTL 100..600000 milliseconds, lazy or startup, optional trusted expected SHA for exact restart. Authenticated drain is latched; stop requires drain. ALTRA_HTTP_TOKEN must be a random 64-character lowercase hex secret. Unload/TTL release mapping and reservation; OS RSS and GPU acceleration are not inferred. See docs/expansion/CATALOG-RESIDENT-LIFECYCLE.md.\n")
     }else if verb=="doctor"{out.push("Default output is readable host diagnostics; use --json and optional --model for redacted machine-readable report. Hardware observation is not acceleration qualification.\n")}
@@ -77,6 +81,23 @@ pub fn server_values_ok(args:[str])->bool{
         let .Some(cap):Option<u64>=try std.num.parse_u64(args[4]) else{return false}
         return port<=65535&&cap>=1&&cap<=1024
     }
+    if k=="serve-local-router-scoped"{
+        if args.len()!=12||args[1].len()==0||args[1].starts_with("-")||!altra.model_catalog.valid_alias(args[2])||!altra.model_catalog.valid_alias(args[4])||!altra.local_artifact.valid_sha(args[3])||!altra.local_artifact.valid_sha(args[5]){return false}
+        let .Some(port):Option<u64>=try std.num.parse_u64(args[6]) else{return false}
+        let .Some(cap):Option<u64>=try std.num.parse_u64(args[7]) else{return false}
+        let .Some(ttl):Option<u64>=try std.num.parse_u64(args[8]) else{return false}
+        let .Some(window):Option<u64>=try std.num.parse_u64(args[9]) else{return false}
+        let .Some(admin):Option<u64>=try std.num.parse_u64(args[10]) else{return false}
+        let .Some(inference):Option<u64>=try std.num.parse_u64(args[11]) else{return false}
+        return port<=65535&&cap>=1&&cap<=1024&&ttl>=100&&ttl<=600000&&window>=1000&&window<=60000&&admin>=1&&admin<=1024&&inference>=1&&inference<=1024
+    }
+    if k=="serve-local-router"{
+        if args.len()!=9||args[1].len()==0||args[1].starts_with("-")||!altra.model_catalog.valid_alias(args[2])||!altra.model_catalog.valid_alias(args[4])||!altra.local_artifact.valid_sha(args[3])||!altra.local_artifact.valid_sha(args[5]){return false}
+        let .Some(port):Option<u64>=try std.num.parse_u64(args[6]) else{return false}
+        let .Some(cap):Option<u64>=try std.num.parse_u64(args[7]) else{return false}
+        let .Some(ttl):Option<u64>=try std.num.parse_u64(args[8]) else{return false}
+        return port<=65535&&cap>=1&&cap<=1024&&ttl>=100&&ttl<=600000
+    }
     if k=="serve-local-catalog"{
         if (args.len()!=7&&args.len()!=8)||args[1].len()==0||args[1].starts_with("-")||args[2].len()==0||args[2].starts_with("-"){return false}
         if args.len()==8&&!altra.local_artifact.valid_sha(args[7]){return false}
@@ -85,7 +106,7 @@ pub fn server_values_ok(args:[str])->bool{
         let .Some(ttl):Option<u64>=try std.num.parse_u64(args[5]) else{return false}
         return port<=65535&&cap>=1&&cap<=1024&&ttl>=100&&ttl<=600000&&(args[6]=="lazy"||args[6]=="startup")
     }
-    if k!="serve-local"&&k!="serve-local-q8a"&&k!="serve-local-qwen"&&k!="serve-local-qwen-chat"&&k!="serve-local-moe-compat"{return true}
+    if k!="serve-local"&&k!="serve-local-q8a"&&k!="serve-local-qwen"&&k!="serve-local-qwen-chat"&&k!="serve-local-qwen-api"&&k!="serve-local-moe-compat"{return true}
     if args.len()!=4{return false}
     let .Some(port):Option<u64>=try std.num.parse_u64(args[2]) else{return false}
     let .Some(cap):Option<u64>=try std.num.parse_u64(args[3]) else{return false}

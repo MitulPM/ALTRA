@@ -1,0 +1,390 @@
+namespace altra.http_cli
+
+// Two independently pinned local model profiles, one actual resident slot.
+// No changes to the fixed alias, OpenAI, metadata or 12-route catalog server.
+@derive(Copy,Eq)
+priv enum RouterOp{Health,Status,Models,Select,Generate,Unload,Stop,Other}
+@derive(Copy,Eq)
+priv enum RouterRole{Legacy,Admin,Inference}
+priv struct RouterAuth{admin:str,inference:Option<str>,window_ms:u64,admin_limit:u64,inference_limit:u64}
+priv struct RouterBudget{admin_start:u64,admin_used:u64,inference_start:u64,inference_used:u64}
+priv fn scoped_allowed(role:RouterRole,op:RouterOp)->bool{
+    if role==.Legacy{return true}
+    if op==.Health||op==.Status||op==.Models{return true}
+    if op==.Select||op==.Unload||op==.Stop{return role==.Admin}
+    if op==.Generate{return role==.Inference}
+    true
+}
+priv fn router_rate(auth:RouterAuth,mut budget:RouterBudget,role:RouterRole,now:u64)->bool{
+    if role==.Legacy{return true}
+    let span=auth.window_ms*1000000
+    if role==.Admin{
+        if now-budget.admin_start>=span{budget.admin_start=now;budget.admin_used=0}
+        if budget.admin_used>=auth.admin_limit{return false}
+        budget.admin_used+=1
+    }else{
+        if now-budget.inference_start>=span{budget.inference_start=now;budget.inference_used=0}
+        if budget.inference_used>=auth.inference_limit{return false}
+        budget.inference_used+=1
+    }
+    true
+}
+priv fn scope_error()->altra.local_http.Reply{altra.local_http.Reply{status:403,json:"{\"error\":\"forbidden_scope\"}"}}
+priv fn rate_error()->altra.local_http.Reply{altra.local_http.Reply{status:429,json:"{\"error\":\"rate_limit\"}"}}
+priv struct RouterHead{op:RouterOp,head:altra.local_http.Head,role:RouterRole}
+priv enum RouterParse{Incomplete,Reject{status:u64},Ready{info:RouterHead}}
+priv enum RouterIncoming{Closed,Reject{status:u64},Request{op:RouterOp,value:Received,role:RouterRole}}
+priv fn parse_router(bytes:[u8],port:u64,auth:RouterAuth)->RouterParse{
+    if bytes.len()>altra.local_http.REQUEST_LIMIT{return .Reject{status:413}}
+    let end:Option<u64>=.None
+    if bytes.len()>=4{for i in 0..bytes.len()-3{if bytes[i]==13&&bytes[i+1]==10&&bytes[i+2]==13&&bytes[i+3]==10{end=.Some(i);break}}}
+    let .Some(at)=end else{return if bytes.len()>=altra.local_http.HEAD_LIMIT{.Reject{status:431}}else{.Incomplete}}
+    if at+4>altra.local_http.HEAD_LIMIT{return .Reject{status:431}}
+    let first:u64=0
+    for i in 0..at+1{if bytes[i]==13&&bytes[i+1]==10{first=i;break}}
+    if first==0{return .Reject{status:400}}
+    let .Ok(line)=try std.bytes.to_str_ascii(bytes[0..first]) else{return .Reject{status:400}}
+    let op:RouterOp=match line{
+        "GET /health HTTP/1.1"=>.Health,
+        "GET /altra/v1/router/status HTTP/1.1"=>.Status,
+        "GET /altra/v1/router/models HTTP/1.1"=>.Models,
+        "POST /altra/v1/router/select HTTP/1.1"=>.Select,
+        "POST /altra/v1/router/generate HTTP/1.1"=>.Generate,
+        "POST /altra/v1/router/unload HTTP/1.1"=>.Unload,
+        "POST /altra/v1/router/stop HTTP/1.1"=>.Stop,
+        _=>.Other
+    }
+    let mapped=if op==.Select||op==.Generate||op==.Unload||op==.Stop{"POST /altra/v1/generate HTTP/1.1"}
+        else if op==.Status||op==.Models{"GET /health HTTP/1.1"}else{line.clone()}
+    let transformed=std.bytes.Bytes.new()
+    transformed.push_str(mapped);transformed.push_bytes(bytes[first..bytes.len()])
+    let result=altra.local_http.parse_head(transformed.view_of(),port,auth.admin)
+    let role:RouterRole=if auth.inference.is_some(){.Admin}else{.Legacy}
+    if result is .Reject{status:401}{
+        if auth.inference is .Some(key){
+            result=altra.local_http.parse_head(transformed.view_of(),port,key)
+            role=.Inference
+        }
+    }
+    match result{
+        .Incomplete=>.Incomplete,.Reject{status}=>.Reject{status:status},
+        .Ready{head}=>.Ready{info:RouterHead{op:op,head:altra.local_http.Head{route:head.route,body_at:at+4,body_len:head.body_len},role:role}}
+    }
+}
+priv fn receive_router(fd:std.os.Fd,port:u64,auth:RouterAuth)->RouterIncoming
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let deadline=std.perf.now_ns()+READ_NS
+    let poll=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:4},std.sys.Interest.of(.Readable))?
+    let bytes=std.bytes.Bytes.with_capacity(altra.local_http.HEAD_LIMIT)
+    while true{
+        if std.perf.now_ns()>=deadline{return .Reject{status:408}}
+        match parse_router(bytes.view_of(),port,auth){
+            .Reject{status}=>return .Reject{status:status},
+            .Ready{info}=>{if bytes.len()==info.head.body_at+info.head.body_len{return .Request{op:info.op,value:Received{head:info.head,data:move bytes},role:info.role}}},
+            .Incomplete=>{}
+        }
+        if bytes.len()>=altra.local_http.REQUEST_LIMIT{return .Reject{status:413}}
+        if !until(mut poll,deadline,false)?{return .Reject{status:408}}
+        let n=std.sys.Net.recv_upto(fd,mut bytes,std.num.min(4096,altra.local_http.REQUEST_LIMIT-bytes.len()))?
+        if n==0{return .Closed}
+    }
+    .Closed
+}
+priv struct RouteRequest{alias:str,sha:str,ids:Vec<u64>,steps:u64}
+priv fn route_request(r:Received,generation:bool)->Option<RouteRequest>{
+    let raw=r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len]
+    let stream=std.json.Cursor.new(raw)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .None}
+    let alias:Option<str>=.None
+    let sha:Option<str>=.None
+    let ids:Option<Vec<u64>>=.None
+    let steps:Option<u64>=.None
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(field)=next else{break}
+        let key=try std.json.Field.key_str(field)
+        if key==.Ok("alias")&&alias.is_none(){
+            let .Ok(a)=try std.json.Cursor.as_str(field.value) else{return .None}
+            if !altra.model_catalog.valid_alias(a){return .None}
+            alias=.Some(a)
+        }else if key==.Ok("sha256")&&sha.is_none(){
+            let .Ok(h)=try std.json.Cursor.as_str(field.value) else{return .None}
+            if !altra.local_artifact.valid_sha(h){return .None}
+            sha=.Some(h)
+        }else if generation&&key==.Ok("input_ids")&&ids.is_none(){
+            let value=field.value
+            let .Ok(kind)=try std.json.Cursor.kind(value) else{return .None}
+            if !(kind is .Array){return .None}
+            let values=Vec.new<u64>()
+            while true{
+                let .Ok(item)=try std.json.Cursor.next_elem(mut value) else{return .None}
+                let .Some(element)=item else{break}
+                let .Ok(n)=try std.json.Cursor.as_u64(element) else{return .None}
+                if n>=151936||values.len()>=64{return .None}
+                values.push(n)
+            }
+            if values.len()==0{return .None}
+            ids=.Some(move values)
+        }else if generation&&key==.Ok("max_tokens")&&steps.is_none(){
+            let .Ok(n)=try std.json.Cursor.as_u64(field.value) else{return .None}
+            if n==0||n>16{return .None}
+            steps=.Some(n)
+        }else{return .None}
+    }
+    let .Some(a)=alias else{return .None}
+    let .Some(h)=sha else{return .None}
+    if generation{
+        let .Some(v)=ids else{return .None}
+        let .Some(n)=steps else{return .None}
+        return .Some(RouteRequest{alias:move a,sha:move h,ids:move v,steps:n})
+    }
+    .Some(RouteRequest{alias:move a,sha:move h,ids:[],steps:0})
+}
+priv fn target(req:RouteRequest,models:[Pinned])->Option<u64>{
+    for i in 0..models.len(){if req.alias==models[i].alias&&req.sha==models[i].sha{return .Some(i)}}
+    .None
+}
+// Verify the inactive target without retaining a model mapping before
+// acknowledging a switch. A same-size changed artifact is not admissible.
+priv fn router_target_current(p:Pinned)->bool needs {std.sys.Fs}{
+    if !current(p){return false}
+    let .Some(f)=altra.local_artifact.fingerprint(p.path) else{return false}
+    f.bytes==p.bytes&&f.sha256==p.sha&&current(p)
+}
+priv fn router_ids_ok(req:RouteRequest,p:Pinned)->bool{
+    let vocab=if p.family==.Tiny{32000u64}else{151936u64}
+    for id in req.ids{if id>=vocab{return false}}
+    true
+}
+priv struct RouterState{loads:u64,releases:u64,dispatches:u64,last_released:Option<u64>,reason:str}
+priv fn route_model(p:Pinned)->str{
+    let v=if p.family==.Tiny{32000u64}else{151936u64}
+    let mode=if p.family==.Tiny{"scalar"}else{"q8zen4"}
+    "{\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"bytes\":${p.bytes},\"backend\":\"cpu\",\"profile\":${std.json.encode(mode)},\"vocabulary\":$v,\"context\":128,\"max_prompt_tokens\":64,\"max_output_tokens\":16}"
+}
+priv fn router_status(models:[Pinned],selected:Option<u64>,state:str,s:RouterState,ws:u64,ttl:u64,code:u64)->altra.local_http.Reply{
+    let .Some(i)=selected else{
+        let list="[${route_model(models[0])},${route_model(models[1])}]"
+        return altra.local_http.Reply{status:code,json:"{\"schema\":1,\"status\":${std.json.encode(state)},\"selected_alias\":null,\"selected_sha256\":null,\"resident_models\":0,\"mapped_model_bytes\":0,\"workspace_reserved_bytes\":0,\"load_count\":${s.loads},\"release_count\":${s.releases},\"generation_dispatches\":${s.dispatches},\"last_released_alias\":null,\"last_transition\":${std.json.encode(s.reason)},\"idle_ttl_ms\":$ttl,\"admission_open\":false,\"resident_limit\":1,\"concurrent_inference\":1,\"application_queue_depth\":0,\"read_timeout_ms\":5000,\"inference_boundary_deadline_ms\":30000,\"network_fallback\":false,\"silent_substitution\":false,\"profiles\":$list}"}
+    }
+    let p=models[i]
+    let ready=state=="ready"
+    let transition=state=="switching"||state=="loading"||state=="unloading"
+    let mapped=if ready{"${p.bytes}"}else if transition{"null"}else{"0"}
+    let count=if ready{"1"}else if transition{"null"}else{"0"}
+    let workspace_bytes=if ready{"$ws"}else if transition{"null"}else{"0"}
+    let last=if s.last_released is .Some(ix){std.json.encode(models[ix].alias)}else{"null"}
+    let list="[${route_model(models[0])},${route_model(models[1])}]"
+    altra.local_http.Reply{status:code,json:"{\"schema\":1,\"status\":${std.json.encode(state)},\"selected_alias\":${std.json.encode(p.alias)},\"selected_sha256\":${std.json.encode(p.sha)},\"resident_models\":$count,\"mapped_model_bytes\":$mapped,\"workspace_reserved_bytes\":$workspace_bytes,\"load_count\":${s.loads},\"release_count\":${s.releases},\"generation_dispatches\":${s.dispatches},\"last_released_alias\":$last,\"last_transition\":${std.json.encode(s.reason)},\"idle_ttl_ms\":$ttl,\"admission_open\":$ready,\"resident_limit\":1,\"concurrent_inference\":1,\"application_queue_depth\":0,\"read_timeout_ms\":5000,\"inference_boundary_deadline_ms\":30000,\"network_fallback\":false,\"silent_substitution\":false,\"profiles\":$list}"}
+}
+priv fn routed_output(p:Pinned,ids:[u64],eos:bool)->altra.local_http.Reply{
+    let out="{\"schema\":1,\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"token_ids\":["
+    for i in 0..ids.len(){if i!=0{out.push(",")};out.push("${ids[i]}")}
+    out.push("],\"finish_reason\":\"${if eos{"eos"}else{"length"}}\"}")
+    altra.local_http.Reply{status:200,json:out}
+}
+priv fn routed_generate(r:Resident,p:Pinned,req:RouteRequest)->altra.local_http.Reply
+ needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    if req.alias!=p.alias||req.sha!=p.sha||!valid_resident(r,p){return altra.local_http.error(503)}
+    match r{
+        .Tiny{model,header}=>{
+            for id in req.ids{if id>=32000{return altra.local_http.error(400)}}
+            match move generate(model,header,req.ids,req.steps,.F32Scalar,false){
+                .Ok(g)=>if current(p){routed_output(p,g.ids,g.eos)}else{altra.local_http.error(503)},
+                .Err(status)=>altra.local_http.error(status)
+            }
+        },
+        .Qwen{program}=>{
+            if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(program).workspace_bytes{return altra.local_http.error(503)}
+            let .Some(ids):Option<Vec<u64>>=try altra.llama_dense.qwen_generate(program,req.ids,req.steps,std.perf.now_ns()+INFER_NS) else{return altra.local_http.error(500)}
+            if !valid_resident(r,p){return altra.local_http.error(503)}
+            routed_output(p,ids,ids.len()>0&&altra.llama_dense.qwen_end(ids[ids.len()-1]))
+        }
+    }
+}
+priv struct RouterCycle{count:u64,dispatches:u64,next:Option<u64>,reason:str,stop:bool}
+priv fn router_loaded(listener:std.os.Fd,port:u64,auth:RouterAuth,mut budget:RouterBudget,models:[Pinned],selected:u64,r:Resident,s:RouterState,ttl:u64,start:u64,maximum:u64)->RouterCycle
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,altra.host.MemoryIo}{
+    let p=models[selected]
+    let count=start
+    let dispatches=s.dispatches
+    let last=std.perf.now_ns()
+    let .Ok(poll)=try std.sys.Poll.open() else{return RouterCycle{count:count,dispatches:dispatches,next:.None,reason:"listener-fault",stop:true}}
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))).is_err(){return RouterCycle{count:count,dispatches:dispatches,next:.None,reason:"listener-fault",stop:true}}
+    while count<maximum{
+        if !valid_resident(r,p){return RouterCycle{count:count,dispatches:dispatches,next:.None,reason:"stale-source",stop:false}}
+        let due=last+ttl*1000000
+        if (try until(mut poll,due,false))!=.Ok(true){return RouterCycle{count:count,dispatches:dispatches,next:.None,reason:if std.perf.now_ns()>=due{"idle-ttl"}else{"listener-fault"},stop:false}}
+        let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{continue}
+        defer{std.sys.Net.close_quiet(move client)}
+        count+=1
+        match (try receive_router(client,port,auth)){
+            .Ok(.Reject{status:code})=>{let _=try respond(client,altra.local_http.error(code))},
+            .Ok(.Request{op,value,role})=>{
+                if !router_rate(auth,mut budget,role,std.perf.now_ns()){let _=try respond(client,rate_error());continue}
+                if !scoped_allowed(role,op){let _=try respond(client,scope_error());continue}
+                let now=RouterState{loads:s.loads,releases:s.releases,dispatches:dispatches,last_released:s.last_released,reason:s.reason.clone()}
+                if !valid_resident(r,p)||std.perf.now_ns()>=due{
+                    let _=try respond(client,router_status(models,.Some(selected),"unloading",now,0,ttl,503))
+                    return RouterCycle{count:count,dispatches:dispatches,next:.None,reason:if !valid_resident(r,p){"stale-source"}else{"idle-ttl"},stop:false}
+                }
+                if op==.Select{
+                    let .Some(req)=route_request(value,false) else{let _=try respond(client,altra.local_http.error(400));continue}
+                    let .Some(next)=target(req,models) else{let _=try respond(client,altra.local_http.error(400));continue}
+                    if next==selected{let _=try respond(client,router_status(models,.Some(selected),"ready",now,workspace(r),ttl,200));continue}
+                    if !router_target_current(models[next]){let _=try respond(client,altra.local_http.error(503));continue}
+                    let change=RouterState{loads:s.loads,releases:s.releases,dispatches:dispatches,last_released:s.last_released,reason:"owner-select"}
+                    let _=try respond(client,router_status(models,.Some(next),"switching",change,0,ttl,200))
+                    return RouterCycle{count:count,dispatches:dispatches,next:.Some(next),reason:"owner-select",stop:false}
+                }
+                if op==.Unload||op==.Stop{
+                    if !body_empty(value){let _=try respond(client,altra.local_http.error(400));continue}
+                    let _=try respond(client,router_status(models,.Some(selected),"unloading",now,0,ttl,200))
+                    return RouterCycle{count:count,dispatches:dispatches,next:.None,reason:if op==.Stop{"owner-stop"}else{"owner-unload"},stop:op==.Stop}
+                }
+                let reply=if op==.Generate{
+                    let req=route_request(value,true)
+                    if req is .Some(v){
+                        if target(v,models).is_none(){altra.local_http.error(400)}
+                        else if v.alias!=p.alias||v.sha!=p.sha{altra.local_http.error(503)}
+                        else if !router_ids_ok(v,p){altra.local_http.error(400)}
+                        else{
+                            dispatches+=1
+                            let result=routed_generate(r,p,v)
+                            if result.status==200{last=std.perf.now_ns()}
+                            result
+                        }
+                    }else{altra.local_http.error(400)}
+                }else if op==.Health||op==.Status||op==.Models{router_status(models,.Some(selected),"ready",now,workspace(r),ttl,200)}
+                else{altra.local_http.error(404)}
+                let _=try respond(client,reply)
+            },
+            _=>{}
+        }
+    }
+    RouterCycle{count:count,dispatches:dispatches,next:.None,reason:"connection-cap",stop:true}
+}
+pub fn run_local_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port_arg:u64,maximum:u64,ttl:u64)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,altra.host.MemoryIo} fails {std.sys.IoError}{
+    let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2}
+    if !altra.local_http.valid_token(secret){return 2}
+    let auth=RouterAuth{admin:secret,inference:.None,window_ms:0,admin_limit:0,inference_limit:0}
+    run_router(dir,alias_a,sha_a,alias_b,sha_b,port_arg,maximum,ttl,auth)?
+}
+pub fn run_scoped_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port_arg:u64,maximum:u64,ttl:u64,window_ms:u64,admin_limit:u64,inference_limit:u64)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,altra.host.MemoryIo} fails {std.sys.IoError}{
+    let .Some(admin)=std.sys.Env.var("ALTRA_ROUTER_ADMIN_TOKEN") else{return 2}
+    let .Some(inference)=std.sys.Env.var("ALTRA_ROUTER_INFERENCE_TOKEN") else{return 2}
+    if !altra.local_http.valid_token(admin)||!altra.local_http.valid_token(inference)||admin==inference||window_ms<1000||window_ms>60000||admin_limit==0||admin_limit>1024||inference_limit==0||inference_limit>1024{return 2}
+    let auth=RouterAuth{admin:admin,inference:.Some(inference),window_ms:window_ms,admin_limit:admin_limit,inference_limit:inference_limit}
+    run_router(dir,alias_a,sha_a,alias_b,sha_b,port_arg,maximum,ttl,auth)?
+}
+priv fn run_router(dir:str,alias_a:str,sha_a:str,alias_b:str,sha_b:str,port_arg:u64,maximum:u64,ttl:u64,auth:RouterAuth)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Process,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if port_arg>65535||maximum==0||maximum>1024||ttl<100||ttl>600000||alias_a==alias_b||sha_a==sha_b{return 2}
+    let now=std.perf.now_ns()
+    let budget=RouterBudget{admin_start:now,admin_used:0,inference_start:now,inference_used:0}
+    let .Some(a)=pin(dir,alias_a) else{return 2}
+    let .Some(b)=pin(dir,alias_b) else{return 2}
+    if a.sha!=sha_a||b.sha!=sha_b||a.family==b.family||!router_target_current(a)||!router_target_current(b){return 2}
+    let models:Vec<Pinned>=[a,b]
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port_arg.to_u16()),std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None})?
+    defer{std.sys.Net.close_quiet(move listener)}
+    std.sys.Process.ignore_sigpipe()
+    std.sys.Net.set_nonblocking(listener,true)?
+    let port=std.sys.Net.local_port(listener)?.to_u64()
+    std.sys.Stdio.eprintln("ALTRA catalog router listening at http://127.0.0.1:$port; bearer required; explicit selection required.")
+    let selected:Option<u64>=.None
+    let pending:Option<u64>=.None
+    let count:u64=0
+    let state="unselected"
+    let s=RouterState{loads:0,releases:0,dispatches:0,last_released:.None,reason:"startup"}
+    while count<maximum{
+        if pending is .Some(i){
+            pending=.None
+            selected=.Some(i)
+            // No previous resident handle survives this boundary.
+            let resident=acquire(models[i])
+            match move resident{
+                .Some(r)=>{
+                    s.loads+=1;s.reason="load-complete"
+                    let cycle=router_loaded(listener,port,auth,mut budget,models,i,r,s,ttl,count,maximum)
+                    if !release(move r){return 2}
+                    s.releases+=1;s.last_released=.Some(i);s.dispatches=cycle.dispatches;s.reason=cycle.reason.clone()
+                    count=cycle.count
+                    if cycle.stop{return 0}
+                    state=if cycle.reason=="stale-source"||cycle.reason=="listener-fault"{"faulted"}else{"unloaded"}
+                    pending=cycle.next
+                },
+                .None=>{state="faulted";s.reason="load-refused"}
+            }
+            continue
+        }
+        let poll=std.sys.Poll.open()?
+        defer{let _=try std.sys.Poll.close(mut poll)}
+        std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))?
+        if !until(mut poll,std.perf.now_ns()+IDLE_NS,false)?{break}
+        let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{continue}
+        defer{std.sys.Net.close_quiet(move client)}
+        count+=1
+        match (try receive_router(client,port,auth)){
+            .Ok(.Reject{status:code})=>{let _=try respond(client,altra.local_http.error(code))},
+            .Ok(.Request{op,value,role})=>{
+                if !router_rate(auth,mut budget,role,std.perf.now_ns()){let _=try respond(client,rate_error());continue}
+                if !scoped_allowed(role,op){let _=try respond(client,scope_error());continue}
+                if op==.Stop{
+                    if !body_empty(value){let _=try respond(client,altra.local_http.error(400));continue}
+                    let _=try respond(client,router_status(models,selected,state,s,0,ttl,200));return 0
+                }
+                if op==.Select{
+                    let .Some(req)=route_request(value,false) else{let _=try respond(client,altra.local_http.error(400));continue}
+                    let .Some(i)=target(req,models) else{let _=try respond(client,altra.local_http.error(400));continue}
+                    if !router_target_current(models[i]){let _=try respond(client,altra.local_http.error(503));continue}
+                    let next=RouterState{loads:s.loads,releases:s.releases,dispatches:s.dispatches,last_released:s.last_released,reason:"owner-select"}
+                    let _=try respond(client,router_status(models,.Some(i),"loading",next,0,ttl,200))
+                    pending=.Some(i)
+                    continue
+                }
+                let reply=if op==.Generate{
+                    if route_request(value,true) is .Some(req){
+                        if target(req,models) is .Some(i){
+                            if router_ids_ok(req,models[i]){router_status(models,selected,state,s,0,ttl,503)}else{altra.local_http.error(400)}
+                        }else{altra.local_http.error(400)}
+                    }else{altra.local_http.error(400)}
+                }else if op==.Health{router_status(models,selected,state,s,0,ttl,503)}
+                    else if op==.Models||op==.Status||(op==.Unload&&body_empty(value)){router_status(models,selected,state,s,0,ttl,200)}
+                    else if op==.Unload{altra.local_http.error(400)}else{altra.local_http.error(404)}
+                let _=try respond(client,reply)
+            },
+            _=>{}
+        }
+    }
+    0
+}
+test "router explicit endpoints strict auth and framing"{
+    let k="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let r="POST /altra/v1/router/select HTTP/1.1\r\nHost: 127.0.0.1:1234\r\nAuthorization: Bearer $k\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    let auth=RouterAuth{admin:k.clone(),inference:.None,window_ms:0,admin_limit:0,inference_limit:0}
+    assert parse_router(std.bytes.of_str(r),1234,auth) is .Ready{info:x}&&x.op==.Select&&x.head.body_at+2==r.len()
+    assert parse_router(std.bytes.of_str(r.replace(k,"bad")),1234,auth) is .Reject{status:401}
+}
+
+test "scoped router rate windows and disjoint privileges are per key"{
+    let a="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let b="abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let auth=RouterAuth{admin:a.clone(),inference:.Some(b.clone()),window_ms:1000,admin_limit:1,inference_limit:2}
+    let budget=RouterBudget{admin_start:0,admin_used:0,inference_start:0,inference_used:0}
+    assert router_rate(auth,mut budget,.Admin,1)
+    assert !router_rate(auth,mut budget,.Admin,2)
+    assert router_rate(auth,mut budget,.Inference,2)
+    assert router_rate(auth,mut budget,.Inference,3)
+    assert !router_rate(auth,mut budget,.Inference,4)
+    assert router_rate(auth,mut budget,.Admin,1000000000)
+    assert !scoped_allowed(.Inference,.Select)&&!scoped_allowed(.Admin,.Generate)
+    assert scoped_allowed(.Inference,.Generate)&&scoped_allowed(.Admin,.Select)
+    assert scoped_allowed(.Legacy,.Generate)&&scoped_allowed(.Legacy,.Select)
+}

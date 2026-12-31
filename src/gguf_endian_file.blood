@@ -1,0 +1,138 @@
+namespace altra.gguf_merge
+
+// Explicit offline v3 BE -> LE normalization. The source remains read-only;
+// conversion allocates only a capped header and block-aligned bounded chunks.
+@derive(Copy,Eq)
+pub enum EndianError {Type,Version,Hash,Budget,Verify,Changed,Cancelled}
+priv struct EndianPlan{h:altra.gguf.ModelHeader,header:Vec<u8>,sorted:Vec<altra.gguf.TensorDesc>}
+priv struct EndianReceipt{input_sha:str,output_sha:str,bytes:u64,tensors:u64,metadata:u64,durable:bool,clean:bool}
+priv fn endian_plan(fd:std.os.Fd,len:u64)->EndianPlan needs {std.sys.Fs} fails {std.sys.IoError,EndianError}{
+    let cap=std.num.min(MAX_HEADER,len)
+    let n=std.num.min(65536,cap)
+    while n>0{
+        let prefix=std.sys.Fs.read_exact_at(fd,0,n)?
+        let r=altra.gguf.inspect_portable_header(prefix,len)
+        if r is .Err(.Truncated)&&n<cap{n=std.num.min(n*2,cap);continue}
+        let .Some(h)=std.Result.ok(move r) else{fail .Version}
+        if !h.big_endian||h.version!=3{fail .Version}
+        if h.data_offset>MAX_HEADER||h.data_offset>len||h.data_offset>prefix.len(){fail .Budget}
+        for t in h.tensors{if altra.gguf.endian_fields(t.type_code).is_none(){fail .Type}}
+        let .Ok(header)=try altra.gguf.little_endian_header(prefix,len) else{fail .Verify}
+        let sorted=h.tensors.clone();sorted.sort_by_key{t=>t.offset}
+        return EndianPlan{h:move h,header:move header,sorted:move sorted}
+    }
+    fail .Version
+}
+priv fn endian_digest(fd:std.os.Fd,len:u64)->str needs {std.sys.Fs} fails {std.sys.IoError,EndianError}{
+    let h=std.crypto.Sha256.new();let pos:u64=0
+    while pos<len{
+        if std.tasks.scope_cancelled(){fail .Cancelled}
+        let data=std.sys.Fs.read_exact_at(fd,pos,std.num.min(COPY_CHUNK,len-pos))?;h.update(data);pos+=data.len()
+    }
+    std.enc.hex_str(h.finish())
+}
+priv fn endian_write_range(src:std.os.Fd,dst:std.os.Fd,mut h:std.crypto.Sha256,start:u64,end:u64,code:Option<u32>)
+    needs {std.sys.Fs} fails {std.sys.IoError,EndianError}{
+    let pos=start
+    let stride:u64=if code is .Some(c){(altra.gguf.block_layout(c)??altra.gguf.BlockLayout{elements:0,bytes:0}).bytes}else{1}
+    if stride==0||(end-start)%stride!=0{fail .Type}
+    let cap=COPY_CHUNK/stride*stride
+    while pos<end{
+        if std.tasks.scope_cancelled(){fail .Cancelled}
+        let n=std.num.min(end-pos,cap)
+        let data=std.sys.Fs.read_exact_at(src,pos,n)?
+        if code is .Some(c){if !altra.gguf.endian_swap_payload(mut data,c){fail .Type}}
+        write_digest(dst,mut h,data)?;pos+=n
+    }
+}
+priv fn endian_compare_range(src:std.os.Fd,dst:std.os.Fd,start:u64,end:u64,code:Option<u32>)
+    needs {std.sys.Fs} fails {std.sys.IoError,EndianError}{
+    let pos=start
+    let stride:u64=if code is .Some(c){(altra.gguf.block_layout(c)??altra.gguf.BlockLayout{elements:0,bytes:0}).bytes}else{1}
+    if stride==0||(end-start)%stride!=0{fail .Type}
+    let cap=COPY_CHUNK/stride*stride
+    while pos<end{
+        if std.tasks.scope_cancelled(){fail .Cancelled}
+        let n=std.num.min(end-pos,cap)
+        let original=std.sys.Fs.read_exact_at(src,pos,n)?
+        let converted=std.sys.Fs.read_exact_at(dst,pos,n)?
+        // Inverse conversion on independently read output must recover every
+        // input byte, including opaque packed bytes and inter-tensor gaps.
+        if code is .Some(c){if !altra.gguf.endian_swap_payload(mut converted,c){fail .Type}}
+        if converted!=original{fail .Verify};pos+=n
+    }
+}
+priv fn endian_verify(src:std.os.Fd,temp:std.path.OsPath,p:EndianPlan,size:u64,expected:str)
+    needs {std.sys.Fs} fails {std.sys.IoError,EndianError}{
+    let fd=std.sys.Fs.open_os(temp,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.len!=size||st.mode&63!=0{fail .Verify}
+    let prefix=std.sys.Fs.read_exact_at(fd,0,p.header.len())?
+    if prefix!=p.header||altra.gguf.inspect_header(prefix,size).is_err(){fail .Verify}
+    let pos=p.header.len()
+    for t in p.sorted{
+        endian_compare_range(src,fd,pos,t.offset,.None)?
+        endian_compare_range(src,fd,t.offset,t.offset+t.byte_len,.Some(t.type_code))?
+        pos=t.offset+t.byte_len
+    }
+    endian_compare_range(src,fd,pos,size,.None)?
+    if endian_digest(fd,size)?!=expected||std.sys.Fs.stat_fd(fd)?!=st{fail .Verify}
+}
+priv fn endian_convert(input:str,output:str,expected:str,budget:u64)->EndianReceipt
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,EndianError,MergeError}{
+    if !altra.local_artifact.valid_sha(expected)||!altra.model_catalog.plain_ancestors(input)||!altra.model_catalog.plain_ancestors(output)||input==output||budget==0||budget>std.sys.MAX_FILE_LEN{fail EndianError.Budget}
+    let parent=output_parent(output)?;let identity=std.sys.Fs.lstat(parent)?
+    let src=std.sys.Fs.open(input,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move src)}
+    let st=std.sys.Fs.stat_fd(src)?
+    if st.kind!=.File||st.len==0||st.len>budget||st.len>std.sys.MAX_FILE_LEN-64*1024*1024{fail EndianError.Budget}
+    ensure_same(input,src,st)?
+    // All type/version/header checks before opening any output or hashing payload.
+    let p=endian_plan(src,st.len)?
+    if (altra.model_fetch.disk_available(parent)??0)<st.len+64*1024*1024{fail EndianError.Budget}
+    let input_sha=endian_digest(src,st.len)?
+    if input_sha!=expected{fail EndianError.Hash}
+    ensure_same(input,src,st)?
+    let temp=std.sys.AtomicFile.create(output,384)?
+    let (tp,fd)=std.sys.AtomicFile.into_parts(move temp)
+    errdefer{let _:Option<()>=try std.sys.Fs.remove_os(tp)}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let h=std.crypto.Sha256.new();write_digest(fd,mut h,p.header)?
+    let pos=p.header.len()
+    for t in p.sorted{
+        endian_write_range(src,fd,mut h,pos,t.offset,.None)?
+        endian_write_range(src,fd,mut h,t.offset,t.offset+t.byte_len,.Some(t.type_code))?
+        pos=t.offset+t.byte_len
+    }
+    endian_write_range(src,fd,mut h,pos,st.len,.None)?
+    std.sys.Fs.sync(fd,.Stable)?
+    let output_sha=std.enc.hex_str(h.finish())
+    endian_verify(src,tp,p,st.len,output_sha)?
+    ensure_same(input,src,st)?
+    if endian_digest(src,st.len)?!=input_sha{fail EndianError.Changed}
+    ensure_same(input,src,st)?
+    if !altra.model_catalog.plain_ancestors(input)||!altra.model_catalog.plain_ancestors(output){fail EndianError.Changed}
+    let current=std.sys.Fs.lstat(parent)?
+    if current.kind!=.Dir||current.dev!=identity.dev||current.inode!=identity.inode||current.inode_hi!=identity.inode_hi||current.mode&18!=0{fail EndianError.Changed}
+    let written=std.sys.Fs.stat_fd(fd)?
+    if written.kind!=.File||written.len!=st.len||written.mode&63!=0||std.sys.Fs.stat_os(tp)?!=written{fail EndianError.Changed}
+    std.sys.Fs.link_os(tp,std.path.OsPath.from_str(output))?
+    let clean:Option<()>=try std.sys.Fs.remove_os(tp)
+    let sync:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+    EndianReceipt{input_sha:input_sha,output_sha:output_sha,bytes:st.len,tensors:p.h.tensor_count,metadata:p.h.metadata_count,durable:sync.is_some(),clean:clean.is_some()}
+}
+pub fn run_endian(input:str,output:str,expected:str,budget:u64)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    let r=try {endian_convert(input,output,expected,budget)?} catch{
+        EndianError.Type=>{std.sys.Stdio.eprintln("Endian conversion refused: unsupported tensor wire type.");return 2}
+        EndianError.Version=>{std.sys.Stdio.eprintln("Endian conversion refused: valid conventional single-file GGUF v3 big-endian required.");return 2}
+        EndianError.Hash=>{std.sys.Stdio.eprintln("Endian conversion refused: source SHA-256 mismatch.");return 2}
+        EndianError.Budget=>{std.sys.Stdio.eprintln("Endian conversion refused: path, byte budget or disk reserve invalid/unavailable.");return 2}
+        EndianError.Verify=>{std.sys.Stdio.eprintln("Endian conversion refused: exact readback verification failed.");return 2}
+        EndianError.Changed=>{std.sys.Stdio.eprintln("Endian conversion refused: source or destination changed.");return 2}
+        EndianError.Cancelled=>return 2
+        MergeError.BigEndian | MergeError.OutputName | MergeError.OutputExists | MergeError.PrivateParent | MergeError.Changed | MergeError.HeaderBudget | MergeError.Overflow | MergeError.VerifyFailed=>{std.sys.Stdio.eprintln("Endian conversion refused: output path, source identity or staging invalid.");return 2}
+        std.sys.IoError{..}=>{std.sys.Stdio.eprintln("Endian conversion refused: local filesystem operation failed.");return 2}
+    }
+    let status=if r.durable&&r.clean{"published"}else{"published-with-warning"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"$status\",\"source_sha256\":\"${r.input_sha}\",\"sha256\":\"${r.output_sha}\",\"bytes\":${r.bytes},\"tensor_count\":${r.tensors},\"metadata_count\":${r.metadata},\"source_endian\":\"big\",\"target_endian\":\"little\",\"readback_verified\":true,\"source_unchanged\":true,\"generation_admitted\":false,\"directory_synced\":${r.durable},\"temp_clean\":${r.clean}}\n")?
+    if r.durable&&r.clean{0}else{3}
+}
