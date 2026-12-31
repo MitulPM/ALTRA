@@ -1,0 +1,85 @@
+namespace altra.reference
+
+// Opt-in lossless Q8 output projection, full original Tiny scalar graph.
+// Only the exact published Tiny artifact, fixed 288x32000 head, single worker.
+// Neither the graph's existing reference path nor its default is changed.
+priv const PACKED_HEAD_BYTES:u64=32000*9*34
+priv fn packed_head_refuse(reason:str)->u8 needs {std.sys.Stdio}{
+    std.sys.Stdio.eprintln("Explicit Tiny packed head refused: $reason; no output or fallback.");2
+}
+priv fn packed_head_step(data:[u8],h:altra.gguf.ModelHeader,mut state:State,token:u64,packed:[u8],soa:bool)->Vec<f32>
+    fails {ReferenceError,altra.cpu.CpuError}{
+    if !soa{return step_mode(data,h,mut state,token,.F32Scalar)?}
+    let unused=Vec.new<Vec<f32>>();let graph=altra.graph_trace.create(0)
+    let x=step_body(data,h,mut state,token,.F32Scalar,false,false,true,mut unused,mut graph)?
+    let out=Vec.filled<f32>(32000,0.0)
+    altra.cpu.matvec_q8_0_soa(packed,x,mut out)?
+    out
+}
+pub fn packed_head_run(args:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,ReferenceError,altra.cpu.CpuError}{
+    if !std.os.linux()||args.len()<7||args[1]!=altra.openai_subset.official_sha(){return packed_head_refuse("platform-exact-model")}
+    let soa=args[2]=="soa-v1";if !soa&&args[2]!="aos-v1"{return packed_head_refuse("layout")}
+    let ram=std.num.parse_u64(args[3])??0;let steps=std.num.parse_u64(args[4])??0
+    if ram==0||steps==0||steps>8||args[5]!="--ids"||args.len()-6+steps>128{return packed_head_refuse("bounded-raw-ids")}
+    let ids=Vec.new<u64>()
+    for x in args[6..args.len()]{let n=std.num.parse_u64(x)??32000;if n>=32000{return packed_head_refuse("token-id")};ids.push(n)}
+    let .Some(h)=altra.unified.read_header(args[0]) else{return packed_head_refuse("header")}
+    if h.family!=.Tiny||!(try validate_sampling_header(h.bytes,h.model)).is_ok(){return packed_head_refuse("shape")}
+    let .Some(f)=altra.unified.fit(.Tiny,h.size,128) else{return packed_head_refuse("fit")}
+    let extra=if soa{PACKED_HEAD_BYTES}else{0}
+    let workspace=f.state_bytes+f.workspace_bytes+extra
+    let total=h.size+workspace+f.headroom_bytes
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return packed_head_refuse("explicit-memory-admission")}
+    let m=altra.session.open(args[0],h.size,workspace)?
+    defer{let _:Option<()>=try altra.session.close(move m)}
+    let .Some(md)=altra.session.digest(m) else{return packed_head_refuse("model-digest")}
+    if std.enc.hex_str(md)!=args[1]{return packed_head_refuse("model-digest")}
+    let data=altra.session.view_of(m);let .Ok(header)=altra.gguf.inspect(data) else{return 2}
+    validate_model(data,header)?
+    let t=tensor(header,"output.weight",288,32000)?
+    let raw=span(data,t)?
+    if t.type_code!=8||raw.len()!=PACKED_HEAD_BYTES{return packed_head_refuse("head-format")}
+    let source_sha=std.enc.hex_str(std.crypto.sha256(raw))
+    let prepare_start=std.perf.now_ns()
+    let packed=if soa{altra.cpu.repack_q8_0_soa(raw,288,32000)?}else{Vec.new<u8>()}
+    if soa&&!altra.cpu.q8_0_soa_matches(raw,packed,288,32000){return packed_head_refuse("lossless-byte-roundtrip")}
+    let prepare_ns=std.perf.now_ns()-prepare_start
+    let packed_sha=if soa{std.enc.hex_str(std.crypto.sha256(packed))}else{source_sha.clone()}
+    let account=altra.session.accounting(m)?
+    if account.workspace_reserved!=workspace||account.ledger.ready.host+f.headroom_bytes!=total{return packed_head_refuse("reservation")}
+    let state=state_new()
+    let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)}
+    let begin=std.sys.Clock.now()
+    let logits=Vec.new<f32>();let traces=Vec.new<str>();let timings=Vec.new<u64>()
+    for id in ids{
+        if !altra.session.unchanged(m){return packed_head_refuse("artifact-changed")}
+        if altra.cancel.inspect(watch,begin,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"packed-head-prefill",0)}
+        let ts=std.perf.now_ns();logits=packed_head_step(data,header,mut state,id,packed,soa)?;let elapsed=std.perf.now_ns()-ts
+        timings.push(elapsed)
+        traces.push(packed_head_trace(state,logits,id,"prefill"))
+    }
+    let out=Vec.new<u64>()
+    for i in 0..steps{
+        if !altra.session.unchanged(m){return packed_head_refuse("artifact-changed")}
+        if altra.cancel.inspect(watch,begin,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"packed-head-decode",0)}
+        let id=greedy(logits)?;out.push(id)
+        if id==2||i+1==steps{break}
+        let ts=std.perf.now_ns();logits=packed_head_step(data,header,mut state,id,packed,soa)?;let elapsed=std.perf.now_ns()-ts
+        timings.push(elapsed)
+        traces.push(packed_head_trace(state,logits,id,"decode"))
+    }
+    if !altra.session.unchanged(m){return packed_head_refuse("artifact-changed")}
+    if altra.cancel.inspect(watch,begin,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"packed-head-decode",0)}
+    if traces.len()!=state.position||timings.len()!=state.position{return packed_head_refuse("coverage")}
+    let graph_ns:u64=0;for n in timings{if n==0{return packed_head_refuse("timing")};graph_ns+=n}
+    std.sys.Stdio.write_out("{\"schema\":1,\"layout\":${std.json.encode(args[2])},\"model_sha256\":${std.json.encode(args[1])},\"raw_head_sha256\":${std.json.encode(source_sha)},\"execution_head_sha256\":${std.json.encode(packed_sha)},\"head_rows\":32000,\"head_cols\":288,\"head_bytes\":$PACKED_HEAD_BYTES,\"extra_workspace_bytes\":$extra,\"workspace_reserved_bytes\":$workspace,\"joint_admitted_bytes\":$total,\"prepare_ns\":$prepare_ns,\"graph_step_ns\":${std.json.encode(timings)},\"graph_ns\":$graph_ns,\"graph_plus_prepare_ns\":${graph_ns+prepare_ns},\"actual_packed_head_calls\":${if soa{state.position}else{0}},\"actual_positions\":${state.position},\"token_ids\":${std.json.encode(out)},\"trace\":[${calibrated_join(traces)}],\"float_expansion\":false,\"worker_count\":1,\"fallback\":false,\"default_changed\":false}\n")?
+    0
+}
+priv fn packed_head_trace(s:State,logits:[f32],id:u64,phase:str)->str{
+    "{\"position\":${s.position},\"input_id\":$id,\"phase\":${std.json.encode(phase)},\"logits_sha256\":${std.json.encode(calibrated_digest(logits))},\"keys_sha256\":${std.json.encode(calibrated_digest(s.keys))},\"values_sha256\":${std.json.encode(calibrated_digest(s.values))}}"
+}
+test "Tiny packed output head exact allocation does not expand Q8 weights"{
+    assert PACKED_HEAD_BYTES==9792000
+}

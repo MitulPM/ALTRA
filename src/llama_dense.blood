@@ -108,12 +108,26 @@ priv fn granite_dimensions(data:[u8],h:altra.gguf.ModelHeader,policy:RopePolicy)
     if rs.to_f32()!=0.263f32||eps.to_f32()!=0.00001f32{fail .UnsupportedMetadata}
     Dimensions{embedding:1024,feed_forward:2048,layers:28,heads:16,kv_heads:4,head_dim:64,rotary_dim:64,context:32768,vocab:100352,eos:100257,theta:10000000.0,epsilon:eps.to_f32()}
 }
+// Exact AllenAI OLMo2 base Q4_K_M, with explicit full-width Q/K RMS,
+// post-attention/post-FFN RMS, split-half RoPE and independent LM head.
+// Header digest alone is never generation authority; full publisher SHA below.
+pub fn olmo_official_sha()->str{"ba60879f11e0beeea54027ba1ccb9cd1485aa0d822f563cc611b48a53e227c0d"}
+priv fn olmo_dimensions(data:[u8],h:altra.gguf.ModelHeader,policy:RopePolicy)->Dimensions fails {Error}{
+    if h.big_endian||policy!=.Original||h.data_offset!=3550848||data.len()<h.data_offset||std.enc.hex_str(std.crypto.sha256(data[0..h.data_offset]))!="8e521e782158446561a307b580b9459e288914bf0ada83f7d762f7f2efc63f6b"||h.tensor_count!=179{fail .UnsupportedMetadata}
+    if uint(data,h,"olmo2.block_count")?!=16||uint(data,h,"olmo2.embedding_length")?!=2048||uint(data,h,"olmo2.feed_forward_length")?!=8192||uint(data,h,"olmo2.attention.head_count")?!=16||uint(data,h,"olmo2.attention.head_count_kv")?!=16||uint(data,h,"olmo2.context_length")?!=4096{fail .UnsupportedMetadata}
+    let .Ok(tokens)=altra.gguf.metadata_array(data,h,"tokenizer.ggml.tokens") else{fail .UnsupportedMetadata}
+    if tokens.element_type!=8||tokens.count!=100352||uint(data,h,"tokenizer.ggml.bos_token_id")?!=100257||uint(data,h,"tokenizer.ggml.eos_token_id")?!=100257||altra.gguf.metadata_string(data,h,"tokenizer.ggml.model")!=.Ok("gpt2")||altra.gguf.metadata_string(data,h,"tokenizer.ggml.pre")!=.Ok("dbrx")||altra.gguf.metadata_float(data,h,"olmo2.rope.freq_base")!=.Ok(500000.0){fail .UnsupportedMetadata}
+    let .Ok(eps)=altra.gguf.metadata_float(data,h,"olmo2.attention.layer_norm_rms_epsilon") else{fail .UnsupportedMetadata}
+    if eps.to_f32()!=0.000001f32{fail .UnsupportedMetadata}
+    Dimensions{embedding:2048,feed_forward:8192,layers:16,heads:16,kv_heads:16,head_dim:128,rotary_dim:128,context:4096,vocab:100352,eos:100257,theta:500000.0,epsilon:eps.to_f32()}
+}
 pub fn dimensions(data:[u8],h:altra.gguf.ModelHeader)->Dimensions fails {Error} {
     dimensions_policy(data,h,.Original,false)?
 }
 priv fn dimensions_policy(data:[u8],h:altra.gguf.ModelHeader,policy:RopePolicy,ud:bool)->Dimensions fails {Error}{
     let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{fail .UnsupportedArchitecture}
     if arch=="granite"{return granite_dimensions(data,h,policy)?}
+    if arch=="olmo2"{return olmo_dimensions(data,h,policy)?}
     if arch!="llama" && arch!="qwen2" && arch!="qwen3"{fail .UnsupportedArchitecture}
     if !altra.gguf.external_semantics_allowed(data,h){fail .UnsupportedMetadata}
     let qwen=arch=="qwen2"
@@ -201,6 +215,7 @@ priv struct Graph {
     tied:bool
     q8_only:bool
     granite:bool
+    olmo:bool
     qwen2:bool
     qwen_hf:bool
     qwen_gptq:bool
@@ -276,6 +291,9 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
     let rope=checked_rope(data,h,arch,policy)?
     let granite=altra.gguf.metadata_string(data,h,"general.architecture")==.Ok("granite")
     if granite&&(file_len!=378138016||hf||ud||policy!=.Original){fail .UnsupportedMetadata}
+    let olmo=arch=="olmo2"
+    if olmo&&(file_len!=935513728||hf||ud||policy!=.Original){fail .UnsupportedMetadata}
+    if olmo{let counts=[0u64,0u64,0u64];for t in h.tensors{match t.type_code{0=>counts[0]+=1,12=>counts[1]+=1,14=>counts[2]+=1,_=>fail .UnsupportedEncoding}};if counts!=[65u64,97u64,17u64]{fail .UnsupportedEncoding}}
     let qwen=altra.gguf.metadata_string(data,h,"general.architecture")==.Ok("qwen2")
     let qwen3=altra.gguf.metadata_string(data,h,"general.architecture")==.Ok("qwen3")
     let emb=dims.embedding
@@ -299,8 +317,8 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
         for t in h.tensors{match t.type_code{0=>counts[0]+=1,12=>counts[1]+=1,13=>counts[2]+=1,14=>counts[3]+=1,23=>counts[4]+=1,_=>fail .UnsupportedEncoding}}
         if counts!=[113u64,110u64,30u64,37u64,20u64]{fail .UnsupportedEncoding}
     }
-    if (qwen && tied&&!hf)||(qwen3 && !tied)||(granite&&!tied){fail .UnexpectedTensor}
-    if h.tensor_count!=dims.layers*(if qwen{12}else if qwen3{11}else{9}) + if tied{2}else{3}{fail .UnexpectedTensor}
+    if (qwen && tied&&!hf)||(qwen3 && !tied)||(granite&&!tied)||(olmo&&tied){fail .UnexpectedTensor}
+    if h.tensor_count!=dims.layers*(if qwen{12}else if qwen3||olmo{11}else{9}) + if tied{2}else{3}{fail .UnexpectedTensor}
     let embedding=resolve(h,file_len,"token_embd.weight",emb,dims.vocab,false,ud)?
     let final_norm=resolve(h,file_len,"output_norm.weight",emb,1,true,ud)?
     let output=if tied{embedding}else{resolve(h,file_len,"output.weight",emb,dims.vocab,false,ud)?}
@@ -310,20 +328,20 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
     for i in 0..dims.layers {
         let p="blk.$i"
         let layer=Layer {
-            attn_norm:resolve(h,file_len,"$p.attn_norm.weight",emb,1,true,ud)?,
+            attn_norm:resolve(h,file_len,if olmo{"$p.post_attention_norm.weight"}else{"$p.attn_norm.weight"},emb,1,true,ud)?,
             q:resolve(h,file_len,"$p.attn_q.weight",emb,qw,false,ud)?,
             k:resolve(h,file_len,"$p.attn_k.weight",emb,kv,false,ud)?,
             v:resolve(h,file_len,"$p.attn_v.weight",emb,kv,false,ud)?,
             out:resolve(h,file_len,"$p.attn_output.weight",qw,emb,false,ud)?,
-            ffn_norm:resolve(h,file_len,"$p.ffn_norm.weight",emb,1,true,ud)?,
+            ffn_norm:resolve(h,file_len,if olmo{"$p.post_ffw_norm.weight"}else{"$p.ffn_norm.weight"},emb,1,true,ud)?,
             gate:resolve(h,file_len,"$p.ffn_gate.weight",emb,ff,false,ud)?,
             up:resolve(h,file_len,"$p.ffn_up.weight",emb,ff,false,ud)?,
             down:resolve(h,file_len,"$p.ffn_down.weight",ff,emb,false,ud)?,
             q_bias:if qwen{.Some(resolve(h,file_len,"$p.attn_q.bias",emb,1,true,ud)?)}else{.None},
             k_bias:if qwen{.Some(resolve(h,file_len,"$p.attn_k.bias",kv,1,true,ud)?)}else{.None},
             v_bias:if qwen{.Some(resolve(h,file_len,"$p.attn_v.bias",kv,1,true,ud)?)}else{.None},
-            q_norm:if qwen3{.Some(resolve(h,file_len,"$p.attn_q_norm.weight",dims.head_dim,1,true,ud)?)}else{.None},
-            k_norm:if qwen3{.Some(resolve(h,file_len,"$p.attn_k_norm.weight",dims.head_dim,1,true,ud)?)}else{.None}
+            q_norm:if qwen3||olmo{.Some(resolve(h,file_len,"$p.attn_q_norm.weight",if olmo{qw}else{dims.head_dim},1,true,ud)?)}else{.None},
+            k_norm:if qwen3||olmo{.Some(resolve(h,file_len,"$p.attn_k_norm.weight",if olmo{kv}else{dims.head_dim},1,true,ud)?)}else{.None}
         }
         let hc:u32=if gptq||awq{0}else{30}
         if hf&&(layer.q.code!=hc||layer.k.code!=hc||layer.v.code!=hc||layer.out.code!=hc||layer.gate.code!=hc||layer.up.code!=hc||layer.down.code!=hc){fail .UnsupportedEncoding}
@@ -333,7 +351,7 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
     }
     if granite&&!q8{fail .UnsupportedEncoding}
     if (qwen||qwen3) && !q8&&!hf&&!ud{fail .UnsupportedEncoding}
-    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,granite:granite,qwen2:qwen,qwen_hf:hf,qwen_gptq:gptq,qwen_awq:awq,qwen_ud:ud,qwen3:qwen3,rope_factor:rope.factor,rope_original_context:rope.original,layers:move layers}
+    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,granite:granite,olmo:olmo,qwen2:qwen,qwen_hf:hf,qwen_gptq:gptq,qwen_awq:awq,qwen_ud:ud,qwen3:qwen3,rope_factor:rope.factor,rope_original_context:rope.original,layers:move layers}
 }
 
 pub struct Fit { pub state_bytes:u64, pub scratch_bytes:u64, pub workspace_bytes:u64 }
@@ -396,6 +414,7 @@ priv fn compile_bound(move model:altra.session.MappedModel,capacity:u64,policy:R
     if f.workspace_bytes>accounting.workspace_reserved{fail .Budget}
     let hash=std.crypto.sha256(data)
     if g.granite&&std.enc.hex_32(hash)!=granite_official_sha(){fail .UnsupportedMetadata}
+    if g.olmo&&std.enc.hex_32(hash)!=olmo_official_sha(){fail .UnsupportedMetadata}
     if fim && (!g.qwen2||data.len()!=675710848||std.enc.hex_32(hash)!=qwen_coder_fim_sha()){fail .UnsupportedMetadata}
     if !fim && g.qwen2 && std.enc.hex_32(hash)!=qwen_official_sha(){fail .UnsupportedMetadata}
     if g.qwen3 && std.enc.hex_32(hash)!=qwen3_official_sha(){fail .UnsupportedMetadata}
@@ -461,7 +480,7 @@ pub fn close(move p:Program) needs {std.sys.Fs} fails {std.os.Errno,altra.policy
     altra.session.close(move model)?
 }
 pub fn shape(p:Program)->view Dimensions from {p} {p.graph.dims}
-pub fn architecture(p:Program)->str {if p.graph.granite{"granite4-pinned-dense-350m-reference"}else if p.graph.qwen_ud{"qwen3-pinned-unsloth-ud-reference"}else if p.graph.qwen_awq{"qwen2-pinned-awq-derived-f32-reference"}else if p.graph.qwen_gptq{"qwen2-pinned-gptq-derived-f32-reference"}else if p.graph.qwen_hf{"qwen2-pinned-hf-derived-bf16-reference"}else if p.graph.qwen2{"qwen2-pinned-reference"}else if p.graph.qwen3{"qwen3-pinned-reference"}else{"llama-dense-reference"}}
+pub fn architecture(p:Program)->str {if p.graph.granite{"granite4-pinned-dense-350m-reference"}else if p.graph.olmo{"olmo2-pinned-1b-q4km-reference"}else if p.graph.qwen_ud{"qwen3-pinned-unsloth-ud-reference"}else if p.graph.qwen_awq{"qwen2-pinned-awq-derived-f32-reference"}else if p.graph.qwen_gptq{"qwen2-pinned-gptq-derived-f32-reference"}else if p.graph.qwen_hf{"qwen2-pinned-hf-derived-bf16-reference"}else if p.graph.qwen2{"qwen2-pinned-reference"}else if p.graph.qwen3{"qwen3-pinned-reference"}else{"llama-dense-reference"}}
 pub fn weight_tied(p:Program)->bool {p.graph.tied}
 pub fn q8_activation_eligible(p:Program)->bool {p.graph.q8_only}
 pub fn model_sha256(p:Program)->[u8;32] {p.identity}
@@ -488,7 +507,7 @@ priv fn state_for(g:Graph,identity:[u8;32],capacity:u64,mode:Mode)->State fails 
 }
 priv fn state_for_precision(g:Graph,identity:[u8;32],capacity:u64,mode:Mode,kt:altra.kv.Precision,vt:altra.kv.Precision)->State fails {Error,altra.kv.Error} {
     let _=fit(g.dims,capacity)?
-    if g.granite&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedEncoding}
+    if (g.granite||g.olmo)&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedEncoding}
     if (g.qwen_hf||g.qwen_ud)&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedEncoding}
     if g.rope_factor!=1&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedMetadata}
     if (mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4) && !g.q8_only{fail Error.UnsupportedEncoding}
@@ -617,6 +636,7 @@ pub fn avx2_failure_receipt(r:Runtime)->str{
     let stage=match code{1=>"pre-attention",2=>"attention-shape",3=>"qk-dot",4=>"attention-softmax",5=>"attention-value-dot",6=>"swiglu-or-down",7=>"final-output",_=>"unlocalized"}
     "AVX2 explicit candidate failure position=${r.state.position} layer=${n/100} stage=$stage; buffered output withheld."
 }
+pub fn runtime_pinned(r:Runtime,expected:str)->bool needs {std.sys.Fs}{std.enc.hex_32(r.program.identity)==expected&&altra.session.unchanged(r.program.model)}
 pub fn runtime_position(r:Runtime)->u64 {position(r.state)}
 pub fn runtime_state_bytes(r:Runtime)->u64 {resident_state_bytes(r.state)}
 priv fn discard_state(move s:State) {let _=move s}
@@ -993,7 +1013,7 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
     altra.kv.ensure(mut state.kv,pos)?
     for i in 0..g.layers.len(){
         if state.comparator_avx2{state.avx2_fault_stage=i*100+1}
-        let z=norm(data,g.layers[i].attn_norm,x,g.dims.epsilon,math_mode)?
+        let z=if g.olmo{let v=Vec.with_capacity<f32>(x.len());for a in x{v.push(a)};v}else{norm(data,g.layers[i].attn_norm,x,g.dims.epsilon,math_mode)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"attn-norm",z)}
         let q=multiply(data,g.layers[i].q,z,state.mode,state.ud_q8k)?
         let k=multiply(data,g.layers[i].k,z,state.mode,state.ud_q8k)?
@@ -1004,21 +1024,26 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
             add_bias(data,g.layers[i].k_bias,mut k)?
             add_bias(data,g.layers[i].v_bias,mut v)?
         }
+        if g.olmo{
+            let .Some(qn)=g.layers[i].q_norm else{fail Error.Shape};let .Some(kn)=g.layers[i].k_norm else{fail Error.Shape}
+            q=norm(data,qn,q,g.dims.epsilon,math_mode)?;k=norm(data,kn,k,g.dims.epsilon,math_mode)?
+        }
         if g.qwen3 {
             norm_heads(data,g.layers[i].q_norm,mut q,g.dims.head_dim,g.dims.epsilon,math_mode)?
             norm_heads(data,g.layers[i].k_norm,mut k,g.dims.head_dim,g.dims.epsilon,math_mode)?
             if trace_on{avx2_trace_tensor(mut trace,i,"q-norm",q);avx2_trace_tensor(mut trace,i,"k-norm",k)}
         }
-        if g.rope_factor!=1{rotate_linear(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if math_mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
-        if g.rope_factor!=1{rotate_linear(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if math_mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
+        if g.rope_factor!=1{rotate_linear(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if math_mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3||g.olmo)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3||g.olmo)?}
+        if g.rope_factor!=1{rotate_linear(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if math_mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3||g.olmo)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3||g.olmo)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"q-rope",q);avx2_trace_tensor(mut trace,i,"k-rope",k)}
         altra.kv.write(mut state.kv,i,pos,k,v)?
         let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage,mut trace,trace_on)?}else if state.grouped_attention {attention_grouped_qwen(q,state.kv,i,pos,g.dims)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention_scope(q,state.kv,i,pos,g.dims,g.granite)?}
         let ao=multiply(data,g.layers[i].out,a,state.mode,state.ud_q8k)?
+        if g.olmo{ao=norm(data,g.layers[i].attn_norm,ao,g.dims.epsilon,math_mode)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"attn-out",ao)}
         for j in 0..x.len(){x[j]+=if g.granite{ao[j]*0.263}else{ao[j]}}
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-inp",x)}
-        let zz=norm(data,g.layers[i].ffn_norm,x,g.dims.epsilon,math_mode)?
+        let zz=if g.olmo{let v=Vec.with_capacity<f32>(x.len());for a in x{v.push(a)};v}else{norm(data,g.layers[i].ffn_norm,x,g.dims.epsilon,math_mode)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-norm",zz)}
         let gate=multiply(data,g.layers[i].gate,zz,state.mode,state.ud_q8k)?
         let up=multiply(data,g.layers[i].up,zz,state.mode,state.ud_q8k)?
@@ -1044,6 +1069,7 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
         }
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-swiglu",gate)}
         let down=multiply(data,g.layers[i].down,gate,state.mode,state.ud_q8k)?
+        if g.olmo{down=norm(data,g.layers[i].ffn_norm,down,g.dims.epsilon,math_mode)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"ffn-down",down)}
         for j in 0..x.len(){x[j]+=if g.granite{down[j]*0.263}else{down[j]}}
         if trace_on{avx2_trace_tensor(mut trace,i,"layer-out",x)}
@@ -1088,7 +1114,7 @@ pub fn measure_ffn_moments(p:Program,tokens:[u64])->Vec<f64> needs {std.sys.Fs} 
     let g=p.graph
     // Strict bounded ordinary Llama reference path only. Source identity is
     // independently pinned by the caller, no other architecture/role claim.
-    if g.granite||g.qwen2||g.qwen3||g.rope_factor!=1||g.dims.layers<2||g.dims.layers>32||g.dims.feed_forward>8192||tokens.len()==0||tokens.len()>128||tokens.len()>p.capacity{fail Error.Budget}
+    if g.granite||g.olmo||g.qwen2||g.qwen3||g.rope_factor!=1||g.dims.layers<2||g.dims.layers>32||g.dims.feed_forward>8192||tokens.len()==0||tokens.len()>128||tokens.len()>p.capacity{fail Error.Budget}
     if !altra.session.unchanged(p.model){fail Error.StaleModel}
     let state=state_for(g,p.identity,p.capacity,.Scalar)?
     let moments=Vec.filled<f64>(g.dims.layers*g.dims.feed_forward,0.0)
@@ -1192,8 +1218,17 @@ pub fn preflight_rope(path:str,capacity:u64,policy:RopePolicy)->RopeFit needs {s
     let prefix=std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024))?
     let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{fail Error.BadTensor}
     let g=compile_graph_policy(prefix,h,st.len,policy)?
+    let f=fit(g.dims,capacity)?
+    // Exact publisher profiles must prove the complete digest through bounded
+    // file reads before a whole-file mapping. A structurally valid sparse
+    // counterfeit could otherwise fault in tmpfs pages before SHA refusal.
+    // The mapped compile still rechecks the full digest and retained identity.
+    if g.olmo||g.granite{
+        let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{fail .StaleModel}
+        if std.enc.hex_32(hash)!=(if g.olmo{olmo_official_sha()}else{granite_official_sha()}){fail .UnsupportedMetadata}
+    }
     if std.sys.Fs.stat_fd(fd)?!=st || std.sys.Fs.lstat(path)?!=st{fail Error.StaleModel}
-    RopeFit{fit:fit(g.dims,capacity)?,dims:g.dims, factor:g.rope_factor,original_context:g.rope_original_context}
+    RopeFit{fit:move f,dims:g.dims, factor:g.rope_factor,original_context:g.rope_original_context}
 }
 
 

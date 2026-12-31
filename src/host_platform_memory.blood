@@ -39,6 +39,12 @@ pub shareable extern service MemoryIo {
     @target(os:"windows")
     fn win_current_thread()->Option<WinCpuHandle> = "GetCurrentThread"
     @target(os:"windows")
+    fn win_is_job(process:WinCpuHandle,job:Option<WinCpuHandle>,mut inside:u32)->i32 = "IsProcessInJob"
+    @target(os:"windows")
+    fn win_job_query(job:Option<WinCpuHandle>,kind:i32,@ptr mut out:[u64],bytes:u32,mut written:u32)->i32 = "QueryInformationJobObject"
+    @target(os:"windows")
+    fn win_private_commit(process:WinCpuHandle,@ptr mut out:[u64],bytes:u32)->i32 = "K32GetProcessMemoryInfo"
+    @target(os:"windows")
     fn win_process_mask(handle:WinCpuHandle,mut process:u64,mut system:u64)->i32 = "GetProcessAffinityMask"
     @target(os:"windows")
     fn win_process_groups(handle:WinCpuHandle,mut count:u16,@ptr mut groups:[u16])->i32 = "GetProcessGroupAffinity"
@@ -126,7 +132,13 @@ priv fn win_memory()->Option<PlatformMemory> needs {MemoryIo} {
     {
         let words:[u64;8]=[64,0,0,0,0,0,0,0]
         let ok=MemoryIo.win_query(mut words)
-        win_observation(ok,words)
+        let .Some(m)=win_observation(ok,words) else{return .None}
+        let job=windows_job_observe()
+        // Additional immediate observed job controls only ever reduce the
+        // prior host physical/commit/virtual admission estimate. Unknown
+        // ancestor controls remain explicitly unobserved, not unlimited.
+        let bound=if job.admission_bound is .Some(n){std.num.min(m.admission_upper,n)}else{m.admission_upper}
+        .Some(PlatformMemory{total:m.total,available:m.available,admission_upper:bound})
     }
 }
 

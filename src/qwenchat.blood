@@ -63,8 +63,9 @@ pub fn render_qwen_chat(t:QwenChat,messages:[ChatMessage],generation:bool)->Resu
 priv fn qwen_plain_segment(tok:QwenTokenizer,mut out:Vec<u64>,text:str) fails {TokError}{
     for p in qwen_split(text)?{smol_piece(tok.inner,text,p,mut out)?}
 }
-priv fn encode_qwen_chat_inner(t:QwenChat,messages:[ChatMessage],generation:bool)->Vec<u64> fails {TokError}{
+priv fn encode_qwen_chat_inner(t:QwenChat,messages:[ChatMessage],generation:bool,prefix:bool)->Vec<u64> fails {TokError}{
     validate_qwen_chat(t,messages,generation)?
+    if prefix&&(generation||messages[messages.len()-1].role!=.Assistant||messages[messages.len()-1].content.len()==0){fail .InvalidConversation}
     let ids=Vec.new<u64>()
     let start=t.start_id
     let end=t.tokenizer.inner.eos_id
@@ -74,15 +75,15 @@ priv fn encode_qwen_chat_inner(t:QwenChat,messages:[ChatMessage],generation:bool
         qwen_plain_segment(t.tokenizer,mut ids,payload)?
         ids.push(end);qwen_plain_segment(t.tokenizer,mut ids,"\n")?
     }
-    for m in messages{
+    for i in 0..messages.len(){
+        let m=messages[i]
         ids.push(start)
         // Role + newline + content form one ordinary BPE segment; splitting
         // them independently would change some whitespace/merge boundaries.
         let payload=role_name(m.role)
         payload.push("\n");payload.push(m.content)
         qwen_plain_segment(t.tokenizer,mut ids,payload)?
-        ids.push(end)
-        qwen_plain_segment(t.tokenizer,mut ids,"\n")?
+        if !prefix||i+1<messages.len(){ids.push(end);qwen_plain_segment(t.tokenizer,mut ids,"\n")?}
     }
     if generation{
         ids.push(start)
@@ -91,8 +92,9 @@ priv fn encode_qwen_chat_inner(t:QwenChat,messages:[ChatMessage],generation:bool
     ids
 }
 pub fn encode_qwen_chat(t:QwenChat,messages:[ChatMessage],generation:bool)->Result<Vec<u64>,TokError>{
-    try encode_qwen_chat_inner(t,messages,generation)
+    try encode_qwen_chat_inner(t,messages,generation,false)
 }
+pub fn encode_qwen_chat_prefix(t:QwenChat,messages:[ChatMessage])->Result<Vec<u64>,TokError>{try encode_qwen_chat_inner(t,messages,false,true)}
 pub fn qwen_chat_eos(t:QwenChat)->u64 {t.tokenizer.inner.eos_id}
 pub fn qwen_chat_vocab_size(t:QwenChat)->u64 {t.tokenizer.inner.tokens.len()}
 pub fn qwen_chat_template_sha()->str {QWEN_CHAT_SHA}

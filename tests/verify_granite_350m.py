@@ -56,7 +56,7 @@ def main():
  save()
  def call(*args,ok=True):
   q=subprocess.run([a.binary,*map(str,args)],capture_output=True,timeout=180);assert (q.returncode==0)==ok,(args[0],q.returncode,q.stderr[-1000:],q.stdout[-500:])
-  if not ok:assert not q.stdout
+  if not ok:assert q.returncode>0 and not q.stdout,(q.returncode,q.stderr[-1000:])
   return q.stdout
  probe=json.loads(call("llama-model-probe",a.model,128));r["native_probe"]=probe;save()
  # Fixed raw IDs independent of unqualified Granite tokenizer.

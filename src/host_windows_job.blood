@@ -1,0 +1,98 @@
+namespace altra.host
+// Win32 documented immediate job readback on the current process only.
+// NULL QueryInformationJobObject handle observes the immediate job, not
+// ancestors; no absolute CPU quota or bare-metal inference is made.
+priv struct WinJobCpu{mode:str,flags:u64,rate:Option<u64>,weight:Option<u64>,min:Option<u64>,max:Option<u64>}
+priv struct WinJobMemory{flags:u64,process_limit:Option<u64>,job_limit:Option<u64>,peak_process:u64,peak_job:u64}
+priv struct WinJobObservation{membership:str,cpu:Option<WinJobCpu>,memory:Option<WinJobMemory>,private_commit:Option<u64>,admission_bound:Option<u64>,memory_bound_scope:str}
+priv fn job_unknown(status:str)->WinJobObservation{WinJobObservation{membership:status.clone(),cpu:.None,memory:.None,private_commit:.None,admission_bound:.None,memory_bound_scope:"not-observed"}}
+priv fn job_cpu_decode(raw:u64)->Option<WinJobCpu>{
+    let flags=raw&4294967295;let value=raw>>32
+    if flags&4294967264!=0{return .None}
+    if flags==0{return .Some(WinJobCpu{mode:"disabled",flags:flags,rate:.None,weight:.None,min:.None,max:.None})}
+    if flags&1==0{return .None}
+    if flags&2!=0{
+        if flags&20!=0||value<1||value>9{return .None}
+        return .Some(WinJobCpu{mode:"weight",flags:flags,rate:.None,weight:.Some(value),min:.None,max:.None})
+    }
+    if flags&16!=0{
+        if flags&4!=0{return .None};let lo=value&65535;let hi=value>>16
+        if lo<1||hi<lo||hi>10000{return .None}
+        return .Some(WinJobCpu{mode:"min-max",flags:flags,rate:.None,weight:.None,min:.Some(lo),max:.Some(hi)})
+    }
+    if value<1||value>10000{return .None}
+    .Some(WinJobCpu{mode:if flags&4!=0{"hard-cap"}else{"rate"},flags:flags,rate:.Some(value),weight:.None,min:.None,max:.None})
+}
+priv fn job_memory_decode(words:[u64],written:u64)->Option<WinJobMemory>{
+    // x64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION: 64-byte basic limits,
+    // 48-byte IO_COUNTERS, four SIZE_T (process/job/peak-process/peak-job).
+    if words.len()!=18||written!=144{return .None}
+    let flags=words[2]&4294967295
+    let p:Option<u64>=if flags&256!=0{if words[14]==0{return .None};.Some(words[14])}else{.None}
+    let j:Option<u64>=if flags&512!=0{if words[15]==0{return .None};.Some(words[15])}else{.None}
+    .Some(WinJobMemory{flags:flags,process_limit:p,job_limit:j,peak_process:words[16],peak_job:words[17]})
+}
+priv fn job_private_decode(words:[u64])->Option<u64>{
+    // PROCESS_MEMORY_COUNTERS_EX: two DWORDs plus nine SIZE_T, 80 bytes.
+    if words.len()!=10||words[0]&4294967295!=80{return .None};.Some(words[9])
+}
+priv fn job_remaining(cap:u64,charge:u64)->u64{if charge>=cap{0}else{cap-charge}}
+priv fn job_limit_bound(m:WinJobMemory,commit:Option<u64>)->(Option<u64>,str){
+    let bound:Option<u64>=.None;let unknown=false
+    if m.process_limit is .Some(cap){
+        if commit is .Some(n){bound=.Some(job_remaining(cap,n))}else{bound=.Some(0);unknown=true}
+    }
+    if m.job_limit is .Some(cap){
+        // PeakJobMemoryUsed is historical, not current aggregate charge.
+        // Reserve against that conservative higher observation (or current
+        // private charge if later sample is greater). It can over-refuse;
+        // never report it as precise currently free job memory.
+        let charged=std.num.max(m.peak_job,commit??0)
+        let rem=if charged==0{unknown=true;0}else{job_remaining(cap,charged)}
+        bound=.Some(if bound is .Some(n){std.num.min(n,rem)}else{rem})
+    }
+    (bound,if unknown{"known-cap-missing-usage-refuse"}else if m.job_limit.is_some(){"immediate-job-historical-peak-conservative"}else if m.process_limit.is_some(){"immediate-process-private-commit"}else{"no-immediate-memory-cap-observed"})
+}
+priv fn windows_job_observe()->WinJobObservation needs {MemoryIo}{
+    if std.os.target() is .Windows {
+    if std.os.host_cpu()!=.X86_64{return job_unknown("unsupported-target")}
+    let .Some(process)=MemoryIo.win_current_process() else{return job_unknown("unknown")}
+    let in_job:u32=4294967295
+    if MemoryIo.win_is_job(process,.None,mut in_job)==0||in_job>1{return job_unknown("unknown")}
+    if in_job==0{return job_unknown("not-in-job")}
+    let row=job_unknown("in-job")
+    let cpu:[u64;1]=[0];let cpu_written:u32=0
+    if MemoryIo.win_job_query(.None,15,mut cpu,8,mut cpu_written)!=0&&cpu_written==8{row.cpu=job_cpu_decode(cpu[0])}
+    let mem=Vec.filled<u64>(18,0);let mem_written:u32=0
+    if MemoryIo.win_job_query(.None,9,mut mem,144,mut mem_written)!=0{row.memory=job_memory_decode(mem,mem_written.to_u64())}
+    let counters=Vec.filled<u64>(10,0);counters[0]=80
+    if MemoryIo.win_private_commit(process,mut counters,80)!=0{row.private_commit=job_private_decode(counters)}
+    if row.memory is .Some(m){let b=job_limit_bound(m,row.private_commit);row.admission_bound=b.0;row.memory_bound_scope=b.1}
+    row
+    }else{job_unknown("unsupported-target")}
+}
+priv fn job_u(v:Option<u64>)->str{if v is .Some(n){"$n"}else{"null"}}
+priv fn job_cpu_json(c:Option<WinJobCpu>)->str{
+    let .Some(v)=c else{return "null"}
+    "{\"mode\":${std.json.encode(v.mode)},\"control_flags\":${v.flags},\"cpu_rate_per_10000\":${job_u(v.rate)},\"weight\":${job_u(v.weight)},\"min_rate_per_10000\":${job_u(v.min)},\"max_rate_per_10000\":${job_u(v.max)},\"relative_to_parent_or_system\":true,\"effective_absolute_cpu_quota\":null}"
+}
+priv fn job_mem_json(m:Option<WinJobMemory>)->str{
+    let .Some(v)=m else{return "null"}
+    "{\"limit_flags\":${v.flags},\"process_commit_limit_bytes\":${job_u(v.process_limit)},\"job_commit_limit_bytes\":${job_u(v.job_limit)},\"peak_process_commit_used_bytes\":${v.peak_process},\"peak_job_commit_used_bytes\":${v.peak_job},\"current_aggregate_job_commit_bytes\":null}"
+}
+priv fn job_json(r:WinJobObservation)->str{
+    "{\"schema\":1,\"scope\":\"windows-current-immediate-job\",\"membership\":${std.json.encode(r.membership)},\"cpu_rate_control\":${job_cpu_json(r.cpu)},\"memory_limits\":${job_mem_json(r.memory)},\"process_private_commit_bytes\":${job_u(r.private_commit)},\"immediate_job_admission_bound_bytes\":${job_u(r.admission_bound)},\"memory_bound_scope\":${std.json.encode(r.memory_bound_scope)},\"ancestor_limits_observed\":false,\"bare_metal_inferred\":false,\"host_settings_changed\":false,\"system_cpu_capacity_inferred\":false,\"reservation_guaranteed\":false}"
+}
+pub fn windows_job_json()->str needs {MemoryIo}{if !std.os.windows(){return "null"};job_json(windows_job_observe())}
+pub fn windows_job_probe()->u8 needs {MemoryIo,std.sys.Stdio} fails {std.sys.IoError}{
+    let r=windows_job_observe();let observed=r.membership=="not-in-job"||r.membership=="in-job"
+    std.sys.Stdio.write_out("${job_json(r)}\n")?;if observed{0}else{2}
+}
+test "Windows immediate Job CPU flags and x64 structures and conservative memory bound"{
+    assert job_cpu_decode(5u64+(2500u64<<32)).is_some()&&job_cpu_decode(3u64+(3u64<<32)).is_some()&&job_cpu_decode(17u64+(100u64<<32)+(200u64<<48)).is_some()
+    assert job_cpu_decode(7u64+(1u64<<32)).is_none()&&job_cpu_decode(5u64+(10001u64<<32)).is_none()&&job_cpu_decode(17u64+(200u64<<32)+(100u64<<48)).is_none()
+    let words=Vec.filled<u64>(18,0);words[2]=768;words[14]=300;words[15]=500;words[16]=100;words[17]=350
+    let .Some(m)=job_memory_decode(words,144) else{assert false;return};assert m.process_limit==.Some(300)&&m.job_limit==.Some(500)
+    assert job_limit_bound(m,.Some(100)).0==.Some(150)&&job_limit_bound(m,.None).0==.Some(0)&&job_memory_decode(words,143).is_none()
+    let counters=Vec.filled<u64>(10,0);counters[0]=80;counters[9]=100;assert job_private_decode(counters)==.Some(100);counters[0]=79;assert job_private_decode(counters).is_none()
+}

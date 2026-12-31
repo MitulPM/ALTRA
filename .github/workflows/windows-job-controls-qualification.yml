@@ -1,0 +1,62 @@
+name: Native Windows immediate Job Object qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: [.github/workflows/windows-job-controls-qualification.yml, src/host.blood, src/host_windows_job.blood, tests/verify_windows_job_controls.py]
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_WIN_DIRECT_LLD: '1'
+      GIT_CONFIG_COUNT: '3'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
+      GIT_CONFIG_KEY_2: core.symlinks
+      GIT_CONFIG_VALUE_2: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned native compiler and actual disposable Job Object controls
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "Not x64" }
+          $archive = Join-Path $env:RUNNER_TEMP "blood-win.zip"
+          $root = Join-Path $env:RUNNER_TEMP "blood-win"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip' -o $archive
+          if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b") { throw "Compiler archive hash mismatch" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $blood = Join-Path $root "bin\blood.exe"
+          & $blood --version
+          if ($LASTEXITCODE -ne 0) { throw "Compiler startup failed" }
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Missing native SDK" }
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $clang = Get-Command clang.exe -ErrorAction Stop
+          $env:BLOOD_CC = $clang.Source
+          $bin = Join-Path $env:RUNNER_TEMP "altra.exe"
+          & $blood build -o $bin
+          if ($LASTEXITCODE -ne 0) { throw "Native link failed" }
+          $model = Join-Path $env:RUNNER_TEMP "stories15M-q8_0.gguf"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf' -o $model
+          if ($LASTEXITCODE -ne 0) { throw "Official model download failed" }
+          if ((Get-FileHash $model -Algorithm SHA256).Hash.ToLowerInvariant() -ne "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6") { throw "Model hash mismatch" }
+          python tests/verify_windows_job_controls.py --binary $bin --model $model --output (Join-Path $env:RUNNER_TEMP "windows-job-controls.json")
+          if ($LASTEXITCODE -ne 0) { throw "Independent Job Object qualification held or failed" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-x64-job-controls
+          path: ${{ runner.temp }}/windows-job-controls.json
+          if-no-files-found: warn

@@ -50,10 +50,12 @@ priv fn execution_mode(raw:str)->Option<altra.llama_dense.Mode>{
     match raw{"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"q8a"=>.Some(.Q8Activation),
         "q8compat"=>.Some(.Q8Compat),"q8zen4"=>.Some(.Q8Zen4),_=>.None}
 }
-pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:bool)->u8
+pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:bool,prefix_sha:Option<str>)->u8
     needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo,std.tasks.Tasks}
     fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
     if capacity==0 || capacity>altra.kv.MAX_CONTEXT || steps==0 || steps>=capacity{return 2}
+    let prefix=prefix_sha.is_some()
+    if prefix&&((prefix_sha!=.Some(altra.llama_dense.qwen_official_sha()))||rawmode!="q8zen4"||capacity>256||steps>16){return 2}
     let .Some(msgs)=messages(raw) else{return 2}
     let serial=rawmode=="q8serial-swiglu"
     let rows4=rawmode=="q8compat-prefill-workers4-large"
@@ -68,7 +70,7 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
     if attention_measured&&capacity>2048{return 2}
     if !attention_measured&&(serial||measured)&&capacity>384&&!(capacity==768&&(rawmode=="q8zen4-measure"||rawmode=="q8zen4-prefill")){return 2}
     let .Some(m)=execution_mode(if compat_measured{"q8compat"}else if serial||measured{"q8zen4"}else{rawmode}) else{return 2}
-    let .Some(prepared)=altra.prompt_inspect.chat(path,msgs,true,.Qwen2Experimental) else{
+    let .Some(prepared)=if prefix{altra.prompt_inspect.chat_prefix(path,msgs,.Qwen2Experimental)}else{altra.prompt_inspect.chat(path,msgs,true,.Qwen2Experimental)} else{
         std.sys.Stdio.eprintln("Chat prompt pre-admission refused: model/template/role/control literal. No weights mapped.")
         return 2
     }
@@ -106,6 +108,8 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
         return 2
     }
     let digest=std.enc.hex_32(altra.llama_dense.model_sha256(p))
+    if prefix&&prefix_sha!=.Some(digest.clone()){let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    if prefix{std.sys.Stdio.eprintln("ALTRA assistant-prefix continuation-only, exact pinned model, final role open, no tools or media")}
     let r=if serial{altra.llama_dense.start_qwen_serial_swiglu(move p)?}else if grouped{altra.llama_dense.start_qwen_grouped_attention(move p)?}else{altra.llama_dense.start(move p,m)?}
     defer {let closed:Option<()>=try altra.llama_dense.runtime_close(move r);if closed.is_none(){std.sys.Stdio.eprintln("Qwen2 chat runtime close failed.")}}
     std.sys.Stdio.eprintln("Qwen2 chat template_sha=${altra.lfmtokenizer.qwen_chat_template_sha()} model_sha=$digest prompt_tokens=${ids.len()} context=$capacity mode=$rawmode")
@@ -144,6 +148,7 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
         logits=altra.llama_dense.step(mut r,next)?
     }
     if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"decode",0)}
+    if prefix&&!altra.llama_dense.runtime_pinned(r,prefix_sha??""){return 2}
     if ids_only{for id in out{std.sys.Stdio.write_out("$id\n")?}}
     else{
         let .Ok(bytes)=altra.lfmtokenizer.decode_qwen_chat(t,out) else{return 2}

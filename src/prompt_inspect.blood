@@ -56,6 +56,38 @@ pub fn chat(path:str,msgs:[altra.lfmtokenizer.ChatMessage],generation:bool,expec
     }
     .None
 }
+pub fn chat_prefix(path:str,msgs:[altra.lfmtokenizer.ChatMessage],expected:altra.unified.Family)->Option<Prepared> needs {std.sys.Fs}{
+    if msgs.len()==0||msgs[msgs.len()-1].role!=.Assistant||msgs[msgs.len()-1].content.len()==0{return .None}
+    let .Some(h)=altra.unified.read_header(path) else{return .None}
+    if h.family!=expected{return .None}
+    let suffix="<|im_end|>\n"
+    if h.family==.Qwen2Experimental{
+        let .Ok(tok)=altra.lfmtokenizer.load_qwen_chat(h.bytes,h.model) else{return .None}
+        let .Ok(render)=altra.lfmtokenizer.render_qwen_chat(tok,msgs,false) else{return .None}
+        let .Ok(ids)=altra.lfmtokenizer.encode_qwen_chat_prefix(tok,msgs) else{return .None}
+        if !render.ends_with(suffix){return .None}
+        return finish(h,ids,.Some(render[0..render.len()-suffix.len()].clone()),.Some(altra.lfmtokenizer.qwen_chat_template_sha()))
+    }
+    if h.family==.LlamaExperimental{
+        let .Ok(tok)=altra.lfmtokenizer.load_smol_chat(h.bytes,h.model) else{return .None}
+        let .Ok(render)=altra.lfmtokenizer.render_smol_chat(tok,msgs,false) else{return .None}
+        let .Ok(ids)=altra.lfmtokenizer.encode_smol_chat_prefix(tok,msgs) else{return .None}
+        if !render.ends_with(suffix){return .None}
+        return finish(h,ids,.Some(render[0..render.len()-suffix.len()].clone()),.Some(altra.lfmtokenizer.smol_chat_template_sha()))
+    }
+    .None
+}
+pub fn prefix_tokenize(path:str,sha:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let family:altra.unified.Family=if sha==altra.llama_dense.qwen_official_sha(){.Qwen2Experimental}else if sha=="a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220"{.LlamaExperimental}else{return 2}
+    let .Some(msgs)=messages(raw) else{return 2}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
+    let .Some(fp)=altra.local_artifact.fingerprint(path) else{return 2}
+    if fp.sha256!=sha||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    let .Some(p)=chat_prefix(path,msgs,family) else{return 2}
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    for id in p.ids{std.sys.Stdio.write_out("$id\n")?}
+    0
+}
 pub fn matches(p:Prepared,data:[u8],h:altra.gguf.ModelHeader)->bool{
     data.len()==p.file_bytes&&h.data_offset==p.header_bytes&&p.header_bytes<=data.len()&&
         std.enc.hex_str(std.crypto.sha256(data[0..p.header_bytes]))==p.header_sha

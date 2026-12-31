@@ -746,6 +746,17 @@ pub fn compat_zen4_long_state_new(context:u64)->CompatZen4LongState fails {LfmEr
     if context==0||context>128{fail .Shape}
     CompatZen4LongState{inner:state_new(context)?}
 }
+// Digest of exact committed state only: real F32 KV positions and
+// committed convolution history, not spare scratch or future slots.
+pub struct CompatCommittedDigest { pub position:u64,pub bytes:u64,pub sha256:str }
+pub fn compat_zen4_long_committed(state:CompatZen4LongState)->CompatCommittedDigest fails {LfmError}{
+    let pos=state_position(state.inner)
+    let n=state_wire_bytes(pos)?
+    let out=Vec.with_capacity<u8>(n)
+    state_encode(state.inner,mut out)?
+    if out.len()!=n{fail .Shape}
+    CompatCommittedDigest{position:pos,bytes:n,sha256:std.enc.hex_str(std.crypto.sha256(out))}
+}
 pub fn step_compat_zen4_long_compiled(program:CompiledProgram,mut state:CompatZen4LongState,token:u64,need_logits:bool)->Vec<f32>
  needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError}{
     if !state.inner.valid||!program_unchanged(program){state.inner.valid=false;fail .BadTensor}
