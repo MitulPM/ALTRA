@@ -128,10 +128,25 @@ Actual Windows x64 DLL function-level witness passed all expected names,
 and pointer traps, but the exact 12-export contract remains failed: the
 pinned compiler also exports five unprefixed runtime hooks. Its
 [upstream source contract](https://github.com/anomalyco/blood/blob/v0.0.28/compiler/llvm/ffi/cdylib_embed.blood)
-specifies that --rt-prefix should keep those original names local. Do not
-depend on the extra names, mark the strict export gate passed, or publish
-this Windows DLL as a stable ABI. [Functional and negative export
-receipt](evidence/sprint-19-windows-abi-function.json).
+specifies that --rt-prefix should keep those original names local.
+[Historical functional and negative export receipt](evidence/sprint-19-windows-abi-function.json).
+
+The Windows build now stages the compiler's output privately and uses a
+strict PE32+ packaging workaround before checksumming any distributable.
+Only the five known trailing runtime aliases are removed, including their
+ordinal resolutions; the twelve documented names, their ordinals and code
+addresses remain unchanged. Unrelated image bytes, code, imports and
+relocations remain untouched. Signed/checksummed DLLs, unknown layouts,
+forwarders and mismatched runtime alias addresses are refused. The raw
+compiler DLL/import library is not shipped. Python is used for offline
+packaging metadata only, not inference. The before/after export manifest
+and image SHA-256 are in `EXPORT-RECEIPT.json`. Named exports are the public
+ABI contract; consumers can dynamically bind them on Windows. Native
+`dumpbin /exports` and `GetProcAddress` must both pass independently; this
+workaround does not replace the functional threading/trap/model test.
+See [Microsoft PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-edata-section-image-only)
+for export directory structure. Windows static remains unavailable in this
+compiler; no Windows acceptance claim until the full native gate passes.
 
 ## ABI lifecycle
 

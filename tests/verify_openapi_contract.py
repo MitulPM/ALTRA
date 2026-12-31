@@ -52,9 +52,9 @@ def valid(data, schema):
 
 def audit():
     assert SPEC["openapi"]=="3.1.0" and SPEC["info"]["version"]=="1.0.0"
-    assert set(SPEC["paths"])=={"/health","/altra/v1/models","/altra/v1/capabilities","/altra/v1/generate","/v1/models","/v1/completions"}
+    assert set(SPEC["paths"])=={"/health","/altra/v1/models","/altra/v1/capabilities","/altra/v1/generate","/v1/models","/v1/completions","/altra/v1/tokenize","/altra/v1/token-count","/altra/v1/detokenize","/altra/v1/apply-template"}
     root=DOC.parent.parent
-    routes=re.findall(r'"(GET|POST) (/[\w/]+) HTTP/1\.1"=>\.Some', (root/"src/local_http.blood").read_text())
+    routes=re.findall(r'"(GET|POST) (/[\w/-]+) HTTP/1\.1"=>\.Some', (root/"src/local_http.blood").read_text())
     declared={(m.upper(),p) for p,o in SPEC["paths"].items() for m in o}
     assert declared==set(routes), (declared,routes)
     assert SPEC["security"]==[{"localBearer":[]}]
@@ -78,7 +78,7 @@ def check(binary,artifact,profile):
     # Include environment only for local toolchain dependencies; never log it.
     env={**os.environ,"ALTRA_HTTP_TOKEN":key}
     requests=0
-    p=subprocess.Popen([str(binary),cmd,str(artifact),"0","16"],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    p=subprocess.Popen([str(binary),cmd,str(artifact),"0","24"],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     def request(path,method="GET",payload=None,status=200,auth=True):
         nonlocal requests
         h={"Authorization":"Bearer "+key} if auth else {}
@@ -134,10 +134,23 @@ def check(binary,artifact,profile):
         else:
             request("/v1/models",status=404)
             request("/v1/completions","POST",{"model":mid,"prompt":prompt},404)
+        caps=request("/altra/v1/capabilities")
+        if profile in ("tiny","qwen"):
+            assert caps["tokenizer_routes"] is True
+            ids=request("/altra/v1/tokenize","POST",{"text":"Hello","bos":"no-bos"})["token_ids"]
+            assert request("/altra/v1/token-count","POST",{"text":"Hello","bos":"no-bos"})["count"]==len(ids)
+            decoded=request("/altra/v1/detokenize","POST",{"input_ids":ids})
+            assert bytes.fromhex(decoded["bytes_hex"]).decode()==decoded["text"]
+            messages={"messages":[{"role":"user","content":"Hello"}],"add_generation_prompt":True}
+            request("/altra/v1/apply-template","POST",messages,200 if profile=="qwen" else 404)
+        else:
+            assert not caps.get("tokenizer_routes",False)
+            request("/altra/v1/tokenize","POST",{"text":"Hello"},404)
+            request("/altra/v1/apply-template","POST",{"messages":[{"role":"user","content":"Hello"}],"add_generation_prompt":True},404)
         for path in ("/api/generate","/api/v1/generate","/v1/chat/completions","/altra/v1/generate.ndjson"):
             request(path,"POST",{},404)
         # Consume remaining allowed connections to exercise normal closure.
-        while requests<16:request("/health")
+        while requests<24:request("/health")
         out,err=p.communicate(timeout=30)
         assert p.returncode==0 and out==b"" and key.encode() not in err
         print(json.dumps({"profile":profile,"requests":requests,"model":mid,"actual_tokens":native["token_ids"],"wire_schema":"1.0.0","status":"pass"}))

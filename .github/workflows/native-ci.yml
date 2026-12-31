@@ -71,7 +71,9 @@ jobs:
           "$bin" inspect-gguf "$model" | python3 -m json.tool >/dev/null
           python3 tests/verify_token_api.py --binary "$bin" --tiny "$model"
           python3 tests/verify_cpu_presets.py --altra "$bin" --tiny "$model"
+          python3 tests/verify_debug_snapshot.py "$bin" "$model"
           python3 tests/verify_generate_input.py --altra "$bin" --tiny "$model"
+          python3 tests/verify_prompt_inspection.py --altra "$bin" --tiny "$model" --generate-real
           python3 tests/verify_architecture_registry.py --altra "$bin" --tiny "$model"
           python3 tests/verify_dry_run.py --altra "$bin" --tiny "$model"
           python3 tests/verify_scoped_profiles.py "$bin" "$model"
@@ -84,6 +86,7 @@ jobs:
           python3 tests/verify_metadata_query.py --binary "$bin" --tiny "$model"
           python3 tests/verify_plan_receipt.py "$bin" "$model"
           python3 tests/verify_gguf_inspector.py --altra "$bin" --tiny "$model"
+          python3 tests/verify_gguf_defensive_admission.py --binary "$bin" --tiny "$model"
           python3 tests/verify_approved_preset.py "$bin" "$model"
           python3 tests/verify_architecture_intake.py --altra "$bin"
           python3 tests/verify_format_policy.py --binary "$bin" --tiny "$model"
@@ -96,6 +99,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/sdk-build"
           "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r sdk/python/build-requirements.lock
           PATH="$RUNNER_TEMP/sdk-build/bin:$PATH" bash tests/verify_sdk_compatibility.sh sdk-compat-baseline "$bin" "$model"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip wheel --no-index --no-deps --no-build-isolation sdk/python -w "$RUNNER_TEMP/token-wheel"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --no-index --no-deps --target "$RUNNER_TEMP/token-client" "$RUNNER_TEMP/token-wheel/"*.whl
+          PYTHONPATH="$RUNNER_TEMP/token-client" "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_http_tokens.py --altra "$bin" --tiny "$model"
           "$bin" run-ids-q8a "$model" 8 1 306 1724 > "$RUNNER_TEMP/tokens"
           printf '%s\n' 471 14610 3026 13 3421 5637 471 11223 > "$RUNNER_TEMP/expected"
           cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"

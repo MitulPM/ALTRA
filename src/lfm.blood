@@ -147,6 +147,11 @@ priv fn resolve_tensor(data: [u8], h: altra.gguf.ModelHeader, name: str, cols: u
 priv fn compile_graph(data: [u8], h: altra.gguf.ModelHeader,header_only:bool) -> GraphPlan fails { LfmError } {
     let .Ok(arch) = altra.gguf.metadata_string(data, h, "general.architecture") else { fail LfmError.Shape }
     if arch != "lfm2" || h.tensor_count != 266 { fail LfmError.Shape }
+    if !altra.gguf.exact_arch_keys_allowed(data,h,"lfm2",[
+      "block_count","context_length","embedding_length","feed_forward_length",
+      "attention.head_count","attention.head_count_kv","rope.freq_base",
+      "attention.layer_norm_rms_epsilon","vocab_size","shortconv.l_cache"
+    ]) {fail LfmError.Shape}
     expect_uint(data, h, "lfm2.block_count", 30)?
     expect_uint(data, h, "lfm2.embedding_length", 2048)?
     expect_uint(data, h, "lfm2.feed_forward_length", 10752)?
@@ -156,7 +161,7 @@ priv fn compile_graph(data: [u8], h: altra.gguf.ModelHeader,header_only:bool) ->
     expect_uint(data, h, "lfm2.shortconv.l_cache", 3)?
     let .Ok(base) = altra.gguf.metadata_float(data, h, "lfm2.rope.freq_base") else { fail LfmError.Shape }
     let .Ok(eps) = altra.gguf.metadata_float(data, h, "lfm2.attention.layer_norm_rms_epsilon") else { fail LfmError.Shape }
-    if base != 10000000.0 || std.f64.abs(eps - 0.00001) > 0.000000001 { fail LfmError.Shape }
+    if base != 10000000.0 || !std.f64.is_finite(eps)||std.f64.abs(eps - 0.00001) > 0.000000001 { fail LfmError.Shape }
     let .Ok(kvh) = altra.gguf.metadata_i32s(data, h, "lfm2.attention.head_count_kv") else { fail LfmError.Shape }
     if kvh.len() != 30 { fail LfmError.Shape }
     let embedding = resolve_tensor(data, h, "token_embd.weight", 2048, 128000, 8,header_only)?
@@ -212,6 +217,7 @@ pub fn program_compile(move model: altra.session.MappedModel) -> CompiledProgram
     let data = altra.session.view_of(model)
     let .Ok(header) = altra.gguf.inspect_header(data, data.len()) else { fail .BadTensor }
     let graph = compile_graph(data, header,false)?
+    if !altra.session.unchanged(model){fail .BadTensor}
     CompiledProgram {model: move model, header: move header, graph: move graph}
 }
 

@@ -147,7 +147,7 @@ pub fn config(data:[u8], h:altra.gguf.ModelHeader) -> Config fails {MoeError} {
        altra.gguf.metadata_index(h,"lfm2moe.expert_group_used_count").is_some() ||
        altra.gguf.metadata_index(h,"lfm2moe.expert_weights_norm_eps").is_some() {fail .Unsupported}
     let .Ok(eps)=altra.gguf.metadata_float(data,h,"lfm2moe.attention.layer_norm_rms_epsilon") else {fail .Missing}
-    if std.f64.abs(eps-0.00001)>0.000000001 {fail .Unsupported}
+    if !std.f64.is_finite(eps)||std.f64.abs(eps-0.00001)>0.000000001 {fail .Unsupported}
     c
 }
 

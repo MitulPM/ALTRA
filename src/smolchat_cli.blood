@@ -56,6 +56,14 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
     if capacity==0 || capacity>altra.kv.MAX_CONTEXT || steps==0 || steps>=capacity{return 2}
     let .Some(msgs)=messages(raw) else{return 2}
     let .Some(m)=execution_mode(rawmode) else{return 2}
+    let .Some(prepared)=altra.prompt_inspect.chat(path,msgs,true,.LlamaExperimental) else{
+        std.sys.Stdio.eprintln("Chat prompt pre-admission refused: model/template/role/control literal. No weights mapped.")
+        return 2
+    }
+    if !altra.prompt_inspect.fits(prepared,capacity,steps){
+        std.sys.Stdio.eprintln("Chat prompt pre-admission refused: context budget; no truncation or weights mapped.")
+        return 2
+    }
     let watcher=std.sys.Signals.open([.Int,.Term])?
     defer{let _=try std.sys.Signals.close(move watcher)}
     let start=std.sys.Clock.now()
@@ -72,13 +80,12 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
         return 2
     }
     let .Ok(t)=loaded else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
-    let encoded=altra.lfmtokenizer.encode_smol_chat(t,msgs,true)
-    if encoded is .Err(e){
-        std.sys.Stdio.eprintln("SmolLM chat refused: ${reason(e)}")
+    if !altra.prompt_inspect.matches(prepared,altra.llama_dense.model_bytes(p),altra.llama_dense.header(p)){
         let _:Option<()>=try altra.llama_dense.close(move p)
+        std.sys.Stdio.eprintln("Chat prompt header changed after pre-admission; refusing execution.")
         return 2
     }
-    let .Ok(ids)=encoded else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
+    let ids=prepared.ids.clone()
     let eos=altra.lfmtokenizer.smol_chat_eos(t)
     if ids.len()==0 || ids.len()>capacity-steps || eos!=altra.llama_dense.shape(p).eos ||
         altra.lfmtokenizer.smol_chat_vocab_size(t)!=altra.llama_dense.shape(p).vocab{

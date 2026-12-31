@@ -10,7 +10,7 @@ pub const PROMPT_LIMIT:u64=64
 pub const GENERATION_LIMIT:u64=16
 
 @derive(Copy,Eq)
-pub enum Route { Health, Models, Capabilities, Generate, OpenAIModels, OpenAICompletions }
+pub enum Route { Health, Models, Capabilities, Generate, Tokenize, TokenCount, Detokenize, ApplyTemplate, OpenAIModels, OpenAICompletions }
 @derive(Copy)
 pub struct Head {
     pub route:Route
@@ -85,6 +85,10 @@ pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
         "GET /altra/v1/models HTTP/1.1"=>.Some(.Models),
         "GET /altra/v1/capabilities HTTP/1.1"=>.Some(.Capabilities),
         "POST /altra/v1/generate HTTP/1.1"=>.Some(.Generate),
+        "POST /altra/v1/tokenize HTTP/1.1"=>.Some(.Tokenize),
+        "POST /altra/v1/token-count HTTP/1.1"=>.Some(.TokenCount),
+        "POST /altra/v1/detokenize HTTP/1.1"=>.Some(.Detokenize),
+        "POST /altra/v1/apply-template HTTP/1.1"=>.Some(.ApplyTemplate),
         "GET /v1/models HTTP/1.1"=>.Some(.OpenAIModels),
         "POST /v1/completions HTTP/1.1"=>.Some(.OpenAICompletions),
         _=>.None
@@ -126,7 +130,7 @@ pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
     if !host_seen{return .Reject{status:400}}
     if !auth_seen || !authenticated || !valid_token(token){return .Reject{status:401}}
     let .Some(r)=route else{return .Reject{status:404}}
-    if r==.Generate || r==.OpenAICompletions {
+    if r==.Generate || r==.OpenAICompletions || r==.Tokenize || r==.TokenCount || r==.Detokenize || r==.ApplyTemplate {
         if length.is_none(){return .Reject{status:411}}
         if length==.Some(0){return .Reject{status:400}}
         if !json_seen{return .Reject{status:415}}

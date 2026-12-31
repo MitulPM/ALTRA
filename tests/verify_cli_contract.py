@@ -52,13 +52,14 @@ stable={k for k,v in records.items() if v["stability"]=="stable-v1"}
 expected={"help","version","status","completion","cli-contract","capabilities","support-matrix",
           "feature-flags","catalog-official","model-info","inspect-gguf","verify-model","plan",
           "tokenizer-info","token-count-model","tokenize-model","detokenize",
-          "detokenize-stream","generate","serve-local","doctor"}
+          "detokenize-stream","prompt-inspect","generate","serve-local","doctor"}
 assert stable==expected
 assert b"not qualified" in run("status")
 for verb,args in {
     "capabilities":[], "support-matrix":[], "feature-flags":[], "catalog-official":[],
     "model-info":[model], "inspect-gguf":[model], "verify-model":[model,SHA],
     "plan":[model,"128"], "tokenizer-info":[model], "doctor":["--json"],
+    "prompt-inspect":[model,"128","2","raw","Hello"],
 }.items():
     result=json.loads(run(verb,*args))
     assert result["schema"]==1,verb

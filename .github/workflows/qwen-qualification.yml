@@ -12,6 +12,12 @@ on:
       - src/generation_output.blood
       - src/catalog_discovery.blood
       - src/model_catalog.blood
+      - src/http_qwen.blood
+      - src/http_lifecycle.blood
+      - src/prompt_inspect.blood
+      - tests/verify_prompt_inspection.py
+      - tests/verify_http_tokens.py
+      - tests/verify_catalog_lifecycle.py
       - src/unified.blood
       - src/architecture_registry.blood
       - src/plan_receipt.blood
@@ -88,11 +94,19 @@ jobs:
           python3 tests/verify_openapi_contract.py --altra "$bin" --qwen "$model"
           python3 tests/verify_qwen_resident.py --altra "$bin" --model "$model" --wrong-model "$RUNNER_TEMP/llama.tar.gz"
           python3 tests/verify_generate_input.py --altra "$bin" --qwen "$model"
+          python3 tests/verify_prompt_inspection.py --altra "$bin" --qwen "$model" --generate-real
           tiny="$RUNNER_TEMP/stories15M-q8_0.gguf"
           curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
             'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$tiny"
           echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $tiny" | sha256sum -c -
           python3 tests/verify_catalog_discovery.py "$bin" "$tiny" "$model"
+          python3 tests/verify_catalog_lifecycle.py "$bin" "$tiny" "$model"
+          python3 tests/verify_gguf_defensive_admission.py --binary "$bin" --tiny "$tiny" --qwen "$model"
+          python3 -m venv "$RUNNER_TEMP/sdk-build"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r sdk/python/build-requirements.lock
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip wheel --no-index --no-deps --no-build-isolation sdk/python -w "$RUNNER_TEMP/token-wheel"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --no-index --no-deps --target "$RUNNER_TEMP/token-client" "$RUNNER_TEMP/token-wheel/"*.whl
+          PYTHONPATH="$RUNNER_TEMP/token-client" "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_http_tokens.py --altra "$bin" --qwen "$model"
           python3 tests/verify_dry_run.py --altra "$bin" --qwen "$model"
           qwen3="$RUNNER_TEMP/Qwen3-0.6B-Q8_0.gguf"
           qwen3sha=9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031

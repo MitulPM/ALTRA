@@ -10,18 +10,23 @@ pub fn run(path:str,steps:u64,raw:[str],token_only:bool)->u8
         let role:altra.lfmtokenizer.ChatRole=match raw[i*2] {"system"=>.System,"user"=>.User,"assistant"=>.Assistant,_=>return 2}
         messages.push(altra.lfmtokenizer.ChatMessage {role:role,content:raw[i*2+1].clone()})
     }
+    let .Some(prepared)=altra.prompt_inspect.chat(path,messages,true,.Dense) else{
+        std.sys.Stdio.eprintln("LFM chat prompt pre-admission refused: model/template/role/control literal. No weights mapped.")
+        return 2
+    }
+    let ids=prepared.ids.clone()
+    if token_only{for id in ids{std.sys.Stdio.write_out("${id}\n")?};return 0}
+    if !altra.prompt_inspect.fits(prepared,altra.kv.MAX_CONTEXT,steps){
+        std.sys.Stdio.eprintln("LFM chat prompt pre-admission refused: context budget; no truncation or weights mapped.")
+        return 2
+    }
     // Maximum explicit context reservation; only committed pages are allocated.
-    let cap=altra.lfm.state_payload_bytes(altra.kv.MAX_CONTEXT)?
+    let cap=altra.lfm.state_payload_bytes(ids.len()+steps)?
     let map=altra.session.open(path,3*1024*1024*1024,cap+256*1024*1024)?
     let p=altra.lfm.program_compile(move map)?
     defer {let closed:Option<()>=try altra.lfm.program_close(move p);if closed.is_none(){std.sys.Stdio.eprintln("Model close failed.")}}
     let .Ok(tok)=altra.lfmtokenizer.load(altra.lfm.program_view(p),altra.lfm.program_header(p)) else {return 2}
-    let .Ok(ids)=altra.lfmtokenizer.encode_multi_chat(tok,messages,true) else {
-        std.sys.Stdio.eprintln("Unsupported conversation or chat template.")
-        return 2
-    }
-    if token_only {for id in ids {std.sys.Stdio.write_out("${id}\n")?};return 0}
-    if ids.len()==0 || ids.len()>altra.kv.MAX_CONTEXT-steps {return 2}
+    if !altra.prompt_inspect.matches(prepared,altra.lfm.program_view(p),altra.lfm.program_header(p)){return 2}
     let s=altra.lfm.state_new(ids.len()+steps)?
     let logits=Vec.new<f32>()
     for i in 0..ids.len(){

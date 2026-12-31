@@ -72,6 +72,21 @@ class ClientTest(unittest.TestCase):
             with patch.object(client,"_json",return_value=bad):
                 with self.assertRaises(AltraError): client.negotiate()
 
+    def test_token_routes_validate_and_send_exact_payload(self):
+        client=LoopbackClient(8765,"a"*64)
+        with patch.object(client,"_json",return_value={"schema":1}) as request:
+            client.tokenize("Hello",bos="no-bos")
+            request.assert_called_once_with("POST","/altra/v1/tokenize",{"text":"Hello","bos":"no-bos"})
+            request.reset_mock()
+            client.detokenize([1,2],include_special=True)
+            request.assert_called_once_with("POST","/altra/v1/detokenize",{"input_ids":[1,2],"include_special":True})
+            request.reset_mock()
+            for method,args,kw in ((client.tokenize,("x",),{"bos":"bad"}),(client.detokenize,([True],),{}),
+                (client.detokenize,([1],),{"include_special":1}),(client.apply_template,([{"role":"tool","content":"x"}],),{"add_generation_prompt":True}),
+                (client.apply_template,([{"role":"user","content":"x","tool":True}],),{"add_generation_prompt":True})):
+                with self.assertRaises(ValueError):method(*args,**kw)
+            request.assert_not_called()
+
     def test_stream_requires_finish_and_done(self):
         class Response:
             status=200

@@ -1,0 +1,28 @@
+namespace altra.gguf
+
+// Container inspection preserves unknown well-formed records. Runtime does not
+// translate unrecognized graph switches, adapters, or multimodal directives.
+// Other unknown extension keys are informational and never executed.
+pub fn external_semantics_allowed(data:[u8],h:ModelHeader)->bool{
+    if h.big_endian{return false}
+    if metadata_index(h,"general.type").is_some()&&metadata_string(data,h,"general.type")!=.Ok("model"){return false}
+    for m in h.metadata{
+        let k=m.key
+        if k.starts_with("adapter.")||k.starts_with("clip.")||k.starts_with("mmproj.")||k.starts_with("vision.")||k.starts_with("audio."){return false}
+    }
+    true
+}
+pub fn exact_arch_keys_allowed(data:[u8],h:ModelHeader,arch:str,keys:[str])->bool{
+    if !external_semantics_allowed(data,h){return false}
+    if metadata_string(data,h,"general.architecture")!=.Ok(arch.clone()){return false}
+    let p="${arch}."
+    for m in h.metadata{
+        if m.key.starts_with(p){let found=false;for key in keys{if key==m.key[p.len()..m.key.len()]{found=true}};if !found{return false}}
+        // Refuse graph metadata for a different known architecture namespace
+        // rather than accidentally accepting mixed executable semantics.
+        for other in ["llama","lfm2","lfm2moe","qwen2","qwen3","gemma","gemma2","mistral","mamba","rwkv","deepseek","phi3"]{
+            if other!=arch&&m.key.starts_with("${other}."){return false}
+        }
+    }
+    true
+}

@@ -2,7 +2,14 @@ name: Native desktop C ABI qualification
 on:
   push:
     branches: [develop]
-    paths: [.github/workflows/desktop-c-abi.yml]
+    paths:
+      - .github/workflows/desktop-c-abi.yml
+      - scripts/build-c-abi-*
+      - scripts/verify-c-abi-*
+      - scripts/normalize-windows-abi.py
+      - tests/verify_c_abi_shared.py
+      - include/altra_abi.h
+      - src/c_abi.blood
   workflow_dispatch:
 permissions:
   contents: read
@@ -91,6 +98,9 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP "altra-shared"
           & ./scripts/build-c-abi-windows.ps1 -OutputDirectory $out -Blood $blood
           if (-not (Test-Path (Join-Path $out "lib/altra.dll"))) { throw "DLL missing" }
-          python tests/verify_c_abi_shared.py (Join-Path $out "lib/altra.dll") $model --observe-windows-runtime-aliases
+          $receipt = Get-Content -LiteralPath (Join-Path $out "EXPORT-RECEIPT.json") -Raw | ConvertFrom-Json
+          if ($receipt.after.Count -ne 12 -or $receipt.library_sha256 -ne (Get-FileHash (Join-Path $out "lib/altra.dll") -Algorithm SHA256).Hash.ToLowerInvariant()) { throw "DLL export receipt mismatch" }
+          if ($receipt.before.Count -ne 17 -or $receipt.removed_names.Count -ne 5 -or $receipt.removed_ordinals.Count -ne 5) { throw "Pinned compiler alias witness changed" }
+          python tests/verify_c_abi_shared.py (Join-Path $out "lib/altra.dll") $model
           if ($LASTEXITCODE -ne 0) { throw "Foreign DLL verification failed" }
 # Windows staticlib is unsupported by pinned BLOOD; macOS x64 is not natively qualified.

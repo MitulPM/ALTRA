@@ -14,9 +14,22 @@ Push-Location $root
 try {
   $header=Join-Path $out "include/altra_abi.h"
   $dll=Join-Path $out "lib/altra.dll"
-  & $Blood build --emit cdylib --rt-prefix altra_v1 --emit-header $header -o $dll
-  if ($LASTEXITCODE -ne 0) { throw "DLL build failed" }
-  if ((Get-FileHash $header).Hash -ne (Get-FileHash "include/altra_abi.h").Hash) { throw "ABI header drift" }
+  # Keep compiler-produced DLL/import archive out of the distributable tree.
+  # v0.0.28 COFF emits unwanted runtime aliases despite --rt-prefix. Normalize
+  # only the exact known trailing alias layout before generating any checksums.
+  $staging=(New-Item -Path (Join-Path $out ".compiler-work") -ItemType Directory).FullName
+  try {
+    $rawDll=Join-Path $staging "altra.dll"
+    & $Blood build --emit cdylib --rt-prefix altra_v1 --emit-header $header -o $rawDll
+    if ($LASTEXITCODE -ne 0) { throw "DLL build failed" }
+    if ((Get-FileHash $header).Hash -ne (Get-FileHash "include/altra_abi.h").Hash) { throw "ABI header drift" }
+    $receipt = & python scripts/normalize-windows-abi.py $rawDll $dll
+    if ($LASTEXITCODE -ne 0) { throw "Strict Windows DLL export normalization failed" }
+    $receipt | Set-Content -LiteralPath (Join-Path $out "EXPORT-RECEIPT.json") -Encoding utf8
+    Write-Output $receipt
+  } finally {
+    Remove-Item -LiteralPath $staging -Recurse -Force
+  }
   Copy-Item LICENSE,NOTICE,docs/C-ABI.md -Destination $out
   foreach ($name in @("llama.cpp-MIT.txt","BLOOD-MIT.txt","BLOOD-THIRD-PARTY-NOTICES.md","BLOOD-UNICODE-LICENSE.txt","Arm-Optimized-Routines-LICENSE.txt")) {
     Copy-Item (Join-Path "docs/licenses" $name) -Destination (Join-Path $out "licenses")

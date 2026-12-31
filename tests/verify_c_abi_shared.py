@@ -21,7 +21,7 @@ def bind(lib, name, result, args):
     fn.restype, fn.argtypes = result, args
     return fn
 
-def check_exports(path,observe_windows_aliases=False):
+def check_exports(path):
     expected = {"altra_abi_version_v1","altra_engine_version_v1","altra_codec_flags_v1",
                 "altra_row_bytes_v1","altra_decode_row_v1","altra_encode_row_v1",
                 "altra_gguf_preflight_v1","altra_v1_thread_enter","altra_v1_thread_leave",
@@ -39,14 +39,13 @@ def check_exports(path,observe_windows_aliases=False):
     else:
         raise ValueError(f"Unqualified export inspector for {system}")
     unexpected=symbols-expected
-    known_windows_aliases={"blood_last_trap_code","blood_cdylib_last_trap","blood_thread_leave","blood_last_trap_msg","blood_thread_enter"}
     exact=symbols==expected
-    if not exact and not (observe_windows_aliases and system=="Windows" and not expected-symbols and unexpected==known_windows_aliases):
+    if not exact:
         raise AssertionError(f"ABI exports differ: missing={expected-symbols}, unexpected={unexpected}")
     return sorted(symbols),exact
 
-def verify(path, model, observe_windows_aliases=False):
-    exports,exact=check_exports(path.resolve(strict=True),observe_windows_aliases)
+def verify(path, model):
+    exports,exact=check_exports(path.resolve(strict=True))
     with model.open("rb") as source:
         if hashlib.file_digest(source,"sha256").hexdigest()!=SHA:
             raise ValueError("Pinned official model required")
@@ -54,6 +53,23 @@ def verify(path, model, observe_windows_aliases=False):
         prefix=source.read(16*1024*1024)
         size=source.seek(0,2)
     lib=C.CDLL(str(path.resolve(strict=True)))
+    windows_alias_refusal = None
+    if platform.system()=="Windows":
+        # Native loader proof, not just dumpbin text. Every retained ordinal
+        # must resolve to the matching named entry; removed ordinals cannot.
+        get_address=C.WinDLL("kernel32",use_last_error=True).GetProcAddress
+        get_address.argtypes=[C.c_void_p,C.c_void_p]
+        get_address.restype=C.c_void_p
+        def by_name(name):
+            return get_address(lib._handle,C.cast(C.c_char_p(name.encode("ascii")),C.c_void_p))
+        for ordinal,name in enumerate(sorted(exports),start=1):
+            address=by_name(name)
+            assert address and address==get_address(lib._handle,ordinal)
+        for name in ("blood_last_trap_code","blood_cdylib_last_trap","blood_thread_leave","blood_last_trap_msg","blood_thread_enter"):
+            assert by_name(name) is None, f"Unexpected runtime lookup: {name}"
+        for ordinal in range(13,18):
+            assert get_address(lib._handle,ordinal) is None, f"Unexpected removed ordinal: {ordinal}"
+        windows_alias_refusal=True
     v=bind(lib,"altra_abi_version_v1",U32,[])
     engine=bind(lib,"altra_engine_version_v1",U32,[])
     flags=bind(lib,"altra_codec_flags_v1",U32,[U32])
@@ -118,14 +134,13 @@ def verify(path, model, observe_windows_aliases=False):
         leave()
     return {"schema":1,"library_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),
             "model_sha256":SHA,"version":"1.0","threaded_codec_roundtrips":80,
-            "exact_gguf_preflight":True,"transactional_refusal":True,"pointer_traps":True,"exports":exports,"export_gate_passed":exact}
+            "exact_gguf_preflight":True,"transactional_refusal":True,"pointer_traps":True,"exports":exports,"export_gate_passed":exact,
+            "windows_alias_lookup_refused":windows_alias_refusal}
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("library",type=Path);p.add_argument("model",type=Path)
-    p.add_argument("--observe-windows-runtime-aliases",action="store_true",
-                   help="Allow the five observed compiler aliases only long enough to test function behavior; still fails the strict export gate")
     a=p.parse_args()
-    report=verify(a.library,a.model,a.observe_windows_runtime_aliases)
+    report=verify(a.library,a.model)
     print(json.dumps(report,sort_keys=True))
     raise SystemExit(0 if report["export_gate_passed"] else 2)

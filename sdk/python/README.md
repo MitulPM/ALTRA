@@ -127,3 +127,38 @@ bash tests/verify_sdk_compatibility.sh /local/previous-checkout /local/altra /lo
 The script uses an isolated temporary directory and checks both wheel
 dependency manifests. It does not install packages into the host Python,
 retrieve model weights, or access the network.
+
+### Native HTTP tokenizer and pinned plain template
+
+The explicitly opted-in authenticated loopback service advertises
+`tokenizer_routes`, `tokenizer_special_decode` and `apply_template` in
+`negotiate()`. Call only capabilities that are true for that service.
+For pinned Tiny/Qwen2.5 tokenizer routes:
+
+```python
+tokens = client.tokenize("Hello", bos="no-bos")
+count = client.token_count("Hello", bos="no-bos")
+decoded = client.detokenize(tokens["token_ids"])
+raw = bytes.fromhex(decoded["bytes_hex"])
+```
+
+The exact native decoder returns reversible bytes as hex, with UTF-8
+`text` only when valid. Tiny rejects `include_special=True`; Qwen2.5
+accepts either explicit special decode policy. Ordinary text is bounded
+to 1,024 UTF-8 bytes, output/decode IDs to 128. No inference occurs.
+Only the pinned Qwen2.5 service exposes the admitted no-tools chat
+template branch:
+
+```python
+messages = [{"role": "user", "content": "Hello!"}]
+rendered = client.apply_template(messages, add_generation_prompt=True)
+# Independent local CLI adapter (no server):
+ids = engine.tokenize_qwen(model, "Hello", bos="no-bos")
+rendered_ids = engine.apply_template_qwen(model, messages,
+                                        add_generation_prompt=True, token_ids=True)
+```
+
+The template returns exact text, token IDs, count and template digest;
+it does not accept generic Jinja, tool/media content, model paths or
+arbitrary template code. MoE service and unqualified models refuse
+these routes. Other existing SDK methods remain unchanged.

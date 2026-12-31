@@ -21,7 +21,8 @@ pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     errdefer { std.sys.Fs.close_quiet(move fd) }
     let st = std.sys.Fs.stat_fd(fd)?
-    if st.kind != .File || st.len > limit { fail .NoCapacity }
+    if st.kind != .File || st.len == 0 || st.len > limit { fail .NoCapacity }
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
     let profile = altra.host.discover()
     let available = profile.available_ram_upper_bound_bytes ?? 0
     let budget = altra.policy.Budget {
@@ -36,7 +37,7 @@ pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
     let mapped = std.sys.Fs.mmap_ro_fd(fd)?
     errdefer { let _ = try std.ReadMap.close(move mapped) }
     let after = std.sys.Fs.stat_fd(fd)?
-    if after != st || mapped.len() != st.len { fail .Stale }
+    if after != st || mapped.len() != st.len || (try std.sys.Fs.lstat(path))!=.Ok(st) { fail .Stale }
     altra.policy.mark_allocated(mut ledger, lease)?
     altra.policy.mark_ready(mut ledger, lease)?
     let reader = altra.policy.retain_read(mut ledger, lease)?
@@ -147,5 +148,31 @@ test "ordinary session refuses workspace beyond physical RAM and recovers" {
         if std.os.target() is .Linux || std.os.target() is .MacOs || std.os.target() is .Windows {
             assert capacity_refusal_recovery_proof()?
         }
+    }
+}
+
+// Same-length in-place mutation is separately detected by FD/path stat
+// identity. No source weights are touched; only disposable bytes.
+pub fn mapped_same_inode_proof()->bool
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Env,altra.host.MemoryIo}
+    fails {std.sys.IoError,std.os.Errno,altra.policy.AdmissionError} {
+    let d=std.test.TempDir.new()?
+    defer {std.test.TempDir.close_quiet(move d)}
+    let path=d.join("mutable.bin")?
+    std.sys.Fs.write_durable(path,[1u8,2,3,4],.Stable)?
+    let m=open(path,16,0)?
+    defer {let _:Option<()>=try close(move m)}
+    let after=std.sys.Fs.open(path,.ReadWriteNoFollow)?
+    defer {std.sys.Fs.close_quiet(move after)}
+    let before=std.sys.Fs.stat_fd(after)?
+    if std.sys.Fs.write_at(after,0,[9u8,8,7,6])?!=4{return false}
+    std.sys.Fs.sync(after,.Stable)?
+    let changed=std.sys.Fs.stat_fd(after)?
+    if before.dev!=changed.dev||before.inode!=changed.inode||before.inode_hi!=changed.inode_hi||before.len!=changed.len{return false}
+    !unchanged(m)&&digest(m).is_none()
+}
+test "same inode mutation invalidates retained mapping identity" {
+    provide {std.sys.Host,std.Unsafe,altra.host.MemoryIo} {
+        if std.os.target() is .Linux{assert mapped_same_inode_proof()?}
     }
 }

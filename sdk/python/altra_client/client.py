@@ -50,6 +50,28 @@ def _text(text):
         raise ValueError("Expected bounded UTF-8 without NUL")
     return text
 
+def _bos(value):
+    if value not in ("model","bos","no-bos"):
+        raise ValueError("Choose model, bos or no-bos")
+    return value
+
+def _special(value):
+    if type(value) is not bool: raise ValueError("include_special must be Boolean")
+    return value
+
+def _messages(messages,add_generation_prompt):
+    if type(add_generation_prompt) is not bool: raise ValueError("add_generation_prompt must be Boolean")
+    if not isinstance(messages,(list,tuple)) or not 1<=len(messages)<=16:
+        raise ValueError("Need 1..16 plain messages")
+    out=[]
+    for msg in messages:
+        if not isinstance(msg,dict) or set(msg)!={"role","content"} or msg["role"] not in ("system","user","assistant"):
+            raise ValueError("Only plain system/user/assistant role-content objects")
+        content=_text(msg["content"])
+        if len(content.encode("utf-8"))>1024: raise ValueError("Message too large")
+        out.append({"role":msg["role"],"content":content})
+    return out
+
 class LocalEngine:
     """Run a specific locally installed ALTRA executable with explicit model files."""
     def __init__(self,binary,*,timeout=120):
@@ -106,6 +128,23 @@ class LocalEngine:
 
     def detokenize(self,model,ids):
         return self._call(["detokenize",self._model(model),*map(str,_ids(ids))])
+
+    def tokenize_qwen(self,model,text,*,bos="model"):
+        return [int(v) for v in self._call(["qwen-tokenize",self._model(model),_bos(bos),_text(text)]).splitlines()]
+
+    def token_count_qwen(self,model,text,*,bos="model"):
+        return int(self._call(["qwen-token-count",self._model(model),_bos(bos),_text(text)]))
+
+    def detokenize_qwen(self,model,ids,*,include_special=False):
+        return self._call(["qwen-detokenize",self._model(model),"include" if _special(include_special) else "skip",*map(str,_ids(ids))])
+
+    def apply_template_qwen(self,model,messages,*,add_generation_prompt,token_ids=False):
+        rows=_messages(messages,add_generation_prompt)
+        if type(token_ids) is not bool: raise ValueError("token_ids must be Boolean")
+        args=["qwen-chat-tokenize" if token_ids else "qwen-chat-render",self._model(model),"generate" if add_generation_prompt else "complete"]
+        for row in rows: args.extend([row["role"],row["content"]])
+        raw=self._call(args)
+        return [int(v) for v in raw.splitlines()] if token_ids else raw.decode("utf-8")
 
     def generate_ids(self,model,ids,*,max_tokens=16,sha256=None,mode="scalar",context=None):
         ids=_ids(ids)
@@ -180,6 +219,28 @@ class LoopbackClient:
 
     def health(self):
         return self._json("GET","/health")
+
+    @staticmethod
+    def _token_text(text,bos):
+        text=_text(text)
+        if len(text.encode("utf-8"))>1024: raise ValueError("Token text too large")
+        return {"text":text,"bos":_bos(bos)}
+
+    def tokenize(self,text,*,bos="model"):
+        """Native exact admitted service token IDs and count."""
+        return self._json("POST","/altra/v1/tokenize",self._token_text(text,bos))
+
+    def token_count(self,text,*,bos="model"):
+        return self._json("POST","/altra/v1/token-count",self._token_text(text,bos))
+
+    def detokenize(self,ids,*,include_special=False):
+        ids=_ids(ids)
+        if len(ids)>128: raise ValueError("Too many token IDs")
+        return self._json("POST","/altra/v1/detokenize",{"input_ids":ids,"include_special":_special(include_special)})
+
+    def apply_template(self,messages,*,add_generation_prompt):
+        rows=_messages(messages,add_generation_prompt)
+        return self._json("POST","/altra/v1/apply-template",{"messages":rows,"add_generation_prompt":add_generation_prompt})
 
     def generate_ids(self,ids,*,max_tokens=16):
         ids=_ids(ids)

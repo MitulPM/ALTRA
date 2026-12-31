@@ -26,7 +26,7 @@ actual model identity before executing a model-specific workflow.
 | --- | --- | --- |
 | Discovery | help, version, status | Human-readable text |
 | Machine discovery | cli-contract, capabilities, support-matrix, catalog-official | JSON |
-| Inspection/admission | model-info, inspect-gguf, verify-model, plan, tokenizer-info | JSON |
+| Inspection/admission | model-info, inspect-gguf, verify-model, plan, tokenizer-info, prompt-inspect | JSON |
 | Tokenize/decode/count | tokenize-model, detokenize, token-count-model, detokenize-stream | IDs per line, reversible bytes, one decimal line, JSONL respectively |
 | Local generation | generate | Decimal IDs (raw default), UTF-8 text (text input default), explicit JSON or JSONL |
 | Native local server | serve-local | Authenticated loopback HTTP, readiness/errors to stderr |

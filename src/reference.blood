@@ -41,6 +41,11 @@ priv fn expect_uint(data: [u8], header: altra.gguf.ModelHeader, key: str, expect
 pub fn validate_model(data: [u8], header: altra.gguf.ModelHeader) fails { ReferenceError } {
     let .Ok(arch) = altra.gguf.metadata_string(data, header, "general.architecture") else { fail .UnsupportedShape }
     if arch != "llama" || header.tensor_count != 57 { fail .UnsupportedShape }
+    if !altra.gguf.exact_arch_keys_allowed(data,header,"llama",[
+        "context_length","embedding_length","feed_forward_length","attention.head_count",
+        "attention.head_count_kv","block_count","rope.dimension_count",
+        "rope.freq_base","attention.layer_norm_rms_epsilon"
+    ]) {fail .UnsupportedShape}
     expect_uint(data, header, "llama.context_length", 128)?
     expect_uint(data, header, "llama.embedding_length", 288)?
     expect_uint(data, header, "llama.feed_forward_length", 768)?
@@ -48,7 +53,7 @@ pub fn validate_model(data: [u8], header: altra.gguf.ModelHeader) fails { Refere
     expect_uint(data, header, "llama.block_count", 6)?
     expect_uint(data, header, "llama.rope.dimension_count", 48)?
     let .Ok(eps) = altra.gguf.metadata_float(data, header, "llama.attention.layer_norm_rms_epsilon") else { fail .UnsupportedShape }
-    if std.f64.abs(eps - 0.00001) > 0.000000001 { fail .UnsupportedShape }
+    if !std.f64.is_finite(eps)||std.f64.abs(eps - 0.00001) > 0.000000001 { fail .UnsupportedShape }
     // Optional values must equal the only supported native architecture.
     if altra.gguf.metadata_index(header, "llama.attention.head_count_kv").is_some() {
         expect_uint(data, header, "llama.attention.head_count_kv", 6)?
@@ -57,6 +62,7 @@ pub fn validate_model(data: [u8], header: altra.gguf.ModelHeader) fails { Refere
         let .Ok(base) = altra.gguf.metadata_float(data, header, "llama.rope.freq_base") else { fail .UnsupportedShape }
         if base != 10000.0 { fail .UnsupportedShape }
     }
+    validate_roles(header)?
 }
 
 pub fn state_new() -> State {
@@ -90,6 +96,8 @@ priv fn matrix_role(h:altra.gguf.ModelHeader,name:str,cols:u64,rows:u64) fails {
 }
 pub fn validate_sampling_header(data:[u8],h:altra.gguf.ModelHeader) fails {ReferenceError}{
     validate_model(data,h)?
+}
+priv fn validate_roles(h:altra.gguf.ModelHeader) fails {ReferenceError}{
     if tensor(h,"token_embd.weight",288,32000)?.type_code!=8{fail .BadTensor}
     if tensor(h,"output_norm.weight",288,1)?.type_code!=0{fail .BadTensor}
     matrix_role(h,"output.weight",288,32000)?

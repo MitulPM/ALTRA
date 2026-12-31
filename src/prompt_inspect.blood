@@ -1,0 +1,112 @@
+namespace altra.prompt_inspect
+
+// Native, header-only prompt rendering and admission budget. The existing
+// exact tokenizer/template implementations are the only renderers.
+pub struct Prepared {
+    pub family:altra.unified.Family
+    pub ids:Vec<u64>
+    pub rendered:Option<str>
+    pub template_sha:Option<str>
+    pub header_sha:str
+    pub header_bytes:u64
+    pub file_bytes:u64
+    pub vocabulary:u64
+    pub model_context:u64
+}
+pub fn messages(raw:[str])->Option<Vec<altra.lfmtokenizer.ChatMessage>>{
+    if raw.len()==0||raw.len()%2!=0||raw.len()>512{return .None}
+    let out=Vec.new<altra.lfmtokenizer.ChatMessage>()
+    for i in 0..raw.len()/2{
+        let role:altra.lfmtokenizer.ChatRole=match raw[i*2]{"system"=>.System,"user"=>.User,"assistant"=>.Assistant,_=>return .None}
+        out.push(altra.lfmtokenizer.ChatMessage{role:role,content:raw[i*2+1].clone()})
+    }
+    .Some(out)
+}
+priv fn finish(h:altra.unified.Header,ids:Vec<u64>,rendered:Option<str>,template:Option<str>)->Option<Prepared>{
+    if h.family==.Unknown||h.model.data_offset>h.bytes.len()||ids.len()==0||ids.len()>8192{return .None}
+    let .Ok(arch)=altra.gguf.metadata_string(h.bytes,h.model,"general.architecture") else{return .None}
+    let .Ok(context)=altra.gguf.metadata_uint(h.bytes,h.model,"$arch.context_length") else{return .None}
+    let .Ok(vocab)=altra.gguf.metadata_array(h.bytes,h.model,"tokenizer.ggml.tokens") else{return .None}
+    if vocab.element_type!=8||vocab.count==0||context==0{return .None}
+    for id in ids{if id>=vocab.count{return .None}}
+    .Some(Prepared{family:h.family,ids:ids.clone(),rendered:rendered.clone(),template_sha:template.clone(),
+        header_sha:std.enc.hex_str(std.crypto.sha256(h.bytes[0..h.model.data_offset])),
+        header_bytes:h.model.data_offset,file_bytes:h.size,vocabulary:vocab.count,model_context:context})
+}
+pub fn chat(path:str,msgs:[altra.lfmtokenizer.ChatMessage],generation:bool,expected:altra.unified.Family)->Option<Prepared> needs {std.sys.Fs}{
+    let .Some(h)=altra.unified.read_header(path) else{return .None}
+    if h.family!=expected{return .None}
+    if h.family==.Qwen2Experimental{
+        let .Ok(tok)=altra.lfmtokenizer.load_qwen_chat(h.bytes,h.model) else{return .None}
+        let .Ok(render)=altra.lfmtokenizer.render_qwen_chat(tok,msgs,generation) else{return .None}
+        let .Ok(ids)=altra.lfmtokenizer.encode_qwen_chat(tok,msgs,generation) else{return .None}
+        return finish(h,ids,.Some(render),.Some(altra.lfmtokenizer.qwen_chat_template_sha()))
+    }
+    if h.family==.LlamaExperimental{
+        let .Ok(tok)=altra.lfmtokenizer.load_smol_chat(h.bytes,h.model) else{return .None}
+        let .Ok(render)=altra.lfmtokenizer.render_smol_chat(tok,msgs,generation) else{return .None}
+        let .Ok(ids)=altra.lfmtokenizer.encode_smol_chat(tok,msgs,generation) else{return .None}
+        return finish(h,ids,.Some(render),.Some(altra.lfmtokenizer.smol_chat_template_sha()))
+    }
+    if h.family==.Dense{
+        let .Ok(tok)=altra.lfmtokenizer.load(h.bytes,h.model) else{return .None}
+        let .Ok(render)=altra.lfmtokenizer.render_multi_chat(tok,msgs,generation) else{return .None}
+        let .Ok(ids)=altra.lfmtokenizer.encode_multi_chat(tok,msgs,generation) else{return .None}
+        return finish(h,ids,.Some(render),tok.template_sha256)
+    }
+    .None
+}
+pub fn matches(p:Prepared,data:[u8],h:altra.gguf.ModelHeader)->bool{
+    data.len()==p.file_bytes&&h.data_offset==p.header_bytes&&p.header_bytes<=data.len()&&
+        std.enc.hex_str(std.crypto.sha256(data[0..p.header_bytes]))==p.header_sha
+}
+pub fn fits(p:Prepared,capacity:u64,steps:u64)->bool{
+    capacity>0&&steps<=capacity&&capacity<=8192&&capacity<=p.model_context&&
+       p.ids.len()<=capacity-steps&&(p.family!=.Tiny||capacity<=128)
+}
+pub fn raw_prompt(path:str,mode:str,raw:[str])->Option<Prepared> needs {std.sys.Fs}{
+    let .Some(h)=altra.unified.read_header(path) else{return .None}
+    // The ordinary raw generate command has no MoE runtime admission.
+    if h.family==.Unknown||h.family==.Moe{return .None}
+    if mode=="raw"{
+        if raw.len()!=1||raw[0].len()>65536{return .None}
+        let .Some(ids)=altra.unified.prompt_ids_header(h,raw[0]) else{return .None}
+        return finish(h,ids,.Some(raw[0].clone()),.None)
+    }
+    if mode!="raw-ids"||raw.len()==0||raw.len()>8192{return .None}
+    let ids=Vec.new<u64>()
+    for x in raw{let .Some(id):Option<u64>=try std.num.parse_u64(x) else{return .None};if id>=262144{return .None};ids.push(id)}
+    finish(h,ids,.None,.None)
+}
+// Older Tiny/LFM text entry points sample the final token without feeding it
+// back, so retain their original 128 consumed-position budget.
+pub fn fits_legacy_128(p:Prepared,steps:u64)->bool{
+    p.ids.len()>0&&p.ids.len()<=128&&steps>0&&steps<=128&&p.ids.len()+steps<=129&&p.model_context>=128
+}
+priv fn array(ids:[u64])->str{
+    let out="["
+    for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")}
+    out.push("]");out
+}
+pub fn run(path:str,capacity:u64,steps:u64,mode:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if capacity==0||capacity>8192||steps>8192||steps>capacity{return 2}
+    let p:Option<Prepared>=.None
+    if mode=="chat"||mode=="chat-complete"{
+        let .Some(msg)=messages(raw) else{return 2}
+        let .Some(h)=altra.unified.read_header(path) else{return 2}
+        p=chat(path,msg,mode=="chat",h.family)
+    }else{p=raw_prompt(path,mode,raw)}
+    let .Some(v)=p else{std.sys.Stdio.eprintln("Prompt inspection refused: model/template/role/control literal or limits unsupported. No prompt truncation or template fallback.");return 2}
+    let ok=fits(v,capacity,steps)
+    let render=if v.rendered is .Some(x){std.json.encode(x)}else{"null"}
+    let template=if v.template_sha is .Some(x){std.json.encode(x)}else{"null"}
+    let policy=if mode=="raw-ids"{"explicit-raw-token-ids"}else if mode=="raw"{"ordinary-text-tokenizer-model-special-policy"}else{"preserve-ordinary-content-reject-reserved-control-literals"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"prompt-inspection\",\"mode\":${std.json.encode(mode)},\"family\":${std.json.encode(altra.unified.family_name(v.family))},\"template_sha256\":$template,\"header_sha256\":\"${v.header_sha}\",\"rendered_text\":$render,\"token_ids\":${array(v.ids)},\"prompt_tokens\":${v.ids.len()},\"requested_context\":$capacity,\"requested_output_tokens\":$steps,\"model_context\":${v.model_context},\"vocabulary\":${v.vocabulary},\"fits_token_budget\":$ok,\"truncation_policy\":\"reject-never-truncate\",\"content_policy\":${std.json.encode(policy)},\"payload_mapped\":false,\"runtime_validated\":false,\"generation_admitted\":false}\n")?
+    0
+}
+test "prompt roles and JSON token array have exact boundaries"{
+    assert messages(["system","x","user","y"]).is_some()
+    assert messages(["tool","x"]).is_none()
+    assert messages(["user"]).is_none()
+    assert array([1,2])=="[1,2]"
+}

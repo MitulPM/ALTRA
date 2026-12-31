@@ -1,0 +1,222 @@
+namespace altra.debug_snapshot
+
+// Narrow actual CPU diagnostic. No inference state, prompt IDs, output IDs,
+// paths, raw device identities or credentials are serialized. State receipts are
+// exact SHA-256 fingerprints, not restorable KV payloads; replay recomputes them.
+priv const MODEL_SHA:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+priv const MAX_PROMPT:u64=32
+priv const MAX_OUTPUT:u64=8
+priv const STATE_FLOATS:u64=6*128*288*2
+priv const LOGIT_FLOATS:u64=32000
+priv const STATE_BYTES:u64=STATE_FLOATS*4
+priv const MAX_RECEIPT:u64=16384
+priv struct Witness {
+    input_sha:str
+    prefill_state:str
+    prefill_logits:str
+    final_state:str
+    final_logits:str
+    output_sha:str
+    input_count:u64
+    output_count:u64
+    final_position:u64
+}
+priv struct Snapshot {
+    model:str
+    binary:str
+    hardware:str
+    mode:str
+    steps:u64
+    witness:Witness
+}
+priv struct Execution {w:Witness,prefill_ns:u64,decode_ns:u64,hash_ns:u64,samples:Vec<u64>}
+priv fn id_hash(ids:[u64],domain:str)->str{
+    let b=std.bytes.Bytes.new()
+    b.push_str(domain);b.push_u64_le(ids.len())
+    for id in ids{b.push_u64_le(id)}
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+priv fn float_hash(values:[f32],domain:str)->str{
+    let b=std.bytes.Bytes.with_capacity(values.len()*4+64)
+    b.push_str(domain);b.push_u64_le(values.len())
+    for v in values{b.push_u32_le(std.f32.to_bits(v))}
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+priv fn state_hash(s:altra.reference.State)->str{
+    let b=std.bytes.Bytes.with_capacity(STATE_BYTES+64)
+    b.push_str("ALTRA-TINY-KV-F32-LE-V1")
+    b.push_u64_le(s.position);b.push_u64_le(s.keys.len())
+    for v in s.keys{b.push_u32_le(std.f32.to_bits(v))}
+    b.push_u64_le(s.values.len())
+    for v in s.values{b.push_u32_le(std.f32.to_bits(v))}
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+priv fn tokens(raw:[str])->Option<Vec<u64>>{
+    if raw.len()==0||raw.len()>MAX_PROMPT{return .None}
+    let out=Vec.new<u64>()
+    for r in raw{
+        if r.len()==0||r.len()>5{return .None}
+        for c in std.bytes.of_str(r){if c<48||c>57{return .None}}
+        let .Some(n):Option<u64>=try std.num.parse_u64(r) else{return .None}
+        if n>=32000{return .None}
+        out.push(n)
+    }
+    .Some(out)
+}
+priv fn mode_ok(m:str)->bool{m=="scalar"||m=="fast"}
+priv fn run_once(bytes:[u8],h:altra.gguf.ModelHeader,ids:[u64],steps:u64,fast:bool,trace:bool)->Execution
+    needs {std.sys.Clock}
+    fails {altra.reference.ReferenceError,altra.cpu.CpuError}{
+    let s=altra.reference.state_new()
+    let logits=Vec.new<f32>()
+    let start=std.sys.Clock.now()
+    for token in ids{logits=altra.reference.step(bytes,h,mut s,token,fast)?}
+    let prefill_end=std.sys.Clock.now()
+    let prefill_state=state_hash(s)
+    let prefill_logits=float_hash(logits,"ALTRA-TINY-LOGITS-F32-LE-V1")
+    let hash_end=std.sys.Clock.now()
+    let output=Vec.with_capacity<u64>(steps)
+    let intervals=Vec.with_capacity<u64>(steps)
+    let decode_start=std.sys.Clock.now()
+    let prior=decode_start
+    for i in 0..steps{
+        let n=altra.reference.greedy(logits)?
+        output.push(n)
+        if trace {
+            let end=std.sys.Clock.now()
+            intervals.push(end-prior);prior=end
+        }
+        if n==2||i+1==steps{break}
+        logits=altra.reference.step(bytes,h,mut s,n,fast)?
+    }
+    let finish=std.sys.Clock.now()
+    let final_state=state_hash(s)
+    let final_logits=float_hash(logits,"ALTRA-TINY-LOGITS-F32-LE-V1")
+    let out_sha=id_hash(output,"ALTRA-TINY-OUTPUT-IDS-U64-LE-V1")
+    let input_sha=id_hash(ids,"ALTRA-TINY-INPUT-IDS-U64-LE-V1")
+    let hash_finish=std.sys.Clock.now()
+    Execution{w:Witness{input_sha:input_sha,prefill_state:prefill_state,prefill_logits:prefill_logits,final_state:final_state,final_logits:final_logits,output_sha:out_sha,input_count:ids.len(),output_count:output.len(),final_position:s.position},prefill_ns:prefill_end-start,decode_ns:finish-decode_start,hash_ns:(hash_end-prefill_end)+(hash_finish-finish),samples:move intervals}
+}
+priv fn witness_json(w:Witness)->str{
+    "{\"input_sha256\":${std.json.encode(w.input_sha)},\"prefill_state_sha256\":${std.json.encode(w.prefill_state)},\"prefill_logits_sha256\":${std.json.encode(w.prefill_logits)},\"final_state_sha256\":${std.json.encode(w.final_state)},\"final_logits_sha256\":${std.json.encode(w.final_logits)},\"output_sha256\":${std.json.encode(w.output_sha)},\"input_count\":${w.input_count},\"output_count\":${w.output_count},\"final_position\":${w.final_position}}"
+}
+priv fn render(s:Snapshot)->str{
+    "{\"schema\":1,\"kind\":\"altra-tiny-debug-state-fingerprint\",\"model_sha256\":${std.json.encode(s.model)},\"binary_sha256\":${std.json.encode(s.binary)},\"observed_hardware_sha256\":${std.json.encode(s.hardware)},\"mode\":${std.json.encode(s.mode)},\"requested_steps\":${s.steps},\"state_payload_bytes_hashed_per_checkpoint\":${STATE_BYTES},\"logits_bytes_hashed_per_checkpoint\":${LOGIT_FLOATS*4},\"input_values_stored\":false,\"raw_state_stored\":false,\"witness\":${witness_json(s.witness)}}\n"
+}
+priv fn field(v:std.json.Value,k:str)->Option<str>{let .Ok(f)=try v.get(k) else{return .None};f.as_str()}
+priv fn number(v:std.json.Value,k:str)->Option<u64>{let .Ok(f)=try v.get(k) else{return .None};f.as_u64()}
+priv fn parse(raw:[u8])->Option<Snapshot>{
+    if raw.len()==0||raw.len()>MAX_RECEIPT{return .None}
+    let .Ok(v)=try std.json.Value.parse_bytes(raw) else{return .None}
+    let .Some(model)=field(v,"model_sha256") else{return .None}
+    let .Some(binary)=field(v,"binary_sha256") else{return .None}
+    let .Some(hardware)=field(v,"observed_hardware_sha256") else{return .None}
+    let .Some(mode)=field(v,"mode") else{return .None}
+    let .Some(steps)=number(v,"requested_steps") else{return .None}
+    let .Ok(w)=try v.get("witness") else{return .None}
+    let .Some(input)=field(w,"input_sha256") else{return .None}
+    let .Some(prefill)=field(w,"prefill_state_sha256") else{return .None}
+    let .Some(pl)=field(w,"prefill_logits_sha256") else{return .None}
+    let .Some(final)=field(w,"final_state_sha256") else{return .None}
+    let .Some(fl)=field(w,"final_logits_sha256") else{return .None}
+    let .Some(output)=field(w,"output_sha256") else{return .None}
+    let .Some(ic)=number(w,"input_count") else{return .None}
+    let .Some(oc)=number(w,"output_count") else{return .None}
+    let .Some(pos)=number(w,"final_position") else{return .None}
+    if model!=MODEL_SHA||!mode_ok(mode)||steps==0||steps>MAX_OUTPUT||ic==0||ic>MAX_PROMPT||oc==0||oc>steps||pos!=ic+oc-1{return .None}
+    for x in [binary.clone(),hardware.clone(),input.clone(),prefill.clone(),pl.clone(),final.clone(),fl.clone(),output.clone()]{if !altra.local_artifact.valid_sha(x){return .None}}
+    let s=Snapshot{model:move model,binary:move binary,hardware:move hardware,mode:move mode,steps:steps,witness:Witness{input_sha:move input,prefill_state:move prefill,prefill_logits:move pl,final_state:move final,final_logits:move fl,output_sha:move output,input_count:ic,output_count:oc,final_position:pos}}
+    if raw!=std.bytes.of_str(render(s)){return .None}
+    .Some(move s)
+}
+priv fn timing(e:Execution)->str{
+    let out="{\"prefill_ns\":${e.prefill_ns},\"decode_ns\":${e.decode_ns},\"state_and_logit_hash_ns\":${e.hash_ns},\"compute_ns\":${e.prefill_ns+e.decode_ns},\"decode_intervals_ns\":["
+    for i in 0..e.samples.len(){if i!=0{out.push(",")};out.push("${e.samples[i]}")}
+    out.push("]}")
+    out
+}
+priv fn optional(x:Option<u64>)->str {if x is .Some(v){"$v"}else{"null"}}
+priv fn gpu_json(p:altra.gpu.Probe)->str{
+    let status=match p.state{
+        .NoPlatform=>"no-opencl-platform"
+        .NoGpu=>"no-opencl-gpu"
+        .Available=>"opencl-gpu-reported"
+        .UnsupportedTarget=>"unsupported-observer"
+        .LoaderMissing=>"observer-loader-missing"
+        .SymbolMissing=>"observer-symbol-missing"
+        .ApiError(_)=>"observer-api-error"
+        .TooManyPlatforms=>"observer-enumeration-bound"
+    }
+    let known=p.state is .NoPlatform||p.state is .NoGpu||p.state is .Available
+    "{\"presence_status\":${std.json.encode(status)},\"reported_platforms\":${if known{"${p.platforms}"}else{"null"}},\"reported_gpu_devices\":${if known{"${p.devices}"}else{"null"}},\"executed_gpu_ops\":0,\"gpu_execution_time_ns\":null,\"transferred_bytes\":0,\"physical_gpu_qualification\":false}"
+}
+priv fn snapshot(model:str,binary:str,hardware:str,mode:str,steps:u64,w:Witness)->Snapshot{
+    Snapshot{model:model.clone(),binary:binary.clone(),hardware:hardware.clone(),mode:mode.clone(),steps:steps,witness:w.clone()}
+}
+pub fn run(path:str,expected:str,steps:u64,mode:str,raw:[str],profile:bool)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    if expected!=MODEL_SHA||!mode_ok(mode)||steps==0||steps>MAX_OUTPUT{return 2}
+    let .Some(ids)=tokens(raw) else{return 2}
+    let .Some(binary)=altra.calibration_certificate.self_digest() else{return 2}
+    let .Some(hardware)=altra.calibration_certificate.current_identity() else{return 2}
+    let start=std.sys.Clock.now()
+    let m=altra.session.open(path,64*1024*1024,16*1024*1024)?
+    defer {let _:Option<()>=try altra.session.close(move m)}
+    let .Some(digest)=altra.session.digest(m) else{return 2}
+    if std.enc.hex_str(digest)!=expected{return 2}
+    let bytes=altra.session.view_of(m)
+    let .Ok(h)=altra.gguf.inspect(bytes) else{return 2}
+    altra.reference.validate_model(bytes,h)?
+    let setup_ns=std.sys.Clock.now()-start
+    let first=run_once(bytes,h,ids,steps,mode=="fast",false)?
+    let snap=snapshot(expected,binary,hardware,mode,steps,first.w)
+    if !profile{
+        if !altra.session.unchanged(m)||altra.calibration_certificate.current_identity()!=.Some(hardware.clone()){return 2}
+        std.sys.Stdio.write_out(render(snap))?;return 0
+    }
+    // One additional deterministic execution; exactly <=8 per-output trace
+    // stamps; both runs hash at two fixed state boundaries, outside compute.
+    let second=run_once(bytes,h,ids,steps,mode=="fast",true)?
+    if witness_json(first.w)!=witness_json(second.w)||second.samples.len()!=second.w.output_count||second.samples.len()>MAX_OUTPUT||!altra.session.unchanged(m)||altra.calibration_certificate.current_identity()!=.Some(hardware.clone()){return 2}
+    let plain=first.prefill_ns+first.decode_ns
+    let traced=second.prefill_ns+second.decode_ns
+    let peak=altra.telemetry.memory()
+    let p=altra.gpu.probe()
+    let text="{\"schema\":1,\"kind\":\"altra-tiny-debug-profile\",\"snapshot\":${render(snap).trim()},\"state_and_output_exact_across_passes\":true,\"setup_and_verified_model_hash_ns\":$setup_ns,\"baseline\":${timing(first)},\"traced\":${timing(second)},\"traced_compute_slower\":${traced>plain},\"observed_extra_compute_ns\":${if traced>plain{traced-plain}else{0}},\"trace_bounds\":{\"prompt_tokens_max\":$MAX_PROMPT,\"output_tokens_max\":$MAX_OUTPUT,\"passes\":2,\"per_output_stamps_max\":$MAX_OUTPUT,\"state_hash_payload_bytes_per_checkpoint\":$STATE_BYTES,\"checkpoints_per_pass\":2,\"wall_clock_ceiling_guaranteed\":false},\"cpu\":{\"executed_model_steps_per_pass\":${snap.witness.final_position},\"workers\":1},\"gpu\":${gpu_json(p)},\"actual_process_memory_boundary\":{\"rss_bytes\":${optional(peak.rss_bytes)},\"peak_rss_bytes\":${optional(peak.peak_rss_bytes)},\"pss_bytes\":${optional(peak.pss_bytes)}},\"input_values_logged\":false}\n"
+    std.sys.Stdio.write_out(text)?
+    0
+}
+pub fn replay(file:str,receipt_sha:str,path:str,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    if !altra.local_artifact.valid_sha(receipt_sha)||!altra.model_catalog.plain_ancestors(file){return 2}
+    let .Some(data)=altra.model_catalog.read_private_file(file,MAX_RECEIPT) else{return 2}
+    if std.enc.hex_str(std.crypto.sha256(data))!=receipt_sha{return 2}
+    let .Some(s)=parse(data) else{return 2}
+    let .Some(ids)=tokens(raw) else{return 2}
+    if ids.len()!=s.witness.input_count||id_hash(ids,"ALTRA-TINY-INPUT-IDS-U64-LE-V1")!=s.witness.input_sha{return 2}
+    if altra.calibration_certificate.self_digest()!=.Some(s.binary.clone())||altra.calibration_certificate.current_identity()!=.Some(s.hardware.clone()){return 2}
+    let m=altra.session.open(path,64*1024*1024,16*1024*1024)?
+    defer {let _:Option<()>=try altra.session.close(move m)}
+    let .Some(digest)=altra.session.digest(m) else{return 2}
+    if std.enc.hex_str(digest)!=s.model{return 2}
+    let bytes=altra.session.view_of(m)
+    let .Ok(h)=altra.gguf.inspect(bytes) else{return 2}
+    altra.reference.validate_model(bytes,h)?
+    let observed=run_once(bytes,h,ids,s.steps,s.mode=="fast",false)?
+    if witness_json(observed.w)!=witness_json(s.witness)||!altra.session.unchanged(m)||altra.calibration_certificate.current_identity()!=.Some(s.hardware.clone()){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"exact-debug-replay\",\"snapshot_sha256\":${std.json.encode(receipt_sha)},\"model_identity_exact\":true,\"prefill_kv_logits_exact\":true,\"final_kv_logits_exact\":true,\"output_ids_digest_exact\":true,\"raw_state_restored\":false,\"input_values_logged\":false}\n")?
+    0
+}
+test "debug state fingerprint distinguishes actual position and hardware observation unknown from zero work"{
+    let s=altra.reference.state_new()
+    let first=state_hash(s)
+    s.position=1
+    assert state_hash(s)!=first
+    let absent=gpu_json(altra.gpu.Probe{state:.NoPlatform,platforms:0,devices:0})
+    let unknown=gpu_json(altra.gpu.Probe{state:.LoaderMissing,platforms:0,devices:0})
+    assert absent.contains("\"reported_gpu_devices\":0")&&unknown.contains("\"reported_gpu_devices\":null")
+    assert absent.contains("\"executed_gpu_ops\":0")&&unknown.contains("\"executed_gpu_ops\":0")
+    assert tokens(["1","31999"]).is_some()&&tokens(["32000"]).is_none()
+}

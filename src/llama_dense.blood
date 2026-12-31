@@ -65,6 +65,7 @@ priv fn known_arch_key(k:str,arch:str)->bool {
 pub fn dimensions(data:[u8],h:altra.gguf.ModelHeader)->Dimensions fails {Error} {
     let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{fail .UnsupportedArchitecture}
     if arch!="llama" && arch!="qwen2" && arch!="qwen3"{fail .UnsupportedArchitecture}
+    if !altra.gguf.external_semantics_allowed(data,h){fail .UnsupportedMetadata}
     let qwen=arch=="qwen2"
     let qwen3=arch=="qwen3"
     if altra.gguf.metadata_index(h,"general.type").is_some() &&
@@ -72,6 +73,11 @@ pub fn dimensions(data:[u8],h:altra.gguf.ModelHeader)->Dimensions fails {Error} 
     for entry in h.metadata {
         // Refuse unknown architecture semantics rather than ignoring q/k
         // normalization, sliding windows, recurrent layers or adapters.
+        if arch=="llama" {
+            for other in ["lfm2.","lfm2moe.","qwen2.","qwen3.","gemma.","gemma2.","mistral.","mamba.","rwkv.","deepseek.","phi3."] {
+                if entry.key.starts_with(other){fail .UnsupportedMetadata}
+            }
+        }
         if (entry.key.starts_with("$arch.") && !known_arch_key(entry.key,arch)) ||
            entry.key.starts_with("adapter.") {fail .UnsupportedMetadata}
     }
@@ -630,6 +636,12 @@ pub fn preflight(path:str,capacity:u64)->Fit needs {std.sys.Fs} fails {Error,std
 // not fed back, matching the existing raw CLI and comparator boundary.
 pub fn qwen_program_unchanged(p:Program)->bool needs {std.sys.Fs} {
     p.graph.qwen2 && std.enc.hex_32(p.identity)==qwen_official_sha() && altra.session.unchanged(p.model)
+}
+pub fn qwen_chat_adapter(p:Program)->Option<altra.lfmtokenizer.QwenChat> needs {std.sys.Fs}{
+    if !qwen_program_unchanged(p){return .None}
+    let .Ok(t)=altra.lfmtokenizer.load_qwen_chat(altra.session.view_of(p.model),p.header) else{return .None}
+    if !qwen_program_unchanged(p){return .None}
+    .Some(move t)
 }
 pub fn qwen_end(id:u64)->bool {id==151645 || id==151643}
 pub fn qwen_generate(p:Program,prompt:[u64],steps:u64,deadline:u64)->Vec<u64>

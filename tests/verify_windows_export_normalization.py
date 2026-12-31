@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Independent real COFF linker fixture; no engine code or runtime claims."""
+import argparse
+import importlib.util
+import re
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("normalize", ROOT / "scripts/normalize-windows-abi.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+def read_names(path, objdump):
+    content = subprocess.check_output([objdump, "-p", str(path)], text=True)
+    table = content.split("[Ordinal/Name Pointer] Table", 1)[1].split("\n\n", 1)[0]
+    return set(re.findall(r"^\s*\[\s*\d+\]\s+\+base\[\s*\d+\]\s+[0-9a-fA-F]+\s+(\S+)\s*$", table, re.M))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clang", default="clang")
+    parser.add_argument("--lld-link", default="lld-link")
+    parser.add_argument("--objdump", default="objdump")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        source = work / "export.c"
+        obj = work / "export.obj"
+        dll = work / "altra.dll"
+        output = work / "normalized.dll"
+        names = sorted(module.API | set(module.ALIASES))
+        source.write_text("\n".join(f"__declspec(dllexport) int {n}(void) {{ return {i}; }}" for i, n in enumerate(names)))
+        subprocess.run([args.clang, "--target=x86_64-pc-windows-msvc", "-c", str(source), "-o", str(obj)], check=True)
+        subprocess.run([args.lld_link, "/dll", "/noentry", "/nodefaultlib", f"/out:{dll}", str(obj),
+                        *[f"/export:{p}={a}" for a,p in sorted(module.ALIASES.items())]], check=True)
+        raw = dll.read_bytes()
+        assert read_names(dll, args.objdump) == module.EXPECTED | set(module.ALIASES)
+        normalized, receipt = module.normalize(raw)
+        output.write_bytes(normalized)
+        assert read_names(output, args.objdump) == module.EXPECTED
+        assert receipt["removed_ordinals"] == [13,14,15,16,17]
+        assert receipt["after"] == receipt["before"][:12]
+        assert module.normalize(normalized)[0] == normalized
+        parsed = module.ExportDirectory(raw)
+        pe, = struct.unpack_from("<I", raw, 0x3c)
+        corruption = [
+            (pe+24+64, 1),  # nonzero checksum
+            (pe+24+112+4*8, 1),  # purported signed image
+            (parsed.offset+20, 18),  # unexpected export count
+            (parsed.offset+16, 2),  # unexpected ordinal base
+            (parsed.names+12*4, 1),  # invalid name RVA
+            (parsed.ordinals+12*2, 0),  # non-identity ordinal
+            (parsed.addresses+12*4, parsed.entries[0][2]),  # alias points to wrong function
+        ]
+        for offset, value in corruption:
+            changed = bytearray(raw)
+            struct.pack_into("<H" if offset == parsed.ordinals+12*2 else "<I", changed, offset, value)
+            try:
+                module.normalize(bytes(changed))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Corruption accepted at {offset}")
+        print(f"Actual linked COFF: independent objdump 17→12; unchanged public mappings, {len(corruption)} corruptions refused; {receipt['modified_bytes']} metadata bytes changed")
+
+
+if __name__ == "__main__":
+    main()

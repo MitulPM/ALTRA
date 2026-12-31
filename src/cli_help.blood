@@ -35,6 +35,8 @@ pub fn command_help(help:str,verb:str)->Option<str>{
         if verb=="generate"{out.push("Choose exactly one prompt source: --prompt <text>, --prompt-file <file>, --stdin, --ids-file <file>, --ids-stdin, --interactive or --ids <IDs...>. Text/ID files and stdin are bounded to 64 KiB. --output ids|text|json|jsonl goes before --ids. Interactive prompts are independent; :quit exits. Text generation requires a qualified tokenizer.\n")}
     }else if verb=="serve-local"||verb=="serve-local-q8a"||verb=="serve-local-qwen"||verb=="serve-local-moe-compat"{
         out.push("No implicit listener, model or connection budget. Use port 0 for an ephemeral loopback port; connections must be 1..1024. ALTRA_HTTP_TOKEN must be an explicit random 64-character lowercase hex secret. Check model digest and support matrix. No cloud fallback.\n")
+    }else if verb=="serve-local-catalog"{
+        out.push("Pinned local catalog alias only. Loopback port 0..65535, cap 1..1024, idle TTL 100..600000 milliseconds, lazy or startup. ALTRA_HTTP_TOKEN must be a random 64-character lowercase hex secret. Unload/TTL release mapping and reservation; OS RSS and GPU acceleration are not inferred. See docs/expansion/CATALOG-RESIDENT-LIFECYCLE.md.\n")
     }else if verb=="doctor"{out.push("Default output is readable host diagnostics; use --json and optional --model for redacted machine-readable report. Hardware observation is not acceleration qualification.\n")}
     else if verb=="completion"{out.push("Explicit shell required: bash or zsh. Prints shell code; never modifies startup files or executes it.\n")}
     else if verb=="sample-ids"||verb=="sample-ids-help"{out.push(altra.sampling_cli.usage());out.push("\n")}
@@ -67,6 +69,13 @@ pub fn positional_ok(args:[str])->bool{
 pub fn server_values_ok(args:[str])->bool{
     if args.len()==0{return true}
     let k=args[0]
+    if k=="serve-local-catalog"{
+        if args.len()!=7||args[1].len()==0||args[1].starts_with("-")||args[2].len()==0||args[2].starts_with("-"){return false}
+        let .Some(port):Option<u64>=try std.num.parse_u64(args[3]) else{return false}
+        let .Some(cap):Option<u64>=try std.num.parse_u64(args[4]) else{return false}
+        let .Some(ttl):Option<u64>=try std.num.parse_u64(args[5]) else{return false}
+        return port<=65535&&cap>=1&&cap<=1024&&ttl>=100&&ttl<=600000&&(args[6]=="lazy"||args[6]=="startup")
+    }
     if k!="serve-local"&&k!="serve-local-q8a"&&k!="serve-local-qwen"&&k!="serve-local-moe-compat"{return true}
     if args.len()!=4{return false}
     let .Some(port):Option<u64>=try std.num.parse_u64(args[2]) else{return false}

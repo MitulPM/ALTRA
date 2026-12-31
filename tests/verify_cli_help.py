@@ -34,6 +34,7 @@ defaults=cli("generate","--help").stdout
 assert b"scalar CPU, one thread" in defaults and b"context=prompt IDs+max-tokens" in defaults
 assert b"Explicit flags override profile" in defaults and b"--ids must be last" in defaults
 assert b"ALTRA_HTTP_TOKEN" in cli("serve-local","--help").stdout
+assert b"idle TTL 100..600000" in cli("serve-local-catalog","--help").stdout
 
 bad_cases=[
     (["unknown-test-command"],b"--help"),
@@ -46,6 +47,8 @@ bad_cases=[
     (["verify-model","-x","0"*64],b"--help"),
     (["serve-local",model,"65536","1"],b"port"),
     (["serve-local",model,"0","0"],b"connection"),
+    (["serve-local-catalog","/must-not-read","tiny","0","4","99","lazy"],b"TTL"),
+    (["serve-local-catalog","/must-not-read","tiny","0","4","1000","bad"],b"lazy/startup"),
     (["generate","--model",model,"--bogus","yes","--ids","1"],b"Invalid generate option"),
     (["generate","--model","--bogus","--ids","1"],b"Invalid generate option"),
     (["generate","--model",model,"--model",model,"--ids","1"],b"duplicate"),

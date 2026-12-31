@@ -17,6 +17,7 @@ Usage:
   altra serve-local <TinyStories model> <port; 0=ephemeral> <max-connections 1..1024>
   altra serve-local-q8a <TinyStories model> <port> <max-connections> (explicit raw comparator arithmetic)
   altra serve-local-qwen <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (raw-only CPU)
+  altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup>
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
   altra architecture-registry  # versioned candidate/validator declarations
@@ -63,6 +64,7 @@ Usage:
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
   altra tokenizer-info <model.gguf>
   altra token-count-model <model.gguf> <prompt>
+  altra prompt-inspect <model.gguf> <context> <max-output-tokens> <raw|raw-ids|chat|chat-complete> <prompt|IDs|role message pairs...>
   altra detokenize-stream <model.gguf> <token IDs...>  # JSONL UTF-8 & exact bytes
   altra tokenize-model <model.gguf> <prompt>
   altra smol-tokenize <model.gguf> <model|bos|no-bos> <text>
@@ -121,6 +123,9 @@ Usage:
   altra telemetry
   altra storage-profile <path> <block-bytes> <repeats>
   altra tiny-profile-run <model> <steps> <scalar|fast> <ids...>
+  altra debug-snapshot <exact Tiny model> <SHA> <steps 1..8> <scalar|fast> <IDs 1..32>
+  altra debug-replay <private snapshot JSON> <snapshot SHA> <exact Tiny model> <IDs...>
+  altra debug-profile <exact Tiny model> <SHA> <steps 1..8> <scalar|fast> <IDs 1..32>
   altra power-profile
   altra calibrate
   altra calibrate-certificate <model> <expected SHA> <new absolute .altra-calibration.json>
@@ -296,6 +301,11 @@ priv fn reference_run(path: str, steps: u64, ids: [str], arithmetic: altra.refer
 priv fn reference_text(path: str, steps: u64, prompt: str, only_tokenize: bool, fast: bool, auto: bool) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError} {
+    let .Some(prepared)=altra.prompt_inspect.raw_prompt(path,"raw",[prompt.clone()]) else{return 2}
+    if prepared.family!=.Tiny{return 2}
+    let ids=prepared.ids.clone()
+    if only_tokenize{print_ids(ids)?;return 0}
+    if !altra.prompt_inspect.fits_legacy_128(prepared,steps){std.sys.Stdio.eprintln("Prompt pre-admission refused: context budget; no truncation or weights mapped.");return 2}
     let data = altra.session.open(path, 64 * 1024 * 1024, 16 * 1024 * 1024)?
     defer {
         let cleanup: Option<()> = try altra.session.close(move data)
@@ -308,11 +318,7 @@ priv fn reference_text(path: str, steps: u64, prompt: str, only_tokenize: bool, 
     }
     altra.reference.validate_model(bytes, header)?
     let vocab = altra.tokenizer.load(bytes, header)?
-    let ids = altra.tokenizer.encode(vocab, prompt)?
-    if only_tokenize {
-        print_ids(ids)?
-        return 0
-    }
+    if !altra.prompt_inspect.matches(prepared,bytes,header){return 2}
     let use_fast = if auto { select_vector(bytes, header, 288) } else { fast }
     let generated = generate(bytes, header, ids, steps, use_fast)?
     let decoded = altra.tokenizer.decode(vocab, generated)?
@@ -440,6 +446,15 @@ priv fn lfm_offload(path:str,steps:u64,gpu_percent:u64,budget_mib:u64,ids:[str])
 priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool, auto: bool, chat: bool, system: str) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.lfm.LfmError, altra.cpu.CpuError, altra.policy.AdmissionError} {
+    let prepared:Option<altra.prompt_inspect.Prepared>=if chat{
+        let msgs=[altra.lfmtokenizer.ChatMessage{role:.System,content:system.clone()},altra.lfmtokenizer.ChatMessage{role:.User,content:prompt.clone()}]
+        altra.prompt_inspect.chat(path,msgs,true,.Dense)
+    }else{altra.prompt_inspect.raw_prompt(path,"raw",[prompt.clone()])}
+    let .Some(pre)=prepared else{std.sys.Stdio.eprintln("LFM prompt pre-admission refused. No weights mapped.");return 2}
+    if pre.family!=.Dense{return 2}
+    let ids=pre.ids.clone()
+    if only_tokenize{print_ids(ids)?;return 0}
+    if !altra.prompt_inspect.fits_legacy_128(pre,steps){std.sys.Stdio.eprintln("LFM prompt pre-admission refused: context budget; no truncation or weights mapped.");return 2}
     let data = altra.session.open(path, 3 * 1024 * 1024 * 1024, 256 * 1024 * 1024)?
     let program = altra.lfm.program_compile(move data)?
     defer {
@@ -453,19 +468,7 @@ priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool, auto: 
         std.sys.Stdio.eprintln("Unsupported LFM vocabulary.")
         return 2
     }
-    let encoded = if chat { altra.lfmtokenizer.encode_simple_chat(tok, system, prompt, true) } else { altra.lfmtokenizer.encode_unicode(tok, prompt, true) }
-    let .Ok(ids) = encoded else {
-        std.sys.Stdio.eprintln("Unsupported prompt or chat template; input must be within the qualified Unicode subset.")
-        return 2
-    }
-    if only_tokenize {
-        print_ids(ids)?
-        return 0
-    }
-    if steps == 0 || steps > 128 || ids.len() == 0 || ids.len() > 128 || ids.len() + steps > 129 {
-        std.sys.Stdio.eprintln("LFM raw-text reference budget exceeds 128 positions.")
-        return 2
-    }
+    if !altra.prompt_inspect.matches(pre,bytes,header){return 2}
     let fast = if auto { select_vector(bytes, header, 2048) } else { true }
     let state = altra.lfm.state_new(128)?
     let logits = Vec.filled<f32>(128000, 0.0)
@@ -711,11 +714,12 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             std.sys.Stdio.eprintln("Unexpected option or invalid positional value. Run altra COMMAND --help; use an absolute path for dash-leading filenames.");return 2
         }
         if !altra.cli_help.server_values_ok(args){
-            std.sys.Stdio.eprintln("Invalid service arguments: use port 0..65535 and connection cap 1..1024. See altra COMMAND --help.");return 2
+            std.sys.Stdio.eprintln("Invalid service arguments: use port 0..65535, connection cap 1..1024 and, for catalog, TTL 100..600000 ms and lazy/startup. See altra COMMAND --help.");return 2
         }
         if args[0]=="cli-contract" && args.len()==1 {std.sys.Stdio.write_out(altra.cli_contract.json(help_text()))?;return 0}
         if args[0]=="serve-local" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-q8a" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_mode(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,.X86Q8Activation)?}}
+        if args[0]=="serve-local-catalog"&&args.len()==7{return altra.http_cli.run_catalog_lifecycle(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,args[6])?}
         if args[0]=="serve-local-qwen" && args.len()==4{return altra.http_cli.run_qwen(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
         if args[0]=="serve-local-moe-compat" && args.len()==4{return altra.http_cli.run_moe_compat(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
         if args[0] == "status" && args.len()==1 {
@@ -784,6 +788,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if (args[0]=="qwen-tokenize" || args[0]=="qwen-token-count" || args[0]=="qwen-tokenize-batch") && args.len()>=4 {return altra.qwentokenizer_cli.encode(args[1],args[2],args[3..args.len()],args[0]=="qwen-token-count",args[0]=="qwen-tokenize-batch")?}
         if args[0]=="smol-detokenize" && args.len()>=3{return altra.smoltokenizer_cli.decode(args[1],args[2],args[3..args.len()])?}
         if args[0]=="qwen-detokenize" && args.len()>=3{return altra.qwentokenizer_cli.decode(args[1],args[2],args[3..args.len()])?}
+        if args[0]=="prompt-inspect" && args.len()>=6{return altra.prompt_inspect.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??8193,args[4],args[5..args.len()])?}
         if args[0]=="tokenizer-info" && args.len()==2{return altra.token_api.describe(args[1])?}
         if args[0]=="token-count-model" && args.len()==3{return altra.token_api.count(args[1],args[2])?}
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
@@ -848,6 +853,16 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             let .Some(profile)=altra.storage.measure(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0)? else {return 2}
             std.sys.Stdio.write_out(altra.storage.format_profile(profile))?
             return 0
+        }
+        if (args[0]=="debug-snapshot"||args[0]=="debug-profile")&&args.len()>=6{
+            let code=altra.debug_snapshot.run(args[1],args[2],std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],args[0]=="debug-profile")?
+            if code!=0{std.sys.Stdio.eprintln("Debug capture refused. Use the exact pinned Tiny artifact, bounded IDs/steps, scalar or fast mode, and qualified hardware identity.")}
+            return code
+        }
+        if args[0]=="debug-replay"&&args.len()>=5{
+            let code=altra.debug_snapshot.replay(args[1],args[2],args[3],args[4..args.len()])?
+            if code!=0{std.sys.Stdio.eprintln("Debug replay refused. Check private snapshot bytes/SHA, exact executable/model/hardware identity and input IDs.")}
+            return code
         }
         if args[0]=="tiny-profile-run" && args.len()>=5 {
             if args[3]!="scalar" && args[3]!="fast" {return 2}
