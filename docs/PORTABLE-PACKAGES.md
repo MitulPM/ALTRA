@@ -37,7 +37,5 @@ claim reproducible compiler output or signatures. Existing model/cache
 files are not touched; uninstalling this portable copy means removing its
 extracted directory. Do not erase model directories implicitly.
 
-Actual Linux x64 two-archive same-binary reproducibility and fresh
-installed TinyStories exact token generation passed; desktop hosted
-checks separately qualify each build. Windows ARM64/macOS x64 remain
+Actual Linux x64, [Mac ARM64](https://github.com/MitulPM/ALTRA/actions/runs/52922609684) and [Windows x64](https://github.com/MitulPM/ALTRA/actions/runs/52922609682) two-archive same-binary reproducibility and fresh installed TinyStories exact token generation passed; Linux ARM64 previously passed native tar archive qualification. Windows ARM64/macOS x64 remain
 unqualified. No package-manager, GPU installation or release claim.

@@ -1,10 +1,25 @@
 namespace altra.gpu
 
-/// Optional Linux OpenCL ICD (64-bit ABI), cross-platform GPU paths unqualified, never selected as a CPU fallback.
+/// Optional native OpenCL loader (64-bit ABI), never a CPU fallback.
+/// Handle wrappers lower to C pointer slots, not platform-dependent C long.
+/// NULL from an OS loader is represented as .None.
+@repr(transparent) @derive(Copy)
+pub struct LoaderHandle { priv raw:u64 }
 pub extern service Loader {
-    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
-    fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
-    fn close(handle: u64) -> i32 = "dlclose"
+    @target(os: "linux", os: "macos")
+    fn open(path:std.ffi.CStr,flags:i32)->Option<LoaderHandle> = "dlopen"
+    @target(os: "linux", os: "macos")
+    fn symbol(handle:LoaderHandle,name:std.ffi.CStr)->Option<LoaderHandle> = "dlsym"
+    @target(os: "linux", os: "macos")
+    fn close(handle:LoaderHandle)->i32 = "dlclose"
+    // HMODULE LoadLibraryExA(LPCSTR, HANDLE, DWORD); FARPROC
+    // GetProcAddress(HMODULE, LPCSTR); BOOL FreeLibrary(HMODULE).
+    @target(os: "windows")
+    fn win_open(path:std.ffi.CStr,file:Option<LoaderHandle>,flags:u32)->Option<LoaderHandle> = "LoadLibraryExA"
+    @target(os: "windows")
+    fn win_symbol(handle:LoaderHandle,name:std.ffi.CStr)->Option<LoaderHandle> = "GetProcAddress"
+    @target(os: "windows")
+    fn win_close(handle:LoaderHandle)->i32 = "FreeLibrary"
 }
 
 pub extern service CL {
@@ -54,16 +69,61 @@ pub struct Probe {
     pub devices: u32
 }
 
-// Every POSIX loader primitive must be compile-time target gated, not
-// just dlopen. Windows IR may still emit unreachable-to-users cleanup
-// and symbol helpers; guards keep unsupported targets free of POSIX imports.
+// Keep each import behind the compiler target intrinsic so unrelated
+// OS builds neither resolve nor call it. Native desktop adapters are
+// source support only until their actual device paths are qualified.
+// Restrict Windows to x64 and macOS to ARM64 initially.
+pub fn loader_supported()->bool {
+    match std.os.target(){
+        .Linux=>true
+        .Windows=>std.os.host_cpu() is .X86_64
+        .MacOs=>std.os.host_cpu() is .Aarch64
+        .Wasm=>false
+    }
+}
+priv fn loader_open()->u64 needs {Loader} {
+    let handle:Option<LoaderHandle>=match std.os.target(){
+        .Linux=>Loader.open(c"libOpenCL.so.1",2)
+        .Windows=>{
+            if !(std.os.host_cpu() is .X86_64){return 0}
+            // LOAD_LIBRARY_SEARCH_SYSTEM32, no fallback to current dir,
+            // application dir or PATH; no user-supplied DLL filename.
+            Loader.win_open(c"OpenCL.dll",.None,0x800u32)
+        }
+        .MacOs=>{
+            if !(std.os.host_cpu() is .Aarch64){return 0}
+            // Fixed Apple system framework, RTLD_NOW | RTLD_LOCAL (2|4).
+            // This does not trust arbitrary third-party framework paths.
+            Loader.open(c"/System/Library/Frameworks/OpenCL.framework/OpenCL",6)
+        }
+        .Wasm=>.None
+    }
+    if handle is .Some(h){h.raw}else{0}
+}
 priv fn loader_symbol(handle:u64,name:std.ffi.CStr)->u64 needs {Loader} {
-    if !std.os.linux(){return 0}
-    Loader.symbol(handle,name)
+    if handle==0{return 0}
+    let h=LoaderHandle{raw:handle}
+    let result:Option<LoaderHandle>=match std.os.target(){
+        .Linux=>Loader.symbol(h,name)
+        .Windows=>{if !(std.os.host_cpu() is .X86_64){return 0};Loader.win_symbol(h,name)}
+        .MacOs=>{if !(std.os.host_cpu() is .Aarch64){return 0};Loader.symbol(h,name)}
+        .Wasm=>.None
+    }
+    if result is .Some(p){p.raw}else{0}
 }
 priv fn loader_close(handle:u64)->i32 needs {Loader} {
-    if !std.os.linux(){return -1}
-    Loader.close(handle)
+    if handle==0{return -1}
+    let h=LoaderHandle{raw:handle}
+    match std.os.target(){
+        .Linux=>Loader.close(h)
+        .Windows=>{
+            if !(std.os.host_cpu() is .X86_64){return -1}
+            // Win32 BOOL is nonzero success, normalize to POSIX zero success.
+            if Loader.win_close(h)!=0{0}else{-1}
+        }
+        .MacOs=>{if !(std.os.host_cpu() is .Aarch64){return -1};Loader.close(h)}
+        .Wasm=>-1
+    }
 }
 priv fn inspect(handle: u64) -> Probe needs { Loader, CL } {
     let platform_fn = loader_symbol(handle, c"clGetPlatformIDs")
@@ -109,8 +169,8 @@ priv fn inspect(handle: u64) -> Probe needs { Loader, CL } {
 }
 
 pub fn probe() -> Probe needs { Loader, CL } {
-    if !std.os.linux(){return Probe {state:.UnsupportedTarget,platforms:0,devices:0}}
-    let handle = Loader.open(c"libOpenCL.so.1", 2)
+    if !loader_supported(){return Probe {state:.UnsupportedTarget,platforms:0,devices:0}}
+    let handle = loader_open()
     if handle == 0 {
         return Probe { state: .LoaderMissing, platforms: 0, devices: 0 }
     }
@@ -159,8 +219,8 @@ pub enum KernelError {
 }
 
 priv fn open_checked()->u64 needs {Loader} fails {KernelError} {
-    if !std.os.linux(){fail .UnsupportedTarget}
-    let handle=Loader.open(c"libOpenCL.so.1",2)
+    if !loader_supported(){fail .UnsupportedTarget}
+    let handle=loader_open()
     if handle==0{fail .LoaderMissing}
     handle
 }

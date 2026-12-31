@@ -65,6 +65,11 @@ jobs:
           if ($d.status -ne "observed" -or $d.method -ne "windows-physical-commit-virtual" -or $d.total_bytes -le 0 -or $d.available_bytes -lt 0 -or $d.available_bytes -gt $d.total_bytes -or $d.admission_upper_bound_bytes -lt 0 -or $d.admission_upper_bound_bytes -gt $d.available_bytes -or $d.runtime_admitted -ne $false -or $d.reservation_guaranteed -ne $false) {
             throw "Invalid observation"
           }
+          $doctor = & $bin doctor --json
+          if ($LASTEXITCODE -ne 0) { throw "Native doctor failed" }
+          $doctor | Write-Output
+          $diag = $doctor | ConvertFrom-Json
+          if ($diag.host.target_os -ne "windows" -or $diag.opencl.execution_tested -ne $false) { throw "Invalid capability observation" }
           $model = Join-Path $env:RUNNER_TEMP "stories15M-q8_0.gguf"
           curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o $model
           if ($LASTEXITCODE -ne 0) { throw "Official model download failed" }

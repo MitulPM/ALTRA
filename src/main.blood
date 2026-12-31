@@ -52,6 +52,21 @@ Usage:
   altra logit-compare <reference logits> <candidate logits> <vocabulary-size>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
   altra sample-ids <tiny|lfm> <model> <steps> <options and IDs...> (see sample-ids-help)
+  altra profiles-init <new private registry dir>
+  altra profiles-create <dir> <name> <exact|fast|quiet>
+  altra profiles-list <dir>
+  altra profiles-show <dir> <name> [revision]
+  altra profiles-history <dir> <name>
+  altra profiles-import <dir> <new-name> <absolute profile-file>
+  altra profiles-edit <dir> <name> <current-revision-sha> <absolute profile-file>
+  altra profiles-clone <dir> <name> <current-revision-sha> <new-name>
+  altra profiles-export <dir> <name> <current-revision-sha> <new profile-file>
+  altra profiles-remove <dir> <name> <current-revision-sha>
+  altra profiles-rollback <dir> <name> <current-revision-sha> <historical-revision>
+  altra profiles-backup <dir> <new private dir>
+  altra profiles-restore <backup-dir> <new private dir>
+  altra profiles-effective <dir> <name> <current-revision-sha> <generate options...>
+  altra generate --named-profile <dir> <name> <current-revision-sha> <generate options...>
   altra config-example <exact|fast|quiet>
   altra config-save <exact|fast|quiet> <new .altra-profile>
   altra config-show <profile>
@@ -63,6 +78,8 @@ Usage:
   altra tiny-profile-run <model> <steps> <scalar|fast> <ids...>
   altra power-profile
   altra calibrate
+  altra calibrate-certificate <model> <expected SHA> <new absolute .altra-calibration.json>
+  altra check-calibration <certificate> <model>
   altra gpu-probe
   altra gpu-qualify
   altra gpu-model-probe <model.gguf>
@@ -671,12 +688,13 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="constrain-json" && args.len()>=5{return altra.constraint_cli.json(args[1],args[2],args[3..args.len()])?}
         if args[0]=="logit-compare" && args.len()==4{return altra.logit_eval.run(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="score" && args.len()>=4{return altra.scoring.run(args[1],args[2..args.len()])?}
+        if args[0].starts_with("profiles-"){return altra.profile_registry.run(args[0],args[1..args.len()])?}
         if args[0]=="config-save" && args.len()==3{return altra.profile_store.save_preset(args[1],args[2])?}
         if args[0]=="config-show" && args.len()==2{return altra.profile_store.show(args[1])?}
         if args[0]=="config-clone" && args.len()==3{return altra.profile_store.clone_profile(args[1],args[2])?}
         if args[0]=="config-example" && args.len()==2{let .Some(p)=altra.config_file.preset(args[1]) else{return 2}; std.sys.Stdio.write_out(p)?;return 0}
         if args[0]=="generate" {
-            let .Some(expanded)=altra.config_file.load_args(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid or unreadable ALTRA profile.");return 2}
+            let .Some(expanded)=altra.profile_registry.expand(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid or unreadable ALTRA profile.");return 2}
             let .Some(cfg)=altra.unified.parse(expanded) else{std.sys.Stdio.eprintln("Invalid generate arguments; see help. Only explicit CPU modes are accepted.");return 2}
             return altra.unified.generate(cfg)?
         }
@@ -741,6 +759,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return altra.batch_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[5..args.len()],args[4]=="fast")?
         }
         if args[0]=="power-profile" && args.len()==1 {std.sys.Stdio.write_out(altra.power.format_sample(altra.power.sample()))?; return 0}
+        if args[0]=="calibrate-certificate"&&args.len()==4{return altra.calibration_certificate.create(args[1],args[2],args[3])?}
+        if args[0]=="check-calibration"&&args.len()==3{return altra.calibration_certificate.check(args[1],args[2])?}
         if args[0] == "calibrate" && args.len() == 1 {
             if altra.host.measure_memory_read(8 * 1024 * 1024, 5) is .Some(r) {
                 std.sys.Stdio.write_out(altra.host.format_calibration(r))?

@@ -1,0 +1,450 @@
+namespace altra.profile_registry
+
+// Explicit private POSIX registry, append-only canonical records. One global
+// sequence + kernel no-replace publication serializes all names without a
+// crash-stale lock or mutable head file. User chooses the storage directory.
+// This is integrity checking, not authenticity against its owning user.
+priv const MARKER:str="ALTRA_NAMED_PROFILES_V1\n"
+priv const ZERO:str="0000000000000000000000000000000000000000000000000000000000000000"
+priv const MAX_RECORDS:u64=1024
+priv const MAX_WIRE:u64=4096
+priv struct Anchor {root:std.sys.Stat,stage:std.sys.Stat}
+pub struct Record {
+    seq:u64
+    name:str
+    revision:u64
+    global_parent:str
+    name_parent:str
+    status:str
+    config:str
+}
+priv struct State {anchor:Anchor,rows:Vec<Record>}
+priv struct Publication {digest:str,durable:bool,clean:bool}
+
+pub fn valid_name(n:str)->bool{
+    if n.len()==0||n.len()>48{return false}
+    for i in 0..n.len(){
+        let b=n.byte(i)
+        if !((b>=97&&b<=122)||(b>=48&&b<=57)||(i>0&&(b==45||b==95))){return false}
+    }
+    true
+}
+priv fn posix_path(p:str)->bool needs {std.sys.Fs}{
+    if std.os.target() is .Windows||!altra.model_catalog.valid_path(p){return false}
+    for i in 1..p.len(){
+        if p.byte(i)==47 {
+            let .Ok(st)=try std.sys.Fs.lstat(p[0..i]) else{return false}
+            if st.kind!=.Dir{return false}
+        }
+    }
+    true
+}
+priv fn outside_registry_tree(p:str)->bool needs {std.sys.Fs}{
+    if !posix_path(p){return false}
+    for i in 1..p.len(){
+        if p.byte(i)==47 {
+            let ancestor=p[0..i]
+            // Explicit marker detection even if corrupt or not private.
+            // Do not allow unrelated file/registry creation inside this tree.
+            let mark=try std.sys.Fs.lstat(std.path.join(ancestor,"ALTRA-PROFILES"))
+            if mark.is_ok(){return false}
+            if mark is .Err(e){if e.kind!=.NotFound{return false}}
+        }
+    }
+    true
+}
+priv fn private_dir(p:str)->Option<std.sys.Stat> needs {std.sys.Fs}{
+    if !posix_path(p){return .None}
+    let .Ok(st)=try std.sys.Fs.lstat(p) else{return .None}
+    if st.kind!=.Dir||(st.mode&63)!=0{return .None}
+    .Some(st)
+}
+priv fn same(a:std.sys.Stat,b:std.sys.Stat)->bool{
+    a.kind==.Dir&&b.kind==.Dir&&a.dev==b.dev&&a.inode==b.inode&&a.inode_hi==b.inode_hi&&(b.mode&63)==0
+}
+priv fn stage_path(dir:str)->str {std.path.join(dir,"staging")}
+priv fn marker_path(dir:str)->str {std.path.join(dir,"ALTRA-PROFILES")}
+priv fn seal_path(dir:str)->str {std.path.join(stage_path(dir),"BACKUP-COMPLETE")}
+priv fn unsealed(dir:str)->bool needs {std.sys.Fs}{
+    match (try std.sys.Fs.lstat(seal_path(dir))){.Ok(_)=>false,.Err(e)=>e.kind==.NotFound}
+}
+priv fn file_path(dir:str,seq:u64)->str {std.path.join(dir,"record-${seq}.altra-revision")}
+priv fn read_private(path:str,limit:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>limit||(st.mode&63)!=0{return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(move raw)
+}
+priv fn anchor(dir:str)->Option<Anchor> needs {std.sys.Fs}{
+    let .Some(root)=private_dir(dir) else{return .None}
+    let .Some(stage)=private_dir(stage_path(dir)) else{return .None}
+    let .Some(mark)=read_private(marker_path(dir),64) else{return .None}
+    if mark!=std.bytes.of_str(MARKER){return .None}
+    let .Some(after)=private_dir(dir) else{return .None}
+    if !same(root,after){return .None}
+    .Some(Anchor{root:root,stage:stage})
+}
+priv fn same_anchor(a:Anchor,b:Anchor)->bool{same(a.root,b.root)&&same(a.stage,b.stage)}
+pub fn initialize(dir:str)->bool needs {std.sys.Fs}{
+    if !outside_registry_tree(dir){return false}
+    let .Some(parent)=std.path.parent_view(dir) else{return false}
+    let .Ok(before)=try std.sys.Fs.lstat(parent) else{return false}
+    if before.kind!=.Dir||(before.mode&18)!=0{return false}
+    match (try std.sys.Fs.lstat(dir)){.Ok(_)=>return false,.Err(e)=>{if e.kind!=.NotFound{return false}}}
+    if (try std.sys.Fs.create_dir_mode(dir,448)).is_err(){return false}
+    let .Some(created)=private_dir(dir) else{return false}
+    let .Ok(st)=try std.sys.Fs.lstat(parent) else{return false}
+    if st.kind!=.Dir||st.dev!=before.dev||st.inode!=before.inode||st.inode_hi!=before.inode_hi||(st.mode&18)!=0{return false}
+    if (try std.sys.Fs.create_dir_mode(stage_path(dir),448)).is_err(){return false}
+    let .Ok(fd)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(marker_path(dir)),.CreateNew,384) else{return false}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(MARKER))).is_err()||
+       (try std.sys.Fs.sync(fd,.Stable)).is_err()||
+       (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_err()||
+       (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))).is_err(){return false}
+    let .Some(now)=anchor(dir) else{return false}
+    same(created,now.root)
+}
+priv fn render(r:Record)->str {
+    "{\"schema\":1,\"sequence\":${r.seq},\"name\":${std.json.encode(r.name)},\"revision\":${r.revision},\"global_parent_sha256\":${std.json.encode(r.global_parent)},\"previous_revision_sha256\":${std.json.encode(r.name_parent)},\"status\":${std.json.encode(r.status)},\"profile\":${std.json.encode(r.config)}}\n"
+}
+priv fn digest(r:Record)->str {std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(render(r))))}
+priv fn field(v:std.json.Value,k:str)->Option<str>{
+    let .Ok(f)=try v.get(k) else{return .None}
+    f.as_str()
+}
+priv fn number(v:std.json.Value,k:str)->Option<u64>{
+    let .Ok(f)=try v.get(k) else{return .None}
+    f.as_u64()
+}
+priv fn parse(raw:[u8])->Option<Record>{
+    if raw.len()==0||raw.len()>MAX_WIRE{return .None}
+    let .Ok(v)=try std.json.Value.parse_bytes(raw) else{return .None}
+    let .Some(seq)=number(v,"sequence") else{return .None}
+    let .Some(name)=field(v,"name") else{return .None}
+    let .Some(rev)=number(v,"revision") else{return .None}
+    let .Some(gp)=field(v,"global_parent_sha256") else{return .None}
+    let .Some(np)=field(v,"previous_revision_sha256") else{return .None}
+    let .Some(status)=field(v,"status") else{return .None}
+    let .Some(config)=field(v,"profile") else{return .None}
+    if seq==0||seq>MAX_RECORDS||rev==0||rev>seq||!valid_name(name)||
+       !altra.local_artifact.valid_sha(gp)||!altra.local_artifact.valid_sha(np){return .None}
+    if status=="active" {
+        let .Some(p)=altra.config_file.parse(config) else{return .None}
+        if altra.profile_store.canonical(p)!=config{return .None}
+    }else if status!="removed"||!config.is_empty(){return .None}
+    let r=Record{seq:seq,name:move name,revision:rev,global_parent:move gp,name_parent:move np,status:move status,config:move config}
+    if raw!=std.bytes.of_str(render(r)){return .None}
+    .Some(move r)
+}
+priv fn latest(rows:[Record],name:str)->Option<u64>{
+    let found:Option<u64>=.None
+    for i in 0..rows.len(){if rows[i].name==name{found=.Some(i)}}
+    found
+}
+priv fn head(rows:[Record])->str {
+    if rows.len()==0{ZERO}else{digest(rows[rows.len()-1])}
+}
+priv fn valid_next(rows:[Record],r:Record)->bool{
+    if r.seq!=rows.len()+1||r.global_parent!=head(rows){return false}
+    if latest(rows,r.name) is .Some(i) {
+        let prev=rows[i]
+        return r.revision==prev.revision+1&&r.name_parent==digest(prev)&&
+            !(r.status=="removed"&&prev.status=="removed")
+    }
+    r.revision==1&&r.name_parent==ZERO&&r.status=="active"
+}
+priv fn load(dir:str)->Option<State> needs {std.sys.Fs}{
+    let .Some(before)=anchor(dir) else{return .None}
+    let .Ok(entries)=try std.sys.Fs.list(dir) else{return .None}
+    // No unrecognized root entries allowed. Every expected numeric record
+    // must exist contiguously and validate. Staging is isolated from the log.
+    if entries.len()<2||entries.len()>MAX_RECORDS+2{return .None}
+    let count=entries.len()-2
+    let rows=Vec.with_capacity<Record>(count)
+    for i in 1..count+1{
+        let .Some(raw)=read_private(file_path(dir,i),MAX_WIRE) else{return .None}
+        let .Some(r)=parse(raw) else{return .None}
+        if !valid_next(rows,r){return .None}
+        rows.push(move r)
+    }
+    let .Some(after)=anchor(dir) else{return .None}
+    let .Ok(seen)=try std.sys.Fs.list(dir) else{return .None}
+    if !same_anchor(before,after)||seen.len()!=entries.len(){return .None}
+    .Some(State{anchor:after,rows:move rows})
+}
+priv fn publish(dir:str,s:State,r:Record)->Option<Publication> needs {std.sys.Fs}{
+    if s.rows.len()>=MAX_RECORDS||!valid_next(s.rows,r)||!unsealed(dir){return .None}
+    let target=file_path(dir,r.seq)
+    let raw=render(r)
+    if parse(std.bytes.of_str(raw)).is_none(){return .None}
+    let .Ok(temp)=try std.sys.AtomicFile.create(std.path.join(stage_path(dir),"pending"),384) else{return .None}
+    let (path,fd)=std.sys.AtomicFile.into_parts(move temp)
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let linked=false
+    defer{if !linked{let _:Option<()>=try std.sys.Fs.remove_os(path)}}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(raw))).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return .None}
+    let .Ok(written)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if written.kind!=.File||written.len!=raw.len()||(written.mode&63)!=0||(try std.sys.Fs.stat_os(path))!=.Ok(written){return .None}
+    let .Ok(readback)=try std.sys.Fs.open_os(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move readback)}
+    if (try std.sys.Fs.stat_fd(readback))!=.Ok(written)||(try std.sys.Fs.read_exact_at(readback,0,raw.len()))!=.Ok(std.bytes.of_str(raw)){return .None}
+    let .Some(now)=anchor(dir) else{return .None}
+    let .Ok(entries)=try std.sys.Fs.list(dir) else{return .None}
+    if !same_anchor(s.anchor,now)||entries.len()!=s.rows.len()+2||!unsealed(dir){return .None}
+    // Contending writers use same next sequence; exactly one link wins.
+    if (try std.sys.Fs.link_os(path,std.path.OsPath.from_str(target))).is_err(){return .None}
+    linked=true
+    let clean:Option<()>=try std.sys.Fs.remove_os(path)
+    let durable:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+    let stage_sync:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage_path(dir)))
+    .Some(Publication{digest:digest(r),durable:durable.is_some()&&stage_sync.is_some(),clean:clean.is_some()})
+}
+priv fn new_record(s:State,name:str,expected:Option<str>,config:str,status:str)->Option<Record>{
+    if !valid_name(name){return .None}
+    let revision:u64=1
+    let np=ZERO
+    if latest(s.rows,name) is .Some(i) {
+        let prev=s.rows[i]
+        let .Some(sha)=expected else{return .None}
+        if digest(prev)!=sha{return .None}
+        revision=prev.revision+1
+        np=digest(prev)
+        if prev.status=="removed"&&status=="removed"{return .None}
+    }else if expected.is_some()||status!="active"{return .None}
+    .Some(Record{seq:s.rows.len()+1,name:name.clone(),revision:revision,global_parent:head(s.rows),name_parent:move np,status:status.clone(),config:config.clone()})
+}
+priv fn receipt(dir:str,s:State,name:str,expected:Option<str>,config:str,status:str)->Option<str> needs {std.sys.Fs}{
+    let .Some(r)=new_record(s,name,expected,config,status) else{return .None}
+    let .Some(p)=publish(dir,s,r) else{return .None}
+    .Some("{\"schema\":1,\"name\":${std.json.encode(name)},\"sequence\":${r.seq},\"revision\":${r.revision},\"revision_sha256\":${std.json.encode(p.digest)},\"status\":${std.json.encode(status)},\"durable\":${p.durable},\"temporary_clean\":${p.clean}}\n")
+}
+priv fn record_json(r:Record)->str {
+    "{\"revision_sha256\":${std.json.encode(digest(r))},\"record\":${render(r).trim()}}"
+}
+priv fn latest_active(s:State,name:str,expected:str)->Option<altra.config_file.Profile>{
+    let .Some(i)=latest(s.rows,name) else{return .None}
+    let r=s.rows[i]
+    if r.status!="active"||digest(r)!=expected{return .None}
+    altra.config_file.parse(r.config)
+}
+pub fn resolve(dir:str,name:str,expected:str)->Option<altra.config_file.Profile> needs {std.sys.Fs}{
+    if !valid_name(name)||!altra.local_artifact.valid_sha(expected){return .None}
+    let .Some(s)=load(dir) else{return .None}
+    latest_active(s,name,expected)
+}
+pub fn expand(args:[str])->Option<Vec<str>> needs {std.sys.Fs}{
+    if args.len()>=4&&args[0]=="--named-profile"{
+        let .Some(p)=resolve(args[1],args[2],args[3]) else{return .None}
+        return .Some(altra.config_file.merge(p,args[4..args.len()]))
+    }
+    altra.config_file.load_args(args)
+}
+priv fn explicit(args:[str],key:str)->bool {
+    let i:u64=0
+    while i<args.len(){
+        if args[i]=="--ids"{break}
+        if args[i]==key{return true}
+        i+=2
+    }
+    false
+}
+priv fn origin(args:[str],key:str,saved:bool)->str{
+    if explicit(args,key){"explicit-cli"}else if saved{"named-profile"}else{"ordinary-default"}
+}
+priv fn effective(dir:str,name:str,expected:str,args:[str])->Option<str> needs {std.sys.Fs}{
+    let .Some(p)=resolve(dir,name,expected) else{return .None}
+    let .Some(c)=altra.unified.parse(altra.config_file.merge(p,args)) else{return .None}
+    let mode=match c.mode{.Scalar=>"scalar",.Fast=>"fast",.Fused=>"fused",.Q8Activation=>"q8a",.Compat=>"compat",.Q8Zen4=>"q8zen4"}
+    .Some("{\"schema\":1,\"name\":${std.json.encode(name)},\"revision_sha256\":${std.json.encode(expected)},\"context\":${c.context},\"threads_requested\":${c.workers},\"max_tokens\":${c.steps},\"mode\":${std.json.encode(mode)},\"source\":{\"context\":${std.json.encode(origin(args,"--context",p.context.is_some()))},\"threads\":${std.json.encode(origin(args,"--threads",p.threads.is_some()))},\"max_tokens\":${std.json.encode(origin(args,"--max-tokens",p.steps.is_some()))},\"mode\":${std.json.encode(origin(args,"--mode",p.mode.is_some()))}},\"model_loaded\":false,\"runtime_admitted\":false,\"precedence\":\"explicit-cli > named-profile > ordinary-default\"}\n")
+}
+priv fn seal_text(s:State)->str {
+    "ALTRA_PROFILE_BACKUP_V1\nrecords=${s.rows.len()}\nhead_sha256=${head(s.rows)}\n"
+}
+priv fn sealed(dir:str,s:State)->bool needs {std.sys.Fs}{
+    let .Some(b)=read_private(seal_path(dir),256) else{return false}
+    b==std.bytes.of_str(seal_text(s))
+}
+priv fn write_seal(dir:str,s:State)->bool needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(seal_path(dir)),.CreateNew,384) else{return false}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(seal_text(s)))).is_err()||
+       (try std.sys.Fs.sync(fd,.Stable)).is_err()||
+       (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage_path(dir)))).is_err(){return false}
+    let .Some(now)=load(dir) else{return false}
+    same_anchor(s.anchor,now.anchor)&&head(now.rows)==head(s.rows)&&now.rows.len()==s.rows.len()&&sealed(dir,now)
+}
+priv fn copy_registry(source:str,dest:str,restoring:bool)->Option<str> needs {std.sys.Fs}{
+    let .Some(src)=load(source) else{return .None}
+    if restoring{if !sealed(source,src){return .None}}
+    else if !unsealed(source)&&!sealed(source,src){return .None}
+    if !initialize(dest){return .None}
+    let .Some(target)=load(dest) else{return .None}
+    for r in src.rows{
+        let .Some(proof)=publish(dest,target,r) else{return .None}
+        if !proof.durable||!proof.clean{return .None}
+        let .Some(cloned)=parse(std.bytes.of_str(render(r))) else{return .None}
+        target.rows.push(move cloned)
+    }
+    let .Some(verify)=load(dest) else{return .None}
+    let h=head(src.rows)
+    if head(verify.rows)!=h||verify.rows.len()!=src.rows.len(){return .None}
+    if !restoring&&!write_seal(dest,verify){return .None}
+    .Some("{\"schema\":1,\"copied_records\":${verify.rows.len()},\"snapshot_head_sha256\":${std.json.encode(h)},\"source_unchanged_by_operation\":true,\"destination_new\":true}\n")
+}
+pub fn run(command:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.sys.IoError}{
+    if command=="profiles-init"&&args.len()==1 {
+        if !initialize(args[0]){return 2}
+        std.sys.Stdio.write_out("{\"schema\":1,\"created_private_registry\":true}\n")?;return 0
+    }
+    if (command=="profiles-backup"||command=="profiles-restore")&&args.len()==2{
+        let .Some(out)=copy_registry(args[0],args[1],command=="profiles-restore") else{return 2}
+        std.sys.Stdio.write_out(out)?;return 0
+    }
+    if args.len()<1{return 2}
+    let .Some(s)=load(args[0]) else{std.sys.Stdio.eprintln("Profile registry invalid, changed, unreadable or not private.");return 2}
+    let dir=args[0]
+    if command=="profiles-list"&&args.len()==1 {
+        let names=Vec.new<str>()
+        for r in s.rows{if !names.contains(r.name){names.push(r.name.clone())}}
+        names.sort()
+        let out="["
+        for i in 0..names.len(){
+            let .Some(j)=latest(s.rows,names[i]) else{return 2}
+            if i>0{out.push(",")}
+            out.push(record_json(s.rows[j]))
+        }
+        out.push("]\n");std.sys.Stdio.write_out(out)?;return 0
+    }
+    if args.len()<2||!valid_name(args[1]){return 2}
+    let name=args[1]
+    if command=="profiles-history"&&args.len()==2{
+        let out="["
+        let first=true
+        for r in s.rows{if r.name==name{if !first{out.push(",")};first=false;out.push(record_json(r))}}
+        if first{return 2}
+        out.push("]\n");std.sys.Stdio.write_out(out)?;return 0
+    }
+    if command=="profiles-show"&&(args.len()==2||args.len()==3){
+        let chosen=latest(s.rows,name)
+        if args.len()==3{
+            let .Some(rev):Option<u64>=try std.num.parse_u64(args[2]) else{return 2}
+            chosen=.None
+            for i in 0..s.rows.len(){if s.rows[i].name==name&&s.rows[i].revision==rev{chosen=.Some(i)}}
+        }
+        let .Some(i)=chosen else{return 2}
+        std.sys.Stdio.write_out("${record_json(s.rows[i])}\n")?;return 0
+    }
+    if command=="profiles-effective"&&args.len()>3{
+        let .Some(out)=effective(dir,name,args[2],args[3..args.len()]) else{return 2}
+        std.sys.Stdio.write_out(out)?;return 0
+    }
+    if command=="profiles-export"&&args.len()==4{
+        if !outside_registry_tree(args[3]){return 2}
+        let .Some(p)=latest_active(s,name,args[2]) else{return 2}
+        return altra.profile_store.publish(args[3],p)?
+    }
+    let output:Option<str>=.None
+    if command=="profiles-create"&&args.len()==3 {
+        let .Some(preset)=altra.config_file.preset(args[2]) else{return 2}
+        let .Some(p)=altra.config_file.parse(preset) else{return 2}
+        output=receipt(dir,s,name,.None,altra.profile_store.canonical(p),"active")
+    }else if command=="profiles-import"&&args.len()==3{
+        if !posix_path(args[2]){return 2}
+        let .Some(p)=altra.config_file.read(args[2]) else{return 2}
+        output=receipt(dir,s,name,.None,altra.profile_store.canonical(p),"active")
+    }else if command=="profiles-edit"&&args.len()==4{
+        if !posix_path(args[3]){return 2}
+        let .Some(_)=latest_active(s,name,args[2]) else{return 2}
+        let .Some(p)=altra.config_file.read(args[3]) else{return 2}
+        output=receipt(dir,s,name,.Some(args[2].clone()),altra.profile_store.canonical(p),"active")
+    }else if command=="profiles-clone"&&args.len()==4{
+        let .Some(p)=latest_active(s,name,args[2]) else{return 2}
+        output=receipt(dir,s,args[3],.None,altra.profile_store.canonical(p),"active")
+    }else if command=="profiles-remove"&&args.len()==3{
+        let .Some(_)=latest_active(s,name,args[2]) else{return 2}
+        output=receipt(dir,s,name,.Some(args[2].clone()),"","removed")
+    }else if command=="profiles-rollback"&&args.len()==4{
+        let .Some(rev):Option<u64>=try std.num.parse_u64(args[3]) else{return 2}
+        for i in 0..s.rows.len(){
+            let target=s.rows[i]
+            if target.name==name&&target.revision==rev&&target.status=="active"{
+                output=receipt(dir,s,name,.Some(args[2].clone()),target.config,"active")
+                break
+            }
+        }
+    }else{return 2}
+    let .Some(out)=output else{std.sys.Stdio.eprintln("Profile publication refused: stale revision, existing name, invalid target or concurrent update. Re-read current history.");return 2}
+    std.sys.Stdio.write_out(out)?
+    let result=std.json.Cursor.new(std.bytes.of_str(out))
+    let .Ok(durable)=try result.field("durable") else{return 2}
+    let .Ok(clean)=try result.field("temporary_clean") else{return 2}
+    if (try durable.as_bool())==.Ok(true)&&(try clean.as_bool())==.Ok(true){0}else{2}
+}
+
+test "named profiles hash-chain stale edit tombstone rollback and backup preserve exact history"{
+    provide {std.sys.Host}{
+        let base=std.test.TempDir.new()?
+        defer{std.test.TempDir.close_quiet(move base)}
+        let dir=base.join("profiles")?
+        let backup=base.join("backup")?
+        assert initialize(dir)
+        assert !initialize(dir)
+        assert !initialize(std.path.join(dir,"nested"))
+        let .Some(s)=load(dir) else{assert false;return}
+        let .Some(r)=new_record(s,"work",.None,"ALTRA_PROFILE_V1\nmode=scalar\nthreads=1\n","active") else{assert false;return}
+        let .Some(p)=publish(dir,s,r) else{assert false;return}
+        assert p.durable&&p.clean
+        let sha=p.digest.clone()
+        // Same expected state and sequence cannot publish twice.
+        assert publish(dir,s,r).is_none()
+        let .Some(s2)=load(dir) else{assert false;return}
+        assert s2.rows.len()==1&&head(s2.rows)==sha
+        assert new_record(s2,"work",.Some(ZERO),"ALTRA_PROFILE_V1\n","active").is_none()
+        assert new_record(s2,"work",.None,"ALTRA_PROFILE_V1\n","active").is_none()
+        let .Some(t)=new_record(s2,"work",.Some(sha.clone()),"","removed") else{assert false;return}
+        let .Some(tomb)=publish(dir,s2,t) else{assert false;return}
+        assert resolve(dir,"work",tomb.digest).is_none()
+        assert resolve(dir,"work",sha).is_none()
+        let .Some(s3)=load(dir) else{assert false;return}
+        let .Some(restore)=new_record(s3,"work",.Some(tomb.digest.clone()),s3.rows[0].config,"active") else{assert false;return}
+        let .Some(restored)=publish(dir,s3,restore) else{assert false;return}
+        assert restored.durable&&restored.clean
+        let .Some(p2)=resolve(dir,"work",restored.digest) else{assert false;return}
+        assert p2.mode==.Some("scalar")&&p2.threads==.Some(1)
+        let .Some(s4)=load(dir) else{assert false;return}
+        assert s4.rows.len()==3&&s4.rows[0].revision==1&&s4.rows[2].revision==3
+        assert s4.rows[2].name_parent==tomb.digest
+        assert copy_registry(dir,backup,false).is_some()
+        let .Some(copied)=load(backup) else{assert false;return}
+        assert head(copied.rows)==head(s4.rows)&&copied.rows.len()==3
+        assert !outside_registry_tree(std.path.join(dir,"export.altra-profile"))
+        assert copy_registry(dir,std.path.join(dir,"bad"),false).is_none()
+        let restored_dir=base.join("restored")?
+        assert copy_registry(dir,restored_dir,true).is_none()
+        assert copy_registry(backup,restored_dir,true).is_some()
+        assert sealed(backup,copied)
+        assert !unsealed(backup)
+        let .Some(state_after)=load(restored_dir) else{assert false;return}
+        assert head(state_after.rows)==head(s4.rows)&&unsealed(restored_dir)
+        // Missing/gapped extra filename corrupts registry; no fallback.
+        let wrong=std.path.join(dir,"not-a-revision")
+        std.sys.Fs.write_durable(wrong,[42u8],.Stable)?
+        assert load(dir).is_none()
+    }
+}
+test "named registry record rejects tampered contents or noncanonical profile"{
+    let rows=Vec.new<Record>()
+    let r=Record{seq:1,name:"test",revision:1,global_parent:ZERO,name_parent:ZERO,status:"active",config:"ALTRA_PROFILE_V1\nmode=scalar\n"}
+    assert valid_next(rows,r)
+    assert parse(std.bytes.of_str(render(r))).is_some()
+    r.config="ALTRA_PROFILE_V1\n#not a canonical persisted field\n"
+    assert parse(std.bytes.of_str(render(r))).is_none()
+    r.config="ALTRA_PROFILE_V1\nsecret=42\n"
+    assert parse(std.bytes.of_str(render(r))).is_none()
+    assert !valid_name("../bad")&&!valid_name("Bad")&&!valid_name(".")
+}

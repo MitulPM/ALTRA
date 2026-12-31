@@ -1,8 +1,8 @@
 namespace altra.llama_dense
 
-// Metadata-driven reference subset of standard GGUF llama decoder-only models.
+// Metadata-driven reference subset of standard GGUF llama and pinned Qwen2 decoder-only models.
 // Independently follows the documented GGUF/GGML tensor layout and llama.cpp
-// b13368 llama graph equations. No implicit model-family, RoPE scaling, bias,
+// b13368 llama graph equations. No implicit model-family, RoPE scaling, unsupported bias,
 // multimodal, sampler, quantized-KV or backend substitution.
 @derive(Copy,Eq)
 pub enum Error {
@@ -49,55 +49,69 @@ priv fn optional_float(data:[u8],h:altra.gguf.ModelHeader,key:str,fallback:f64)-
     if !std.f64.is_finite(v){fail .UnsupportedMetadata}
     v
 }
-priv fn known_arch_key(k:str)->bool {
-    match k {
-        "llama.embedding_length"|"llama.feed_forward_length"|"llama.block_count"|
-        "llama.context_length"|"llama.attention.head_count"|"llama.attention.head_count_kv"|
-        "llama.rope.dimension_count"|"llama.rope.freq_base"|"llama.attention.layer_norm_rms_epsilon"|
-        "llama.vocab_size"|"llama.attention.key_length"|"llama.attention.value_length"|
-        "llama.rope.scaling.type"|"llama.rope.scaling.factor" => true
+pub fn qwen_official_sha()->str {"ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"}
+priv fn known_arch_key(k:str,arch:str)->bool {
+    if !k.starts_with("$arch."){return false}
+    match k[arch.len()+1..k.len()] {
+        "embedding_length"|"feed_forward_length"|"block_count"|
+        "context_length"|"attention.head_count"|"attention.head_count_kv"|
+        "rope.dimension_count"|"rope.freq_base"|"attention.layer_norm_rms_epsilon"|
+        "vocab_size"|"attention.key_length"|"attention.value_length"|
+        "rope.scaling.type"|"rope.scaling.factor" => true
         _=>false
     }
 }
 pub fn dimensions(data:[u8],h:altra.gguf.ModelHeader)->Dimensions fails {Error} {
     let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{fail .UnsupportedArchitecture}
-    if arch!="llama"{fail .UnsupportedArchitecture}
+    if arch!="llama" && arch!="qwen2"{fail .UnsupportedArchitecture}
+    let qwen=arch=="qwen2"
     if altra.gguf.metadata_index(h,"general.type").is_some() &&
         altra.gguf.metadata_string(data,h,"general.type")!=.Ok("model"){fail .UnsupportedArchitecture}
     for entry in h.metadata {
         // Refuse unknown architecture semantics rather than ignoring q/k
         // normalization, sliding windows, recurrent layers or adapters.
-        if (entry.key.starts_with("llama.") && !known_arch_key(entry.key)) ||
+        if (entry.key.starts_with("$arch.") && !known_arch_key(entry.key,arch)) ||
            entry.key.starts_with("adapter.") {fail .UnsupportedMetadata}
     }
-    if altra.gguf.metadata_index(h,"llama.rope.scaling.type").is_some() &&
-        altra.gguf.metadata_string(data,h,"llama.rope.scaling.type")!=.Ok("none"){fail .UnsupportedMetadata}
-    if optional_float(data,h,"llama.rope.scaling.factor",1.0)?!=1.0{fail .UnsupportedMetadata}
-    let emb=uint(data,h,"llama.embedding_length")?
-    let ff=uint(data,h,"llama.feed_forward_length")?
-    let layers=uint(data,h,"llama.block_count")?
-    let heads=uint(data,h,"llama.attention.head_count")?
-    let kvh=if altra.gguf.metadata_index(h,"llama.attention.head_count_kv").is_some(){
-        uint(data,h,"llama.attention.head_count_kv")?
+    if altra.gguf.metadata_index(h,"$arch.rope.scaling.type").is_some() &&
+        altra.gguf.metadata_string(data,h,"$arch.rope.scaling.type")!=.Ok("none"){fail .UnsupportedMetadata}
+    if optional_float(data,h,"$arch.rope.scaling.factor",1.0)?!=1.0{fail .UnsupportedMetadata}
+    let emb=uint(data,h,"$arch.embedding_length")?
+    let ff=uint(data,h,"$arch.feed_forward_length")?
+    let layers=uint(data,h,"$arch.block_count")?
+    let heads=uint(data,h,"$arch.attention.head_count")?
+    let kvh=if altra.gguf.metadata_index(h,"$arch.attention.head_count_kv").is_some(){
+        uint(data,h,"$arch.attention.head_count_kv")?
     }else{heads}
-    let context=uint(data,h,"llama.context_length")?
-    let rotary=uint(data,h,"llama.rope.dimension_count")?
+    let context=uint(data,h,"$arch.context_length")?
     if emb==0 || emb>8192 || ff==0 || ff>32768 || layers==0 || layers>128 ||
         heads==0 || heads>128 || kvh==0 || kvh>heads || heads%kvh!=0 || emb%heads!=0 ||
         context==0 || context>1048576 {fail .Shape}
     let head=emb/heads
+    let rotary=if qwen && altra.gguf.metadata_index(h,"$arch.rope.dimension_count").is_none(){head}else{uint(data,h,"$arch.rope.dimension_count")?}
     if head<2 || head%2!=0 || rotary==0 || rotary>head || rotary%2!=0 {fail .Shape}
-    optional_uint(data,h,"llama.attention.key_length",head)?
-    optional_uint(data,h,"llama.attention.value_length",head)?
+    optional_uint(data,h,"$arch.attention.key_length",head)?
+    optional_uint(data,h,"$arch.attention.value_length",head)?
     let .Ok(tokens)=altra.gguf.metadata_array(data,h,"tokenizer.ggml.tokens") else{fail .Shape}
     let vocab=tokens.count
     if tokens.element_type!=8 || vocab<2 || vocab>262144 {fail .Shape}
-    optional_uint(data,h,"llama.vocab_size",vocab)?
+    optional_uint(data,h,"$arch.vocab_size",vocab)?
     let eos=uint(data,h,"tokenizer.ggml.eos_token_id")?
     if eos>=vocab{fail .Shape}
-    let theta=optional_float(data,h,"llama.rope.freq_base",10000.0)?
-    let .Ok(eps)=altra.gguf.metadata_float(data,h,"llama.attention.layer_norm_rms_epsilon") else{fail .Shape}
+    let theta=optional_float(data,h,"$arch.rope.freq_base",10000.0)?
+    let .Ok(eps)=altra.gguf.metadata_float(data,h,"$arch.attention.layer_norm_rms_epsilon") else{fail .Shape}
     if theta<1.0 || theta>1.0e12 || !std.f64.is_finite(eps) || eps<1.0e-12 || eps>1.0 {fail .Shape}
+    // Exact official 0.5B instruct geometry only; the retained-file digest
+    // below is additionally mandatory at runtime. Metadata-only probes do
+    // not establish source identity or execution success.
+    if qwen {
+        if emb!=896||ff!=4864||layers!=24||heads!=14||kvh!=2||head!=64||
+            rotary!=64||context!=32768||vocab!=151936||eos!=151645||
+            theta!=1000000.0||std.f64.abs(eps-0.000001)>1.0e-12 {fail .UnsupportedMetadata}
+        if uint(data,h,"tokenizer.ggml.bos_token_id")?!=151643 ||
+            altra.gguf.metadata_string(data,h,"tokenizer.ggml.model")!=.Ok("gpt2") ||
+            altra.gguf.metadata_string(data,h,"tokenizer.ggml.pre")!=.Ok("qwen2"){fail .UnsupportedMetadata}
+    }
     Dimensions {embedding:emb,feed_forward:ff,layers:layers,heads:heads,kv_heads:kvh,
         head_dim:head,rotary_dim:rotary,context:context,vocab:vocab,eos:eos,theta:theta,epsilon:eps.to_f32()}
 }
@@ -106,6 +120,7 @@ pub fn dimensions(data:[u8],h:altra.gguf.ModelHeader)->Dimensions fails {Error} 
 priv struct Span { offset:u64, len:u64, cols:u64, rows:u64, code:u32, stride:u64 }
 priv struct Layer {
     attn_norm:Span, q:Span, k:Span, v:Span, out:Span, ffn_norm:Span, gate:Span, up:Span, down:Span
+    q_bias:Option<Span>, k_bias:Option<Span>, v_bias:Option<Span>
 }
 priv struct Graph {
     dims:Dimensions
@@ -114,6 +129,7 @@ priv struct Graph {
     output:Span
     tied:bool
     q8_only:bool
+    qwen2:bool
     layers:Vec<Layer>
 }
 priv fn allowed_matrix(code:u32)->bool {
@@ -144,13 +160,17 @@ priv fn has(h:altra.gguf.ModelHeader,name:str)->bool {
 }
 priv fn compile_graph(data:[u8],h:altra.gguf.ModelHeader,file_len:u64)->Graph fails {Error} {
     let dims=dimensions(data,h)?
+    let qwen=altra.gguf.metadata_string(data,h,"general.architecture")==.Ok("qwen2")
     let emb=dims.embedding
     let ff=dims.feed_forward
     let kv=dims.kv_heads*dims.head_dim
     let tied=!has(h,"output.weight")
     // All required roles must exist; no additional tensors can be silently
     // ignored (bias, rope factors, alternate norms, projectors, etc.).
-    if h.tensor_count!=dims.layers*9 + if tied{2}else{3}{fail .UnexpectedTensor}
+    // Qwen's explicit Q/K/V F32 biases are required in every layer.
+    // All other extra tensors remain rejected, including output bias.
+    if qwen && tied{fail .UnexpectedTensor}
+    if h.tensor_count!=dims.layers*(if qwen{12}else{9}) + if tied{2}else{3}{fail .UnexpectedTensor}
     let embedding=resolve(h,file_len,"token_embd.weight",emb,dims.vocab,false)?
     let final_norm=resolve(h,file_len,"output_norm.weight",emb,1,true)?
     let output=if tied{embedding}else{resolve(h,file_len,"output.weight",emb,dims.vocab,false)?}
@@ -167,13 +187,17 @@ priv fn compile_graph(data:[u8],h:altra.gguf.ModelHeader,file_len:u64)->Graph fa
             ffn_norm:resolve(h,file_len,"$p.ffn_norm.weight",emb,1,true)?,
             gate:resolve(h,file_len,"$p.ffn_gate.weight",emb,ff,false)?,
             up:resolve(h,file_len,"$p.ffn_up.weight",emb,ff,false)?,
-            down:resolve(h,file_len,"$p.ffn_down.weight",ff,emb,false)?
+            down:resolve(h,file_len,"$p.ffn_down.weight",ff,emb,false)?,
+            q_bias:if qwen{.Some(resolve(h,file_len,"$p.attn_q.bias",emb,1,true)?)}else{.None},
+            k_bias:if qwen{.Some(resolve(h,file_len,"$p.attn_k.bias",kv,1,true)?)}else{.None},
+            v_bias:if qwen{.Some(resolve(h,file_len,"$p.attn_v.bias",kv,1,true)?)}else{.None}
         }
         q8=q8 && layer.q.code==8 && layer.k.code==8 && layer.v.code==8 && layer.out.code==8 &&
             layer.gate.code==8 && layer.up.code==8 && layer.down.code==8
         layers.push(move layer)
     }
-    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,layers:move layers}
+    if qwen && !q8{fail .UnsupportedEncoding}
+    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,qwen2:qwen,layers:move layers}
 }
 
 pub struct Fit { pub state_bytes:u64, pub scratch_bytes:u64, pub workspace_bytes:u64 }
@@ -218,6 +242,7 @@ pub fn compile(move model:altra.session.MappedModel,capacity:u64)->Program
     let accounting=altra.session.accounting(model)?
     if f.workspace_bytes>accounting.workspace_reserved{fail .Budget}
     let hash=std.crypto.sha256(data)
+    if g.qwen2 && std.enc.hex_32(hash)!=qwen_official_sha(){fail .UnsupportedMetadata}
     if !altra.session.unchanged(model){fail .StaleModel}
     Program{model:move model,header:move h,graph:move g,identity:hash,capacity:capacity,fit:move f}
 }
@@ -226,6 +251,7 @@ pub fn close(move p:Program) needs {std.sys.Fs} fails {std.os.Errno,altra.policy
     altra.session.close(move model)?
 }
 pub fn shape(p:Program)->view Dimensions from {p} {p.graph.dims}
+pub fn architecture(p:Program)->str {if p.graph.qwen2{"qwen2-pinned-reference"}else{"llama-dense-reference"}}
 pub fn weight_tied(p:Program)->bool {p.graph.tied}
 pub fn q8_activation_eligible(p:Program)->bool {p.graph.q8_only}
 pub fn model_sha256(p:Program)->[u8;32] {p.identity}
@@ -324,10 +350,10 @@ priv fn embedding(data:[u8],t:Span,id:u64)->Vec<f32> fails {Error,altra.cpu.CpuE
     }
     out
 }
-priv fn rotate(mut q:[f32],head:u64,rot:u64,pos:u64,theta:f64) fails {Error} {
+priv fn rotate(mut q:[f32],head:u64,rot:u64,pos:u64,theta:f64,split:bool) fails {Error} {
     if head==0 || q.len()%head!=0{fail .Shape}
     for h in 0..q.len()/head {
-        let .Ok(y)=altra.model.rope(q[h*head..(h+1)*head],rot,pos,theta,.Interleaved) else{fail .NonFinite}
+        let .Ok(y)=altra.model.rope(q[h*head..(h+1)*head],rot,pos,theta,if split{.SplitHalf}else{.Interleaved}) else{fail .NonFinite}
         for i in 0..head{q[h*head+i]=y[i]}
     }
 }
@@ -419,19 +445,20 @@ pub fn softmax_zen4(logits:[f32])->Vec<f32> fails {Error} {
     for i in 0..out.len(){out[i]*=scale}
     out
 }
-priv fn rotate_zen4(mut q:[f32],head:u64,rot:u64,pos:u64,theta:f64) fails {Error} {
+priv fn rotate_zen4(mut q:[f32],head:u64,rot:u64,pos:u64,theta:f64,split:bool) fails {Error} {
     if head==0||q.len()%head!=0||rot==0||rot>head||rot%2!=0||!std.f64.is_finite(theta)||theta<1.0{fail .Shape}
     let factor=std.f64.pow(theta.to_f32().to_f64(),(-2.0/rot.to_f32()).to_f64()).to_f32()
     for h in 0..q.len()/head {
         let angle=pos.to_f32()
         for j in 0..rot/2 {
-            let at=h*head+j*2
+            let at=h*head+(if split{j}else{j*2})
+            let other=at+(if split{rot/2}else{1})
             let cos=std.f32.cos(angle)
             let sin=std.f32.sin(angle)
-            let x=q[at];let y=q[at+1]
+            let x=q[at];let y=q[other]
             q[at]=fma32(x,cos,-y*sin)
-            q[at+1]=fma32(x,sin,y*cos)
-            if !std.f32.is_finite(q[at])||!std.f32.is_finite(q[at+1]){fail Error.NonFinite}
+            q[other]=fma32(x,sin,y*cos)
+            if !std.f32.is_finite(q[at])||!std.f32.is_finite(q[other]){fail Error.NonFinite}
             angle*=factor
         }
     }
@@ -485,6 +512,14 @@ test "pinned Zen4 FP32 reduction and padded softmax witness" {
     assert (try dot_zen4([1.0f32],[1.0f32,2.0])).is_err()
     assert (try softmax_zen4([std.f32.from_bits(0x7fc00000)])).is_err()
 }
+priv fn add_bias(data:[u8],bias:Option<Span>,mut values:[f32]) fails {Error,altra.cpu.CpuError} {
+    if bias is .Some(b) {
+        if b.cols!=values.len()||b.rows!=1||b.code!=0{fail Error.Shape}
+        let decoded=Vec.filled<f32>(b.cols,0.0)
+        altra.cpu.decode_f32_row(span(data,b)?,mut decoded)?
+        for j in 0..values.len(){values[j]+=decoded[j];if !std.f32.is_finite(values[j]){fail Error.NonFinite}}
+    }
+}
 priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)->Vec<f32>
     fails {Error,altra.cpu.CpuError,altra.kv.Error} {
     if !state.valid || state.identity!=identity{fail Error.StateIdentity}
@@ -498,8 +533,13 @@ priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)
         let q=multiply(data,g.layers[i].q,z,state.mode)?
         let k=multiply(data,g.layers[i].k,z,state.mode)?
         let v=multiply(data,g.layers[i].v,z,state.mode)?
-        if state.mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta)?}
-        if state.mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta)?}
+        if g.qwen2 {
+            add_bias(data,g.layers[i].q_bias,mut q)?
+            add_bias(data,g.layers[i].k_bias,mut k)?
+            add_bias(data,g.layers[i].v_bias,mut v)?
+        }
+        if state.mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2)?}
+        if state.mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2)?}
         altra.kv.write(mut state.kv,i,pos,k,v)?
         let a=if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention(q,state.kv,i,pos,g.dims)?}
         let ao=multiply(data,g.layers[i].out,a,state.mode)?

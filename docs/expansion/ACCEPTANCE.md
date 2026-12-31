@@ -17,9 +17,9 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C02-R5 | PARTIAL | Existing exact LFM tensor role checks and row codecs; no general mixed-model/GPU role matrix. |
 | C02-R6 | PARTIAL | Explicit q8a vs fp32, F32 KV default and experimental quant KV; broader compute/cache/backend types remain. |
 | C03-R1 | PARTIAL | Unified candidate registry and metadata-driven Llama dense graph, common generate/plan route and separate exact validators; broad architecture registry incomplete. |
-| C03-R2 | PARTIAL | TinyStories, dense LFM, real SmolLM/GQA and official full LFM2-MoE native execution with 10/10 measured exact token pairs in frozen two-case comparator-mode quality gate; broader families and task evaluation open. |
+| C03-R2 | PARTIAL | TinyStories, dense LFM, real SmolLM/GQA and official full LFM2-MoE native execution with 10/10 measured exact token pairs in frozen two-case comparator-mode quality gate; actual official Qwen2.5-0.5B Q8 raw 6/6 narrow token witness; broader families and task evaluation open. |
 | C03-R3 | PARTIAL | Existing LFM MoE/shortconv/GQA and general dense Llama GQA/RoPE/SwiGLU; broader encoder, sparse/MLA/SSM family coverage incomplete. |
-| C03-R4 | PARTIAL | Exact selected dense/LFM roles plus native Llama tied/explicit output and GQA; broader numerical semantics incomplete. |
+| C03-R4 | PARTIAL | Exact selected dense/LFM roles plus native Llama tied/explicit output and GQA; Qwen split-half rotary and Q/K/V bias pinned graph now real raw generation; broader numerical semantics incomplete. |
 | C03-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C03-R6 | PARTIAL | Official pinned actual SmolLM 135M intake with exact narrow q8zen4 comparator and actual official full MoE execution; broad family qualification policy incomplete. |
 | C04-R1 | PARTIAL | Native catalog of four exact public artifact identities, local path/hash reference and model-info; no network acquisition or current availability claim. |
@@ -64,7 +64,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C10-R4 | PARTIAL | explicit thread request/clamp; separate phases/priority/affinity options incomplete. |
 | C10-R5 | PARTIAL | Native retained-FD SHA and target-guarded Mac/Win host memory observer probe with exact ABI IR; actual macOS ARM64 and Windows x64 native memory observation passed; Windows and Mac actual ordinary admission/refusal/recovery and generation passed (Mac installed proof separated from compiler). Broader platform and device qualification open. |
 | C10-R6 | PARTIAL | Actual Linux x64 and ARM64 CPU reference generation, installed package and shared/static C ABI; actual Windows x64 and macOS ARM64 CPU reference generation; Windows admission tests and Mac installed session/native host tests passed; Mac/Windows CLI packages, Windows exact ABI exports and full matrix incomplete. |
-| C11-R1 | PARTIAL | OpenCL native source only, no physical device; all other backends unimplemented. |
+| C11-R1 | PARTIAL | OpenCL native source with Windows/macOS fixed target-specific loader and actual Linux no-platform refusal; cross-target IR verified. Physical GPU execution unqualified; other accelerator backends unsupported. |
 | C11-R2 | PARTIAL | existing topology/CPU refusal and probe; real heterogeneous qualification open. |
 | C11-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C11-R4 | PARTIAL | capabilities CLI lists narrowed actual evidence, not full hardware ABI/operator matrix. |
@@ -107,7 +107,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C17-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C17-R6 | PARTIAL | Bounded serial HTTP limits and startup readiness, existing memory admission/recovery; no multi-model graceful drain/restart state. |
 | C18-R1 | PARTIAL | Native seven-export row codec/version/GGUF preflight C ABI v1, caller ownership and transactional outputs; model/context/sampler handles and lifecycle absent. |
-| C18-R2 | PARTIAL | Linux x64/ARM64 native shared and static artifacts, generated C header and foreign consumer; exact Linux shared export allowlist and 80 threaded ctypes codec roundtrips; Mac ARM64 shared/static C and ctypes passed (52920297545); Windows DLL links, but five extra unprefixed runtime aliases violate strict export gate. Model ABI separately open. |
+| C18-R2 | PARTIAL | Linux x64/ARM64 native shared and static artifacts, generated C header and foreign consumer; exact Linux shared export allowlist and 80 threaded ctypes codec roundtrips; Mac ARM64 shared/static C and ctypes passed (52920297545); Windows DLL actual version, codec/80 threaded roundtrips, exact GGUF prefix and pointer/transaction tests pass, but five extra unprefixed runtime aliases violate strict export gate. Model ABI separately open. |
 | C18-R3 | ACCEPTED | Dependency-free Python wheel 0.0.1 built and installed offline; actual native CLI/tokenizer/count/generate/digest refusal, loopback models/health/raw/text/SSE and bad-bearer refusal passed; no engine/weights bundled. Optional other bindings follow stable ABI. |
 | C18-R4 | PARTIAL | ABI row codecs/preflight and capability flags only; no batch inference/tokenizer/embedding/callback API. |
 | C18-R5 | PARTIAL | Version negotiation and small native row library; formal deprecation lifecycle and full SDK absent. |
@@ -148,12 +148,12 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C24-R4 | PARTIAL | existing explicit unknown and driver enumeration; broad error codes/diagnostics incomplete. |
 | C24-R5 | PARTIAL | existing exact identity/qualification; full profiling/multi-OS validation incomplete. |
 | C24-R6 | PARTIAL | Native doctor JSON and CLI memory/phase/status, explicit no physical GPU; UI and complete decision explanations open. |
-| C25-R1 | PARTIAL | Linux x64 and ARM64 actual CPU reference, ARM package candidate; no signed artifacts or Windows/macOS packages. |
-| C25-R2 | PARTIAL | existing Linux build toolchain pinned; Windows/macOS packages absent. |
-| C25-R3 | PARTIAL | Only Linux local package; no platform manager or OCI acceptance. |
+| C25-R1 | PARTIAL | Actual local unsigned Linux x64/ARM64, macOS ARM64, Windows x64 native packages and reference tests; signatures, releases and other architectures incomplete. |
+| C25-R2 | PARTIAL | Pinned native development archives and source-build/manual install for Windows x64, macOS ARM64, Linux x64/ARM64; one-command signed download and release not yet implemented. |
+| C25-R3 | PARTIAL | Local native packages and installed SDK wheel actual; no OS package manager or OCI acceptance. |
 | C25-R4 | PARTIAL | Linux x64/ARM64 toolchain pins and actual reference tests; Windows/macOS ABI/driver/older ISA floor missing. |
 | C25-R5 | PARTIAL | Existing archive hash and same-built-binary packaging reproducibility; signed SBOM/update/rollback absent. |
-| C25-R6 | PARTIAL | Linux separate binary, native codec library and independently built unsigned portable ZIP; actual fresh archived generation, no Python/Node/weights runtime. Mac/Windows archive gate pending, optional packs and broader distribution tracked separately. |
+| C25-R6 | ACCEPTED | Native CPU archives separate from weights and optional SDK; actual fresh installed exact generation on Linux x64/ARM64, macOS ARM64 and Windows x64, 1.34–1.54 MB desktop portable ZIPs, no Python/Node/GPU SDK runtime. Broader platform/accelerator packs and signed release tracked C25-R1/R3/R5. |
 | C26-R1 | PARTIAL | Native versioned support-matrix binds exact model/target/mode/operation and evidence; full operator/device/architecture matrix and automatic expansion not yet complete. |
 | C26-R2 | ACCEPTED | Native versioned support-matrix emits all seven explicit status tiers (installed, source/build, synthetic, compile-only, experimental/partial, unsupported, hardware-blocked), evidence and negative limits per record, unknown combinations unqualified; no current availability inference. Wider registry coverage in C26-R1. |
 | C26-R3 | PARTIAL | existing explicit actual vs synthetic distinction; release CI grid not complete. |
@@ -172,12 +172,12 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C28-R4 | PARTIAL | Existing CPU expert cache, forecast and graph/placement controls; physical GPU/SSD qualification open. |
 | C28-R5 | PARTIAL | Explicit FP32 vs q8a mode; existing calibration and clear unsupported modes; diverse precision policy open. |
 | C28-R6 | PARTIAL | Native CLI help and strict effective config, explicit experimental flags; single generated schema incomplete. |
-| C29-R1 | PARTIAL | Native config-save/show/clone/preset and strict CLI overrides, private no-replace persistent profile; list/edit/delete/import/export named model profiles incomplete. |
-| C29-R2 | PARTIAL | Local calibrations and generic presets, no persistent identity certificate. |
+| C29-R1 | PARTIAL | Native named profile create/list/show/edit/clone/import/export, logical tombstone, immutable CAS revisions, sealed copy/restore, explicit CLI precedence and exact actual generation; automatic hardware/model-specific identity/selection and Windows ACL qualification remain. |
+| C29-R2 | ACCEPTED | Native immutable CPU embedding calibration certificate binds verified model SHA, exact executable SHA/pinned toolchain, observed hardware class digest and CPU-only driver state, workload metrics and numeric parity; actual same-identity check, changed digest and overwrite refused, no automatic application. GPU calibration remains separate C11. |
 | C29-R3 | PARTIAL | Existing bounded calibration choices; no full persistent tune/apply rollback. |
-| C29-R4 | PARTIAL | Immutable canonical profile snapshots with digest and no overwrite, explicit clone; history/index/rollback automation absent. |
+| C29-R4 | PARTIAL | Named immutable hash-chained history, exact rollback as new revision, sealed backup/restore, actual stale/corrupt refusal and override precedence; incompatible profile requires explicit defaults, no automatic fallback. Cross-platform ACL remains open. |
 | C29-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C29-R6 | PARTIAL | Redacted doctor and canonical profile without prompts/paths/credentials; complete shareable calibration certificate absent. |
+| C29-R6 | PARTIAL | Redacted doctor, canonical profile and native shareable model/binary/observed-hardware digests + measured CPU calibration certificate; no paths/prompts/secrets/device IDs. Binding named approved presets to model/hardware identity remains open. |
 | C30-R1 | PARTIAL | Versioned narrow C ABI plus capability/format/model catalogs; complete model/backend/operator ABI contract absent. |
 | C30-R2 | PARTIAL | existing graph/scheduler/ownership modules; generalized cross-platform plugin architecture incomplete. |
 | C30-R3 | PARTIAL | existing pinned toolchain and tests; compatibility policy/contract incomplete. |

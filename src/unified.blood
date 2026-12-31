@@ -3,7 +3,7 @@ namespace altra.unified
 // Stable native entry points. Shape identification is NOT runtime approval;
 // old exact model validators still govern execution. No network or fallback.
 @derive(Copy, Eq)
-pub enum Family { Tiny, Dense, Moe, LlamaExperimental, Unknown }
+pub enum Family { Tiny, Dense, Moe, LlamaExperimental, Qwen2Experimental, Unknown }
 
 pub struct Header {
     pub bytes: Vec<u8>
@@ -13,7 +13,7 @@ pub struct Header {
 }
 
 pub fn family_name(f:Family)->str {
-    match f {.Tiny=>"tinystories-llama-reference",.Dense=>"lfm2.5-dense-q8-reference",.Moe=>"lfm2-moe-pinned-q8",.LlamaExperimental=>"llama-dense-experimental",.Unknown=>"unsupported"}
+    match f {.Tiny=>"tinystories-llama-reference",.Dense=>"lfm2.5-dense-q8-reference",.Moe=>"lfm2-moe-pinned-q8",.LlamaExperimental=>"llama-dense-experimental",.Qwen2Experimental=>"qwen2-pinned-raw-experimental",.Unknown=>"unsupported"}
 }
 
 pub fn classify(data:[u8],h:altra.gguf.ModelHeader)->Family {
@@ -28,6 +28,9 @@ pub fn classify(data:[u8],h:altra.gguf.ModelHeader)->Family {
     if arch=="lfm2moe" && h.tensor_count==256 &&
        altra.gguf.metadata_uint(data,h,"lfm2moe.embedding_length")==.Ok(2048) &&
        altra.gguf.metadata_uint(data,h,"lfm2moe.block_count")==.Ok(24){return .Moe}
+    if arch=="qwen2" && h.tensor_count==291 &&
+       altra.gguf.metadata_uint(data,h,"qwen2.embedding_length")==.Ok(896) &&
+       altra.gguf.metadata_uint(data,h,"qwen2.block_count")==.Ok(24) {return .Qwen2Experimental}
     if arch=="llama" {return .LlamaExperimental}
     .Unknown
 }
@@ -46,7 +49,7 @@ pub fn read_header(path:str)->Option<Header> needs {std.sys.Fs} {
 
 pub fn capabilities()->str {
     """
-{"schema":1,"engine":"ALTRA","registry":[{"family":"tinystories-llama-reference","operation":"cpu-raw","evidence":"real-source-reference","context_cap":128},{"family":"lfm2.5-dense-q8-reference","operation":"cpu-raw","evidence":"explicit-compat-frozen-quality-passed","context_cap":8192},{"family":"lfm2-moe-pinned-q8","operation":"cpu-raw","evidence":"explicit-compat-full-model-frozen-quality-passed","context_cap":4096}],"formats":{"gguf":"v2-v3-little-endian-single-file-runtime; v3-big-endian-and-split-inspection-only","safetensors":"metadata-preflight-only"},"backends":{"cpu":"linux-x64-arm64-windows-x64-macos-arm64-narrow-reference-witnesses","opencl":"hardware-unqualified","cuda":"unsupported","metal":"unsupported","vulkan":"unsupported","rocm":"unsupported"},"quant_reference_row_decode_codes":32,"quant_reference_row_encode_codes":15,"native_http":"fixed-tiny-loopback-raw","constraints":"finite-token-grammar; tiny-boolean-and-string-enum","catalog":"native-offline-reference-only","profile_persistence":"explicit-private-no-replace","generic_llama":"experimental-gqa-cpu-real-smollm; explicit q8zen4 reference observation","smollm_chat":"pinned plain ChatML template","gguf_write":"native-le-split-merge; bounded-explicit-lossy-q8-requantize","openai_completion_wire_subset":"pinned TinyStories text/raw greedy nonstream and true SSE","openai_compatible":false,"anthropic_compatible":false,"support_matrix_command":"support-matrix","universal_model_compatibility":false,"network_fallback":false}
+{"schema":1,"engine":"ALTRA","registry":[{"family":"tinystories-llama-reference","operation":"cpu-raw","evidence":"real-source-reference","context_cap":128},{"family":"lfm2.5-dense-q8-reference","operation":"cpu-raw","evidence":"explicit-compat-frozen-quality-passed","context_cap":8192},{"family":"lfm2-moe-pinned-q8","operation":"cpu-raw","evidence":"explicit-compat-full-model-frozen-quality-passed","context_cap":4096}],"formats":{"gguf":"v2-v3-little-endian-single-file-runtime; v3-big-endian-and-split-inspection-only","safetensors":"metadata-preflight-only"},"backends":{"cpu":"linux-x64-arm64-windows-x64-macos-arm64-narrow-reference-witnesses","opencl":"hardware-unqualified","cuda":"unsupported","metal":"unsupported","vulkan":"unsupported","rocm":"unsupported"},"quant_reference_row_decode_codes":32,"quant_reference_row_encode_codes":15,"native_http":"fixed-tiny-loopback-raw","constraints":"finite-token-grammar; tiny-boolean-and-string-enum","catalog":"native-offline-reference-only","profile_persistence":"explicit-private-no-replace","qwen2":"exact pinned Q8_0 raw CPU only; text tokenizer and chat refused","generic_llama":"experimental-gqa-cpu-real-smollm; explicit q8zen4 reference observation","smollm_chat":"pinned plain ChatML template","gguf_write":"native-le-split-merge; bounded-explicit-lossy-q8-requantize","openai_completion_wire_subset":"pinned TinyStories text/raw greedy nonstream and true SSE","openai_compatible":false,"anthropic_compatible":false,"support_matrix_command":"support-matrix","universal_model_compatibility":false,"network_fallback":false}
 """
 }
 
@@ -137,8 +140,8 @@ pub fn fit(f:Family,model_bytes:u64,context:u64)->Option<Fit> {
 
 pub fn plan(path:str,context:u64)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError} {
     let .Some(h)=read_header(path) else{return 2}
-    let p:Fit=if h.family==.LlamaExperimental {
-        let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,context) else{std.sys.Stdio.eprintln("Experimental Llama graph preflight refused.");return 2}
+    let p:Fit=if h.family==.LlamaExperimental||h.family==.Qwen2Experimental {
+        let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,context) else{std.sys.Stdio.eprintln("Experimental decoder-only graph preflight refused.");return 2}
         Fit{state_bytes:f.state_bytes,workspace_bytes:f.scratch_bytes,headroom_bytes:256*1024*1024,total_bytes:h.size+f.workspace_bytes+256*1024*1024}
     }else{
         let .Some(f)=fit(h.family,h.size,context) else{std.sys.Stdio.eprintln("No qualified shape/memory plan for requested context and model.");return 2}
@@ -199,12 +202,12 @@ pub fn detokenize(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails
 pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error} {
     let .Some(h)=read_header(config.model) else{return 2}
-    if h.family==.LlamaExperimental {
+    if h.family==.LlamaExperimental||h.family==.Qwen2Experimental {
         if config.workers!=1||config.mode==.Fused{return 2}
         let raw=Vec.with_capacity<str>(config.ids.len())
         for id in config.ids{raw.push("${id}")}
         let mode=match config.mode {.Scalar=>"scalar",.Fast=>"fast",.Q8Activation=>"q8a",.Compat=>"q8compat",.Q8Zen4=>"q8zen4",.Fused=>return 2}
-        std.sys.Stdio.eprintln("Experimental metadata-driven Llama CPU path; model quality qualification is separate.")
+        std.sys.Stdio.eprintln("Experimental decoder-only CPU path; model quality qualification is separate.")
         return altra.llama_dense_cli.run_verified(config.model,config.context,config.steps,mode,raw,false,config.expected_sha)?
     }
     let .Some(p)=fit(h.family,h.size,config.context) else{return 2}

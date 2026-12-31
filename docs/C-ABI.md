@@ -122,3 +122,13 @@ engine operations. The Linux shared build passes this check; the desktop
 build and verification workflows establish separate operating-system
 qualification. Windows static output is unsupported by the pinned
 compiler. No new model generation ABI or published package is inferred.
+
+Actual Windows x64 DLL function-level witness passed all expected names,
+80 threaded codec roundtrips, GGUF prefix validation, transactional refusal
+and pointer traps, but the exact 12-export contract remains failed: the
+pinned compiler also exports five unprefixed runtime hooks. Its
+[upstream source contract](https://github.com/anomalyco/blood/blob/v0.0.28/compiler/llvm/ffi/cdylib_embed.blood)
+specifies that --rt-prefix should keep those original names local. Do not
+depend on the extra names, mark the strict export gate passed, or publish
+this Windows DLL as a stable ABI. [Functional and negative export
+receipt](evidence/sprint-19-windows-abi-function.json).
