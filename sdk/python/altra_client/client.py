@@ -138,6 +138,35 @@ class LocalEngine:
     def detokenize_qwen(self,model,ids,*,include_special=False):
         return self._call(["qwen-detokenize",self._model(model),"include" if _special(include_special) else "skip",*map(str,_ids(ids))])
 
+    def tokenize_lfm(self,model,text,*,bos="model"):
+        return [int(v) for v in self._call(["lfm-tokenize-policy",self._model(model),_bos(bos),_text(text)]).splitlines()]
+
+    def token_count_lfm(self,model,text,*,bos="model"):
+        return int(self._call(["lfm-token-count-policy",self._model(model),_bos(bos),_text(text)]))
+
+    def detokenize_lfm(self,model,ids,*,include_special=False):
+        return self._call(["lfm-detokenize-policy",self._model(model),"include" if _special(include_special) else "skip",*map(str,_ids(ids))])
+
+    def tokenize_smol(self,model,text,*,bos="model"):
+        return [int(v) for v in self._call(["smol-tokenize",self._model(model),_bos(bos),_text(text)]).splitlines()]
+
+    def token_count_smol(self,model,text,*,bos="model"):
+        return int(self._call(["smol-token-count",self._model(model),_bos(bos),_text(text)]))
+
+    def detokenize_smol(self,model,ids,*,include_special=False):
+        return self._call(["smol-detokenize",self._model(model),"include" if _special(include_special) else "skip",*map(str,_ids(ids))])
+
+    def apply_template_local(self,model,messages,*,add_generation_prompt,context=128):
+        """Inspectable native pinned-family prompt contract; no model inference."""
+        rows=_messages(messages,add_generation_prompt)
+        args=["prompt-inspect",self._model(model),str(_integer(context,1,8192,"context")),"0","chat" if add_generation_prompt else "chat-complete"]
+        for row in rows: args.extend([row["role"],row["content"]])
+        try: result=json.loads(self._call(args))
+        except (ValueError,UnicodeError):raise AltraError("Native prompt inspection could not be decoded") from None
+        if not isinstance(result,dict) or result.get("schema")!=1 or result.get("kind")!="prompt-inspection" or result.get("generation_admitted") is not False:
+            raise AltraError("Unexpected native prompt inspection contract")
+        return result
+
     def apply_template_qwen(self,model,messages,*,add_generation_prompt,token_ids=False):
         rows=_messages(messages,add_generation_prompt)
         if type(token_ids) is not bool: raise ValueError("token_ids must be Boolean")

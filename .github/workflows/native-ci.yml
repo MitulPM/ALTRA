@@ -71,7 +71,9 @@ jobs:
           "$bin" inspect-gguf "$model" | python3 -m json.tool >/dev/null
           python3 tests/verify_token_api.py --binary "$bin" --tiny "$model"
           python3 tests/verify_cpu_presets.py --altra "$bin" --tiny "$model"
+          python3 tests/verify_resource_estimate.py --binary "$bin" --tiny "$model"
           python3 tests/verify_debug_snapshot.py "$bin" "$model"
+          python3 tests/verify_local_logging.py "$bin" "$model" --expect-empty-env
           python3 tests/verify_generate_input.py --altra "$bin" --tiny "$model"
           python3 tests/verify_prompt_inspection.py --altra "$bin" --tiny "$model" --generate-real
           python3 tests/verify_architecture_registry.py --altra "$bin" --tiny "$model"
@@ -131,4 +133,9 @@ jobs:
             bash scripts/build-c-abi-linux.sh "$RUNNER_TEMP/altra-abi-$kind" "$kind"
             bash scripts/verify-c-abi-linux.sh "$RUNNER_TEMP/altra-abi-$kind" "$model"
           done
+          bash scripts/build-c-abi-v2-linux.sh "$RUNNER_TEMP/altra-abi-v2"
+          (cd "$RUNNER_TEMP/altra-abi-v2" && sha256sum -c SHA256SUMS)
+          cc -std=c11 -Wall -Wextra -Werror -I"$RUNNER_TEMP/altra-abi-v2/include" tests/c_abi_v2_consumer.c -L"$RUNNER_TEMP/altra-abi-v2/lib" -laltra_v2 -Wl,-rpath,"$RUNNER_TEMP/altra-abi-v2/lib" -o "$RUNNER_TEMP/altra-v2-consumer"
+          "$RUNNER_TEMP/altra-v2-consumer" "$model"
+          python3 tests/verify_c_abi_v2.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$model" "$bin"
 # No release publishing, hardware/OS claims or GPU passes inferred from this job.

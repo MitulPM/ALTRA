@@ -1,0 +1,203 @@
+namespace altra.logged_generate
+
+// Ordinary generate opt-in wrapper: same native executable, explicit direct
+// argv input, bounded captured stdout, never persist arbitrary stderr. The
+// logging path is buffered, not streaming; ordinary generate is unchanged.
+priv const MAX_STEPS:u64=64
+priv const CAPTURE:u64=65536
+priv struct Fault {code:str,feature:str,remedy:str}
+priv struct Spec {model:str,expected:Option<str>,steps:u64,threads:u64,context:Option<u64>,mode:str,source:str,input_count:u64,input:str}
+priv fn error(code:str,feature:str,remedy:str)->Fault{Fault{code:code.clone(),feature:feature.clone(),remedy:remedy.clone()}}
+priv fn level_rank(level:str)->Option<u64>{
+    match level{"error"=>.Some(0),"warn"=>.Some(1),"info"=>.Some(2),"debug"=>.Some(3),_=>.None}
+}
+priv fn unsupported(k:str)->Fault{
+    if k=="--backend"||k=="--device"||k=="--gpu"||k=="--gpu-layers"||k=="--cpu-only"{
+        return error("backend-option-unsupported","backend-device-selection","Use supported CPU --mode and inspect support-matrix for physical backend status.")
+    }
+    if k=="--stdin"||k=="--prompt-file"||k=="--ids-stdin"||k=="--ids-file"||k=="--interactive"{
+        return error("logged-input-source-unsupported","file-stdin-interactive-logging","Use bounded --prompt or --ids with logging, or ordinary generate without the log prefix.")
+    }
+    if k=="--config"||k=="--named-profile"{return error("logged-profile-unsupported","profile-logging","Use ordinary generate/profile selection without log prefix, or explicit direct arguments.")}
+    error("unsupported-option","unrecognized-generate-option","See altra generate --help; use only the documented direct options, never pass unknown flags.")
+}
+priv fn invalid()->Fault{error("invalid-arguments","generation-arguments","Use explicit --model, --max-tokens 1..64 and one bounded --prompt or final --ids group.")}
+priv fn parse(args:[str])->Result<Spec,Fault>{
+    let model:Option<str>=.None
+    let expected:Option<str>=.None
+    let steps:Option<u64>=.None
+    let threads:u64=1
+    let context:Option<u64>=.None
+    let mode="scalar"
+    let source=""
+    let count:u64=0
+    let input=""
+    let seen=Vec.new<str>()
+    let i:u64=0
+    while i<args.len(){
+        let k=args[i]
+        if seen.contains(k){return .Err(error("duplicate-option","generation-arguments","Supply each supported option only once."))}
+        seen.push(k.clone());i+=1
+        if k=="--ids"{
+            if source!=""||i==args.len()||args.len()-i>128{return .Err(invalid())}
+            source="argv-ids"
+            while i<args.len(){
+                let .Some(n):Option<u64>=try std.num.parse_u64(args[i]) else{return .Err(invalid())}
+                if n>=altra.feature_flags.ID_MAX_EXCLUSIVE{return .Err(error("id-range-unsupported","raw-token-vocabulary","Use token IDs within the admitted model vocabulary."))}
+                if count>0{input.push(" ")}
+                input.push("${n}");count+=1;i+=1
+            }
+            break
+        }
+        if !altra.feature_flags.generate_key(k)&&k!="--prompt"&&k!="--output"{return .Err(unsupported(k))}
+        if i>=args.len(){return .Err(invalid())}
+        let v=args[i];i+=1
+        if k=="--model"{
+            if v.len()==0||v.starts_with("-"){return .Err(invalid())};model=.Some(v.clone())
+        }else if k=="--sha256"{
+            if !altra.local_artifact.valid_sha(v){return .Err(error("invalid-model-digest","model-identity","Supply an independently trusted lowercase SHA-256."))};expected=.Some(v.clone())
+        }else if k=="--max-tokens"{
+            let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return .Err(invalid())}
+            if n==0||n>MAX_STEPS{return .Err(error("logged-output-limit","max-tokens","Logged invocation capture is bounded to 1..64 output tokens; use ordinary generate for longer work."))}
+            steps=.Some(n)
+        }else if k=="--context"{
+            let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return .Err(invalid())}
+            if !altra.feature_flags.number_allowed(k,n){return .Err(error("context-limit-unsupported","context","Use the supported context range and model-specific plan."))}
+            context=.Some(n)
+        }else if k=="--threads"{
+            let .Some(n):Option<u64>=try std.num.parse_u64(v) else{return .Err(invalid())}
+            if !altra.feature_flags.number_allowed(k,n){return .Err(error("worker-limit-unsupported","threads","Use 1..64 requested workers; some models require exactly one."))}
+            threads=n
+        }else if k=="--mode"{
+            if !altra.feature_flags.valid_mode(v){return .Err(error("arithmetic-mode-unsupported","mode","Choose scalar|fast|fused|q8a|compat|q8zen4 only where support-matrix qualifies the exact model."))}
+            mode=v.clone()
+        }else if k=="--prompt"{
+            if source!=""||v.len()==0||v.len()>2048{return .Err(error("logged-prompt-limit","argv-prompt","Use one nonempty UTF-8 argv prompt of at most 2048 bytes in the logged route."))}
+            source="argv-text";count=v.len();input=v.clone()
+        }else if k=="--output"{
+            if altra.generation_output.parse(v).is_none(){return .Err(error("output-format-unsupported","output","Use ids|text|json|jsonl."))}
+        }
+    }
+    let .Some(path)=model else{return .Err(invalid())}
+    let .Some(n)=steps else{return .Err(invalid())}
+    if source==""{return .Err(invalid())}
+    if context.is_some()&&(context??0)<n+if source=="argv-ids"{count}else{1}{return .Err(error("context-budget-refused","context","Increase explicit context or reduce input/output length."))}
+    .Ok(Spec{model:path,expected:move expected,steps:n,threads:threads,context:move context,mode:mode,source:source,input_count:count,input:input})
+}
+priv fn preflight(s:Spec)->Result<str,Fault> needs {std.sys.Fs}{
+    let .Some(h)=altra.unified.read_header(s.model) else{return .Err(error("model-header-refused","model-format","Use a regular supported GGUF file; inspect-gguf and support-matrix first."))}
+    let fam=altra.unified.family_name(h.family)
+    if h.family==.Moe||h.family==.Unknown{return .Err(error("model-family-unsupported","unified-generate-graph","This family is not admitted by ordinary generate; inspect architecture-check and support-matrix."))}
+    if s.source=="argv-ids"&&(h.family==.Tiny||h.family==.Dense){
+        let limit:u64=if h.family==.Tiny{32000}else{128000}
+        for x in s.input.split(" "){
+            let .Some(id):Option<u64>=try std.num.parse_u64(x) else{return .Err(invalid())}
+            if id>=limit{return .Err(error("model-vocabulary-id-refused","raw-token-vocabulary","Use IDs within the exact admitted model vocabulary; inspect tokenizer-info."))}
+        }
+    }
+    if h.family==.Tiny{
+        if s.mode!="scalar"&&s.mode!="fast"&&s.mode!="q8a"{return .Err(error("tiny-mode-unsupported","TinyStories-arithmetic","Use scalar, fast or q8a for the exact eligible TinyStories reference."))}
+        if s.threads!=1{return .Err(error("tiny-workers-unsupported","TinyStories-workers","Use exactly one requested worker for TinyStories."))}
+        if (s.context??(if s.source=="argv-ids"{s.input_count+s.steps}else{0}))>128{return .Err(error("tiny-context-unsupported","TinyStories-context","Use context at most 128 and reduce prompt or output length."))}
+    }else if h.family==.Dense{
+        if s.mode=="q8a"||s.mode=="q8zen4"{return .Err(error("lfm-mode-unsupported","LFM-dense-arithmetic","Use scalar, fast, fused or exact compatible CPU path for the admitted dense LFM model."))}
+        if s.mode=="compat"&&(s.threads!=1||(s.context??(if s.source=="argv-ids"{s.input_count+s.steps}else{0}))>128){return .Err(error("lfm-compat-limits","LFM-compatible-mode","Use one worker and context at most 128 in LFM compat mode."))}
+    }else if s.threads!=1||s.mode=="fused"{
+        return .Err(error("decoder-mode-workers-unsupported","decoder-reference","Use one worker and an admitted non-fused arithmetic mode."))
+    }
+    if s.expected is .Some(sha){
+        let .Some(f)=altra.local_artifact.fingerprint(s.model) else{return .Err(error("model-identity-unreadable","model-digest","Check model file existence, permissions and immutable identity."))}
+        if f.sha256!=sha{return .Err(error("model-digest-mismatch","model-identity","Verify the independently trusted model SHA or replace the wrong local artifact."))}
+    }
+    .Ok(fam)
+}
+priv fn event(settings:altra.local_log.Settings,level:str,name:str,f:Fault,elapsed:u64,status:u8,detail:str,content:str)->str needs {std.sys.Clock}{
+    let stamp=std.time.format_rfc3339(std.sys.Clock.wall())
+    let tail="\"schema\":1,\"timestamp\":${std.json.encode(stamp)},\"level\":${std.json.encode(level)},\"event\":${std.json.encode(name)},\"code\":${std.json.encode(f.code)},\"feature\":${std.json.encode(f.feature)},\"remedy\":${std.json.encode(f.remedy)},\"elapsed_ns\":$elapsed,\"exit_code\":$status,\"details\":$detail,\"content\":$content"
+    if settings.format=="jsonl"{"{$tail}\n"}else{"timestamp=${std.json.encode(stamp)} level=$level event=$name code=${f.code} fields={$tail}\n"}
+}
+priv fn public_error(f:Fault) needs {std.sys.Clock,std.sys.Stdio}{
+    let stamp=std.time.format_rfc3339(std.sys.Clock.wall())
+    std.sys.Stdio.eprintln("ALTRA log-error {\"schema\":1,\"timestamp\":${std.json.encode(stamp)},\"level\":\"error\",\"code\":${std.json.encode(f.code)},\"feature\":${std.json.encode(f.feature)},\"remedy\":${std.json.encode(f.remedy)}}")
+}
+priv fn publish_error(dir:str,settings:altra.local_log.Settings,f:Fault,elapsed:u64)->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio}{
+    public_error(f)
+    if !altra.local_log.publish(dir,event(settings,"error","generation-refused",f,elapsed,2,"{}","null")){
+        public_error(error("log-publication-refused","local-log-store","Check logs-status and private store integrity; recover pending only with explicit confirmation."))
+    }
+    2
+}
+priv fn details(s:Spec,fam:str)->str{
+    "{\"model_family\":${std.json.encode(fam)},\"mode\":${std.json.encode(s.mode)},\"requested_output_tokens\":${s.steps},\"input_source\":${std.json.encode(s.source)},\"input_count\":${s.input_count},\"input_count_unit\":${std.json.encode(if s.source=="argv-text"{"utf8-bytes"}else{"token-ids"})},\"requested_threads\":${s.threads},\"requested_context\":${if s.context is .Some(n){"$n"}else{"null"}},\"paths_logged\":false}"
+}
+pub fn run(dir:str,level:str,policy:str,args:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError}{
+    let .Some(rank)=level_rank(level) else{public_error(error("log-level-unsupported","level","Use error|warn|info|debug."));return 2}
+    if policy!="redacted"&&policy!="content"{public_error(error("log-content-policy-required","content-policy","Specify redacted (recommended) or deliberate content capture."));return 2}
+    let .Some(settings)=altra.local_log.settings(dir) else{public_error(error("log-store-refused","local-log-store","Initialize a private store using logs-init; inspect logs-status and recover incomplete pending only if intended."));return 2}
+    let parsed=parse(args)
+    let .Ok(spec)=parsed else{
+        let .Err(f)=parsed else{return 2}
+        return publish_error(dir,settings,f,0)
+    }
+    let admitted=preflight(spec)
+    let .Ok(fam)=admitted else{
+        let .Err(f)=admitted else{return 2}
+        return publish_error(dir,settings,f,0)
+    }
+    let .Ok(executable)=try std.sys.Process.self_path() else{return publish_error(dir,settings,error("engine-identity-unavailable","native-executable","Use the installed native executable."),0)}
+    let cmd=std.sys.command(executable)
+    // Explicit empty environment: no inherited credentials, proxies or loader overrides.
+    cmd.env=.Some(Vec.new<str>())
+    std.sys.arg(mut cmd,"generate")
+    for arg in args{std.sys.arg(mut cmd,arg)}
+    std.sys.timeout(mut cmd,120000000000)
+    let start=std.sys.Clock.now()
+    let result=try std.sys.run_bytes(cmd,CAPTURE)
+    let elapsed=std.sys.Clock.now()-start
+    let .Ok(out)=result else{return publish_error(dir,settings,error("native-process-launch-failed","native-generate","Check the local executable, resource limits and supported model."),elapsed)}
+    if out.timed_out{return publish_error(dir,settings,error("logged-generation-deadline","bounded-capture","Use a shorter local request or ordinary generate without buffered logging."),elapsed)}
+    if out.truncated{return publish_error(dir,settings,error("logged-capture-limit","bounded-capture","Reduce input/output size or use ordinary generate."),elapsed)}
+    if out.spawn.is_some()||out.status!=(.Code{code:0}){
+        // Do not persist or echo arbitrary stderr. Only recognize anchored
+        // documented fixed failure messages; generic runtime failures remain
+        // honestly generic rather than inventing a cause.
+        let diagnostic=std.sys.decode_utf8_lossy(out.stderr.clone())
+        let f=if diagnostic.contains("Conservative memory admission refused."){error("memory-admission-refused","model-fit","Use plan; reduce context or choose a smaller admitted model.")}
+              else if diagnostic.contains("Text tokenizer unavailable or invalid for this exact model."){error("tokenizer-unqualified","text-input","Use raw --ids for the exact qualified tokenizer/model route.")}
+              else if diagnostic.contains("Generated tokens cannot be rendered by the qualified UTF-8 tokenizer."){error("text-output-unqualified","text-output","Use --output ids or json.")}
+              else{error("native-generation-refused","runtime-admission-or-execution","Use model-info, architecture-check, plan and support-matrix; no more specific verified runtime cause available.")}
+        return publish_error(dir,settings,f,elapsed)
+    }
+    let detail=details(spec,fam)
+    let content="null"
+    let omitted=false
+    if policy=="content"{
+        if spec.input.len()<=512&&out.stdout.len()<=1024{
+            if (try std.bytes.to_str(out.stdout.clone())) is .Ok(text){content="{\"input\":${std.json.encode(spec.input)},\"output\":${std.json.encode(text)}}"}else{omitted=true}
+        }else{omitted=true}
+    }
+    let body=""
+    if rank==3{body.push(event(settings,"debug","generation-request-metadata",error("request-validated","native-generate",""),0,0,detail,"null"))}
+    if rank>=2{body.push(event(settings,"info","generation-complete",error("generation-complete","native-generate",""),elapsed,0,detail,content))}
+    if omitted&&rank>=1{body.push(event(settings,"warn","content-omitted",error("content-bound","opt-in-content","Content exceeded the explicit per-event byte/UTF-8 bound; redacted summary retained."),elapsed,0,"{}","null"))}
+    if body.len()+128>settings.bytes{
+        body=""
+        if rank>=1{body=event(settings,"warn","content-omitted",error("segment-quota","rotating-file-quota","Full diagnostic content exceeded the configured segment; redacted completion retained."),elapsed,0,detail,"null")}
+    }
+    if body.len()>0&&!altra.local_log.publish(dir,body){
+        public_error(error("log-publication-refused","rotating-file-store","Generation ran, but log publication failed. Check logs-status and pending recovery; no success output emitted."))
+        return 2
+    }
+    // Child output remains the actual engine output. No log record in stdout.
+    std.sys.Stdio.write_out(out.stdout)?
+    0
+}
+test "logged direct invocation parser redacts unknown flag values and rejects unbounded input"{
+    assert parse(["--model","x","--max-tokens","1","--ids","1"]).is_ok()
+    assert parse(["--model","x","--max-tokens","65","--ids","1"]).is_err()
+    assert parse(["--model","x","--max-tokens","1","--prompt","--literal"]).is_ok()
+    let .Err(f)=parse(["--model","x","--gpu-layers","private-value","--ids","1"]) else{assert false;return}
+    assert f.code=="backend-option-unsupported"&&!f.remedy.contains("private-value")
+}

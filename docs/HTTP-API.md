@@ -81,7 +81,7 @@ JSON native errors contain a string `error`; /v1 wire errors contain an object w
 
 Use the independently versioned [catalog lifecycle OpenAPI 3.1 contract](openapi-catalog-v1.json)
 for `serve-local-catalog`, **not** the preceding fixed-model contract.
-This is a separate native server with seven explicit method/path pairs,
+This is a separate native server with nine explicit method/path pairs (schema 1.1.0),
 one pinned catalog alias per process, and raw generation only:
 
 ```sh
@@ -92,22 +92,24 @@ altra serve-local-catalog /private/catalog tiny 8080 32 30000 startup
 
 The same explicit bearer and loopback framing rules apply. The final
 arguments specify finite connection cap, idle TTL in milliseconds
-(100..600000) and mode (`lazy` or `startup`). Only exact admitted
+(100..600000) and mode (`lazy` or `startup`), and optional exact trusted restart SHA. Only exact admitted
 TinyStories/Qwen2.5 reference artifacts are eligible, including a
 valid managed catalog reference. No path/model override is accepted in
 a request.
 
 | Method/path | Lifecycle profile contract |
 |---|---|
-| GET /health | Ready 200; loading, unloaded, unloading or faulted 503 |
+| GET /health | Ready 200; loading, unloaded, unloading, draining, drained or faulted 503 |
 | GET /altra/v1/models | Lifecycle status envelope; actual models list only when ready |
 | GET /altra/v1/capabilities | Lifecycle status envelope, raw-only capability and state |
 | GET /altra/v1/lifecycle/status | Inspect lifecycle state without renewing TTL |
 | POST /altra/v1/lifecycle/load | Exact wire body `{}`; starts load or returns current ready state |
 | POST /altra/v1/lifecycle/unload | Exact wire body `{}`; requests release, then status confirms completion |
+| POST /altra/v1/lifecycle/drain | Exact wire body `{}`; latches owner drain, finishes already-dispatched serial work, releases model, rejects new admission |
+| POST /altra/v1/lifecycle/stop | Exact wire body `{}`; only after drained, exits cleanly |
 | POST /altra/v1/generate | Exact pinned vocabulary, independent raw token requests; lazy request may initiate load and return 503 |
 
-Load/unload bodies are the literal two bytes `{}`, not arbitrary
+Load/unload/drain/stop bodies are the literal two bytes `{}`, not arbitrary
 JSON objects with model/path fields or whitespace. For example:
 
 ```sh
@@ -139,10 +141,72 @@ Actual native schema and lifecycle regression:
 python3 tests/verify_catalog_lifecycle.py /local/altra /models/stories15M-q8_0.gguf /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf
 ```
 
-The independent verifier audits the exact seven source routes and
+The independent verifier audits the exact nine source routes and
 validates every observed JSON response against this contract while
 exercising real Tiny/Qwen2.5 startup, lazy loading, isolated requests,
 TTL, unload, reload, authentication, stale source and unsupported
 operations. It uses disposable catalogs and model copies and observes
-mapping removal through local process maps; no model download, external
+mapping removal through local process maps. See [graceful drain](expansion/CATALOG-GRACEFUL-DRAIN.md) and `tests/verify_catalog_drain.py` for actual owner drain, exact restart and fault recovery; no model download, external
 network or public API qualification is implied.
+
+## Separate metadata-only tokenizer profile
+
+The [metadata tokenizer OpenAPI 3.1 contract](openapi-tokenizer-v1.json)
+documents a third explicit server profile, `serve-local-tokenizer`.
+It exposes the exact admitted dense LFM2.5 and SmolLM-Q8 tokenizer and
+plain template branches **without loading inference weights or a model
+graph**. It is separate from the fixed 10-route inference server and
+nine-route catalog lifecycle server.
+
+```sh
+altra serve-local-tokenizer /absolute/LFM2.5-2.6B-Q8_0.gguf <official-model-sha256> 8080 32
+```
+
+A known exact official digest and size are mandatory:
+- Dense LFM2.5-2.6B official Q8_0: SHA-256 `1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9`, 2,874,779,648 bytes.
+- SmolLM 135M Instruct v0.2 official Q8_0: SHA-256 `a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220`, 144,811,552 bytes.
+ The server opens a
+retained read-only regular descriptor, streams the entire file through
+bounded SHA-256 verification, reads at most 16 MiB of header prefix,
+and admits exact tokenizer/template metadata from the same checked file.
+The complete digest calculation reads payload bytes but never maps model
+weights; inference state, graph and generation are not created. It listens
+only after successful artifact/header/tokenizer validation. Descriptor
+and named path identities are checked before and after each response;
+detected replacement returns 503 and the service exits. As with other
+ALTRA file admission, this is conservative trusted-owner snapshot
+validation, not protection against a privileged writer maliciously
+modifying and restoring an active file's content/stat.
+
+The seven supported method/path pairs are GET /health,
+GET /altra/v1/models, GET /altra/v1/capabilities,
+and POST /altra/v1/tokenize, /altra/v1/token-count,
+ /altra/v1/detokenize and /altra/v1/apply-template.
+The three GET routes return the same exact verified metadata status
+including model digest, header digest/byte count, vocabulary, bounds,
+`payload_mapped:false`, and `inference_supported:false`. All routes
+require the same explicit bearer and bounded loopback framing.
+The four POST routes reuse the strict typed request schema and
+explicit model/BOS/no-BOS and special include/skip controls already
+described above. Dense and Smol plain template output includes exact
+rendered text, token IDs/count and pinned digest. No arbitrary
+Jinja/tool/media support or generic model compatibility claim.
+Generation, OpenAI and lifecycle controls are not implemented in this
+profile; known unsupported operations return 404.
+
+The exact official full MoE tokenizer is source-accessible via existing
+header-only CLI encode/count/decode paths and verified-program text CLI,
+but is not admitted here pending an actual full-artifact HTTP witness.
+Qwen3 text/template support remains unqualified.
+
+```sh
+# With the offline installed Python SDK wheel available:
+python3 tests/verify_metadata_tokenizer.py --altra /local/altra \
+  --dense /models/LFM2.5-2.6B-Q8_0.gguf \
+  --smol /models/smollm-135m-instruct-add-basics-q8_0.gguf
+```
+
+This checks seven exact source routes, real native SDK/CLI token counts,
+IDs, decode and both plain template variants, explicit BOS and special
+decode, exact SHA/size and stale-source refusal, generation refusal,
+and process mappings observed on Linux. No model downloads or publication.

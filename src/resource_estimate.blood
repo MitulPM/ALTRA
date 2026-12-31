@@ -1,0 +1,142 @@
+namespace altra.resource_estimate
+
+priv const MiB:u64=1024*1024
+priv fn num(x:Option<u64>)->str {if x is .Some(n){"${n}"}else{"null"}}
+priv fn text(x:Option<str>)->str {if x is .Some(s){std.json.encode(s)}else{"null"}}
+priv fn b(x:bool)->str {if x{"true"}else{"false"}}
+priv fn checked(a:u64,v:u64)->Option<u64>{if v>std.u64.MAX-a{.None}else{.Some(a+v)}}
+priv struct HostPlan {state:u64,kv:u64,recurrent:u64,scratch:u64,headroom:u64,streamed:bool}
+priv fn host_plan(path:str,h:altra.unified.Header,context:u64)->Option<HostPlan> needs {std.sys.Fs}{
+    if h.family==.Tiny {
+        let valid:Option<()>=try altra.reference.validate_sampling_header(h.bytes,h.model)
+        if valid.is_none(){return .None}
+        let .Some(p)=altra.unified.fit(h.family,h.size,context) else{return .None}
+        return .Some(HostPlan{state:p.state_bytes,kv:p.state_bytes,recurrent:0,scratch:p.workspace_bytes,headroom:p.headroom_bytes,streamed:false})
+    }
+    if h.family==.Dense{
+        let valid:Option<()>=try altra.lfm.validate_sampling_header(h.bytes,h.model)
+        if valid.is_none(){return .None}
+        let .Some(p)=altra.unified.fit(h.family,h.size,context) else{return .None}
+        let recurrent:u64=30*3*2048*4
+        return .Some(HostPlan{state:p.state_bytes,kv:p.state_bytes-recurrent,recurrent:recurrent,scratch:p.workspace_bytes,headroom:p.headroom_bytes,streamed:false})
+    }
+    if h.family==.LlamaExperimental||h.family==.Qwen2Experimental||h.family==.Qwen3Experimental{
+        let f:Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,context)
+        let .Some(p)=f else{return .None}
+        return .Some(HostPlan{state:p.state_bytes,kv:p.state_bytes,recurrent:0,scratch:p.scratch_bytes,headroom:256*MiB,streamed:false})
+    }
+    if h.family==.Moe{
+        let fit:Option<u64>=try altra.moerun.resource_state_preflight(h.bytes,h.model,h.size,context)
+        let .Some(state)=fit else{return .None}
+        let recurrent:u64=24*2*2048*4
+        // Existing retained-FD MoE operational limits: 16 MiB per range,
+        // 2 GiB cumulative per step, 512 MiB host headroom. Reserving entire
+        // cumulative range cap + header + vectors is intentionally conservative,
+        // not an estimate of actually simultaneous bytes or measured RSS.
+        return .Some(HostPlan{state:state,kv:state-recurrent,recurrent:recurrent,scratch:2048*MiB+64*MiB,headroom:512*MiB,streamed:true})
+    }
+    .None
+}
+priv struct Inventory {packed:u64,experts:u64,projection_bytes:u64,projection_buffers:u64,projection_host_stage:u64,largest:u64,keys:Vec<altra.gpu.MultiResidentKey>,histogram:str}
+priv fn inventory(h:altra.gguf.ModelHeader)->Option<Inventory>{
+    let packed:u64=0
+    let experts:u64=0
+    let projection_bytes:u64=0
+    let projection_buffers:u64=0
+    let projection_host_stage:u64=0
+    let largest:u64=0
+    let counts=std.BTreeMap.new<u32,u64>()
+    let bytes=std.BTreeMap.new<u32,u64>()
+    let keys=Vec.new<altra.gpu.MultiResidentKey>()
+    for t in h.tensors{
+        let .Some(total)=checked(packed,t.byte_len) else{return .None}
+        packed=total
+        counts.insert(t.type_code,(counts.get_cloned(t.type_code)??0)+1)
+        let .Some(c)=checked(bytes.get_cloned(t.type_code)??0,t.byte_len) else{return .None}
+        bytes.insert(t.type_code,c)
+        if t.name.ends_with("_exps.weight"){
+            let .Some(n)=checked(experts,t.byte_len) else{return .None}
+            experts=n
+        }
+        // Only actual rank-2 Q8 projections. Dense LFM uses exactly this
+        // inventory (tied embedding/output once). Other families' totals
+        // are explicitly hypothetical, no admitted accelerator graph.
+        if t.type_code!=8||t.dims.len()!=2||!t.name.ends_with(".weight")||t.dims[0]>std.u32.MAX.to_u64()||t.dims[1]>std.u32.MAX.to_u64(){continue}
+        let key=altra.gpu.MultiResidentKey{model_id:1,tensor_id:t.offset,generation:1,rows:t.dims[1].to_u32(),cols:t.dims[0].to_u32(),format:8}
+        let charge:Option<altra.gpu.MultiResidentCharge>=try altra.gpu.multi_resident_charge(key,altra.gpu.DeviceLimits{max_allocation_bytes:std.u64.MAX,global_memory_bytes:std.u64.MAX})
+        let .Some(x)=charge else{return .None}
+        let .Some(p)=checked(projection_bytes,x.packed_weight_bytes) else{return .None};projection_bytes=p
+        let .Some(d)=checked(projection_buffers,x.device_bytes) else{return .None};projection_buffers=d
+        let .Some(s)=checked(projection_host_stage,x.host_staging_bytes) else{return .None};projection_host_stage=s
+        largest=std.num.max(largest,std.num.max(t.byte_len,std.num.max(t.dims[0]*4,t.dims[1]*4)))
+        keys.push(key)
+    }
+    let histogram="["
+    for k in counts.keys_cloned(){
+        if histogram.len()>1{histogram.push(",")}
+        histogram.push("{\"type\":${k},\"tensors\":${counts.get_cloned(k)??0},\"packed_bytes\":${bytes.get_cloned(k)??0}}")
+    }
+    histogram.push("]")
+    .Some(Inventory{packed:packed,experts:experts,projection_bytes:projection_bytes,projection_buffers:projection_buffers,projection_host_stage:projection_host_stage,largest:largest,keys:move keys,histogram:histogram})
+}
+priv struct DeviceObservation {status:str,capacity:Option<u64>,max_alloc:Option<u64>,driver:Option<str>}
+priv fn device()->DeviceObservation needs {altra.gpu.Loader,altra.gpu.CL}{
+    let p=altra.gpu.probe()
+    if !(p.state is .Available){return DeviceObservation{status:"unavailable",capacity:.None,max_alloc:.None,driver:.None}}
+    let .Ok(d)=try altra.gpu.describe_first_gpu() else{return DeviceObservation{status:"descriptor-unavailable",capacity:.None,max_alloc:.None,driver:.None}}
+    DeviceObservation{status:"driver-reports-device",capacity:d.global_memory_bytes.ok(),max_alloc:d.max_allocation_bytes.ok(),driver:d.driver_version.ok()}
+}
+priv fn margin(budget:u64)->u64 {std.num.max(256*MiB,budget/10)}
+priv fn usable(budget:u64)->u64 {budget-std.num.min(budget,margin(budget))}
+priv fn stream_fit(i:Inventory,limit:u64,maxalloc:u64)->bool{
+    if i.keys.len()==0||limit==0||maxalloc==0{return false}
+    let cap=std.num.min(limit,512*MiB)
+    for k in i.keys{
+        let .Some(n):Option<u32>=try altra.gpu.q8_rows_per_chunk(k.cols,k.rows,std.num.max(1,k.rows/2),cap,altra.gpu.DeviceLimits{max_allocation_bytes:maxalloc,global_memory_bytes:limit}) else{return false}
+        if n==0{return false}
+    }
+    true
+}
+priv fn refuse(reason:str,remedy:str)->str{"{\"schema\":1,\"kind\":\"resource-estimate\",\"status\":\"refused\",\"reason\":${std.json.encode(reason)},\"remedy\":${std.json.encode(remedy)},\"inference_run\":false}\n"}
+pub fn run(path:str,context:u64,storage:str,budget_raw:str)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,altra.host.MemoryIo,altra.gpu.Loader,altra.gpu.CL} fails {std.sys.IoError}{
+    if context==0||context>8192{std.sys.Stdio.write_out(refuse("invalid-context","Choose a supported context 1..8192 and model-specific cap."))?;return 2}
+    let explicit:Option<u64>=.None
+    if budget_raw!="auto"{
+        let n=std.num.parse_u64(budget_raw)??0
+        if n==0||n>65536{std.sys.Stdio.write_out(refuse("invalid-device-budget","Choose auto or explicit hypothetical MiB 1..65536."))?;return 2}
+        explicit=.Some(n*MiB)
+    }
+    let .Ok(before)=try std.sys.Fs.lstat(path) else{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{std.sys.Stdio.write_out(refuse("invalid-model-header","Use a structurally readable native supported GGUF."))?;return 2}
+    let .Some(p)=host_plan(path,h,context) else{std.sys.Stdio.write_out(refuse("unqualified-model-or-context","Check architecture-check and lower context; no unknown graph is estimated as runnable."))?;return 2}
+    let .Some(i)=inventory(h.model) else{return 2}
+    let host=altra.host.discover()
+    let observed=device()
+    let budget=explicit??(observed.capacity??0)
+    let u=usable(budget)
+    let maximum=if explicit.is_some(){u}else{observed.max_alloc??0}
+    let gpu_arithmetic=budget>0&&i.keys.len()>0&&i.projection_buffers<=u&&i.largest<=maximum
+    let hybrid_arithmetic=budget>0&&stream_fit(i,u,maximum)
+    let mapped=if p.streamed{0}else{h.size}
+    let .Some(base)=checked(mapped,p.state+p.scratch+p.headroom) else{return 2}
+    let cpu_fit=if host.available_ram_upper_bound_bytes.is_some(){b((host.available_ram_upper_bound_bytes??0)>=base)}else{"null"}
+    let .Some(gpu_host)=checked(base,i.projection_buffers+i.projection_host_stage) else{return 2}
+    let hybrid_cap=std.num.min(u,512*MiB)
+    let .Some(hybrid_host)=checked(base,hybrid_cap*2) else{return 2}
+    let host_gpu_fit=if host.available_ram_upper_bound_bytes.is_some(){b((host.available_ram_upper_bound_bytes??0)>=gpu_host)}else{"null"}
+    let available=altra.model_fetch.disk_available(storage)
+    let .Some(required)=checked(h.size,64*MiB) else{return 2}
+    let disk_fit=if available.is_some(){b((available??0)>=required)}else{"null"}
+    if (try std.sys.Fs.lstat(path))!=.Ok(before){return 2}
+    let mode=if explicit.is_some(){"explicit-hypothetical"}else if observed.capacity.is_some(){"observed-driver-capacity-upper-bound"}else{"unavailable"}
+    let out="{\"schema\":1,\"kind\":\"resource-estimate\",\"status\":\"estimated\",\"family\":${std.json.encode(altra.unified.family_name(h.family))},\"context\":${context},\"model_file_bytes\":${h.size},\"packed_tensor_bytes\":${i.packed},\"expert_packed_bytes\":${i.experts},\"tensor_types\":${i.histogram},\"graph_header_validated\":true,\"model_digest_verified\":false,\"runtime_validated\":false,\"inference_run\":false,\"network_requests\":false,\"precision\":{\"weight_storage\":\"GGUF per-tensor wire types; no expansion assumed\",\"kv\":\"f32\",\"activations\":\"f32\",\"accumulation\":\"native-mode-dependent; no alternate quantization selected\"},\"host_observed\":{\"system_total_bytes\":${num(host.host_memory.total_bytes)},\"system_available_bytes\":${num(host.host_memory.available_bytes)},\"admission_upper_bound_bytes\":${num(host.available_ram_upper_bound_bytes)},\"swap_total_bytes\":${num(host.host_memory.swap_total_bytes)},\"swap_free_bytes\":${num(host.host_memory.swap_free_bytes)},\"swap_counted_as_ram\":false},\"cpu\":{\"mapped_weight_reserve_bytes\":${mapped},\"kv_reserved_bytes\":${p.kv},\"recurrent_reserved_bytes\":${p.recurrent},\"state_reserved_bytes\":${p.state},\"scratch_reserved_bytes\":${p.scratch},\"headroom_bytes\":${p.headroom},\"host_total_reserve_bytes\":${base},\"estimated_fit\":${cpu_fit},\"observed_peak_rss_bytes\":null,\"streamed_weight_path\":${p.streamed},\"remedy\":\"Lower context, choose a smaller supported quantized artifact, or use explicit streamed MoE path; swap is not admission memory.\"},\"device_observed\":{\"status\":${std.json.encode(observed.status)},\"global_capacity_bytes\":${num(observed.capacity)},\"max_single_allocation_bytes\":${num(observed.max_alloc)},\"driver_version\":${text(observed.driver)},\"free_vram_bytes\":null,\"physical_execution_verified\":false},\"device_scenario\":{\"source\":${std.json.encode(mode)},\"budget_bytes\":${if budget>0{"${budget}"}else{"null"}},\"driver_margin_estimate_bytes\":${if budget>0{"${std.num.min(budget,margin(budget))}"}else{"null"}},\"usable_budget_bytes\":${if budget>0{"${u}"}else{"null"}},\"max_allocation_assumption_bytes\":${if maximum>0{"${maximum}"}else{"null"}},\"projection_tensor_count\":${i.keys.len()},\"projection_packed_weights_bytes\":${i.projection_bytes},\"resident_projection_device_buffers_bytes\":${i.projection_buffers},\"resident_host_staging_bytes\":${i.projection_host_stage},\"largest_single_buffer_bytes\":${i.largest},\"resident_arithmetic_fit\":${if budget>0{b(gpu_arithmetic)}else{"null"}},\"resident_host_conservative_reserve_bytes\":${gpu_host},\"resident_host_estimated_fit\":${host_gpu_fit},\"hybrid_rows_percent_assumed\":50,\"hybrid_stream_combined_budget_bytes\":${if budget>0{"${hybrid_cap}"}else{"null"}},\"hybrid_at_least_one_chunk_each_projection_fits\":${if budget>0{b(hybrid_arithmetic)}else{"null"}},\"hybrid_host_conservative_reserve_bytes\":${hybrid_host},\"explicit_pinned_host_bytes\":0,\"driver_implicit_pinned_bytes\":null,\"native_projection_graph_candidate\":${h.family==.Dense},\"gpu_execution_admitted\":false,\"remedy\":\"Reduce resident or streamed projection budgets, lower context, or stay on CPU. Capacity is not free VRAM; real device qualification and allocator checks remain mandatory.\"},\"storage\":{\"already_present_logical_model_bytes\":${h.size},\"additional_full_copy_plus_reserve_bytes\":${required},\"target_available_bytes_observed\":${num(available)},\"additional_copy_estimated_fit\":${disk_fit},\"medium_kind\":\"unknown-not-assumed-ssd\",\"streaming_expert_path_candidate\":${p.streamed},\"streaming_range_limit_bytes\":${if p.streamed{"${16*MiB}"}else{"null"}},\"storage_bandwidth_measured\":false,\"remedy\":\"Use existing verified local model or free storage; do not assume SSD or swap speed. No dense SSD offload execution is claimed.\"},\"limits\":\"Estimates only; bounded header-prefix reads may include payload bytes; no tensor payload decoding, full model hashing, runtime model allocation, GPU execution or latency claim. Device may share RAM; host reserve conservatively charges accelerator buffers again.\"}\n"
+    std.sys.Stdio.write_out(out)?
+    0
+}
+test "driver margin never overflows or grants capacity to an undersized device"{
+    assert usable(128*MiB)==0
+    assert usable(1024*MiB)==768*MiB
+    assert usable(4096*MiB)==4096*MiB-4096*MiB/10
+    assert checked(std.u64.MAX,1).is_none()
+}

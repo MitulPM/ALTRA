@@ -23,6 +23,7 @@ ARTIFACTS = {
     "https://huggingface.co/LiquidAI/LFM2-8B-A1B-GGUF/resolve/145e98524a2ed11d35a45e0080febcee063749b6/LFM2-8B-A1B-Q8_0.gguf": ("3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20","Model redistribution license not qualified; no bundled weights","qualification weight"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf": ("ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e","Apache-2.0","qualification weight"),
     "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf": ("9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031","Apache-2.0","qualification weight"),
+    "https://huggingface.co/HuggingFaceTB/smollm-135M-instruct-v0.2-Q8_0-GGUF/resolve/53066c72a815622e28d006aefbe32df6dd4b1835/smollm-135m-instruct-add-basics-q8_0.gguf": ("a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220","Apache-2.0","qualification weight"),
 }
 # Separate Mac compiler digest is populated from reviewed workflow below.
 ACTIONS = {

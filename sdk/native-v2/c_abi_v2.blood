@@ -1,0 +1,186 @@
+namespace altra.c_abi_v2
+
+// Development-only v2. Exact immutable caller byte snapshot, explicit
+// thread-pinned generation-safe std.hot keys; no C-owned engine state.
+priv const OK:u32=1
+priv const SHAPE:u32=2
+priv const UNSUPPORTED:u32=3
+priv const INVALID:u32=4
+priv const LIMIT:u32=5
+priv const STALE:u32=6
+priv const COMPUTE:u32=7
+priv const BUFFER:u32=8
+priv const RESOURCE:u32=9
+priv const VERSION:u32=0x20000
+priv const MODEL_SIZE:u64=26671328
+priv const MODEL_SHA:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+
+@repr(C)
+pub struct ContextConfig {
+    pub size:u32
+    pub version:u32
+    pub max_context:u32
+    pub arithmetic:u32
+}
+
+priv struct Model {
+    bytes:Vec<u8>
+    header:altra.gguf.ModelHeader
+    vocab:altra.tokenizer.Vocabulary
+}
+priv struct Context {
+    model:u64
+    limit:u64
+    arithmetic:altra.reference.Arithmetic
+    state:altra.reference.State
+    logits:Vec<f32>
+}
+
+@export("altra_abi_version_v2")
+pub fn abi_version()->u32{VERSION}
+
+// Open snapshots caller bytes into owned storage before parsing. The caller
+// may release the original buffer as soon as this call returns.
+@export("altra_model_open_v2")
+pub fn model_open(data:[u8],mut out:u64)->u32{
+    if data.len()!=MODEL_SIZE{return SHAPE}
+    if std.enc.hex_str(std.crypto.sha256(data))!=MODEL_SHA{return UNSUPPORTED}
+    let owned=Vec.with_capacity<u8>(data.len())
+    for b in data{owned.push(b)}
+    let .Ok(h)=altra.gguf.inspect(owned) else{return INVALID}
+    if (try altra.reference.validate_model(owned,h)).is_err(){return UNSUPPORTED}
+    let .Ok(v)=try altra.tokenizer.load(owned,h) else{return INVALID}
+    let .Ok(raw)=std.hot.try_box_new(Model{bytes:move owned,header:move h,vocab:move v}) else{return RESOURCE}
+    out=raw;OK
+}
+
+@export("altra_model_close_v2")
+pub fn model_close(h:u64)->u32 {
+    if std.hot.try_box_drop<Model>(h){OK}else{STALE}
+}
+
+@export("altra_context_open_v2")
+pub fn context_open(model:u64,c:ContextConfig,mut out:u64)->u32{
+    if c.size!=16||c.version!=VERSION{return SHAPE}
+    if c.max_context==0||c.max_context>128{return LIMIT}
+    if c.arithmetic>1{return UNSUPPORTED}
+    if std.hot.try_with_box<Model,bool>(model,|m|->bool{m.bytes.len()==MODEL_SIZE}).is_none(){return STALE}
+    let ar=if c.arithmetic==0{altra.reference.Arithmetic.F32Scalar}else{altra.reference.Arithmetic.F32Simd}
+    let .Ok(raw)=std.hot.try_box_new(Context{model:model,limit:c.max_context.to_u64(),arithmetic:ar,state:altra.reference.state_new(),logits:Vec.new<f32>()}) else{return RESOURCE}
+    out=raw;OK
+}
+
+@export("altra_context_close_v2")
+pub fn context_close(h:u64)->u32 {
+    if std.hot.try_box_drop<Context>(h){OK}else{STALE}
+}
+
+@export("altra_context_position_v2")
+pub fn context_position(h:u64,mut out:u64)->u32 {
+    let .Some(pos)=std.hot.try_with_box<Context,u64>(h,|c|->u64{c.state.position}) else{return STALE}
+    out=pos;OK
+}
+
+@export("altra_context_reset_v2")
+pub fn context_reset(h:u64)->u32{
+    let .Some(status)=std.hot.try_with_box_mut<Context,u32>(h,|mut c|->u32{
+        if std.hot.try_with_box<Model,bool>(c.model,|m|->bool{m.bytes.len()==MODEL_SIZE}).is_none(){return STALE}
+        c.state=altra.reference.state_new()
+        c.logits=Vec.new<f32>();OK
+    }) else{return STALE}
+    status
+}
+
+priv fn tokenize_impl(m:Model,text:str,bos:bool)->Option<Vec<u64>> {
+    let .Ok(ids)=try altra.tokenizer.encode(m.vocab,text) else{return .None}
+    if bos{return .Some(move ids)}
+    let out=Vec.with_capacity<u64>(ids.len()-1)
+    for i in 1..ids.len(){out.push(ids[i])}
+    .Some(move out)
+}
+
+@export("altra_token_count_v2")
+pub fn token_count(h:u64,text:[u8],bos:u32,mut count:u64)->u32{
+    if bos>1{return INVALID}
+    if text.len()>1024{return LIMIT}
+    let .Ok(s)=try std.bytes.to_str(text) else{return INVALID}
+    let .Some(ids)=std.hot.try_with_box<Model,Option<Vec<u64>>>(h,|m|->Option<Vec<u64>>{tokenize_impl(m,s,bos==1)}) else{return STALE}
+    let .Some(tokens)=ids else{return INVALID}
+    count=tokens.len();OK
+}
+
+@export("altra_tokenize_v2")
+pub fn tokenize(h:u64,text:[u8],bos:u32,mut output:[u64],mut count:u64)->u32{
+    if bos>1{return INVALID}
+    if text.len()>1024||output.len()>128{return LIMIT}
+    let .Ok(s)=try std.bytes.to_str(text) else{return INVALID}
+    let .Some(ids)=std.hot.try_with_box<Model,Option<Vec<u64>>>(h,|m|->Option<Vec<u64>>{tokenize_impl(m,s,bos==1)}) else{return STALE}
+    let .Some(tokens)=ids else{return INVALID}
+    if output.len()<tokens.len(){return BUFFER}
+    for i in 0..tokens.len(){output[i]=tokens[i]}
+    count=tokens.len();OK
+}
+
+@export("altra_detokenize_v2")
+pub fn detokenize(h:u64,ids:[u64],mut output:[u8],mut count:u64)->u32{
+    if ids.len()>128||output.len()>16384{return LIMIT}
+    for t in ids{if t>=32000{return INVALID}}
+    let .Some(result)=std.hot.try_with_box<Model,Option<std.bytes.Bytes>>(h,|m|->Option<std.bytes.Bytes>{
+        let .Ok(bytes)=try altra.tokenizer.decode(m.vocab,ids) else{return .None}
+        .Some(move bytes)
+    }) else{return STALE}
+    let .Some(bytes)=result else{return INVALID}
+    if output.len()<bytes.len(){return BUFFER}
+    for i in 0..bytes.len(){output[i]=bytes.byte(i)}
+    count=bytes.len();OK
+}
+
+priv struct Pending {
+    state:altra.reference.State
+    logits:Vec<f32>
+    tokens:Vec<u64>
+}
+priv fn stage(m:Model,c:Context,prompt:[u64],n:u64)->Option<Pending>{
+    let state=altra.reference.State{position:c.state.position,keys:c.state.keys.clone(),values:c.state.values.clone()}
+    let logits=c.logits.clone()
+    for t in prompt{
+        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(m.bytes,m.header,mut state,t,c.arithmetic) else{return .None}
+        logits=move next
+    }
+    let tokens=Vec.with_capacity<u64>(n)
+    for i in 0..n{
+        let .Ok(t)=try altra.reference.greedy(logits) else{return .None}
+        tokens.push(t)
+        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(m.bytes,m.header,mut state,t,c.arithmetic) else{return .None}
+        logits=move next
+        if t==2{break}
+    }
+    .Some(Pending{state:move state,logits:move logits,tokens:move tokens})
+}
+
+// Single greedy sequence, batch of prompt token IDs then bounded generation.
+// All input tokens and all generated tokens (including EOS) are consumed.
+// Failure does not mutate context, output or count. Empty prompt is allowed
+// only after beginning the sequence. No implicit EOS suppression.
+@export("altra_generate_v2")
+pub fn generate(h:u64,prompt:[u64],n:u32,mut output:[u64],mut count:u64)->u32 {
+    if prompt.len()>128||n>128||output.len()>128{return LIMIT}
+    if n==0{return SHAPE}
+    if output.len()<n.to_u64(){return BUFFER}
+    for t in prompt{if t>=32000{return INVALID}}
+    let .Some(result)=std.hot.try_with_box_mut<Context,Result<Vec<u64>,u32>>(h,|mut c|->Result<Vec<u64>,u32>{
+        if c.state.position==0&&prompt.len()==0{return .Err(SHAPE)}
+        if prompt.len()+n.to_u64()>c.limit-c.state.position{return .Err(LIMIT)}
+        let snapshot=Context{model:c.model,limit:c.limit,arithmetic:c.arithmetic,
+            state:altra.reference.State{position:c.state.position,keys:c.state.keys.clone(),values:c.state.values.clone()},
+            logits:c.logits.clone()}
+        let .Some(p)=std.hot.try_with_box<Model,Option<Pending>>(c.model,|m|->Option<Pending>{stage(m,snapshot,prompt,n.to_u64())}) else{return .Err(STALE)}
+        let .Some(pending)=p else{return .Err(COMPUTE)}
+        c.state=move pending.state;c.logits=move pending.logits
+        .Ok(move pending.tokens)
+    }) else{return STALE}
+    if result is .Err(e){return e}
+    let .Ok(tokens)=result else{return COMPUTE}
+    for i in 0..tokens.len(){output[i]=tokens[i]}
+    count=tokens.len();OK
+}

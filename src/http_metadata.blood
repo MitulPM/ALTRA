@@ -1,0 +1,88 @@
+namespace altra.http_cli
+
+// Explicit fixed-artifact metadata-only service. The complete expected
+// SHA is streamed from a retained descriptor before the bounded header read.
+// Neither weights nor a model graph/KV/state are ever mapped or created.
+priv const META_DENSE_SHA:str="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"
+priv const META_SMOL_SHA:str="a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220"
+priv enum MetadataTok{Dense(altra.lfmtokenizer.LfmTokenizer),Smol(altra.lfmtokenizer.SmolChat)}
+priv fn metadata_unchanged(fd:std.os.Fd,path:str,st:std.sys.Stat)->bool needs {std.sys.Fs}{
+    (try std.sys.Fs.stat_fd(fd))==.Ok(st)&&(try std.sys.Fs.lstat(path))==.Ok(st)
+}
+priv fn metadata_status(tok:MetadataTok,sha:str,header_sha:str,size:u64,header_bytes:u64)->str{
+    let family=match tok{.Dense(_)=>"lfm25-dense-q8",.Smol(_)=>"smollm135m-q8"}
+    let vocab=match tok{.Dense(v)=>v.tokens.len(),.Smol(v)=>altra.lfmtokenizer.smol_chat_vocab_size(v)}
+    let template=match tok{.Dense(v)=>v.simple_chat_supported,.Smol(_)=>true}
+    "{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"profile\":\"metadata-tokenizer-only\",\"status\":\"ready\",\"model\":\"$family\",\"artifact_sha256\":\"$sha\",\"header_sha256\":\"$header_sha\",\"artifact_bytes\":$size,\"header_bytes\":$header_bytes,\"vocabulary\":$vocab,\"artifact_verified\":true,\"payload_mapped\":false,\"inference_supported\":false,\"tokenizer_routes\":true,\"tokenizer_special_decode\":true,\"apply_template\":$template,\"max_text_bytes\":${altra.http_tokens.TEXT_LIMIT},\"max_token_ids\":${altra.http_tokens.ID_LIMIT},\"max_messages\":${altra.http_tokens.MESSAGE_LIMIT},\"loopback_only\":true,\"network_fallback\":false}"
+}
+priv fn metadata_route(route:altra.local_http.Route)->bool{
+    route==.Health||route==.Models||route==.Capabilities||route==.Tokenize||route==.TokenCount||route==.Detokenize||route==.ApplyTemplate
+}
+priv fn metadata_dispatch(tok:MetadataTok,value:Received,status:str)->altra.local_http.Reply{
+    let route=value.head.route
+    if !metadata_route(route){return altra.local_http.error(404)}
+    if route==.Health||route==.Models||route==.Capabilities{return altra.local_http.Reply{status:200,json:status.clone()}}
+    let b=value.data.view_of()[value.head.body_at..value.head.body_at+value.head.body_len]
+    match tok{.Dense(v)=>altra.http_tokens.dense(v,route,b),.Smol(v)=>altra.http_tokens.smol(v,route,b)}
+}
+pub fn run_metadata(path:str,sha:str,requested_port:u64,connections:u64)->u8
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,altra.host.MemoryIo}
+    fails {std.sys.IoError}{
+    if requested_port>65535||connections==0||connections>1024{return 2}
+    if sha!=META_DENSE_SHA&&sha!=META_SMOL_SHA{return 2}
+    let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2}
+    if !altra.local_http.valid_token(secret){return 2}
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    let expected_size=if sha==META_DENSE_SHA{2874779648u64}else{144811552u64}
+    if st.kind!=.File||st.len!=expected_size||!metadata_unchanged(fd,path,st){return 2}
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<512*1024*1024{return 2}
+    let .Some(digest)=altra.local_artifact.digest_fd(fd,st) else{return 2}
+    if std.enc.hex_str(digest)!=sha||!metadata_unchanged(fd,path,st){return 2}
+    let prefix=std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024))?
+    let .Ok(header)=altra.gguf.inspect_header(prefix,st.len) else{return 2}
+    if header.data_offset>prefix.len()||!metadata_unchanged(fd,path,st){return 2}
+    let header_bytes=header.data_offset
+    let header_sha=std.enc.hex_str(std.crypto.sha256(prefix[0..header_bytes]))
+    let tok:MetadataTok=if sha==META_DENSE_SHA{
+        let .Ok(t)=altra.lfmtokenizer.load(prefix[0..header_bytes],header) else{return 2}
+        if !t.simple_chat_supported{return 2}
+        .Dense(move t)
+    }else{
+        let .Ok(t)=altra.lfmtokenizer.load_smol_chat(prefix[0..header_bytes],header) else{return 2}
+        .Smol(move t)
+    }
+    if !metadata_unchanged(fd,path,st){return 2}
+    let status=metadata_status(tok,sha,header_sha,st.len,header_bytes)
+    std.sys.Process.ignore_sigpipe()
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(requested_port.to_u16()),std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None})?
+    defer{std.sys.Net.close_quiet(move listener)}
+    std.sys.Net.set_nonblocking(listener,true)?
+    let port=std.sys.Net.local_port(listener)?.to_u64()
+    let poll=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.eprintln("ALTRA metadata tokenizer HTTP ready at http://127.0.0.1:${port}; bearer required; no inference.")
+    let count:u64=0
+    while count<connections{
+        if !until(mut poll,std.perf.now_ns()+IDLE_NS,false)?{break}
+        let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{break}
+        defer{std.sys.Net.close_quiet(move client)}
+        let incoming=receive(client,port,secret)?
+        if incoming is .Request{value}{
+            if !metadata_unchanged(fd,path,st){let _=try respond(client,altra.local_http.error(503));return 2}
+            let reply=metadata_dispatch(tok,value,status)
+            if !metadata_unchanged(fd,path,st){let _=try respond(client,altra.local_http.error(503));return 2}
+            let _=try respond(client,reply)
+        }else if incoming is .Reject{status:code,openai:_}{
+            let _=try respond(client,altra.local_http.error(code))
+        }
+        count+=1
+    }
+    0
+}
+test "metadata-only profile permits tokenizer routes but no generation"{
+    assert metadata_route(.Tokenize)&&metadata_route(.ApplyTemplate)&&metadata_route(.Health)
+    assert !metadata_route(.Generate)&&!metadata_route(.OpenAIModels)&&!metadata_route(.OpenAICompletions)
+}

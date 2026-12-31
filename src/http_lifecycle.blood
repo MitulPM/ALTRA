@@ -4,7 +4,7 @@ namespace altra.http_cli
 // bounded HTTP parser, socket deadlines and native generation routines;
 // no changes to the ordinary static Tiny/Qwen/MoE route contracts.
 @derive(Copy,Eq)
-priv enum LifeOp{Health,Models,Status,Capabilities,Load,Unload,Generate,Other}
+priv enum LifeOp{Health,Models,Status,Capabilities,Load,Unload,Drain,Stop,Generate,Other}
 priv struct LifeHead{op:LifeOp,head:altra.local_http.Head}
 priv enum LifeParse{Incomplete,Reject{status:u64},Ready{info:LifeHead}}
 priv enum LifeIncoming{Closed,Reject{status:u64},Request{op:LifeOp,value:Received}}
@@ -25,12 +25,14 @@ priv fn parse_life(bytes:[u8],port:u64,token:str)->LifeParse{
         "GET /altra/v1/lifecycle/status HTTP/1.1"=>.Status,
         "POST /altra/v1/lifecycle/load HTTP/1.1"=>.Load,
         "POST /altra/v1/lifecycle/unload HTTP/1.1"=>.Unload,
+        "POST /altra/v1/lifecycle/drain HTTP/1.1"=>.Drain,
+        "POST /altra/v1/lifecycle/stop HTTP/1.1"=>.Stop,
         "POST /altra/v1/generate HTTP/1.1"=>.Generate,
         _=>.Other
     }
     // Only the fixed control routes are mapped for the existing strict
     // header authentication/framing rules. Preserve original body offsets.
-    let mapped=if op==.Load||op==.Unload{"POST /altra/v1/generate HTTP/1.1"}else if op==.Status{"GET /health HTTP/1.1"}else{line.clone()}
+    let mapped=if op==.Load||op==.Unload||op==.Drain||op==.Stop{"POST /altra/v1/generate HTTP/1.1"}else if op==.Status{"GET /health HTTP/1.1"}else{line.clone()}
     let transformed=std.bytes.Bytes.new()
     transformed.push_str(mapped);transformed.push_bytes(bytes[first..bytes.len()])
     match altra.local_http.parse_head(transformed.view_of(),port,token){
@@ -143,16 +145,16 @@ priv fn raw_ids(r:Resident,p:Pinned,value:Received)->altra.local_http.Reply
         }
     }
 }
-priv struct LifeState{loads:u64,releases:u64,last_bytes:u64,last_workspace:u64,reason:str}
+priv struct LifeState{loads:u64,releases:u64,last_bytes:u64,last_workspace:u64,dispatches:u64,reason:str}
 priv fn status(p:Pinned,state:str,s:LifeState,workspace_bytes:u64,ttl:u64,code:u64)->altra.local_http.Reply{
     let ready=state=="ready"
-    let in_transition=state=="loading"||state=="unloading"
+    let in_transition=state=="loading"||state=="unloading"||state=="draining"
     let mapped=if ready{"${p.bytes}"}else if in_transition{"null"}else{"0"}
     let ws=if ready{"$workspace_bytes"}else if in_transition{"null"}else{"0"}
     let models=if ready{"[{\"id\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"context\":128,\"backend\":\"cpu\"}]"}else{"[]"}
-    altra.local_http.Reply{status:code,json:"{\"schema\":1,\"status\":${std.json.encode(state)},\"ready\":$ready,\"catalog_alias\":${std.json.encode(p.alias)},\"expected_model_sha256\":${std.json.encode(p.sha)},\"mapped_model_bytes\":$mapped,\"workspace_reserved_bytes\":$ws,\"load_count\":${s.loads},\"release_count\":${s.releases},\"last_released_mapping_bytes\":${s.last_bytes},\"last_released_workspace_reservation_bytes\":${s.last_workspace},\"last_transition\":${std.json.encode(s.reason)},\"idle_ttl_ms\":$ttl,\"actual_os_rss_reclaimed_bytes\":null,\"network_fallback\":false,\"models\":$models,\"raw_tokens_only\":true,\"concurrent_inference\":1,\"persistent_kv\":false}"}
+    altra.local_http.Reply{status:code,json:"{\"schema\":1,\"status\":${std.json.encode(state)},\"ready\":$ready,\"catalog_alias\":${std.json.encode(p.alias)},\"expected_model_sha256\":${std.json.encode(p.sha)},\"mapped_model_bytes\":$mapped,\"workspace_reserved_bytes\":$ws,\"load_count\":${s.loads},\"release_count\":${s.releases},\"last_released_mapping_bytes\":${s.last_bytes},\"last_released_workspace_reservation_bytes\":${s.last_workspace},\"last_transition\":${std.json.encode(s.reason)},\"idle_ttl_ms\":$ttl,\"actual_os_rss_reclaimed_bytes\":null,\"network_fallback\":false,\"models\":$models,\"raw_tokens_only\":true,\"concurrent_inference\":1,\"persistent_kv\":false,\"generation_dispatches\":${s.dispatches},\"admission_open\":$ready,\"request_limits\":{\"max_prompt_tokens\":64,\"max_output_tokens\":16,\"context\":128,\"inference_boundary_deadline_ms\":30000},\"drain_latched\":${state=="draining"||state=="drained"||state=="stopping"},\"stop_requires_drain\":true}"}
 }
-priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeState,ttl:u64,cap:u64,done:std.sync.WaitFlag)->u64
+priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeState,ttl:u64,cap:u64,done:std.sync.WaitFlag,drain:std.sync.WaitFlag)->u64
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
     let count:u64=0
     let .Ok(poll)=try std.sys.Poll.open() else{return count}
@@ -164,26 +166,32 @@ priv fn loading_health(listener:std.os.Fd,port:u64,secret:str,p:Pinned,s:LifeSta
         let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{continue}
         defer{std.sys.Net.close_quiet(move client)}
         let incoming=try receive_life(client,port,secret)
-        if incoming is .Ok(.Request{op,value:_}){
-            let reply=if op==.Status||op==.Models||op==.Capabilities{status(p,"loading",s,0,ttl,200)}else if op==.Health||op==.Generate{status(p,"loading",s,0,ttl,503)}else{altra.local_http.error(503)}
+        if incoming is .Ok(.Request{op,value}){
+            if op==.Drain&&body_empty(value){std.sync.WaitFlag.notify_all(drain)}
+            let phase=if std.sync.WaitFlag.is_set(drain){"draining"}else{"loading"}
+            let reply=if op==.Status||op==.Models||op==.Capabilities||(op==.Drain&&body_empty(value)){status(p,phase,s,0,ttl,200)}
+                else if op==.Health||op==.Generate||op==.Load||op==.Stop{status(p,phase,s,0,ttl,503)}
+                else if op==.Drain{altra.local_http.error(400)}
+                else{altra.local_http.error(503)}
             let _=try respond(client,reply)
         }else if incoming is .Ok(.Reject{status:code}){let _=try respond(client,altra.local_http.error(code))}
         count+=1
     }
     count
 }
-priv struct Cycle{completed:u64,reason:str}
+priv struct Cycle{completed:u64,dispatches:u64,reason:str}
 priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s:LifeState,ttl:u64,completed:u64,maximum:u64)->Cycle
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,altra.host.MemoryIo}{
     let count=completed
+    let dispatches=s.dispatches
     let last=std.perf.now_ns()
-    let .Ok(poll)=try std.sys.Poll.open() else{return Cycle{completed:count,reason:"listener-fault"}}
+    let .Ok(poll)=try std.sys.Poll.open() else{return Cycle{completed:count,dispatches:dispatches,reason:"listener-fault"}}
     defer{let _=try std.sys.Poll.close(mut poll)}
-    if (try std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))).is_err(){return Cycle{completed:count,reason:"listener-fault"}}
+    if (try std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))).is_err(){return Cycle{completed:count,dispatches:dispatches,reason:"listener-fault"}}
     while count<maximum{
-        if !valid_resident(r,p){return Cycle{completed:count,reason:"stale-source"}}
+        if !valid_resident(r,p){return Cycle{completed:count,dispatches:dispatches,reason:"stale-source"}}
         let due=last+ttl*1000000
-        if (try until(mut poll,due,false))!=.Ok(true){return Cycle{completed:count,reason:if std.perf.now_ns()>=due{"idle-ttl"}else{"listener-fault"}}}
+        if (try until(mut poll,due,false))!=.Ok(true){return Cycle{completed:count,dispatches:dispatches,reason:if std.perf.now_ns()>=due{"idle-ttl"}else{"listener-fault"}}}
         let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{continue}
         defer{std.sys.Net.close_quiet(move client)}
         count+=1
@@ -192,38 +200,50 @@ priv fn loaded_loop(listener:std.os.Fd,port:u64,secret:str,p:Pinned,r:Resident,s
             .Ok(.Request{op,value})=>{
                 if !valid_resident(r,p){
                     let _=try respond(client,status(p,"unloading",s,0,ttl,503))
-                    return Cycle{completed:count,reason:"stale-source"}
+                    return Cycle{completed:count,dispatches:dispatches,reason:"stale-source"}
                 }
                 if std.perf.now_ns()>=due{
                     let _=try respond(client,status(p,"unloading",s,0,ttl,503))
-                    return Cycle{completed:count,reason:"idle-ttl"}
+                    return Cycle{completed:count,dispatches:dispatches,reason:"idle-ttl"}
+                }
+                if op==.Drain&&body_empty(value){
+                    let now_state=LifeState{loads:s.loads,releases:s.releases,last_bytes:s.last_bytes,last_workspace:s.last_workspace,dispatches:dispatches,reason:"owner-drain"}
+                    let _=try respond(client,status(p,"draining",now_state,0,ttl,200))
+                    return Cycle{completed:count,dispatches:dispatches,reason:"owner-drain"}
+                }
+                if op==.Stop{
+                    let _=try respond(client,if body_empty(value){status(p,"ready",LifeState{loads:s.loads,releases:s.releases,last_bytes:s.last_bytes,last_workspace:s.last_workspace,dispatches:dispatches,reason:s.reason.clone()},workspace(r),ttl,503)}else{altra.local_http.error(400)})
+                    continue
                 }
                 if op==.Unload&&body_empty(value){
                     let _=try respond(client,status(p,"unloading",s,0,ttl,200))
-                    return Cycle{completed:count,reason:"explicit-unload"}
+                    return Cycle{completed:count,dispatches:dispatches,reason:"explicit-unload"}
                 }
+                let latest_state=LifeState{loads:s.loads,releases:s.releases,last_bytes:s.last_bytes,last_workspace:s.last_workspace,dispatches:dispatches,reason:s.reason.clone()}
                 let reply=if op==.Generate{
+                    dispatches+=1
                     let a=raw_ids(r,p,value)
                     if a.status==200{last=std.perf.now_ns()}
                     a
                 }else if op==.Health||op==.Status||op==.Models||op==.Capabilities||(op==.Load&&body_empty(value)){
-                    status(p,"ready",s,workspace(r),ttl,200)
-                }else if op==.Load||op==.Unload{altra.local_http.error(400)}
+                    status(p,"ready",latest_state,workspace(r),ttl,200)
+                }else if op==.Load||op==.Unload||op==.Drain{altra.local_http.error(400)}
                 else{altra.local_http.error(404)}
                 let _=try respond(client,reply)
             },
             _=>{}
         }
     }
-    Cycle{completed:count,reason:"connection-cap"}
+    Cycle{completed:count,dispatches:dispatches,reason:"connection-cap"}
 }
-pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,mode:str)->u8
+pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,mode:str,expected:Option<str>)->u8
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo}
     fails {std.sys.IoError}{
     if port_arg>65535||maximum==0||maximum>1024||ttl<100||ttl>600000||(mode!="startup"&&mode!="lazy"){return 2}
     let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2}
     if !altra.local_http.valid_token(secret){return 2}
     let .Some(p)=pin(dir,alias) else{return 2}
+    if expected is .Some(sha){if !altra.local_artifact.valid_sha(sha)||sha!=p.sha{return 2}}
     let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port_arg.to_u16()),std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None})?
     defer{std.sys.Net.close_quiet(move listener)}
     std.sys.Process.ignore_sigpipe()
@@ -232,19 +252,23 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
     std.sys.Stdio.eprintln("ALTRA catalog lifecycle listening at http://127.0.0.1:$port; bearer required; readiness via /health.")
     let count:u64=0
     let pending=mode=="startup"
-    let s=LifeState{loads:0,releases:0,last_bytes:0,last_workspace:0,reason:"startup"}
+    let s=LifeState{loads:0,releases:0,last_bytes:0,last_workspace:0,dispatches:0,reason:"startup"}
     let state="unloaded"
+    let drained=false
     while count<maximum{
         if pending{
             let done=std.sync.WaitFlag.new()
+            let drain=std.sync.WaitFlag.new()
             let result=scope {
-                let task=fork{loading_health(listener,port,secret,p,s,ttl,maximum-count,done)}
+                let task=fork{loading_health(listener,port,secret,p,s,ttl,maximum-count,done,drain)}
                 let resident=acquire(p)
                 std.sync.WaitFlag.notify_all(done)
                 let served=std.tasks.Task.join_ok(move task)
                 (move resident,served)
             }
             std.sync.WaitFlag.close(move done)
+            let drain_requested=std.sync.WaitFlag.is_set(drain)
+            std.sync.WaitFlag.close(move drain)
             let (resident,served)=move result
             count+=served
             pending=false
@@ -252,13 +276,15 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
               .Some(r)=>{
                 s.loads+=1;s.reason="load-complete"
                 let ws=workspace(r)
-                let cycle=loaded_loop(listener,port,secret,p,r,s,ttl,count,maximum)
+                let cycle=if drain_requested{Cycle{completed:count,dispatches:s.dispatches,reason:"owner-drain-during-load"}}else{loaded_loop(listener,port,secret,p,r,s,ttl,count,maximum)}
                 count=cycle.completed
+                s.dispatches=cycle.dispatches
                 if !release(move r){return 2}
                 s.releases+=1;s.last_bytes=p.bytes;s.last_workspace=ws;s.reason=cycle.reason.clone()
-                state=if cycle.reason=="stale-source"||cycle.reason=="listener-fault"{"faulted"}else{"unloaded"}
+                drained=cycle.reason=="owner-drain"||cycle.reason=="owner-drain-during-load"
+                state=if drained{"drained"}else if cycle.reason=="stale-source"||cycle.reason=="listener-fault"{"faulted"}else{"unloaded"}
               },
-              .None=>{state="faulted";s.reason="load-refused"}
+              .None=>{drained=drain_requested;state=if drained{"drained"}else{"faulted"};s.reason=if drained{"owner-drain-load-refused"}else{"load-refused"}}
             }
             continue
         }
@@ -272,6 +298,27 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
         match (try receive_life(client,port,secret)){
             .Ok(.Reject{status:code})=>{let _=try respond(client,altra.local_http.error(code))},
             .Ok(.Request{op,value})=>{
+                if op==.Drain{
+                    if body_empty(value){
+                        if !drained{drained=true;state="drained";s.reason="owner-drain"}
+                        let _=try respond(client,status(p,"drained",s,0,ttl,200))
+                    }else{let _=try respond(client,altra.local_http.error(400))}
+                    continue
+                }
+                if op==.Stop{
+                    if !body_empty(value){let _=try respond(client,altra.local_http.error(400));continue}
+                    if !drained{let _=try respond(client,status(p,state,s,0,ttl,503));continue}
+                    let _=try respond(client,status(p,"stopping",s,0,ttl,200))
+                    std.sys.Stdio.eprintln("ALTRA lifecycle status=stopped reason=owner-stop loads=${s.loads} releases=${s.releases} generation_dispatches=${s.dispatches}")
+                    return 0
+                }
+                if drained{
+                    let reply=if op==.Health||op==.Load||op==.Generate{status(p,"drained",s,0,ttl,503)}
+                        else if op==.Status||op==.Models||op==.Capabilities||(op==.Unload&&body_empty(value)){status(p,"drained",s,0,ttl,200)}
+                        else{altra.local_http.error(404)}
+                    let _=try respond(client,reply)
+                    continue
+                }
                 let payload=value.data.view_of()[value.head.body_at..value.head.body_at+value.head.body_len]
                 let parsed=if p.family==.Tiny{altra.local_http.parse_generation(payload)}else{altra.local_http.parse_qwen_generation(payload)}
                 let go=(op==.Load&&body_empty(value))||(op==.Generate&&parsed.is_some())
@@ -289,6 +336,7 @@ pub fn run_catalog_lifecycle(dir:str,alias:str,port_arg:u64,maximum:u64,ttl:u64,
             _=>{}
         }
     }
+    if drained{std.sys.Stdio.eprintln("ALTRA lifecycle status=stopped reason=drained-boundary loads=${s.loads} releases=${s.releases} generation_dispatches=${s.dispatches}")}
     0
 }
 test "lifecycle exact control route reuses ordinary authorization and strict framing"{
@@ -297,4 +345,8 @@ test "lifecycle exact control route reuses ordinary authorization and strict fra
     let parsed=parse_life(std.bytes.of_str(request),1234,k)
     assert parsed is .Ready{info:h}&&h.op==.Load&&h.head.body_len==2&&h.head.body_at+2==request.len()
     assert parse_life(std.bytes.of_str(request.replace(k,"bad")),1234,k) is .Reject{status:401}
+    let drain=request.replace("/load HTTP","/drain HTTP")
+    assert parse_life(std.bytes.of_str(drain),1234,k) is .Ready{info:d}&&d.op==.Drain
+    let stop=request.replace("/load HTTP","/stop HTTP")
+    assert parse_life(std.bytes.of_str(stop),1234,k) is .Ready{info:d}&&d.op==.Stop
 }

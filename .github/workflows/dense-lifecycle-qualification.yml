@@ -13,6 +13,13 @@ on:
       - src/session.blood
       - src/prompt_inspect.blood
       - src/generate_input.blood
+      - src/http_metadata.blood
+      - src/http_tokens.blood
+      - src/lfmtokenizer_cli.blood
+      - src/resource_estimate.blood
+      - tests/verify_metadata_tokenizer.py
+      - tests/verify_resource_estimate.py
+      - sdk/python/altra_client/client.py
       - tests/verify_prompt_inspection.py
       - tests/verify_checkpoint_lifecycle.py
       - tests/verify_sampler_preflight.py
@@ -73,4 +80,13 @@ jobs:
           python3 tests/verify_sampler_preflight.py --altra "$bin" --lfm "$model"
           python3 tests/verify_prompt_inspection.py --altra "$bin" --lfm "$model" --generate-real
           python3 tests/verify_checkpoint_lifecycle.py --binary "$bin" --model "$model"
+          smol="$RUNNER_TEMP/smollm-135m-instruct-add-basics-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/HuggingFaceTB/smollm-135M-instruct-v0.2-Q8_0-GGUF/resolve/53066c72a815622e28d006aefbe32df6dd4b1835/smollm-135m-instruct-add-basics-q8_0.gguf' -o "$smol"
+          echo "a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220  $smol" | sha256sum -c -
+          python3 -m venv "$RUNNER_TEMP/sdk-build"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r sdk/python/build-requirements.lock
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip wheel --no-index --no-deps --no-build-isolation sdk/python -w "$RUNNER_TEMP/token-wheel"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --no-index --no-deps --target "$RUNNER_TEMP/token-client" "$RUNNER_TEMP/token-wheel/"*.whl
+          PYTHONPATH="$RUNNER_TEMP/token-client" "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_metadata_tokenizer.py --altra "$bin" --dense "$model" --smol "$smol"
+          python3 tests/verify_resource_estimate.py --binary "$bin" --dense "$model"
 # Actual CPU lifecycle only; no portability, physical GPU or performance gate claim.

@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "compiler": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+  "host": "Linux x86_64",
+  "requested_target": "windows-x64 (x86_64-pc-windows-msvc)",
+  "offline": true,
+  "scope": "Official pinned compiler command and source refusal, not native Windows static runtime trial",
+  "probe_package": "Package {\n  name: \"probe\"\n  version: \"0.1.0\"\n  ffi: Ffi { symbols: [\"probe_v1\"] }\n}\n",
+  "probe_source": "@export(\"probe_v1\") pub fn probe_v1(x: u32) -> u32 { x+1u32 }\n",
+  "probes": [
+    {
+      "argv": [
+        "blood",
+        "build",
+        "--emit",
+        "staticlib",
+        "--target",
+        "windows-x64",
+        "--rt-prefix",
+        "probe_v1",
+        "--emit-header",
+        "probe.h",
+        "-o",
+        "probe.lib"
+      ],
+      "exit_code": 1,
+      "first_diagnostic": "error: --staticlib is supported for arm64 Apple and Linux ELF targets only; 'x86_64-pc-windows-msvc' is not supported"
+    },
+    {
+      "argv": [
+        "blood",
+        "build",
+        "--emit",
+        "obj",
+        "--target",
+        "windows-x64",
+        "-o",
+        "probe.obj"
+      ],
+      "exit_code": 2,
+      "first_diagnostic": "build wants exe, dylib, cdylib, staticlib or ir, not 'obj'"
+    },
+    {
+      "argv": [
+        "blood",
+        "build",
+        "--emit",
+        "object",
+        "--target",
+        "windows-x64",
+        "-o",
+        "probe.obj"
+      ],
+      "exit_code": 2,
+      "first_diagnostic": "build wants exe, dylib, cdylib, staticlib or ir, not 'object'"
+    },
+    {
+      "argv": [
+        "blood",
+        "build",
+        "--emit",
+        "ir",
+        "--target",
+        "windows-x64",
+        "--emit-header",
+        "probe.h",
+        "-o",
+        "ir"
+      ],
+      "exit_code": 2,
+      "first_diagnostic": "build: --emit-header requires --cdylib or --staticlib"
+    },
+    {
+      "argv": [
+        "blood",
+        "build",
+        "--emit",
+        "cdylib",
+        "--emit-ir",
+        "--target",
+        "windows-x64",
+        "--rt-prefix",
+        "probe_v1",
+        "-o",
+        "ir"
+      ],
+      "exit_code": 2,
+      "first_diagnostic": "build: --rt-prefix names a linked library's hooks; --emit-ir links nothing"
+    }
+  ],
+  "artifacts_created": false,
+  "source_review": [
+    {
+      "path": "compiler/drive/build/targets.blood",
+      "blob": "6bd4d39c21291bbcbd656941192813999e8e5a5b",
+      "link": "https://github.com/anomalyco/blood/blob/v0.0.28/compiler/drive/build/targets.blood"
+    },
+    {
+      "path": "compiler/drive/cli_parse.blood",
+      "blob": "e7fed34f323c07dfefbe32aeef96e553995913fd",
+      "link": "https://github.com/anomalyco/blood/blob/v0.0.28/compiler/drive/cli_parse.blood"
+    }
+  ],
+  "native_windows_shared_qualification_run": 52942952606,
+  "static_qualification": "blocked_by_pinned_compiler",
+  "limitations": "Object/IR repackaging would require unsupported runtime and symbol isolation implementation. DLL import archives are not static engine libraries."
+}

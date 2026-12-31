@@ -1,0 +1,214 @@
+namespace altra.local_log
+
+// Explicit private POSIX ring of bounded invocation segments. Never append to
+// arbitrary paths, never collect process stderr, prompts/outputs disabled
+// unless the caller deliberately chooses content. One mutation lock protects
+// quota, sequence and fixed-slot atomic publication.
+priv const MARK:str="ALTRA-LOGS-V1"
+pub struct Settings {pub format:str,pub bytes:u64,pub retain:u64}
+priv struct Anchor {root:std.sys.Stat,stage:std.sys.Stat,settings:Settings}
+priv struct Segment {seq:u64,slot:u64,stat:std.sys.Stat}
+priv struct Ring {anchor:Anchor,rows:Vec<Segment>,head:u64}
+priv fn marker(d:str)->str {std.path.join(d,"ALTRA-LOGS")}
+priv fn stage(d:str)->str {std.path.join(d,"staging")}
+priv fn pending(d:str)->str {std.path.join(stage(d),"pending.log")}
+priv fn slot(d:str,n:u64)->str {std.path.join(d,"segment-${n}.log")}
+priv fn valid(s:Settings)->bool{
+    (s.format=="jsonl"||s.format=="text")&&s.bytes>=2048&&s.bytes<=65536&&s.retain>=2&&s.retain<=8
+}
+priv fn marker_wire(s:Settings)->str {"$MARK\nformat=${s.format}\nmax-bytes=${s.bytes}\nretain=${s.retain}\n"}
+priv fn parse_settings(raw:[u8])->Option<Settings>{
+    let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
+    let lines=text.lines()
+    if lines.len()!=4||lines[0]!=MARK||!lines[1].starts_with("format=")||!lines[2].starts_with("max-bytes=")||!lines[3].starts_with("retain="){return .None}
+    let .Some(n):Option<u64>=try std.num.parse_u64(lines[2][10..lines[2].len()]) else{return .None}
+    let .Some(k):Option<u64>=try std.num.parse_u64(lines[3][7..lines[3].len()]) else{return .None}
+    let s=Settings{format:lines[1][7..lines[1].len()].clone(),bytes:n,retain:k}
+    if !valid(s)||raw!=std.bytes.of_str(marker_wire(s)){return .None}
+    .Some(move s)
+}
+priv fn anchor(d:str)->Option<Anchor> needs {std.sys.Fs}{
+    if std.os.target() is .Windows{return .None}
+    let .Some(root)=altra.model_catalog.private_dir(d) else{return .None}
+    let .Some(st)=altra.model_catalog.private_dir(stage(d)) else{return .None}
+    let .Some(raw)=altra.model_catalog.read_private_file(marker(d),256) else{return .None}
+    let .Some(settings)=parse_settings(raw) else{return .None}
+    let .Some(now)=altra.model_catalog.private_dir(d) else{return .None}
+    if !altra.model_catalog.same_dir(root,now){return .None}
+    .Some(Anchor{root:root,stage:st,settings:settings})
+}
+priv fn same(a:Anchor,b:Anchor)->bool{
+    altra.model_catalog.same_dir(a.root,b.root)&&altra.model_catalog.same_dir(a.stage,b.stage)&&marker_wire(a.settings)==marker_wire(b.settings)
+}
+priv fn outside_logs(p:str)->bool needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(p){return false}
+    for i in 1..p.len(){
+        if p.byte(i)==47{
+            let m=try std.sys.Fs.lstat(marker(p[0..i]))
+            if m.is_ok(){return false}
+            if m is .Err(e){if e.kind!=.NotFound{return false}}
+        }
+    }
+    true
+}
+pub fn initialize(d:str,s:Settings)->bool needs {std.sys.Fs}{
+    if std.os.target() is .Windows||!valid(s)||!outside_logs(d){return false}
+    let .Some(parent)=std.path.parent_view(d) else{return false}
+    let .Ok(before)=try std.sys.Fs.lstat(parent) else{return false}
+    if before.kind!=.Dir||(before.mode&18)!=0{return false}
+    match (try std.sys.Fs.lstat(d)){.Ok(_)=>return false,.Err(e)=>{if e.kind!=.NotFound{return false}}}
+    if (try std.sys.Fs.create_dir_mode(d,448)).is_err(){return false}
+    let .Some(created)=altra.model_catalog.private_dir(d) else{return false}
+    let .Ok(now)=try std.sys.Fs.lstat(parent) else{return false}
+    if now.kind!=.Dir||now.dev!=before.dev||now.inode!=before.inode||now.inode_hi!=before.inode_hi||(now.mode&18)!=0{return false}
+    if (try std.sys.Fs.create_dir_mode(stage(d),448)).is_err(){return false}
+    let .Ok(fd)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(marker(d)),.CreateNew,384) else{return false}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(marker_wire(s)))).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return false}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))).is_err()||(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))).is_err(){return false}
+    let .Some(a)=anchor(d) else{return false}
+    altra.model_catalog.same_dir(created,a.root)
+}
+priv fn header(s:Settings,seq:u64)->str{
+    if s.format=="jsonl"{"{\"schema\":1,\"kind\":\"altra-log-segment\",\"sequence\":$seq}\n"}else{"ALTRA_LOG_SEGMENT_V1 sequence=$seq\n"}
+}
+priv fn seq_from(raw:[u8],s:Settings)->Option<u64>{
+    let .Ok(t)=try std.bytes.to_str(raw) else{return .None}
+    let lines=t.lines()
+    if lines.len()<2||!t.ends_with("\n"){return .None}
+    let h=lines[0]
+    let prefix=if s.format=="jsonl"{"{\"schema\":1,\"kind\":\"altra-log-segment\",\"sequence\":"}else{"ALTRA_LOG_SEGMENT_V1 sequence="}
+    if !h.starts_with(prefix){return .None}
+    let tail=if s.format=="jsonl"{if !h.ends_with("}"){return .None};h[prefix.len()..h.len()-1].clone()}else{h[prefix.len()..h.len()].clone()}
+    let .Some(n):Option<u64>=try std.num.parse_u64(tail) else{return .None}
+    if n==0||n>=std.u64.MAX||header(s,n).trim()!=h{return .None}
+    .Some(n)
+}
+priv fn read_segment(d:str,s:Settings,i:u64)->Option<Segment> needs {std.sys.Fs}{
+    let p=slot(d,i)
+    let .Ok(fd)=try std.sys.Fs.open(p,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.nlink!=1||(st.mode&63)!=0||st.len==0||st.len>s.bytes||(try std.sys.Fs.lstat(p))!=.Ok(st){return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(p))!=.Ok(st){return .None}
+    let .Some(n)=seq_from(raw,s) else{return .None}
+    if (n-1)%s.retain!=i{return .None}
+    .Some(Segment{seq:n,slot:i,stat:st})
+}
+priv fn ring(d:str)->Option<Ring> needs {std.sys.Fs}{
+    let .Some(a)=anchor(d) else{return .None}
+    let .Ok(entries)=try std.sys.Fs.list(d) else{return .None}
+    if entries.len()<2||entries.len()>a.settings.retain+2{return .None}
+    let rows=Vec.new<Segment>()
+    let head:u64=0
+    for i in 0..a.settings.retain{
+        match (try std.sys.Fs.lstat(slot(d,i))){
+            .Ok(_)=>{
+                let .Some(r)=read_segment(d,a.settings,i) else{return .None}
+                head=std.num.max(head,r.seq);rows.push(move r)
+            },
+            .Err(e)=>{if e.kind!=.NotFound{return .None}}
+        }
+    }
+    if entries.len()!=rows.len()+2||rows.len()!=std.num.min(head,a.settings.retain){return .None}
+    for r in rows{if r.seq>head||head-r.seq>=a.settings.retain{return .None}}
+    let .Some(now)=anchor(d) else{return .None}
+    if !same(a,now){return .None}
+    .Some(Ring{anchor:move a,rows:move rows,head:head})
+}
+priv fn pending_stat(d:str,s:Settings)->Option<std.sys.Stat> needs {std.sys.Fs}{
+    let .Ok(st)=try std.sys.Fs.lstat(pending(d)) else{return .None}
+    if st.kind!=.File||st.nlink!=1||(st.mode&63)!=0||st.len>s.bytes{return .None}
+    .Some(st)
+}
+pub fn ready(d:str)->Option<Settings> needs {std.sys.Fs}{
+    let .Some(r)=ring(d) else{return .None}
+    match (try std.sys.Fs.lstat(pending(d))){.Ok(_)=>return .None,.Err(e)=>{if e.kind!=.NotFound{return .None}}}
+    .Some(r.anchor.settings.clone())
+}
+pub fn settings(d:str)->Option<Settings> needs {std.sys.Fs}{ready(d)}
+// Event payload excludes header. Rotation is whole-file atomic at the exact
+// fixed slot, no arbitrary destination path; an interrupted pending file
+// blocks further writes rather than accumulating unbounded temporary files.
+pub fn publish(d:str,body:str)->bool needs {std.sys.Fs}{
+    let .Some(a)=anchor(d) else{return false}
+    let .Ok(l)=try std.sys.Fs.try_lock_path(std.path.join(stage(d),"mutation")) else{return false}
+    let .Some(lock)=l else{return false}
+    defer {std.sys.Fs.Lock.release(move lock)}
+    let .Some(r)=ring(d) else{return false}
+    if !same(a,r.anchor)||r.head>=std.u64.MAX-1||body.len()==0||!body.ends_with("\n"){return false}
+    match (try std.sys.Fs.lstat(pending(d))){.Ok(_)=>return false,.Err(e)=>{if e.kind!=.NotFound{return false}}}
+    let seq=r.head+1
+    let target_slot=(seq-1)%a.settings.retain
+    let text=header(a.settings,seq);text.push(body)
+    if text.len()>a.settings.bytes{return false}
+    let .Ok(fd)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(pending(d)),.CreateNew,384) else{return false}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(text))).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return false}
+    let .Ok(written)=try std.sys.Fs.stat_fd(fd) else{return false}
+    if written.kind!=.File||written.nlink!=1||written.len!=text.len()||(written.mode&63)!=0||(try std.sys.Fs.lstat(pending(d)))!=.Ok(written){return false}
+    let .Ok(check)=try std.sys.Fs.open(pending(d),.ReadNonBlockNoFollow) else{return false}
+    defer{std.sys.Fs.close_quiet(move check)}
+    if (try std.sys.Fs.stat_fd(check))!=.Ok(written)||(try std.sys.Fs.read_exact_at(check,0,text.len()))!=.Ok(std.bytes.of_str(text)){return false}
+    let .Some(now)=anchor(d) else{return false}
+    if !same(a,now)||(try std.sys.Fs.lstat(pending(d)))!=.Ok(written){return false}
+    let target=slot(d,target_slot)
+    let prior:Option<Segment>=.None
+    for row in r.rows{if row.slot==target_slot{prior=.Some(row.clone())}}
+    if prior is .Some(old){
+        // Only a validated, singly-linked managed slot may be replaced.
+        if (try std.sys.Fs.lstat(target))!=.Ok(old.stat){return false}
+        if (try std.sys.Fs.rename(pending(d),target)).is_err(){return false}
+    }else{
+        match (try std.sys.Fs.lstat(target)){.Ok(_)=>return false,.Err(e)=>{if e.kind!=.NotFound{return false}}}
+        // A single atomic rename leaves no shared-link crash window. Private
+        // marker-owned directory and the mutation lock bound all writers.
+        if (try std.sys.Fs.rename(pending(d),target)).is_err(){return false}
+    }
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))).is_ok()&&(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage(d)))).is_ok()
+}
+priv fn status(d:str)->Option<str> needs {std.sys.Fs}{
+    let .Some(r)=ring(d) else{return .None}
+    let interrupted:bool=false
+    match (try std.sys.Fs.lstat(pending(d))){
+        .Ok(_)=>{if pending_stat(d,r.anchor.settings).is_none(){return .None};interrupted=true},
+        .Err(e)=>{if e.kind!=.NotFound{return .None}}
+    }
+    let bytes:u64=0
+    for row in r.rows{bytes+=row.stat.len}
+    let s=r.anchor.settings
+    .Some("{\"schema\":1,\"format\":${std.json.encode(s.format)},\"file_bytes_max\":${s.bytes},\"retain_files\":${s.retain},\"payload_quota_bytes\":${s.bytes*s.retain},\"pending_payload_bytes_max\":${s.bytes},\"committed_files\":${r.rows.len()},\"committed_bytes\":$bytes,\"latest_sequence\":${r.head},\"recovery_required\":$interrupted}\n")
+}
+priv fn recover(d:str,confirmation:str)->bool needs {std.sys.Fs}{
+    if confirmation!="DISCARD-INCOMPLETE-LOG"{return false}
+    let .Some(a)=anchor(d) else{return false}
+    let .Ok(locked)=try std.sys.Fs.try_lock_path(std.path.join(stage(d),"mutation")) else{return false}
+    let .Some(lock)=locked else{return false}
+    defer{std.sys.Fs.Lock.release(move lock)}
+    let .Some(r)=ring(d) else{return false}
+    let .Some(st)=pending_stat(d,a.settings) else{return false}
+    if !same(a,r.anchor)||(try std.sys.Fs.lstat(pending(d)))!=.Ok(st){return false}
+    if (try std.sys.Fs.remove(pending(d))).is_err(){return false}
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage(d)))).is_ok()
+}
+pub fn run(k:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if k=="logs-init"&&args.len()==4{
+        let .Some(bytes):Option<u64>=try std.num.parse_u64(args[2]) else{return 2}
+        let .Some(keep):Option<u64>=try std.num.parse_u64(args[3]) else{return 2}
+        if initialize(args[0],Settings{format:args[1].clone(),bytes:bytes,retain:keep}){std.sys.Stdio.write_out("{\"schema\":1,\"created_private_log_store\":true}\n")?;return 0}
+    }else if k=="logs-status"&&args.len()==1{
+        if status(args[0]) is .Some(s){std.sys.Stdio.write_out(s)?;return 0}
+    }else if k=="logs-recover"&&args.len()==2{
+        if recover(args[0],args[1]){std.sys.Stdio.write_out("{\"schema\":1,\"discarded_incomplete_pending\":true,\"committed_segments_unchanged\":true}\n")?;return 0}
+    }
+    std.sys.Stdio.eprintln("Local log store refused. Choose a private new directory, jsonl/text, 2048..65536 bytes and retain 2..8 files; check logs-status or explicitly recover pending log.")
+    2
+}
+test "local log marker and ring sequence parser reject ambiguous, invalid and wrong format"{
+    let s=Settings{format:"jsonl",bytes:2048,retain:2}
+    assert parse_settings(std.bytes.of_str(marker_wire(s))).is_some()
+    assert parse_settings(std.bytes.of_str("${marker_wire(s)}extra=x\n")).is_none()
+    assert seq_from(std.bytes.of_str("${header(s,1)}{}\n"),s)==.Some(1)
+    assert seq_from(std.bytes.of_str(header(s,1)),s).is_none()
+}

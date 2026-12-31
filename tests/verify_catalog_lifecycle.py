@@ -7,7 +7,7 @@ SPEC=json.loads(DOC.read_bytes())
 EXPECTED_PATHS={
     ("GET","/health"),("GET","/altra/v1/models"),("GET","/altra/v1/capabilities"),
     ("GET","/altra/v1/lifecycle/status"),("POST","/altra/v1/lifecycle/load"),
-    ("POST","/altra/v1/lifecycle/unload"),("POST","/altra/v1/generate")}
+    ("POST","/altra/v1/lifecycle/unload"),("POST","/altra/v1/lifecycle/drain"),("POST","/altra/v1/lifecycle/stop"),("POST","/altra/v1/generate")}
 def valid(value,schema):
     if "$ref" in schema:
         assert schema["$ref"].startswith("#/components/schemas/")
@@ -32,13 +32,16 @@ def valid(value,schema):
     if type(value) is str and "pattern" in schema and not re.fullmatch(schema["pattern"],value):return False
     return True
 def audit_schema():
-    assert SPEC["openapi"]=="3.1.0" and SPEC["info"]["version"]=="1.0.0"
+    assert SPEC["openapi"]=="3.1.0" and SPEC["info"]["version"]=="1.1.0"
     actual=set(re.findall(r'"(GET|POST) (/[\w/-]+) HTTP/1\.1"=>\.',(DOC.parent.parent/"src/http_lifecycle.blood").read_text()))
     declared={(m.upper(),p) for p,op in SPEC["paths"].items() for m in op}
     assert actual==declared==EXPECTED_PATHS,(actual,declared)
     assert SPEC["security"]==[{"localBearer":[]}] and not any(SPEC["x-altra-optional-protocols"].values())
     assert valid({},SPEC["components"]["schemas"]["EmptyControlRequest"])
     assert not valid({"model":"other"},SPEC["components"]["schemas"]["EmptyControlRequest"])
+    for name in ("load","unload","drain","stop"):
+        req=SPEC["paths"]["/altra/v1/lifecycle/"+name]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        assert valid({},req) and not valid({"force":True},req)
     assert valid({"input_ids":[31999],"max_tokens":16},SPEC["components"]["schemas"]["RawInputTiny"])
     assert not valid({"input_ids":[32000],"max_tokens":16},SPEC["components"]["schemas"]["RawInputTiny"])
     assert valid({"input_ids":[151935],"max_tokens":1},SPEC["components"]["schemas"]["RawInputQwen"])
@@ -202,8 +205,18 @@ def verify(binary,tiny,qwen):
             row=q.status()
             assert row["release_count"]==1 and not q.maps_contains(qwen) and row["last_released_mapping_bytes"]==qwen.stat().st_size
             assert row["actual_os_rss_reclaimed_bytes"] is None
+            assert q.req("/altra/v1/lifecycle/stop",{})[0]==503
+            assert q.req("/altra/v1/lifecycle/drain",{},auth=False)[0]==401
+            assert q.req("/altra/v1/lifecycle/drain",raw_body=b"{ }")[0]==400
+            assert q.req("/altra/v1/lifecycle/stop",raw_body=b"{ }")[0]==400
+            n,drained=q.req("/altra/v1/lifecycle/drain",{})
+            assert n==200 and drained["status"]=="drained" and drained["drain_latched"] and not drained["admission_open"]
+            assert q.req("/altra/v1/lifecycle/load",{})[0]==503
+            assert q.req("/altra/v1/generate",{"input_ids":[9707],"max_tokens":3})[0]==503
+            n,stopping=q.req("/altra/v1/lifecycle/stop",{})
+            assert n==200 and stopping["status"]=="stopping" and q.child.wait(timeout=5)==0
         finally:q.close()
-    return {"schema":1,"wire_schema":"1.0.0","source_exact_routes":declared,"schema_validated_responses":s.validated_responses+q.validated_responses,"actual_model_sha256":[TINY_SHA,QWEN_SHA],"lazy_startup_both_observed":True,"loading_health_503_observed":True,
+    return {"schema":1,"wire_schema":"1.1.0","source_exact_routes":declared,"schema_validated_responses":s.validated_responses+q.validated_responses,"actual_model_sha256":[TINY_SHA,QWEN_SHA],"lazy_startup_both_observed":True,"loading_health_503_observed":True,
             "tiny_same_mapping_three_requests":True,"qwen_same_mapping_three_requests":True,"A_B_A_exact":True,
             "explicit_unload_reclaimed_mapping_and_reservation":True,"ttl_eviction_with_status_polling":True,"actual_proc_mapping_absence_after_release":True,
             "lazy_reload_exact":True,"stale_source_refused":True,"private_auth_and_arbitrary_path_refused":True,"no_os_rss_claim":True}

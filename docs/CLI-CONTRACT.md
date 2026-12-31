@@ -143,3 +143,14 @@ Run `python3 tests/verify_cli_help.py /absolute/altra /exact/stories15M-q8_0.ggu
 to verify native command help, alias parity, actual default generation,
 negative cases and generated shell scripts. The shell syntax and installed
 completion callback are tested; no interactive GUI or terminal emulator is needed.
+
+### Explicit diagnostic logging
+
+Ordinary generation remains log-free by default. For a bounded direct local
+request, use `generate --log <private-dir> <error|warn|info|debug>
+<redacted|content> ...`. The explicit prefix and `logs-init`, `logs-status`,
+`logs-recover` use the private owner-scoped rotating store described in
+[local logging](LOCAL-LOGGING.md). Existing standard-output formats are
+unchanged; a failed logged request cannot return a successful partial output.
+The logged route is bounded and buffered, not a substitute for interactive or
+unbounded streaming generation.

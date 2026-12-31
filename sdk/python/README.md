@@ -162,3 +162,33 @@ The template returns exact text, token IDs, count and template digest;
 it does not accept generic Jinja, tool/media content, model paths or
 arbitrary template code. MoE service and unqualified models refuse
 these routes. Other existing SDK methods remain unchanged.
+
+The separate native metadata-only server supports exact dense LFM2.5
+and SmolLM Q8 artifacts without mapping inference weights. The same
+`LoopbackClient.negotiate()` and tokenizer/token-count/detokenize/
+apply_template methods work on its explicit profile; capability
+`inference_supported` is false. For pinned LFM/Smol/Qwen local CLI
+inspection, the SDK can also return the machine-readable native
+rendered prompt contract (weights are never mapped):
+
+```python
+prepared = engine.apply_template_local(
+    model, [{"role": "user", "content": "Hello!"}],
+    add_generation_prompt=True, context=128,
+)
+print(prepared["token_ids"], prepared["rendered_text"])
+```
+
+The service performs a full pinned model SHA verification by streaming
+bytes before listening; this is distinct from the local CLI's bounded
+header-only prompt inspection. Neither path executes a model or external
+template code.
+
+Explicit SmolLM local SDK BOS/special controls are also available as
+`tokenize_smol`, `token_count_smol`, and `detokenize_smol`, matching
+the existing pinned native Smol CLI.
+
+Dense LFM2.5 explicit local BOS/special controls: `tokenize_lfm`,
+`token_count_lfm`, and `detokenize_lfm`. These call the new native
+header-only `lfm-tokenize-policy`, `lfm-token-count-policy`, and
+`lfm-detokenize-policy` commands. No inference or model payload mapping.

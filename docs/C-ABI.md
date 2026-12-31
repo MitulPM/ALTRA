@@ -123,10 +123,10 @@ build and verification workflows establish separate operating-system
 qualification. Windows static output is unsupported by the pinned
 compiler. No new model generation ABI or published package is inferred.
 
-Actual Windows x64 DLL function-level witness passed all expected names,
+The initial Windows x64 DLL function-level witness passed all expected names,
 80 threaded codec roundtrips, GGUF prefix validation, transactional refusal
-and pointer traps, but the exact 12-export contract remains failed: the
-pinned compiler also exports five unprefixed runtime hooks. Its
+and pointer traps, but its original 12-export check failed because the
+pinned compiler also exported five unprefixed runtime hooks. Its
 [upstream source contract](https://github.com/anomalyco/blood/blob/v0.0.28/compiler/llvm/ffi/cdylib_embed.blood)
 specifies that --rt-prefix should keep those original names local.
 [Historical functional and negative export receipt](evidence/sprint-19-windows-abi-function.json).
@@ -145,8 +145,55 @@ ABI contract; consumers can dynamically bind them on Windows. Native
 `dumpbin /exports` and `GetProcAddress` must both pass independently; this
 workaround does not replace the functional threading/trap/model test.
 See [Microsoft PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-edata-section-image-only)
-for export directory structure. Windows static remains unavailable in this
-compiler; no Windows acceptance claim until the full native gate passes.
+for export directory structure. The native shared-library gate subsequently
+passed (see hosted verification below). Static output remains unavailable.
+
+### Windows static archive: pinned compiler blocker
+
+The exact official BLOOD 0.0.28 compiler was independently probed with a
+minimal exported function. Its target admission explicitly rejects static
+archives for Windows before emission. Both object emission spellings are
+unsupported; ordinary IR cannot emit the C header, and even library-mode
+sharded IR refuses `--rt-prefix` because symbol isolation occurs at the
+library link step. The reviewed [target guard](https://github.com/anomalyco/blood/blob/v0.0.28/compiler/drive/build/targets.blood)
+and [CLI guard](https://github.com/anomalyco/blood/blob/v0.0.28/compiler/drive/cli_parse.blood)
+match the actual command diagnostics. [Reproducible refusal receipt](evidence/sprint-31-windows-static-compiler-refusal.json)
+contains the package/source, exact arguments, exit codes and verified
+upstream blob identities. No `.lib`, object, header or IR artifact was
+created by these refusal probes. A DLL import library is **not** a static
+engine archive, and repackaging compiler internals without verified runtime
+initialization, trap ownership and symbol isolation is not an approved
+substitute.
+
+To reproduce the upstream guard in a disposable directory, create
+`package.blood` and `lib.blood` with the following contents respectively:
+
+```text
+Package {
+  name: "probe"
+  version: "0.1.0"
+  ffi: Ffi { symbols: ["probe_v1"] }
+}
+```
+
+```blood
+@export("probe_v1") pub fn probe_v1(x: u32) -> u32 { x+1u32 }
+```
+
+Then use the pinned compiler:
+
+```sh
+BLOOD_OFFLINE=1 blood build --emit staticlib --target windows-x64 \
+  --rt-prefix probe_v1 --emit-header probe.h -o probe.lib
+```
+
+Expected exit: 1, with a diagnostic that static libraries are available
+only for ARM64 Apple and Linux ELF targets. Reconsider Windows static
+support when a compiler version officially admits COFF static archives,
+then run an independent native static link/loader test (including exact
+symbols, header, threaded calls, transactional refusals and trap ownership).
+The current C18-R2 acceptance remains partial; Windows x64 DLL is qualified
+separately and should not be confused with static output.
 
 ## ABI lifecycle
 
@@ -160,3 +207,5 @@ incompatible replacement receives new v2 symbols. Security-related emergency
 refusal is documented rather than substituted with unsafe behavior. The
 independent C and Python foreign-consumer checks exercise the frozen v1
 codec ABI. Full model/session ABI support remains a separate requirement.
+
+**Hosted verification:** native Windows x64 exact 12-export `dumpbin` and GetProcAddress (removed names and ordinal slots refused), 80 threaded codec roundtrips, pinned Tiny GGUF preflight and pointer traps passed in [run 52942952606](https://github.com/MitulPM/ALTRA/actions/runs/52942952606). Mac ARM64 shared/static also passed. Windows static archive remains unqualified. See [receipt](evidence/sprint-30-hosted-windows-abi.json).

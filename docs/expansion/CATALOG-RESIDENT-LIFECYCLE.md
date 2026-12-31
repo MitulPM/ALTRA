@@ -66,3 +66,5 @@ stale-source replacement, exact A/B/A raw comparison, real HTTP loading
 readiness, and Linux /proc/PID/maps inspection before and after release.
 No claim about physical OS page residency, actual RSS reclaimed, parallel
 inference, dynamic multi-model routing or broad model coverage.
+
+For the additive drain/stop routes and optional exact restart SHA, see [catalog graceful drain](CATALOG-GRACEFUL-DRAIN.md) and the version 1.1.0 [OpenAPI contract](../openapi-catalog-v1.json).

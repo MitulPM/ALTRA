@@ -1,0 +1,39 @@
+namespace altra.lfmtokenizer_cli
+
+// Explicit dense LFM2.5 header-only token policies; no model payload
+// mapping, artifact authentication, or inference is implied.
+priv fn load(path:str)->Option<altra.lfmtokenizer.LfmTokenizer> needs {std.sys.Fs}{
+    let .Some(h)=altra.unified.read_header(path) else{return .None}
+    if h.family!=.Dense{return .None}
+    let .Ok(t)=altra.lfmtokenizer.load(h.bytes,h.model) else{return .None}
+    .Some(move t)
+}
+priv fn bos(mode:str,default_bos:bool)->Option<bool>{
+    match mode{"model"=>.Some(default_bos),"bos"=>.Some(true),"no-bos"=>.Some(false),_=>.None}
+}
+pub fn encode(path:str,mode:str,text:str,count_only:bool)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(t)=load(path) else{return 2}
+    let .Some(add)=bos(mode,t.default_bos) else{return 2}
+    let .Ok(ids)=altra.lfmtokenizer.encode_unicode(t,text,add) else{return 2}
+    if count_only{std.sys.Stdio.write_out("${ids.len()}\n")?}
+    else{for id in ids{std.sys.Stdio.write_out("${id}\n")?}}
+    0
+}
+pub fn decode(path:str,mode:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if raw.len()==0||raw.len()>8192||(mode!="skip"&&mode!="include"){return 2}
+    let .Some(t)=load(path) else{return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for r in raw{
+        let .Some(id):Option<u64>=try std.num.parse_u64(r) else{return 2}
+        if id>=t.tokens.len(){return 2}
+        ids.push(id)
+    }
+    let .Ok(bytes)=altra.lfmtokenizer.decode_bytes(t,ids,mode=="include") else{return 2}
+    std.sys.Stdio.write_out(bytes)?
+    0
+}
+test "dense explicit tokenizer BOS policy never silently coerces"{
+    assert bos("model",true)==.Some(true)&&bos("model",false)==.Some(false)
+    assert bos("bos",false)==.Some(true)&&bos("no-bos",true)==.Some(false)
+    assert bos("yes",true).is_none()
+}

@@ -1,0 +1,43 @@
+/* Independent C11 embedding witness; no implementation or fallback here. */
+#include "altra_abi_v2.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    assert(altra_v2_thread_enter() == 0);
+    assert(altra_abi_version_v2() == 0x20000u);
+    FILE *f=fopen(argv[1],"rb");assert(f);
+    assert(fseek(f,0,SEEK_END)==0);long n=ftell(f);assert(n==26671328);rewind(f);
+    uint8_t *bytes=malloc((size_t)n);assert(bytes);
+    assert(fread(bytes,1,(size_t)n,f)==(size_t)n);assert(fclose(f)==0);
+    uint64_t model=0,context=0,count=999,pos=999;
+    assert(altra_model_open_v2(bytes,(size_t)n,&model)==1 && model);
+    memset(bytes,0,(size_t)n);free(bytes);
+    altra_c_abi_v2_ContextConfig cfg={sizeof(cfg),0x20000u,16,0};
+    assert(altra_context_open_v2(model,&cfg,&context)==1 && context);
+    const uint8_t text[]="Hello";uint64_t ids[128];
+    assert(altra_token_count_v2(model,text,5,1,&count)==1 && count==2);
+    assert(altra_tokenize_v2(model,text,5,1,ids,128,&count)==1 && count==2);
+    assert(ids[0]==1 && ids[1]==15043);
+    uint8_t decoded[16];assert(altra_detokenize_v2(model,ids,2,decoded,16,&count)==1);
+    assert(count==6 && memcmp(decoded," Hello",6)==0);
+    const uint64_t prompt[]={1,9038};
+    uint64_t out[]={999,999,999,999};
+    count=999;
+    assert(altra_generate_v2(context,prompt,2,3,out,2,&count)==8);
+    assert(count==999 && out[0]==999);
+    assert(altra_context_position_v2(context,&pos)==1 && pos==0);
+    assert(altra_generate_v2(context,prompt,2,3,out,4,&count)==1 && count==3);
+    assert(out[0]==2501 && out[1]==263 && out[2]==931 && out[3]==999);
+    assert(altra_context_position_v2(context,&pos)==1 && pos==5);
+    assert(altra_context_reset_v2(context)==1);
+    assert(altra_context_position_v2(context,&pos)==1 && pos==0);
+    assert(altra_context_close_v2(context)==1 && altra_context_close_v2(context)==6);
+    assert(altra_model_close_v2(model)==1 && altra_model_close_v2(model)==6);
+    assert(altra_v2_last_trap_code()==0);
+    altra_v2_thread_leave();
+    puts("C11 native model/context/token/generation lifecycle PASS");
+    return 0;
+}

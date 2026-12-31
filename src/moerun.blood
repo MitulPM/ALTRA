@@ -1425,3 +1425,12 @@ test "synthetic retained Q8 compat program repeats fresh state, refuses expired 
         assert !program_unchanged(program,path)
     }
 }
+
+// Header-only resource preflight: exact routed graph dimensions, not
+// artifact authorization. No payload read, expert selection or execution.
+pub fn resource_state_preflight(data:[u8],h:altra.gguf.ModelHeader,size:u64,capacity:u64)->u64 fails {RunError,altra.moe.MoeError}{
+    if capacity==0||capacity>4096{fail RunError.ContextFull}
+    let g=compile(data,h,size)?
+    let p=g.profile
+    (2*p.attention_count*capacity*(p.hidden/p.heads)*p.kvheads+2*p.moe.layers*p.hidden)*4
+}

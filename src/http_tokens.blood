@@ -166,3 +166,47 @@ test "token request shapes refuse unknown duplicate fields and invalid bounds" {
     assert parse_template(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":true}")).is_some()
     assert parse_template(std.bytes.of_str("{\"messages\":[{\"role\":\"tool\",\"content\":\"Hi\"}],\"add_generation_prompt\":true}")).is_none()
 }
+
+pub fn dense(v:altra.lfmtokenizer.LfmTokenizer,route:altra.local_http.Route,body:[u8])->altra.local_http.Reply{
+    if route==.Tokenize||route==.TokenCount{
+        let .Some(r)=parse_encode(body) else{return altra.local_http.error(400)}
+        let add=match r.bos{.Model=>v.default_bos,.Force=>true,.Omit=>false}
+        let .Ok(ids)=altra.lfmtokenizer.encode_unicode(v,r.text,add) else{return altra.local_http.error(400)}
+        return token_result(ids,route==.TokenCount)
+    }
+    if route==.Detokenize{
+        let .Some(r)=parse_decode(body,v.tokens.len()) else{return altra.local_http.error(400)}
+        let .Ok(b)=altra.lfmtokenizer.decode_bytes(v,r.ids,r.include) else{return altra.local_http.error(400)}
+        return byte_result(b)
+    }
+    if route==.ApplyTemplate{
+        if !v.simple_chat_supported{return altra.local_http.error(404)}
+        let .Some(r)=parse_template(body) else{return altra.local_http.error(400)}
+        let .Ok(text)=altra.lfmtokenizer.render_multi_chat(v,r.messages,r.generation) else{return altra.local_http.error(400)}
+        let .Ok(ids)=altra.lfmtokenizer.encode_multi_chat(v,r.messages,r.generation) else{return altra.local_http.error(400)}
+        if ids.len()>ID_LIMIT||text.len()>8192{return altra.local_http.error(400)}
+        let .Some(sha)=v.template_sha256 else{return altra.local_http.error(404)}
+        return altra.local_http.Reply{status:200,json:"{\"schema\":1,\"template_sha256\":${std.json.encode(sha)},\"text\":${std.json.encode(text)},\"token_ids\":${ids_json(ids)},\"count\":${ids.len()}}"}
+    }
+    altra.local_http.error(404)
+}
+pub fn smol(v:altra.lfmtokenizer.SmolChat,route:altra.local_http.Route,body:[u8])->altra.local_http.Reply{
+    if route==.Tokenize||route==.TokenCount{
+        let .Some(r)=parse_encode(body) else{return altra.local_http.error(400)}
+        let .Ok(ids)=altra.lfmtokenizer.smol_chat_plain_encode(v,r.text,r.bos) else{return altra.local_http.error(400)}
+        return token_result(ids,route==.TokenCount)
+    }
+    if route==.Detokenize{
+        let .Some(r)=parse_decode(body,altra.lfmtokenizer.smol_chat_vocab_size(v)) else{return altra.local_http.error(400)}
+        let .Ok(b)=altra.lfmtokenizer.smol_chat_plain_decode(v,r.ids,r.include) else{return altra.local_http.error(400)}
+        return byte_result(b)
+    }
+    if route==.ApplyTemplate{
+        let .Some(r)=parse_template(body) else{return altra.local_http.error(400)}
+        let .Ok(text)=altra.lfmtokenizer.render_smol_chat(v,r.messages,r.generation) else{return altra.local_http.error(400)}
+        let .Ok(ids)=altra.lfmtokenizer.encode_smol_chat(v,r.messages,r.generation) else{return altra.local_http.error(400)}
+        if ids.len()>ID_LIMIT||text.len()>8192{return altra.local_http.error(400)}
+        return altra.local_http.Reply{status:200,json:"{\"schema\":1,\"template_sha256\":${std.json.encode(altra.lfmtokenizer.smol_chat_template_sha())},\"text\":${std.json.encode(text)},\"token_ids\":${ids_json(ids)},\"count\":${ids.len()}}"}
+    }
+    altra.local_http.error(404)
+}
