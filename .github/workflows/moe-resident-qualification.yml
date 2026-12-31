@@ -88,6 +88,11 @@ jobs:
           python3 tests/verify_resource_estimate.py --binary "$bin" --moe "$model"
           python3 tests/verify_openapi_contract.py --altra "$bin" --moe "$model"
           python3 tests/verify_moe_transport.py "$bin" "$model" --output "$RUNNER_TEMP/moe-transport.json"
+          tiny="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 \
+            'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$tiny"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $tiny" | sha256sum -c -
+          python3 tests/verify_precision_contract.py --binary "$bin" --tiny "$tiny" --moe "$model"
           python3 tests/qualify_resident_cpu.py --profile lfm2-moe-q8 --mode x86-q8-moe-comparator --repeats 5 \
             --timeout 180 --altra "$bin" --server "$server" --model "$model" --output "$RUNNER_TEMP/moe-resident.json"
           # Actual exact-resident short completed-task witness only. Not the

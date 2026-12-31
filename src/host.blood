@@ -276,8 +276,8 @@ pub fn discover() -> HardwareProfile needs { std.sys.Fs, std.sys.Clock, MemoryIo
     let dev_read = observe_gpu_nodes(mut nodes)
     let zones: Vec<ThermalZone> = []
     let thermal_read = observe_thermal(mut zones)
-    let available = bounded_available(memory.available_bytes, limit, current)
     let status = read_text_optional("/proc/self/status") ?? ""
+    let available = bound_address_space(bounded_available(memory.available_bytes, limit, current),read_text_optional("/proc/self/limits")??"",status)
     let cpus: Option<u64> = if field_value(status, "Cpus_allowed_list") is .Some(list) { count_cpu_list(list) } else { .None }
     HardwareProfile {
         schema_version: 1

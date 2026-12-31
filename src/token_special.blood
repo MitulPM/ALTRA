@@ -1,0 +1,103 @@
+namespace altra.token_api
+priv fn is_special_type(n:i32)->bool{n!=1&&n!=6}
+priv fn special_id(h:altra.unified.Header,types:[i32],key:str)->Option<str>{
+    if altra.gguf.metadata_index(h.model,key).is_none(){return .Some("null")}
+    let .Ok(id)=altra.gguf.metadata_uint(h.bytes,h.model,key) else{return .None}
+    if id==4294967295{return .Some("null")}
+    if id>=types.len()||!is_special_type(types[id]){return .None}
+    .Some("$id")
+}
+priv fn special_named(tokens:[str],types:[i32],a:str,b:str)->str{
+    for i in 0..tokens.len(){if is_special_type(types[i])&&(tokens[i]==a||tokens[i]==b){return "$i"}}
+    "null"
+}
+priv fn special_ids(ids:[u64])->str{
+    let s="["
+    for i in 0..ids.len(){if i!=0{s.push(",")};s.push("${ids[i]}")}
+    s.push("]");s
+}
+priv fn special_encode(d:Decoder,text:str,add:bool)->Option<Vec<u64>>{
+    match d{
+        .Tiny(t)=>{
+            let .Some(a):Option<Vec<u64>>=try altra.tokenizer.encode(t,text) else{return .None}
+            if a.len()==0||a[0]!=1{return .None}
+            if add{.Some(move a)}else{.Some(a[1..a.len()].to_vec())}
+        }
+        .Lfm(t)=>{let .Ok(a)=altra.lfmtokenizer.encode_unicode(t,text,add) else{return .None};.Some(move a)}
+        .Smol(t)=>{let .Ok(a)=altra.lfmtokenizer.encode_smol(t,text,if add{.Force}else{.Omit}) else{return .None};.Some(move a)}
+        .Qwen(t)=>{let .Ok(a)=altra.lfmtokenizer.encode_qwen(t,text,if add{.Force}else{.Omit}) else{return .None};.Some(move a)}
+    }
+}
+priv fn special_decode(d:Decoder,tokens:[str],types:[i32],ids:[u64],include:bool)->Option<Vec<u8>>{
+    match d{
+        .Tiny(t)=>{
+            let out=std.bytes.Bytes.new()
+            for id in ids{
+                if is_special_type(types[id]){if include{out.push_str(tokens[id])}}
+                else{
+                    let .Some(b):Option<std.bytes.Bytes>=try altra.tokenizer.decode(t,[id]) else{return .None}
+                    out.push_bytes(b.view_of())
+                }
+            }
+            .Some(std.bytes.Bytes.into_vec(move out))
+        }
+        .Lfm(t)=>{let .Ok(b)=altra.lfmtokenizer.decode_bytes(t,ids,include) else{return .None};.Some(move b)}
+        .Smol(t)=>{let .Ok(b)=altra.lfmtokenizer.decode_smol(t,ids,include) else{return .None};.Some(move b)}
+        .Qwen(t)=>{let .Ok(b)=altra.lfmtokenizer.decode_qwen(t,ids,include) else{return .None};.Some(move b)}
+    }
+}
+pub fn special_policy(path:str,expected:str,action:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !altra.local_artifact.valid_sha(expected){return 2}
+    if action=="describe"&&raw.len()!=0{return 2}
+    if action=="encode"&&(raw.len()!=2||(raw[0]!="model"&&raw[0]!="bos"&&raw[0]!="no-bos")){return 2}
+    if action=="decode"&&(raw.len()<2||raw.len()>8193||(raw[0]!="include"&&raw[0]!="skip")){return 2}
+    if action!="describe"&&action!="encode"&&action!="decode"{return 2}
+    let .Ok(before)=try std.sys.Fs.lstat(path) else{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    let .Some(rev)=revision(h.bytes,h.model) else{return 2}
+    if rev!=expected{return 2}
+    let .Some(d)=load(h) else{return 2}
+    let .Ok(tokens)=altra.gguf.metadata_strings(h.bytes,h.model,"tokenizer.ggml.tokens") else{return 2}
+    let .Ok(types)=altra.gguf.metadata_i32s(h.bytes,h.model,"tokenizer.ggml.token_type") else{return 2}
+    if types.len()!=tokens.len(){return 2}
+    let .Ok(bos)=altra.gguf.metadata_uint(h.bytes,h.model,"tokenizer.ggml.bos_token_id") else{return 2}
+    let .Ok(eos)=altra.gguf.metadata_uint(h.bytes,h.model,"tokenizer.ggml.eos_token_id") else{return 2}
+    if bos>=types.len()||eos>=types.len()||types[bos]!=3||types[eos]!=3{return 2}
+    let .Some(pad)=special_id(h,types,"tokenizer.ggml.padding_token_id") else{return 2}
+    let .Some(unk)=special_id(h,types,"tokenizer.ggml.unknown_token_id") else{return 2}
+    let default_bos=match d{.Tiny(_)=>true,.Lfm(t)=>t.default_bos,.Smol(t)=>altra.lfmtokenizer.smol_default_bos(t),.Qwen(t)=>altra.lfmtokenizer.qwen_default_bos(t)}
+    if altra.gguf.metadata_index(h.model,"tokenizer.ggml.add_bos_token").is_some()&&altra.gguf.metadata_bool(h.bytes,h.model,"tokenizer.ggml.add_bos_token")!=.Ok(default_bos){return 2}
+    if altra.gguf.metadata_index(h.model,"tokenizer.ggml.add_eos_token").is_some()&&altra.gguf.metadata_bool(h.bytes,h.model,"tokenizer.ggml.add_eos_token")!=.Ok(false){return 2}
+    let result=""
+    if action=="describe"{
+        let rows="["
+        let first=true
+        for i in 0..types.len(){if is_special_type(types[i]){
+            if !first{rows.push(",")};first=false
+            rows.push("{\"id\":$i,\"type\":${types[i]},\"literal\":${std.json.encode(tokens[i])}}")
+        }}
+        rows.push("]")
+        result="{\"bos_id\":$bos,\"eos_id\":$eos,\"padding_id\":$pad,\"unknown_id\":$unk,\"end_of_text_id\":${special_named(tokens,types,"<|endoftext|>","<|endoftext|>")},\"end_of_turn_id\":${special_named(tokens,types,"<|im_end|>","<|im_end|>")},\"chat_start_id\":${special_named(tokens,types,"<|im_start|>","<|im_start|>")},\"fim_prefix_id\":${special_named(tokens,types,"<|fim_prefix|>","<|fim_pre|>")},\"fim_middle_id\":${special_named(tokens,types,"<|fim_middle|>","<|fim_mid|>")},\"fim_suffix_id\":${special_named(tokens,types,"<|fim_suffix|>","<|fim_suf|>")},\"fim_pad_id\":${special_named(tokens,types,"<|fim_pad|>","<|fim_pad|>")},\"default_bos\":$default_bos,\"default_eos\":false,\"default_padding\":false,\"literal_special_text_policy\":\"reject\",\"special_tokens\":$rows}"
+    }else if action=="encode"{
+        for i in 0..types.len(){if is_special_type(types[i])&&raw[1].contains(tokens[i]){return 2}}
+        let add=raw[0]=="bos"||(raw[0]=="model"&&default_bos)
+        let .Some(ids)=special_encode(d,raw[1],add) else{return 2}
+        if add&&(ids.len()==0||ids[0]!=bos){return 2}
+        for i in 0..ids.len(){if ids[i]>=types.len()||(is_special_type(types[ids[i]])&&!(add&&i==0&&ids[i]==bos)){return 2}}
+        result="{\"requested_bos\":${std.json.encode(raw[0])},\"effective_bos\":$add,\"added_eos\":false,\"added_padding\":false,\"token_ids\":${special_ids(ids)}}"
+    }else{
+        let ids=Vec.new<u64>();let specials=Vec.new<u64>()
+        for i in 1..raw.len(){
+            let .Some(id):Option<u64>=try std.num.parse_u64(raw[i]) else{return 2}
+            if id>=types.len(){return 2};ids.push(id)
+            if is_special_type(types[id]){specials.push(id)}
+        }
+        let include=raw[0]=="include"
+        let .Some(bytes)=special_decode(d,tokens,types,ids,include) else{return 2}
+        let skipped=if include{Vec.new<u64>()}else{specials.clone()}
+        result="{\"special_policy\":${std.json.encode(raw[0])},\"token_ids\":${special_ids(ids)},\"special_ids\":${special_ids(specials)},\"skipped_special_ids\":${special_ids(skipped)},\"bytes_hex\":${std.json.encode(std.enc.hex_str(bytes))}}"
+    }
+    if (try std.sys.Fs.lstat(path))!=.Ok(before){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"tokenizer-special-policy\",\"tokenizer_revision_sha256\":${std.json.encode(rev)},\"model_payload_verified\":false,\"model_loaded\":false,\"result\":$result}\n")?
+    0
+}

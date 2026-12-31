@@ -22,7 +22,9 @@ pub fn run_ids(path:str,steps:u64,ids:[str]) -> u8
     defer {altra.moerun.close(move p)}
     let result=altra.moerun.generate(p,prompt,steps,16*1024*1024,2*1024*1024*1024,0,128*1024*1024)?
     std.sys.Stdio.eprintln("Committed=${result.committed}; selected-span bytes=${result.bytes_read}; largest range=${result.largest_range}; routed expert count=${result.routed_count}")
+    if !altra.moerun.program_unchanged(p,path){return 2}
     for id in result.emitted {std.sys.Stdio.write_out("${id}\n")?}
+    if altra.precision_contract.report(altra.moerun.official_sha(),altra.moerun.program_header(p),"lfm-moe-streamed","scalar",.F32,.F32,1,1) is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}
     0
 }
 
@@ -46,7 +48,9 @@ pub fn run_compat_ids(path:str,steps:u64,ids:[str]) -> u8
     defer {altra.moerun.close(move p)}
     let result=altra.moerun.generate_compat(p,prompt,steps,16*1024*1024,2*1024*1024*1024,0,128*1024*1024)?
     std.sys.Stdio.eprintln("Committed=${result.committed}; selected-span bytes=${result.bytes_read}; largest range=${result.largest_range}; routed expert count=${result.routed_count}")
+    if !altra.moerun.program_unchanged(p,path){return 2}
     for id in result.emitted {std.sys.Stdio.write_out("${id}\n")?}
+    if altra.precision_contract.report(altra.moerun.official_sha(),altra.moerun.program_header(p),"lfm-moe-streamed","moe-compat",.F32,.F32,1,1) is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}
     0
 }
 
@@ -71,8 +75,10 @@ pub fn run_text(path:str,steps:u64,prompt:str) -> u8
     if ids.len()==0 || ids.len()>4096 || ids.len()+steps>4096 {return 2}
     let r=altra.moerun.generate(p,ids,steps,16*1024*1024,2*1024*1024*1024,0,128*1024*1024)?
     let .Ok(text)=altra.lfmtokenizer.decode_bytes(tok,r.emitted,false) else {return 2}
+    if !altra.moerun.program_unchanged(p,path){return 2}
     std.sys.Stdio.write_out(text)?
     std.sys.Stdio.write_out("\n")?
+    if altra.precision_contract.report(altra.moerun.official_sha(),altra.moerun.program_header(p),"lfm-moe-streamed","scalar",.F32,.F32,1,1) is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}
     0
 }
 

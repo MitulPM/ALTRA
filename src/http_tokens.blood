@@ -28,7 +28,9 @@ pub fn parse_encode(bytes:[u8])->Option<Encode>{
     let .Some(t)=text else{return .None}
     .Some(Encode{text:move t,bos:bos??.Model})
 }
-pub fn parse_decode(bytes:[u8],vocabulary:u64)->Option<Decode>{
+pub fn parse_decode(bytes:[u8],vocabulary:u64)->Option<Decode>{parse_decode_bounded(bytes,vocabulary,ID_LIMIT)}
+priv fn parse_decode_bounded(bytes:[u8],vocabulary:u64,id_limit:u64)->Option<Decode>{
+    if id_limit==0||id_limit>256{return .None}
     if bytes.len()==0||bytes.len()>altra.local_http.BODY_LIMIT{return .None}
     let stream=std.json.Cursor.new(bytes)
     let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
@@ -47,7 +49,7 @@ pub fn parse_decode(bytes:[u8],vocabulary:u64)->Option<Decode>{
                 let .Ok(elem)=try std.json.Cursor.next_elem(mut value) else{return .None}
                 let .Some(item)=elem else{break}
                 let .Ok(id)=try std.json.Cursor.as_u64(item) else{return .None}
-                if id>=vocabulary||out.len()>=ID_LIMIT{return .None}
+                if id>=vocabulary||out.len()>=id_limit{return .None}
                 out.push(id)
             }
             if out.len()==0{return .None}
@@ -112,8 +114,9 @@ priv fn ids_json(ids:[u64])->str{
     for id in ids{if out.len()>1{out.push(",")};out.push("${id}")}
     out.push("]");out
 }
-priv fn token_result(ids:[u64],count_only:bool)->altra.local_http.Reply{
-    if ids.len()>ID_LIMIT{return altra.local_http.error(400)}
+priv fn token_result(ids:[u64],count_only:bool)->altra.local_http.Reply{token_result_bounded(ids,count_only,ID_LIMIT)}
+priv fn token_result_bounded(ids:[u64],count_only:bool,id_limit:u64)->altra.local_http.Reply{
+    if id_limit==0||id_limit>256||ids.len()>id_limit{return altra.local_http.error(400)}
     let tail=if count_only{""}else{",\"token_ids\":${ids_json(ids)}"}
     altra.local_http.Reply{status:200,json:"{\"schema\":1,\"count\":${ids.len()}${tail}}"}
 }
@@ -140,14 +143,16 @@ pub fn tiny(v:altra.tokenizer.Vocabulary,route:altra.local_http.Route,body:[u8])
     }
     altra.local_http.error(404)
 }
-pub fn qwen(v:altra.lfmtokenizer.QwenChat,route:altra.local_http.Route,body:[u8])->altra.local_http.Reply{
+pub fn qwen(v:altra.lfmtokenizer.QwenChat,route:altra.local_http.Route,body:[u8])->altra.local_http.Reply{qwen_bounded(v,route,body,ID_LIMIT)}
+pub fn qwen_bounded(v:altra.lfmtokenizer.QwenChat,route:altra.local_http.Route,body:[u8],id_limit:u64)->altra.local_http.Reply{
+    if id_limit==0||id_limit>256{return altra.local_http.error(400)}
     if route==.Tokenize||route==.TokenCount{
         let .Some(r)=parse_encode(body) else{return altra.local_http.error(400)}
         let .Ok(ids)=altra.lfmtokenizer.qwen_chat_plain_encode(v,r.text,r.bos) else{return altra.local_http.error(400)}
-        return token_result(ids,route==.TokenCount)
+        return token_result_bounded(ids,route==.TokenCount,id_limit)
     }
     if route==.Detokenize{
-        let .Some(r)=parse_decode(body,151936) else{return altra.local_http.error(400)}
+        let .Some(r)=parse_decode_bounded(body,151936,id_limit) else{return altra.local_http.error(400)}
         let .Ok(b)=altra.lfmtokenizer.qwen_chat_plain_decode(v,r.ids,r.include) else{return altra.local_http.error(400)}
         return byte_result(b)
     }
@@ -155,7 +160,7 @@ pub fn qwen(v:altra.lfmtokenizer.QwenChat,route:altra.local_http.Route,body:[u8]
         let .Some(r)=parse_template(body) else{return altra.local_http.error(400)}
         let .Ok(text)=altra.lfmtokenizer.render_qwen_chat(v,r.messages,r.generation) else{return altra.local_http.error(400)}
         let .Ok(ids)=altra.lfmtokenizer.encode_qwen_chat(v,r.messages,r.generation) else{return altra.local_http.error(400)}
-        if ids.len()>ID_LIMIT||text.len()>8192{return altra.local_http.error(400)}
+        if ids.len()>id_limit||text.len()>8192{return altra.local_http.error(400)}
         return altra.local_http.Reply{status:200,json:"{\"schema\":1,\"template_sha256\":${std.json.encode(altra.lfmtokenizer.qwen_chat_template_sha())},\"text\":${std.json.encode(text)},\"token_ids\":${ids_json(ids)},\"count\":${ids.len()}}"}
     }
     altra.local_http.error(404)

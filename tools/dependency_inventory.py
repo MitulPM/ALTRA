@@ -13,6 +13,7 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q8_0.gguf": ("e1a77721fa97d412f121878223eec81fb4ae6f271e18f922d746711f67b344d1","Apache-2.0","qualification weight"),
     "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz": ("6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b","MIT + upstream third-party notices","compiler"),
     "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-arm64.tar.gz": ("657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce","MIT + upstream third-party notices","compiler"),
     "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz": ("67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1","MIT + upstream third-party notices","compiler"),

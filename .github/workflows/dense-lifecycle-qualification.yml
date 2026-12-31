@@ -97,4 +97,20 @@ jobs:
           python3 tests/verify_interactive.py "$bin" "$tiny" --lfm "$model"
           python3 tests/verify_sampler_contract.py "$bin" "$tiny" --lfm "$model"
           python3 tests/verify_context_budget.py "$bin" --tiny "$tiny" --smol "$smol" --dense "$model"
+          python3 tests/verify_precision_contract.py --binary "$bin" --tiny "$tiny" --dense "$model"
+          python3 tests/verify_cpu_resource_refusal.py "$bin" "$tiny" --dense "$model"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 \
+            https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz -o "$RUNNER_TEMP/llama.tar.gz"
+          echo "20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83  $RUNNER_TEMP/llama.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/comparator"
+          tar -xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/comparator"
+          tokenize=$(find "$RUNNER_TEMP/comparator" -type f -name llama-tokenize -print -quit)
+          test -x "$tokenize"
+          python3 tests/verify_special_policy.py "$bin" "$tokenize" lfm="$model" smol="$smol"
+          server=$(find "$RUNNER_TEMP/comparator" -type f -name llama-server -print -quit)
+          test -x "$server"
+          ref="$RUNNER_TEMP/dense-reference.json"
+          python3 tests/verify_dense_reference_score.py --reference-only --server "$server" --model "$model" --reference-cache "$ref"
+          refsha=$(sha256sum "$ref" | cut -d' ' -f1)
+          python3 tests/verify_dense_reference_score.py --binary "$bin" --server "$server" --model "$model" --reference-cache "$ref" --reference-sha "$refsha" --output "$RUNNER_TEMP/dense-reference-result.json"
 # Actual CPU lifecycle only; no portability, physical GPU or performance gate claim.

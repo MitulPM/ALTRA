@@ -303,10 +303,9 @@ pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->
         for id in config.ids{if id>=32000{return 2}}
         let map=altra.session.open(config.model,64*1024*1024,p.state_bytes+p.workspace_bytes)?
         defer{let _:Option<()>=try altra.session.close(move map)}
-        if config.expected_sha is .Some(sha){
-            let .Some(actual)=altra.session.digest(map) else{return 2}
-            if std.enc.hex_str(actual)!=sha{return 2}
-        }
+        let .Some(actual)=altra.session.digest(map) else{return 2}
+        let identity=std.enc.hex_str(actual)
+        if config.expected_sha.is_some()&&config.expected_sha!=.Some(identity.clone()){return 2}
         let data=altra.session.view_of(map)
         let .Ok(header)=altra.gguf.inspect(data) else{return 2}
         altra.reference.validate_model(data,header)?
@@ -323,20 +322,20 @@ pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->
             logits=altra.reference.step_mode(data,header,mut state,next,arithmetic)?
         }
         let status=altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?
-        if status==0{std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,1,128,altra.feature_flags.mode_name(config.mode))}")}
+        if status==0{
+            std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,1,128,altra.feature_flags.mode_name(config.mode))}")
+            if altra.session.unchanged(map){if altra.precision_contract.report(identity,header,"tiny-reference",altra.feature_flags.mode_name(config.mode),.F32,.F32,1,1) is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}}
+        }
         return status
     }
     if h.family!=.Dense||config.mode==.Q8Activation||config.mode==.Q8Zen4{return 2}
     for id in config.ids{if id>=128000{return 2}}
     if config.mode==.Compat&&(config.workers!=1||config.context>128){return 2}
     let map=altra.session.open(config.model,3*1024*1024*1024,p.state_bytes+p.workspace_bytes)?
-    if config.expected_sha is .Some(sha){
-        let actual=altra.session.digest(map)
-        if actual.is_none()||std.enc.hex_str(actual??[0u8;32])!=sha{
-            let _:Option<()>=try altra.session.close(move map)
-            return 2
-        }
-    }
+    let actual=altra.session.digest(map)
+    if actual.is_none(){let _:Option<()>=try altra.session.close(move map);return 2}
+    let identity=std.enc.hex_str(actual??[0u8;32])
+    if config.expected_sha.is_some()&&config.expected_sha!=.Some(identity.clone()){let _:Option<()>=try altra.session.close(move map);return 2}
     let program=altra.lfm.program_compile(move map)?
 
     defer{let _:Option<()>=try altra.lfm.program_close(move program)}
@@ -354,7 +353,10 @@ pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->
             logits=altra.lfm.step_compat_compiled(program,mut state,next,true)?
         }
         let status=altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?
-        if status==0{std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,1,config.context,"compat")}")}
+        if status==0{
+        std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,1,config.context,"compat")}")
+        if altra.lfm.program_unchanged(program){if altra.precision_contract.report(identity,altra.lfm.program_header(program),"lfm-dense","compat",.F32,.F32,1,1) is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}}
+    }
         return status
     }
     let state=altra.lfm.state_new(config.context)?
@@ -373,7 +375,10 @@ pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->
         logits=if config.mode==.Fused{altra.lfm.step_fused_compiled(program,mut state,next,count,true)?}else{altra.lfm.step_compiled(program,mut state,next,fast,count)?}
     }
     let status=altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?
-    if status==0{std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,count,config.context,altra.feature_flags.mode_name(config.mode))}")}
+    if status==0{
+        std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,count,config.context,altra.feature_flags.mode_name(config.mode))}")
+        if altra.lfm.program_unchanged(program){if altra.precision_contract.report(identity,altra.lfm.program_header(program),"lfm-dense",altra.feature_flags.mode_name(config.mode),.F32,.F32,count,1) is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}}
+    }
     status
 }
 

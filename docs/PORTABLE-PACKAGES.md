@@ -40,6 +40,30 @@ extracted directory. Do not erase model directories implicitly.
 Actual Linux x64, [Mac ARM64](https://github.com/MitulPM/ALTRA/actions/runs/52922609684) and [Windows x64](https://github.com/MitulPM/ALTRA/actions/runs/52922609682) two-archive same-binary reproducibility and fresh installed TinyStories exact token generation passed; Linux ARM64 previously passed native tar archive qualification. Windows ARM64/macOS x64 remain
 unqualified. No package-manager, GPU installation or release claim.
 
+For one-command installation of an exact local archive, use the optional
+standard-library installer from a trusted checkout. Obtain the SHA-256 from
+a trusted independent channel (not merely the downloaded sibling manifest):
+
+```sh
+python3 scripts/install-portable.py /local/altra-0.0.1-dev-linux-x64.zip \
+  --sha256 <trusted-64-hex-digest> --destination /home/me/altra-dev
+```
+
+The destination's parent must already exist; the installer refuses any
+existing destination, checks its disk reserve, the archive SHA, exact supported
+target and version, fixed regular-file allowlist and every member hash before
+creating a private directory. It writes an explicit completion receipt last.
+Models and cache are neither downloaded nor modified. It does not execute the
+binary, modify PATH, install dependencies, require administrator elevation or
+claim signatures. Run the installed native executable directly; the optional
+Python installer is not a native inference dependency. For an eventual
+published ALTRA release, an explicit `--download` opt-in accepts only a pinned
+HTTPS ALTRA GitHub release ZIP and a bounded official GitHub asset redirect;
+there is no public release or live download qualification yet. A killed
+installation may leave an incomplete private directory; it is never reused or
+overwritten automatically. Delete only that incomplete installation directory
+if confirmed disposable.
+
 For upgrade/rollback, keep the previous verified archive and state separate.
 Use [the upgrade and format migration contract](UPGRADE-COMPATIBILITY.md)
 to verify old model/profile exports, checkpoint state and compatibility

@@ -1,0 +1,47 @@
+namespace altra.llama_dense
+pub struct MemoryTuneObservation{pub workspace:u64,pub kv_reserved:u64,pub lease_ready:u64,pub mapped:u64,pub allocated_peak:u64,pub state:str,pub output:str}
+priv fn memory_tune_state(g:Graph,s:State,logits:[f32])->[u8;32] fails {altra.kv.Error}{
+    let b=std.bytes.Bytes.new();b.push_str("ALTRA-QWEN-MEMORY-TUNE-STATE-V1");b.push_u64_le(s.position);b.push_u64_le(g.dims.layers);b.push_u64_le(g.dims.kv_heads*g.dims.head_dim)
+    for pos in 0..s.position{for layer in 0..g.dims.layers{
+        let keys=altra.kv.key(s.kv,layer,pos)?;let vals=altra.kv.value(s.kv,layer,pos)?
+        for x in keys{b.push_u32_le(std.f32.to_bits(x))};for x in vals{b.push_u32_le(std.f32.to_bits(x))}
+    }}
+    b.push_u64_le(logits.len());for x in logits{b.push_u32_le(std.f32.to_bits(x))}
+    std.crypto.sha256(b.view_of())
+}
+pub fn memory_tune_observe(path:str,expected:str,capacity:u64,steps:u64,watch:std.sys.SignalWatcher,start_time:u64,limit:u64)->Option<MemoryTuneObservation>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}
+    fails {Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError,std.sys.IoError}{
+    if expected!=qwen_official_sha()||steps==0||steps>3||capacity<5+steps||capacity>1024{return .None}
+    let f=preflight(path,capacity)?;let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes)?
+    let p=compile(move map,capacity)?;defer{let _:Option<()>=try close(move p)}
+    if !p.graph.qwen2||std.enc.hex_32(p.identity)!=expected{return .None}
+    let acc=altra.session.accounting(p.model)?
+    if acc.workspace_reserved!=f.workspace_bytes||acc.ledger.ready.host!=acc.mapped_bytes+acc.workspace_reserved||acc.ledger.mandatory.host!=acc.ledger.ready.host||acc.ledger.readers!=1{return .None}
+    let suite:Vec<Vec<u64>>=[[9707],[16,488,220,16,284]]
+    let states=std.bytes.Bytes.new();states.push_str("ALTRA-QWEN-MEMORY-TUNE-ALL-STATES-V1")
+    let output=std.bytes.Bytes.new();output.push_str("ALTRA-QWEN-MEMORY-TUNE-ALL-OUTPUT-V1")
+    let peak:u64=0
+    for ids in suite{
+        let s=state_for(p.graph,p.identity,capacity,.Q8Zen4)?
+        if altra.kv.reserved_bytes(s.kv)!=f.state_bytes||altra.kv.allocated_payload_bytes(s.kv)!=0{return .None}
+        let logits=Vec.new<f32>();states.push_u64_le(ids.len());states.push_bytes(memory_tune_state(p.graph,s,logits)?)
+        for token in ids{
+            if (altra.cancel.inspect(watch,start_time,limit)?).is_some()||!altra.session.unchanged(p.model){return .None}
+            logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut s,token)?
+            states.push_u64_le(token);states.push_bytes(memory_tune_state(p.graph,s,logits)?)
+            peak=std.num.max(peak,altra.kv.allocated_payload_bytes(s.kv))
+        }
+        let generated=Vec.new<u64>()
+        for i in 0..steps{
+            if (altra.cancel.inspect(watch,start_time,limit)?).is_some()||!altra.session.unchanged(p.model){return .None}
+            let .Ok(token)=altra.model.greedy_argmax(logits) else{return .None}
+            generated.push(token);logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut s,token)?
+            states.push_u64_le(token);states.push_bytes(memory_tune_state(p.graph,s,logits)?)
+            peak=std.num.max(peak,altra.kv.allocated_payload_bytes(s.kv));if token==p.graph.dims.eos{break}
+        }
+        output.push_u64_le(generated.len());for token in generated{output.push_u64_le(token)}
+    }
+    if !altra.session.unchanged(p.model)||(altra.cancel.inspect(watch,start_time,limit)?).is_some()||peak==0||peak>f.state_bytes{return .None}
+    .Some(MemoryTuneObservation{workspace:acc.workspace_reserved,kv_reserved:f.state_bytes,lease_ready:acc.ledger.ready.host,mapped:acc.mapped_bytes,allocated_peak:peak,state:std.enc.hex_str(std.crypto.sha256(states.view_of())),output:std.enc.hex_str(std.crypto.sha256(output.view_of()))})
+}

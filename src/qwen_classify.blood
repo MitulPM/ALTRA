@@ -1,0 +1,102 @@
+namespace altra.qwen_classify
+// Exact nominal form/label likelihoods, not a trained classifier or a calibrated confidence.
+priv struct Choice {label:str,ids:Vec<u64>}
+priv struct Evidence {total:f64,rows:str}
+priv fn label_ok(label:str)->bool{
+    if label.len()==0||label.len()>48{return false}
+    let raw=std.bytes.of_str(label)
+    if raw[0]==32||raw[raw.len()-1]==32{return false}
+    for b in raw{if !((b>=65&&b<=90)||(b>=97&&b<=122)||(b>=48&&b<=57)||b==32||b==45||b==95){return false}}
+    true
+}
+priv fn arr(ids:[u64])->str{
+    let out="["
+    for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")}
+    out.push("]");out
+}
+priv fn measure(path:str,expected:str,context:u64,prepared:altra.prompt_inspect.Prepared,choice:Choice)->Option<Evidence>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Signals,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    let watcher=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watcher)}
+    let start=std.sys.Clock.now()
+    let f=altra.llama_dense.preflight(path,context)?
+    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes)?
+    let model=altra.llama_dense.compile(move map,context)?
+    if std.enc.hex_32(altra.llama_dense.model_sha256(model))!=expected||!altra.prompt_inspect.matches(prepared,altra.llama_dense.model_bytes(model),altra.llama_dense.header(model)){
+        let _:Option<()>=try altra.llama_dense.close(move model);return .None
+    }
+    let r=altra.llama_dense.start(move model,.Q8Zen4)?
+    defer{let _:Option<()>=try altra.llama_dense.runtime_close(move r)}
+    let logits=Vec.new<f32>()
+    for id in prepared.ids{
+        if altra.cancel.inspect(watcher,start,0)? is .Some(stop){let _=altra.cancel.cancelled(stop,"prefill",0);return .None}
+        logits=altra.llama_dense.step(mut r,id)?
+    }
+    let total:f64=0.0
+    let rows="["
+    for i in 0..choice.ids.len(){
+        if altra.cancel.inspect(watcher,start,0)? is .Some(stop){let _=altra.cancel.cancelled(stop,"score",0);return .None}
+        let id=choice.ids[i]
+        let .Some(s)=altra.scoring.score(logits,id) else{return .None}
+        total+=s.log_probability
+        if i>0{rows.push(",")}
+        rows.push("{\"id\":$id,\"log_probability\":${s.log_probability},\"rank\":${s.rank},\"greedy_id\":${s.best}}")
+        if i+1<choice.ids.len(){logits=altra.llama_dense.step(mut r,id)?}
+    }
+    rows.push("]")
+    if !std.f64.is_finite(total){return .None}
+    .Some(Evidence{total:total,rows:rows})
+}
+pub fn run(args:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Signals,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if args.len()<6||args.len()>8||args[1]!=altra.llama_dense.qwen_official_sha()||!altra.model_catalog.plain_ancestors(args[0])||args[3].len()==0||args[3].len()>4096{return 2}
+    let .Some(context):Option<u64>=try std.num.parse_u64(args[2]) else{return 2}
+    if context==0||context>256{return 2}
+    let labels=Vec.new<str>()
+    for label in args[4..args.len()]{if !label_ok(label)||labels.contains(label){return 2};labels.push(label.clone())}
+    let prompt=args[3]
+    let instruction="Return exactly one permitted label: ";for i in 0..labels.len(){if i>0{instruction.push(", ")};instruction.push(labels[i])};instruction.push(".")
+    let msgs=[altra.lfmtokenizer.ChatMessage{role:.System,content:instruction},altra.lfmtokenizer.ChatMessage{role:.User,content:prompt.clone()}]
+    let .Some(prepared)=altra.prompt_inspect.chat(args[0],msgs,true,.Qwen2Experimental) else{return 2}
+    let choices=Vec.new<Choice>()
+    // Verify exact completion token boundary against the full chat rendering;
+    // include native EOS to distinguish prefix-overlapping label events.
+    for label in labels{
+        let complete=[msgs[0].clone(),msgs[1].clone(),altra.lfmtokenizer.ChatMessage{role:.Assistant,content:label.clone()}]
+        let .Some(p)=altra.prompt_inspect.chat(args[0],complete,false,.Qwen2Experimental) else{return 2}
+        if p.header_sha!=prepared.header_sha||p.ids.len()<=prepared.ids.len()||p.ids[0..prepared.ids.len()]!=prepared.ids.view_of(){return 2}
+        let ids=Vec.new<u64>()
+        for id in p.ids[prepared.ids.len()..p.ids.len()]{
+            if id==151645{ids.push(id);break}
+            if id>=151643{return 2};ids.push(id)
+        }
+        if ids.len()<2||ids.len()>16||ids[ids.len()-1]!=151645||!altra.prompt_inspect.fits(prepared,context,ids.len()){return 2}
+        for c in choices{if c.ids==ids{return 2}}
+        choices.push(Choice{label:label.clone(),ids:move ids})
+    }
+    let evidence=Vec.new<Evidence>()
+    let best:u64=0
+    for i in 0..choices.len(){
+        let .Some(e)=measure(args[0],args[1],context,prepared,choices[i])? else{return 2}
+        if i>0&&e.total>evidence[best].total{best=i}
+        evidence.push(e)
+    }
+    let high=evidence[best].total
+    let total:f64=0.0
+    for e in evidence{total+=std.f64.exp(e.total-high)}
+    if !std.f64.is_finite(total)||total<=0.0{return 2}
+    let rows="["
+    for i in 0..choices.len(){
+        if i>0{rows.push(",")}
+        rows.push("{\"label\":${std.json.encode(choices[i].label)},\"token_ids\":${arr(choices[i].ids)},\"sequence_log_probability\":${evidence[i].total},\"candidate_set_probability\":${std.f64.exp(evidence[i].total-high)/total},\"positions\":${evidence[i].rows}}")
+    }
+    rows.push("]")
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"qwen2-closed-label-sequence-ranking-v1\",\"model_sha256\":${std.json.encode(args[1])},\"prompt_ids\":${arr(prepared.ids)},\"selected_label\":${std.json.encode(choices[best].label)},\"includes_eos\":true,\"normalization\":\"exact-candidate-set-only\",\"teacher_forced\":true,\"learned_classifier\":false,\"calibrated_confidence\":false,\"generated_tokens\":0,\"executed_tools\":false,\"candidates\":$rows}\n")?
+    0
+}
+test "classifier only accepts concrete bounded nonempty labels"{
+    assert label_ok("billing")&&label_ok("technical support")&&label_ok("A-1")
+    assert !label_ok("")&&!label_ok(" x")&&!label_ok("<|im_end|>")&&!label_ok("a\nb")
+}

@@ -109,14 +109,32 @@ priv fn recipes(selectors:[str])->Vec<Recipe> fails {RequantError}{
     }
     result
 }
+// Scoped exact role/geometry policy independently derived from the pinned
+// llama.cpp b13368 quantize dry-run and src/llama-quant.cpp. It is a named
+// upstream recipe for one exact artifact, not a general file-type alias.
+pub const Q4KM_TINY_RECIPE:str="llama.cpp-b13368-Q4_K_M-tiny"
+priv fn tiny_q4km_code(t:altra.gguf.TensorDesc)->Option<u32>{
+    if t.name=="token_embd.weight"&&t.dims==[288u64,32000]&&t.type_code==8{return .Some(6)}
+    for i in 0..6{
+        let prefix="blk.$i"
+        if t.name=="$prefix.ffn_down.weight"&&t.dims==[768u64,288]&&t.type_code==8{return .Some(if i==2||i==5{14}else{12})}
+        if t.name=="$prefix.attn_v.weight"&&(i==2||i==5){return .None}
+        for role in ["attn_k","attn_q","attn_v","attn_output","ffn_gate","ffn_up"]{
+            if t.name=="$prefix.$role.weight"&&t.type_code==8&&t.dims==[288u64,if role=="ffn_gate"||role=="ffn_up"{768}else{288}]{return .Some(6)}
+        }
+    }
+    .None
+}
 priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str],profile:altra.importance_quant.Profile)->RequantPlan
     fails {RequantError,MergeError}{
     if target!=MIXED&&(!requant_target(target)||!altra.quant_encode.can_encode(target)){fail RequantError.UnsupportedTarget}
     if selectors.len()==0||selectors.len()>262144{fail RequantError.Selection}
     let mixed=target==MIXED
+    let named=mixed&&selectors.len()==1&&selectors[0]==Q4KM_TINY_RECIPE
+    if named&&(expected!=altra.openai_subset.official_sha()||profile.layers!=0){fail RequantError.Selection}
     let calibrated=profile.layers!=0
     if calibrated&&(!mixed||profile.source_sha256!=expected||!altra.local_artifact.valid_sha(profile.sha256)||!altra.local_artifact.valid_sha(profile.prompt_sha256)){fail RequantError.Selection}
-    let rules=if mixed{recipes(selectors)?}else{Vec.new<Recipe>()}
+    let rules=if mixed&&!named{recipes(selectors)?}else{Vec.new<Recipe>()}
     let hits=Vec.filled<u64>(rules.len(),0)
     let all=!mixed&&selectors.len()==1&&selectors[0]=="all-linear"
     if !all&&!mixed{
@@ -142,7 +160,9 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
     for t in h.tensors{
         let wanted=if all{raw_candidate(t)}else{false}
         let selected_code=target
-        if mixed{
+        if named{
+            if tiny_q4km_code(t) is .Some(code){wanted=true;selected_code=code}
+        }else if mixed{
             let keep=false
             let found:u64=0
             for i in 0..rules.len(){
@@ -156,7 +176,9 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
             if found>1{fail RequantError.Selection}
             wanted=found==1&&!keep
         }else if !all{for key in selectors{if key==t.name{wanted=true}}}
-        if wanted&&!eligible(t,selected_code){fail RequantError.Selection}
+        // The exact named recipe permits only its explicitly reviewed Q5_0 embedding conversion. Generic selectors retain their original protection.
+        let named_embedding=named&&t.name=="token_embd.weight"&&tiny_q4km_code(t)==.Some(selected_code)
+        if wanted&&!named_embedding&&!eligible(t,selected_code){fail RequantError.Selection}
         if calibrated{
             let expected_code=altra.importance_quant.expected_code(profile,t.name)
             if wanted{
@@ -176,6 +198,7 @@ priv fn requant_plan(source:SourceHeader,target:u32,expected:str,selectors:[str]
         plans.push(RequantTensor{selected:wanted,code:code,relative:relative,bytes:size})
         relative=checked_add(relative,size)?
     }
+    if named&&(h.tensor_count!=57||changed!=41){fail RequantError.Selection}
     if changed==0||(!mixed&&!all&&changed!=selectors.len()){fail RequantError.Selection}
     for n in hits{if n==0{fail RequantError.Selection}}
     if calibrated&&changed!=profile.layers{fail RequantError.Selection}
@@ -430,4 +453,12 @@ pub fn mixed_plan(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sy
     let .Some(out):Option<str>=try plan_file(args[0],args[1],MIXED,args[3..args.len()]) else{std.sys.Stdio.eprintln("Mixed quantization plan refused: invalid, overlapping, unmatched or ineligible recipe.");return 2}
     std.sys.Stdio.write_out(out)?
     0
+}
+
+test "pinned Q4_K_M Tiny role plan keeps output and promoted V, uses Q6_K down rows"{
+    let t=altra.gguf.TensorDesc{name:"blk.2.ffn_down.weight",dims:[768,288],type_code:8,relative_offset:0,offset:0,byte_len:0}
+    assert tiny_q4km_code(t)==.Some(14)
+    t.name="blk.0.ffn_down.weight";assert tiny_q4km_code(t)==.Some(12)
+    t.name="blk.2.attn_v.weight";t.dims=[288,288];assert tiny_q4km_code(t).is_none()
+    t.name="blk.3.attn_v.weight";assert tiny_q4km_code(t)==.Some(6)
 }

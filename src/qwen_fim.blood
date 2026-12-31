@@ -1,0 +1,160 @@
+namespace altra.qwen_fim
+// The Qwen publisher documents PSM FIM for the BASE Coder family. The
+// publisher's pinned Instruct GGUF exposes identical tokenizer geometry;
+// this explicit experimental interface qualifies actual execution only,
+// not publisher-recommended base-model completion quality.
+priv const SIZE:u64=675710848
+priv const PREFIX:u64=151659
+priv const MIDDLE:u64=151660
+priv const SUFFIX:u64=151661
+priv const MAX_CONTEXT:u64=1024
+priv const MAX_TOKENS:u64=64
+priv struct Prepared {tok:altra.lfmtokenizer.QwenTokenizer,ids:Vec<u64>,rendered:str,header_sha:str,header_bytes:u64}
+priv fn stop(id:u64)->bool{
+    id==151659||id==151661||id==151662||id==151663||id==151664||id==151643||id==151645
+}
+priv fn ordinary(id:u64)->bool{id<151643}
+priv fn input(path:str)->Option<str> needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(path){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len>65536||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let raw=Vec.new<u8>()
+    if st.len>0{let .Ok(b)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None};raw=move b}
+    if raw.contains(0)||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    try std.bytes.to_str(raw)
+}
+priv fn prepare(path:str,expected:str,prefix:str,suffix:str)->Option<Prepared> needs {std.sys.Fs}{
+    if expected!=altra.llama_dense.qwen_coder_fim_sha()||!altra.model_catalog.plain_ancestors(path)||prefix.len()+suffix.len()==0{return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len!=SIZE||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,16*1024*1024) else{return .None}
+    let .Ok(h)=altra.gguf.inspect_header(raw,st.len) else{return .None}
+    let .Ok(tok)=altra.lfmtokenizer.load_qwen(raw,h) else{return .None}
+    // Strict ordinary encoder rejects literal model controls in both inputs.
+    let .Ok(a)=altra.lfmtokenizer.encode_qwen(tok,prefix,.Omit) else{return .None}
+    let .Ok(b)=altra.lfmtokenizer.encode_qwen(tok,suffix,.Omit) else{return .None}
+    if a.len()+b.len()+3>MAX_CONTEXT{return .None}
+    let ids=Vec.new<u64>();ids.push(PREFIX)
+    for id in a{if !ordinary(id){return .None};ids.push(id)}
+    ids.push(SUFFIX)
+    for id in b{if !ordinary(id){return .None};ids.push(id)}
+    ids.push(MIDDLE)
+    if h.data_offset==0||h.data_offset>raw.len(){return .None}
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{return .None}
+    if std.enc.hex_str(hash)!=expected||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(Prepared{tok:move tok,ids:move ids,rendered:"<|fim_prefix|>$prefix<|fim_suffix|>$suffix<|fim_middle|>",header_sha:std.enc.hex_str(std.crypto.sha256(raw[0..h.data_offset])),header_bytes:h.data_offset})
+}
+priv fn array(ids:[u64])->str{
+    let out="["
+    for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")}
+    out.push("]");out
+}
+priv fn cap(raw:str)->Option<u64>{
+    let .Some(n):Option<u64>=try std.num.parse_u64(raw) else{return .None}
+    if n==0||n>MAX_CONTEXT{.None}else{.Some(n)}
+}
+priv fn prepared_args(args:[str])->Option<Prepared> needs {std.sys.Fs}{
+    let .Some(a)=input(args[args.len()-2]) else{return .None}
+    let .Some(b)=input(args[args.len()-1]) else{return .None}
+    prepare(args[0],args[1],a,b)
+}
+pub fn inspect(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=5{return 2}
+    let .Some(context)=cap(args[2]) else{return 2}
+    let .Some(p)=prepared_args(args) else{return 2}
+    if p.ids.len()>=context{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"qwen-coder-fim-psm-v1\",\"model_sha256\":${std.json.encode(args[1])},\"header_sha256\":${std.json.encode(p.header_sha)},\"rendered_text\":${std.json.encode(p.rendered)},\"token_ids\":${array(p.ids)},\"prompt_tokens\":${p.ids.len()},\"context\":$context,\"payload_mapped\":false,\"truncation\":false,\"publisher_base_recommended\":true,\"instruct_experimental\":true}\n")?
+    0
+}
+priv fn exact(p:Prepared,model:altra.llama_dense.Program)->bool{
+    let bytes=altra.llama_dense.model_bytes(model)
+    p.header_bytes<=bytes.len()&&std.enc.hex_str(std.crypto.sha256(bytes[0..p.header_bytes]))==p.header_sha&&std.enc.hex_32(altra.llama_dense.model_sha256(model))==altra.llama_dense.qwen_coder_fim_sha()
+}
+pub fn run(args:[str],score_only:bool)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    // generation: model sha context steps prefix-file suffix-file
+    // score: model sha context target-file prefix-file suffix-file
+    if args.len()!=6{return 2}
+    let .Some(context)=cap(args[2]) else{return 2}
+    let .Some(p)=prepared_args(args) else{return 2}
+    let targets=Vec.new<u64>()
+    let count:u64=0
+    if score_only{
+        let .Some(text)=input(args[3]) else{return 2}
+        let .Ok(ids)=altra.lfmtokenizer.encode_qwen(p.tok,text,.Omit) else{return 2}
+        if ids.len()==0||ids.len()>MAX_TOKENS{return 2}
+        for id in ids{if !ordinary(id){return 2};targets.push(id)}
+        count=targets.len()
+    }else{
+        let .Some(n):Option<u64>=try std.num.parse_u64(args[3]) else{return 2}
+        if n==0||n>MAX_TOKENS{return 2}
+        count=n
+    }
+    // No truncation or hidden prefix reuse; all requested tokens fit before map.
+    if p.ids.len()>=context||count>context-p.ids.len(){return 2}
+    let watcher=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watcher)}
+    let start=std.sys.Clock.now()
+    if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"loading",0)}
+    let f=altra.llama_dense.preflight(args[0],context)?
+    let map=altra.session.open(args[0],3*1024*1024*1024,f.workspace_bytes)?
+    let model=altra.llama_dense.compile_fim(move map,context)?
+    if !exact(p,model){let _:Option<()>=try altra.llama_dense.close(move model);return 2}
+    let runtime=altra.llama_dense.start(move model,.Q8Zen4)?
+    defer{let _:Option<()>=try altra.llama_dense.runtime_close(move runtime)}
+    let logits=Vec.new<f32>()
+    for id in p.ids{
+        if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"prefill",0)}
+        logits=altra.llama_dense.step(mut runtime,id)?
+    }
+    if score_only{
+        let rows="["
+        let sum:f64=0.0
+        for i in 0..targets.len(){
+            if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"score",0)}
+            let id=targets[i]
+            let .Some(s)=altra.scoring.score(logits,id) else{return 2}
+            sum+=s.log_probability
+            if i>0{rows.push(",")}
+            rows.push("{\"target_id\":$id,\"log_probability\":${s.log_probability},\"rank\":${s.rank},\"greedy_id\":${s.best},\"target_logit\":${logits[id]}}")
+            if i+1<targets.len(){logits=altra.llama_dense.step(mut runtime,id)?}
+        }
+        rows.push("]")
+        let nll=-sum/targets.len().to_f64()
+        if !std.f64.is_finite(nll){return 2}
+        std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"qwen-coder-fim-psm-score-v1\",\"model_sha256\":${std.json.encode(args[1])},\"prompt_ids\":${array(p.ids)},\"target_ids\":${array(targets)},\"teacher_forced\":true,\"generated_tokens\":0,\"vocabulary\":151936,\"mean_nll\":$nll,\"perplexity\":${if std.f64.is_finite(std.f64.exp(nll)){"${std.f64.exp(nll)}"}else{"null"}},\"positions\":$rows,\"quality_validated\":false}\n")?
+        return 0
+    }
+    let ids=Vec.new<u64>()
+    let end:Option<u64>=.None
+    for i in 0..count{
+        if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"decode",0)}
+        let .Ok(id)=altra.model.greedy_argmax(logits) else{return 2}
+        if stop(id){end=.Some(id);break}
+        // All other control IDs (including FIM middle) refuse without partial
+        // completion. Do not silently strip or execute unexpected controls.
+        if !ordinary(id){return 2}
+        ids.push(id)
+        if i+1<count{logits=altra.llama_dense.step(mut runtime,id)?}
+    }
+    if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"decode",0)}
+    let .Ok(bytes)=altra.lfmtokenizer.decode_qwen(p.tok,ids,false) else{return 2}
+    let text=if std.bytes.is_valid_utf8_range(bytes,0,bytes.len()){
+        let .Ok(s)=try std.bytes.to_str(bytes) else{return 2}
+        std.json.encode(s)
+    }else{"null"}
+    let stop_id=if end is .Some(i){"$i"}else{"null"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"qwen-coder-fim-psm-v1\",\"model_sha256\":${std.json.encode(args[1])},\"prompt_ids\":${array(p.ids)},\"token_ids\":${array(ids)},\"insert_text\":$text,\"insert_bytes_hex\":${std.json.encode(std.enc.hex_str(bytes))},\"stop_id\":$stop_id,\"finish_reason\":${std.json.encode(if end.is_some(){"model-stop"}else{"length"})},\"executed_code\":false,\"truncation\":false,\"quality_validated\":false}\n")?
+    0
+}
+test "explicit FIM markers and stop policy never treat unexpected controls as source text"{
+    assert PREFIX==151659&&SUFFIX==151661&&MIDDLE==151660
+    assert stop(151659)&&stop(151661)&&stop(151662)&&stop(151663)&&stop(151664)&&stop(151643)&&stop(151645)
+    assert !stop(MIDDLE)&&!ordinary(MIDDLE)&&!ordinary(151644)&&ordinary(13)
+    assert cap("1024")==.Some(1024)&&cap("1025").is_none()
+}

@@ -1,0 +1,57 @@
+namespace altra.host
+
+// Linux RLIMIT_AS is a process virtual address-space ceiling, not RAM or
+// swap. Conservatively intersect it with existing RAM/cgroup admission.
+@derive(Copy,Eq)
+priv enum AddressLimit{Unknown,Unlimited,Finite{bytes:u64}}
+priv fn address_limit(text:str)->AddressLimit{
+    let found:AddressLimit=.Unknown;let seen=false
+    for line in text.lines(){
+        let p=std.text.split_whitespace(line)
+        if p.len()<3||p[0]!="Max"||p[1]!="address"||p[2]!="space"{continue}
+        if seen||p.len()!=6||p[5]!="bytes"{return .Unknown};seen=true
+        if p[3]=="unlimited"{if p[4]!="unlimited"{return .Unknown};found=.Unlimited}
+        else{
+            let .Some(soft):Option<u64>=try std.num.parse_u64(p[3]) else{return .Unknown}
+            if p[4]!="unlimited"{let .Some(hard):Option<u64>=try std.num.parse_u64(p[4]) else{return .Unknown};if soft>hard{return .Unknown}}
+            found=.Finite{bytes:soft}
+        }
+    }
+    found
+}
+priv fn bound_address_space(available:Option<u64>,limits:str,status:str)->Option<u64>{
+    match address_limit(limits){
+        .Unlimited=>available,
+        .Unknown=>.None,
+        .Finite{bytes}=>{
+            let .Some(used)=parse_proc_kib(status,"VmSize") else{return .None}
+            let .Some(ram)=available else{return .None}
+            .Some(std.num.min(ram,if used>=bytes{0}else{bytes-used}))
+        }
+    }
+}
+pub fn process_address_space_json()->str needs {std.sys.Fs}{
+    if !std.os.linux(){return "{\"status\":\"not-linux-procfs\",\"soft_limit_bytes\":null,\"virtual_size_bytes\":null,\"remaining_upper_bound_bytes\":null}"}
+    let limits=read_text_optional("/proc/self/limits")??""
+    let status=read_text_optional("/proc/self/status")??""
+    let used=parse_proc_kib(status,"VmSize")
+    let u=if used is .Some(v){"$v"}else{"null"}
+    match address_limit(limits){
+        .Unlimited=>"{\"status\":\"unlimited\",\"soft_limit_bytes\":null,\"virtual_size_bytes\":$u,\"remaining_upper_bound_bytes\":null}",
+        .Unknown=>"{\"status\":\"unavailable\",\"soft_limit_bytes\":null,\"virtual_size_bytes\":$u,\"remaining_upper_bound_bytes\":null}",
+        .Finite{bytes}=>{
+            let r=if used is .Some(v){"${if v>=bytes{0}else{bytes-v}}"}else{"null"}
+            "{\"status\":\"finite\",\"soft_limit_bytes\":$bytes,\"virtual_size_bytes\":$u,\"remaining_upper_bound_bytes\":$r}"
+        }
+    }
+}
+test "process virtual address-space bounds distinguish finite unlimited malformed and exhausted"{
+    let status="VmSize:\t100 kB\n"
+    assert bound_address_space(.Some(900000),"Max address space 200000 300000 bytes",status)==.Some(97600)
+    assert bound_address_space(.Some(50000),"Max address space 200000 unlimited bytes",status)==.Some(50000)
+    assert bound_address_space(.Some(900000),"Max address space 1000 1000 bytes",status)==.Some(0)
+    assert bound_address_space(.Some(900000),"Max address space unlimited unlimited bytes",status)==.Some(900000)
+    assert bound_address_space(.Some(900000),"Max address space 300000 200000 bytes",status).is_none()
+    assert bound_address_space(.Some(900000),"Max address space 200000 300000 bytes","").is_none()
+    assert bound_address_space(.Some(900000),"",status).is_none()
+}

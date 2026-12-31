@@ -1,0 +1,97 @@
+namespace altra.llama_dense
+pub fn context_range_lattice(info:RopeFit,expected:str,kt:altra.kv.Precision,vt:altra.kv.Precision)->str{
+    let d=info.dims
+    let cap=std.num.min(d.context,altra.kv.MAX_CONTEXT)
+    let width=d.kv_heads*d.head_dim
+    let text="{\"schema\":1,\"model_sha256\":${std.json.encode(expected)},\"model_context\":${d.context},\"engine_context_limit\":${altra.kv.MAX_CONTEXT},\"geometry_context_limit\":$cap,\"rope_factor\":${info.factor},\"original_context\":${info.original_context},\"layers\":${d.layers},\"kv_heads\":${d.kv_heads},\"head_dim\":${d.head_dim},\"heads\":${d.heads},\"embedding\":${d.embedding},\"feed_forward\":${d.feed_forward},\"vocab\":${d.vocab},\"K_dtype\":${std.json.encode(altra.kv.precision_name(kt))},\"V_dtype\":${std.json.encode(altra.kv.precision_name(vt))},\"capacities\":["
+    let admitted:u64=0
+    for c in 1..cap+1{
+        if c!=1{text.push(",")}
+        let .Some(f):Option<Fit>=try fit(d,c) else{text.push("null");continue}
+        let .Some(s):Option<altra.kv.Store>=try altra.kv.new_typed(d.layers,width,c,kt,vt) else{text.push("null");continue}
+        if altra.kv.allocated_payload_bytes(s)!=0||altra.kv.page_count(s)!=0{text.push("null");continue}
+        admitted+=1
+        text.push("[${altra.kv.reserved_bytes(s)},${f.state_bytes},${f.scratch_bytes},${f.workspace_bytes}]")
+    }
+    text.push("],\"admitted_geometry_count\":$admitted,\"weight_mapping\":false,\"actual_payload_allocated_bytes\":0,\"runtime_admitted\":false,\"physical_rss_measured\":false}")
+    text
+}
+priv fn range_state_digest(p:Program,s:State)->str fails {altra.kv.Error}{
+    let h=std.crypto.Sha256.new()
+    for pos in 0..s.position{
+        for l in 0..p.graph.dims.layers{
+            let width=p.graph.dims.kv_heads*p.graph.dims.head_dim
+            let bytes=std.bytes.Bytes.with_capacity(width*8)
+            for x in altra.kv.key_part_decoded(s.kv,l,pos,0,width)?{bytes.push_u32_le(std.f32.to_bits(x))}
+            for x in altra.kv.value_part_decoded(s.kv,l,pos,0,width)?{bytes.push_u32_le(std.f32.to_bits(x))}
+            h.update(bytes.view_of())
+        }
+    }
+    std.enc.hex_str(h.finish())
+}
+priv fn range_logits_digest(logits:[f32])->str{
+    let bytes=std.bytes.Bytes.with_capacity(logits.len()*4)
+    for x in logits{bytes.push_u32_le(std.f32.to_bits(x))}
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+priv fn range_selected(pos:u64,cap:u64)->bool{
+    pos==1||pos==15||pos==16||pos==17||pos==31||pos==32||pos==33||pos==63||pos==64||pos==65||pos==127||pos==128||pos==129||pos==255||pos==256||pos==257||pos==511||pos==512||pos==513||pos==cap-1||pos==cap
+}
+pub fn context_range_execute(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precision,ids:[u64])->str
+ needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error,altra.policy.AdmissionError}{
+    if ids.len()!=p.capacity||ids.len()==0{fail .ContextFull}
+    let qwen=p.graph.qwen2
+    if p.graph.qwen3||(!qwen&&p.graph.dims.vocab!=32000){fail .UnsupportedMetadata}
+    if (qwen||p.graph.rope_factor!=1)&&(kt!=.F32||vt!=.F32){fail .UnsupportedMetadata}
+    let mode=if qwen{Mode.Q8Zen4}else{Mode.Scalar}
+    for id in ids{if id>=p.graph.dims.vocab{fail .TokenOutOfRange}}
+    let accounting=altra.session.accounting(p.model)?
+    if accounting.workspace_reserved<p.fit.workspace_bytes+2*p.fit.state_bytes+16*1024*1024{fail .Budget}
+    let s=state_for_precision(p.graph,p.identity,p.capacity,mode,kt,vt)?
+    let text="{\"schema\":1,\"model_sha256\":${std.json.encode(std.enc.hex_32(p.identity))},\"rope_factor\":${p.graph.rope_factor},\"model_context\":${p.graph.dims.context},\"capacity\":${p.capacity},\"arithmetic\":${std.json.encode(if qwen{"q8zen4"}else{"scalar"})},\"K_dtype\":${std.json.encode(altra.kv.precision_name(kt))},\"V_dtype\":${std.json.encode(altra.kv.precision_name(vt))},\"f32_reference_reserved_bytes\":${p.fit.state_bytes},\"reserved_kv_payload_bytes\":${altra.kv.reserved_bytes(s.kv)},\"workspace_reserved_bytes\":${accounting.workspace_reserved},\"actual_page_payload_bytes_by_position\":["
+    let rows=""
+    let first=true
+    let last=Vec.new<f32>()
+    let changed_model=false
+    let changed_dtype=false
+    let changed_rope=false
+    let cache_checks:u64=0
+    for i in 0..ids.len(){
+        if range_selected(i+1,p.capacity){
+            let clone=State{identity:s.identity,mode:s.mode,rope_factor:s.rope_factor,kv:altra.kv.copy_prefix(s.kv,s.position,s.capacity)?,position:s.position,capacity:s.capacity,valid:true}
+            let before=range_state_digest(p,s)?
+            if range_state_digest(p,clone)?!=before{fail Error.StateIdentity}
+            if i==0{
+                let bad=s.identity;bad[0]=bad[0]^1
+                let denied:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,bad,mut clone,ids[i])
+                changed_model=denied.is_none()&&clone.position==0&&altra.kv.allocated_payload_bytes(clone.kv)==0
+                let wrong=if kt==.F32{altra.kv.Precision.F16}else{altra.kv.Precision.F32}
+                changed_dtype=(try altra.kv.copy_prefix_as(s.kv,s.position,s.capacity,wrong,vt)).is_err()
+                let wrong_v=if vt==.F32{altra.kv.Precision.BF16}else{altra.kv.Precision.F32}
+                changed_dtype=changed_dtype&&(try altra.kv.copy_prefix_as(s.kv,s.position,s.capacity,kt,wrong_v)).is_err()
+                clone.rope_factor=if s.rope_factor==1{2}else{1}
+                let rd:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,s.identity,mut clone,ids[i])
+                changed_rope=rd.is_none()&&clone.position==0&&altra.kv.allocated_payload_bytes(clone.kv)==0
+                clone.rope_factor=s.rope_factor
+            }
+            let b=kv_step_checked(p,mut clone,ids[i])?
+            last=kv_step_checked(p,mut s,ids[i])?
+            let a_hash=range_logits_digest(last);let b_hash=range_logits_digest(b)
+            let a_state=range_state_digest(p,s)?;let b_state=range_state_digest(p,clone)?
+            if a_hash!=b_hash||a_state!=b_state||s.position!=clone.position{fail Error.StateIdentity}
+            if !first{rows.push(",")};first=false
+            rows.push("{\"position\":${s.position},\"copied_prefix_positions\":$i,\"prefix_sha256\":${std.json.encode(before)},\"uninterrupted_state_sha256\":${std.json.encode(a_state)},\"cached_state_sha256\":${std.json.encode(b_state)},\"uninterrupted_logits_sha256\":${std.json.encode(a_hash)},\"cached_logits_sha256\":${std.json.encode(b_hash)},\"argmax\":${kv_argmax(last)?},\"actual_allocated_kv_payload_bytes\":${altra.kv.allocated_payload_bytes(s.kv)}}")
+            cache_checks+=1
+        }else{last=kv_step_checked(p,mut s,ids[i])?}
+        let allocated=altra.kv.allocated_payload_bytes(s.kv)
+        if allocated!=altra.kv.resident_bytes(s.kv)||s.position!=i+1||altra.kv.page_count(s.kv)!=(i+1+altra.kv.PAGE_TOKENS-1)/altra.kv.PAGE_TOKENS{fail Error.StateIdentity}
+        if i!=0{text.push(",")};text.push("$allocated")
+    }
+    let final_hash=range_state_digest(p,s)?
+    let final_bytes=altra.kv.allocated_payload_bytes(s.kv)
+    let denied:Option<Vec<f32>>=try kv_step_checked(p,mut s,ids[0])
+    let over=denied.is_none()&&s.position==p.capacity&&range_state_digest(p,s)?==final_hash&&altra.kv.allocated_payload_bytes(s.kv)==final_bytes
+    if !over||!changed_model||!changed_dtype||!changed_rope||!altra.session.unchanged(p.model){fail Error.StateIdentity}
+    text.push("],\"cache_boundary_checks\":[$rows],\"cache_boundary_count\":$cache_checks,\"full_requested_context_executed\":true,\"committed_positions\":${s.position},\"last_argmax\":${kv_argmax(last)?},\"last_state_sha256\":${std.json.encode(final_hash)},\"changed_model_refused\":$changed_model,\"changed_K_and_V_dtype_refused\":$changed_dtype,\"changed_rope_refused\":$changed_rope,\"over_capacity_refused_without_mutation\":$over,\"physical_rss_measured\":false,\"semantic_long_context_quality_verified\":false}")
+    text
+}

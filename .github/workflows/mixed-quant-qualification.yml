@@ -12,6 +12,7 @@ on:
       - tests/verify_lowbit_model.py
       - tests/verify_iq_model.py
       - tests/verify_importance_recipe.py
+      - tests/verify_q4km_tiny.py
       - src/importance_quant.blood
       - src/gguf_exec_policy.blood
       - tests/reference-oracle-requirements.lock
@@ -66,3 +67,7 @@ jobs:
           for test in verify_whole_model_quantization verify_high_precision_quantization verify_lowbit_model verify_iq_model verify_importance_recipe; do
             "$RUNNER_TEMP/oracle/bin/python" "tests/$test.py" --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --reference-sha "$sha"
           done
+
+          quant=$(find "$RUNNER_TEMP/comparator" -name llama-quantize -type f -print -quit)
+          test -x "$quant"
+          "$RUNNER_TEMP/oracle/bin/python" tests/verify_q4km_tiny.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-quantize "$quant"

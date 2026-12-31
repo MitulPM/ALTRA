@@ -24,6 +24,9 @@ on:
       - tests/verify_qwen_chat_http.py
       - tests/verify_qwen_chat_sse.py
       - tests/verify_qwen_wire_sse.py
+      - tests/verify_qwen_context_api.py
+      - docs/openapi-qwen-api-context-v1.json
+      - src/qwen_http_profile.blood
       - tests/verify_http_transport.py
       - tests/verify_finite_qwen_tools.py
       - tests/verify_qwen_batch_tools.py
@@ -73,7 +76,7 @@ permissions:
 jobs:
   linux-x64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       BLOOD_OFFLINE: '1'
       BLOOD_CC: /usr/bin/clang-19
@@ -141,6 +144,7 @@ jobs:
           python3 tests/verify_qwen_wire_api.py --altra "$bin" --qwen "$model"
           python3 tests/verify_qwen_chat_sse.py --altra "$bin" --qwen "$model"
           python3 tests/verify_qwen_wire_sse.py --altra "$bin" --qwen "$model"
+          python3 tests/verify_qwen_context_api.py "$bin" "$model"
           python3 tests/verify_finite_qwen_tools.py "$bin" "$model"
           python3 tests/verify_qwen_batch_tools.py "$bin" "$model"
           python3 tests/verify_qwen_playground.py "$bin" "$model"
@@ -154,6 +158,11 @@ jobs:
           python3 tests/verify_http_transport.py "$bin" "$tiny" "$model"
           python3 tests/verify_catalog_discovery.py "$bin" "$tiny" "$model"
           python3 tests/verify_context_budget.py "$bin" --tiny "$tiny" --qwen "$model"
+          python3 tests/verify_context_range.py "$bin" "$tiny" "$model"
+          python3 tests/verify_memory_tuning.py "$bin" "$model"
+          python3 tests/verify_precision_contract.py --binary "$bin" --tiny "$tiny" --qwen "$model"
+          python3 tests/verify_special_policy.py "$bin" "$tokenize" tiny="$tiny" qwen="$model"
+          python3 tests/verify_cpu_resource_refusal.py "$bin" "$tiny" --qwen "$model"
           python3 tests/verify_typed_kv.py "$bin" "$tiny" "$model"
           python3 tests/verify_monitor_auto.py "$bin" "$tiny" "$model"
           python3 tests/verify_feature_schema.py --binary "$bin" --tiny "$tiny" --qwen "$model"

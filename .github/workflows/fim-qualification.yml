@@ -1,0 +1,77 @@
+name: Exact native Qwen FIM and closed-label qualification
+on:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/fim-qualification.yml
+      - src/qwen_fim.blood
+      - src/qwen_classify.blood
+      - src/llama_dense*.blood
+      - src/qwenchat.blood
+      - tests/verify_qwen_fim.py
+      - tests/verify_qwen_classify.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Pinned compiler and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          export TOOLCHAIN="$RUNNER_TEMP/altra-blood"
+          mkdir "$TOOLCHAIN"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' \
+            --output "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$TOOLCHAIN"
+          echo "$TOOLCHAIN" >> "$GITHUB_PATH"
+          "$TOOLCHAIN/blood" --version
+          "$BLOOD_CC" --version
+      - name: Native exact FIM and classifier comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood build -o "$RUNNER_TEMP/altra"
+          model="$RUNNER_TEMP/qwen2.5-0.5b-instruct-q8_0.gguf"
+          coder="$RUNNER_TEMP/qwen2.5-coder-0.5b-instruct-q8_0.gguf"
+          curl --fail --location --proto '=https' --proto-redir '=https' --max-redirs 4 --max-filesize 675710816 --retry 2 \
+            https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf -o "$model"
+          curl --fail --location --proto '=https' --proto-redir '=https' --max-redirs 4 --max-filesize 675710848 --retry 2 \
+            https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q8_0.gguf -o "$coder"
+          test "$(stat -c %s "$model")" = 675710816
+          test "$(stat -c %s "$coder")" = 675710848
+          echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $model" | sha256sum -c -
+          echo "e1a77721fa97d412f121878223eec81fb4ae6f271e18f922d746711f67b344d1  $coder" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 \
+            https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz -o "$RUNNER_TEMP/llama.tar.gz"
+          echo "20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83  $RUNNER_TEMP/llama.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/comparator"
+          tar -xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/comparator"
+          server=$(find "$RUNNER_TEMP/comparator" -type f -name llama-server -print -quit)
+          test -x "$server"
+          tokenize=$(find "$RUNNER_TEMP/comparator" -type f -name llama-tokenize -print -quit)
+          test -x "$tokenize"
+          python3 tests/verify_special_policy.py "$RUNNER_TEMP/altra" "$tokenize" coder="$coder"
+          python3 tests/verify_qwen_fim.py --altra "$RUNNER_TEMP/altra" --llama-server "$server" --model "$coder" --wrong-model "$model" --output "$RUNNER_TEMP/fim.json"
+          python3 tests/verify_qwen_classify.py --altra "$RUNNER_TEMP/altra" --llama-server "$server" --model "$model" --output "$RUNNER_TEMP/classifier.json" --functional-only
+      - name: Independent classifier numeric quality gate (experimental; held failure visible)
+        continue-on-error: true
+        shell: bash
+        run: |
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(json.dumps(p["strict_reference_failures"],indent=2)); sys.exit(0 if p["strict_reference_passed"] else 1)' "$RUNNER_TEMP/classifier.json"

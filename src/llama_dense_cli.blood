@@ -50,7 +50,7 @@ pub fn run_formatted(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score
     let w=std.sys.Signals.open([.Int,.Term])?
     defer{let _=try std.sys.Signals.close(move w)}
     let start=std.sys.Clock.now()
-    let p=admit(path,capacity)?
+    let .Some(p):Option<altra.llama_dense.Program>=try admit(path,capacity) else{std.sys.Stdio.eprintln("Conservative decoder-only model admission refused: check model, host/cgroup/process address-space budget; no generated output.");return 2}
     if expected is .Some(sha){if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha{let _:Option<()>=try altra.llama_dense.close(move p);return 2}}
     let vocab=altra.llama_dense.shape(p).vocab
     let eos=altra.llama_dense.shape(p).eos
@@ -78,7 +78,9 @@ pub fn run_formatted(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score
         if i+1==steps{break}
         logits=altra.llama_dense.step(mut r,next)?
     }
-    altra.generation_output.finish(path,expected,emitted,format,ended)?
+    let status=altra.generation_output.finish(path,expected,emitted,format,ended)?
+    if status==0{if altra.llama_dense.runtime_precision_receipt(r,rawmode) is .Some(receipt){std.sys.Stdio.eprintln("ALTRA precision-state $receipt")}}
+    status
 }
 
 // Actual native source-bound calibration; no user-supplied or saved weights.

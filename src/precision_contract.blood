@@ -1,0 +1,74 @@
+namespace altra.precision_contract
+
+priv fn role(n:str)->str{
+    if n=="token_embd.weight"{return "embedding"}
+    if n=="output.weight"{return "output-projection"}
+    if n.ends_with("_norm.weight"){return "normalization"}
+    if n.ends_with(".ffn_gate_inp.weight"){return "expert-router"}
+    if n.ends_with(".ffn_gate_exps.weight")||n.ends_with(".ffn_up_exps.weight")||n.ends_with(".ffn_down_exps.weight"){return "expert-projection"}
+    if n.ends_with(".exp_probs_b.bias"){return "expert-router-bias"}
+    if n.ends_with(".shortconv.conv.weight"){return "recurrent-convolution"}
+    if n.ends_with(".shortconv.in_proj.weight")||n.ends_with(".shortconv.out_proj.weight"){return "recurrent-projection"}
+    if n.ends_with(".bias"){return "bias"}
+    if n.ends_with(".attn_q.weight")||n.ends_with(".attn_k.weight")||n.ends_with(".attn_v.weight")||n.ends_with(".attn_output.weight"){return "attention-projection"}
+    if n.ends_with(".ffn_gate.weight")||n.ends_with(".ffn_up.weight")||n.ends_with(".ffn_down.weight"){return "feedforward-projection"}
+    "other"
+}
+priv fn dtype(c:u32)->str{
+    match c{0=>"f32",1=>"f16",2=>"q4_0",3=>"q4_1",6=>"q5_0",7=>"q5_1",8=>"q8_0",9=>"q8_1",10=>"q2_k",11=>"q3_k",12=>"q4_k",13=>"q5_k",14=>"q6_k",15=>"q8_k",16=>"iq2_xxs",17=>"iq2_xs",18=>"iq3_xxs",19=>"iq1_s",20=>"iq4_nl",21=>"iq3_s",22=>"iq2_s",23=>"iq4_xs",29=>"iq1_m",30=>"bf16",34=>"tq1_0",35=>"tq2_0",39=>"mxfp4",40=>"nvfp4",41=>"q1_0",42=>"q2_0",43=>"f8_e4m3",143=>altra.gguf.quant_extension_id(),_=>"unknown"}
+}
+priv struct Group{role_name:str,code:u32,n:u64,bytes:u64}
+pub fn inventory(h:altra.gguf.ModelHeader,streamed:bool)->Option<str>{
+    if h.tensor_count==0||h.tensors.len()!=h.tensor_count{return .None}
+    let groups=Vec.new<Group>();let total:u64=0
+    for t in h.tensors{
+        if altra.quant_formats.layout(t.type_code).is_none()||dtype(t.type_code)=="unknown"||t.byte_len>std.u64.MAX-total{return .None}
+        total+=t.byte_len
+        let k=role(t.name);let idx:Option<u64>=.None
+        for i in 0..groups.len(){if groups[i].role_name==k&&groups[i].code==t.type_code{idx=.Some(i);break}}
+        if idx is .Some(i){groups[i].n+=1;groups[i].bytes+=t.byte_len}
+        else{if groups.len()>=512{return .None};groups.push(Group{role_name:k,code:t.type_code,n:1,bytes:t.byte_len})}
+    }
+    let out="{\"tensor_count\":${h.tensor_count},\"groups\":["
+    for i in 0..groups.len(){let g=groups[i];if i>0{out.push(",")};out.push("{\"role\":${std.json.encode(g.role_name)},\"ggml_type_code\":${g.code},\"dtype\":${std.json.encode(dtype(g.code))},\"tensors\":${g.n},\"packed_payload_bytes\":${g.bytes}}")}
+    out.push("],\"packed_tensor_payload_bytes\":$total,\"includes_header_or_alignment\":false,\"source\":${std.json.encode(if streamed{"admitted-verified-fd-gguf-tensor-descriptors"}else{"admitted-mapped-gguf-tensor-descriptors"})}}")
+    .Some(out)
+}
+pub fn report(sha:str,h:altra.gguf.ModelHeader,graph:str,mode:str,k:altra.kv.Precision,v:altra.kv.Precision,workers:u64,rope:u64)->Option<str>{
+    if !altra.local_artifact.valid_sha(sha)||workers==0{return .None}
+    let tiny=graph=="tiny-reference";let dense=graph=="lfm-dense";let moe=graph=="lfm-moe-streamed"
+    let qwen=graph=="qwen2-decoder"||graph=="qwen3-decoder"
+    let decoder=graph=="llama-decoder"||qwen
+    if !tiny&&!dense&&!moe&&!decoder{return .None}
+    let known=sha==altra.openai_subset.official_sha()||sha==altra.llama_dense.qwen_official_sha()||sha==altra.llama_dense.qwen3_official_sha()||sha=="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"||sha==altra.moerun.official_sha()
+    if moe&&sha!=altra.moerun.official_sha(){return .None}
+    if tiny&&mode!="scalar"&&mode!="fast"&&mode!="q8a"{return .None}
+    if dense&&mode!="scalar"&&mode!="fast"&&mode!="fused"&&mode!="compat"{return .None}
+    if moe&&mode!="scalar"&&mode!="moe-compat"{return .None}
+    if decoder&&mode!="scalar"&&mode!="fast"&&mode!="q8a"&&mode!="q8compat"&&mode!="q8zen4"{return .None}
+    if rope!=1&&(graph!="llama-decoder"||mode!="scalar"||k!=.F32||v!=.F32){return .None}
+    if (k!=.F32||v!=.F32)&&(mode!="scalar"||sha!=altra.openai_subset.official_sha()||dense||moe||qwen){return .None}
+    let .Some(storage)=inventory(h,moe) else{return .None}
+    let lane=mode=="q8compat"||mode=="q8zen4"||mode=="compat"||mode=="moe-compat"
+    let qact=mode=="q8a"||lane
+    let mixed=false;let other=false
+    for t in h.tensors{
+        if t.type_code!=0&&t.type_code!=8{mixed=true}
+        let r=role(t.name)
+        if t.type_code!=8&&(r=="output-projection"||r=="attention-projection"||r=="feedforward-projection"||r=="recurrent-projection"||r=="expert-router"){other=true}
+    }
+    let act=if qact{if other{"i8-block32 on Q8_0 projections; other projections F32; binary16-rounded scale held F32"}else{"i8-block32; binary16-rounded scale stored as f32"}}else{"f32"}
+    let mul=if qact{if other{"signed-i8-products-to-i32 on Q8_0; other projections F32"}else{"signed-i8-products-to-i32"}}else{"f32"}
+    let local=if lane{if other{"i32 groups of four on Q8_0; F32 router lane dot"}else{"i32 groups of four"}}else if qact{if other{"i32 block32 sum on Q8_0; other projections F32 dot"}else{"i32 block32 sum"}}else if mode=="fast"||mode=="fused"||(dense&&workers>1){"Q8_0 f32x8 FMA/reduce; checked same-precision scalar path; other dtypes bounded F32"}else if mixed||other{"scalar F32 dot; packed blocks decoded in bounded scratch or direct scaled dot"}else{"scalar f32 block sum"}
+    let accum=if lane{"F32 scaled lane FMA/tree reduction; F32 router where applicable"}else{"F32 output accumulation"}
+    let norm=if lane{"f32 square, f64 sum, f32 mean/scale/output"}else{"f64 square/sum/scale, f32 output"}
+    let softmax=if mode=="q8zen4"||mode=="moe-compat"{"f32 approximated exponential/tree, f64 block sum, f32 scale/output"}else{"f64 exponential/sum, f32 output"}
+    .Some("{\"schema\":1,\"kind\":\"native-precision-state\",\"status\":\"completed-native-generation\",\"model_sha256\":${std.json.encode(sha)},\"artifact_identity_scope\":${std.json.encode(if known{"known-artifact-digest"}else{"observed-admitted-bytes-not-publisher-qualified"})},\"graph\":${std.json.encode(graph)},\"requested_mode\":${std.json.encode(mode)},\"effective_mode\":${std.json.encode(mode)},\"weight_storage\":$storage,\"compute\":{\"graph_vectors\":\"f32\",\"projection_input_activation\":${std.json.encode(act)},\"projection_multiply\":${std.json.encode(mul)},\"projection_local_accumulator\":${std.json.encode(local)},\"projection_output_accumulator\":${std.json.encode(accum)},\"logits\":\"f32\",\"normalization\":${std.json.encode(norm)},\"softmax\":${std.json.encode(softmax)}},\"kv\":{\"key_storage\":${std.json.encode(altra.kv.precision_name(k))},\"value_storage\":${std.json.encode(altra.kv.precision_name(v))},\"attention_vectors\":\"f32\",\"recurrent_storage\":${std.json.encode(if dense||moe{"f32 convolution recurrence"}else{"none"})}},\"rope_factor\":$rope,\"worker_cap\":$workers,\"weights_requantized\":false,\"whole_weight_f32_expansion\":false,\"activation_quantization_explicit\":$qact,\"isa_claim\":null,\"backend\":\"cpu\",\"unqualified_arithmetic_not_inferred\":true,\"quality_scope\":\"observed native precision policy, not model quality or physical backend certification\"}")
+}
+test "actual storage sums and unknown types fail closed"{
+    let h=altra.gguf.ModelHeader{version:3,tensor_count:1,metadata_count:0,alignment:32,data_offset:512,metadata:[],tensors:[altra.gguf.TensorDesc{name:"token_embd.weight",dims:[32,1],type_code:8,relative_offset:0,offset:512,byte_len:34}]}
+    assert (inventory(h,false)??"").contains("\"packed_tensor_payload_bytes\":34")
+    assert report(altra.llama_dense.qwen_official_sha(),h,"qwen2-decoder","q8zen4",.F16,.F32,1,1).is_none()
+    h.tensors[0].type_code=4
+    assert inventory(h,false).is_none()
+}

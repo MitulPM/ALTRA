@@ -1,0 +1,24 @@
+namespace altra.profile_registry
+pub fn tune_memory_replace(dir:str,name:str,expected:str,base:u64,target:u64)->Option<str> needs {std.sys.Fs}{
+    if target<16||target>=base||base>1024{return .None}
+    let .Some(s)=load(dir) else{return .None};if !unsealed(dir){return .None}
+    let .Some(p)=latest_active(s,name,expected) else{return .None}
+    if p.context!=.Some(base)||p.mode!=.Some("q8zen4")||p.threads!=.Some(1)||p.scope_model!=.Some(altra.llama_dense.qwen_official_sha()){return .None}
+    p.context=.Some(target)
+    receipt(dir,s,name,.Some(expected.clone()),altra.profile_store.canonical(p),"active")
+}
+pub fn tune_memory_restore(dir:str,name:str,expected:str,parent:str,base:u64,target:u64,config_sha:str)->Option<str> needs {std.sys.Fs}{
+    if target<16||target>=base||base>1024{return .None}
+    let .Some(s)=load(dir) else{return .None};if !unsealed(dir){return .None}
+    let .Some(i)=latest(s.rows,name) else{return .None};let row=s.rows[i]
+    if row.status!="active"||digest(row)!=expected||row.name_parent!=parent{return .None}
+    for old in s.rows{
+        if old.name!=name||old.status!="active"||digest(old)!=parent{continue}
+        if std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(old.config)))!=config_sha{return .None}
+        let .Some(p)=altra.config_file.parse(old.config) else{return .None}
+        if p.context!=.Some(base)||p.mode!=.Some("q8zen4")||p.threads!=.Some(1)||p.scope_model!=.Some(altra.llama_dense.qwen_official_sha()){return .None}
+        p.context=.Some(target)
+        if altra.profile_store.canonical(p)!=row.config{return .None}
+        return receipt(dir,s,name,.Some(expected.clone()),old.config,"active")
+    };.None
+}

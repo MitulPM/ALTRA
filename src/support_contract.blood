@@ -100,7 +100,10 @@ test "compatibility records have unique IDs, exact catalog identities, valid sta
 // This descriptor is only emitted after the serving entry point admitted
 // and executed its startup model smoke, and after the mapping identity check.
 pub fn active(id:str,sha:str,backend:str,raw_mode:str,context:u64,vocabulary:u64,completion:bool,prefill:bool)->str {
-    "{\"scope\":\"active-validated-model\",\"model\":${std.json.encode(id)},\"artifact_sha256\":${std.json.encode(sha)},\"backend\":${std.json.encode(backend)},\"raw_arithmetic\":${std.json.encode(raw_mode)},\"openai_completion_arithmetic\":${if completion{std.json.encode("cpu-scalar")}else{"null"}},\"context\":${context},\"vocabulary\":${vocabulary},\"workers\":1,\"persistent_kv\":false,\"prefill_skip_nonterminal_logits\":${prefill},\"max_prompt_tokens\":${altra.local_http.PROMPT_LIMIT},\"max_new_tokens\":${altra.local_http.GENERATION_LIMIT},\"inference_boundary_deadline_ms\":30000,\"loopback_only\":true,\"authenticated\":true,\"network_fallback\":false}"
+    active_bounded(id,sha,backend,raw_mode,context,vocabulary,completion,prefill,altra.local_http.PROMPT_LIMIT,altra.local_http.GENERATION_LIMIT,30000)
+}
+pub fn active_bounded(id:str,sha:str,backend:str,raw_mode:str,context:u64,vocabulary:u64,completion:bool,prefill:bool,prompt:u64,output:u64,deadline_ms:u64)->str {
+    "{\"scope\":\"active-validated-model\",\"model\":${std.json.encode(id)},\"artifact_sha256\":${std.json.encode(sha)},\"backend\":${std.json.encode(backend)},\"raw_arithmetic\":${std.json.encode(raw_mode)},\"openai_completion_arithmetic\":${if completion{std.json.encode("cpu-scalar")}else{"null"}},\"context\":${context},\"vocabulary\":${vocabulary},\"workers\":1,\"persistent_kv\":false,\"prefill_skip_nonterminal_logits\":${prefill},\"max_prompt_tokens\":${prompt},\"max_new_tokens\":${output},\"inference_boundary_deadline_ms\":${deadline_ms},\"loopback_only\":true,\"authenticated\":true,\"network_fallback\":false}"
 }
 test "active capability does not infer OpenAI support for raw-only mode" {
     let doc=std.json.Cursor.new(std.bytes.of_str(active("test","abc","cpu-qwen-q8zen4","q8zen4",128,151936,false,false)))

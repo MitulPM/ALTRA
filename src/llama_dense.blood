@@ -50,6 +50,7 @@ priv fn optional_float(data:[u8],h:altra.gguf.ModelHeader,key:str,fallback:f64)-
     v
 }
 pub fn qwen3_official_sha()->str {"9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"}
+pub fn qwen_coder_fim_sha()->str {"e1a77721fa97d412f121878223eec81fb4ae6f271e18f922d746711f67b344d1"}
 pub fn qwen_official_sha()->str {"ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"}
 // Explicit opt-in linear scaling on the generic Llama CPU scalar graph.
 @derive(Copy,Eq)
@@ -308,6 +309,14 @@ pub fn compile(move model:altra.session.MappedModel,capacity:u64)->Program
 }
 pub fn compile_rope(move model:altra.session.MappedModel,capacity:u64,policy:RopePolicy)->Program
     needs {std.sys.Fs} fails {Error,altra.policy.AdmissionError} {
+    compile_bound(move model,capacity,policy,false)?
+}
+pub fn compile_fim(move model:altra.session.MappedModel,capacity:u64)->Program
+    needs {std.sys.Fs} fails {Error,altra.policy.AdmissionError} {
+    compile_bound(move model,capacity,.Original,true)?
+}
+priv fn compile_bound(move model:altra.session.MappedModel,capacity:u64,policy:RopePolicy,fim:bool)->Program
+    needs {std.sys.Fs} fails {Error,altra.policy.AdmissionError} {
     errdefer {let _:Option<()>=try altra.session.close(move model)}
     if !altra.session.unchanged(model){fail .StaleModel}
     let data=altra.session.view_of(model)
@@ -318,7 +327,8 @@ pub fn compile_rope(move model:altra.session.MappedModel,capacity:u64,policy:Rop
     let accounting=altra.session.accounting(model)?
     if f.workspace_bytes>accounting.workspace_reserved{fail .Budget}
     let hash=std.crypto.sha256(data)
-    if g.qwen2 && std.enc.hex_32(hash)!=qwen_official_sha(){fail .UnsupportedMetadata}
+    if fim && (!g.qwen2||data.len()!=675710848||std.enc.hex_32(hash)!=qwen_coder_fim_sha()){fail .UnsupportedMetadata}
+    if !fim && g.qwen2 && std.enc.hex_32(hash)!=qwen_official_sha(){fail .UnsupportedMetadata}
     if g.qwen3 && std.enc.hex_32(hash)!=qwen3_official_sha(){fail .UnsupportedMetadata}
     if !altra.session.unchanged(model){fail .StaleModel}
     Program{model:move model,header:move h,graph:move g,identity:hash,capacity:capacity,fit:move f}
@@ -366,6 +376,13 @@ pub fn start(move p:Program,mode:Mode)->Runtime needs {std.sys.Fs} fails {Error,
     errdefer {let _:Option<()>=try close(move p)}
     let state=state_for(p.graph,p.identity,p.capacity,mode)?
     Runtime{program:move p,state:move state}
+}
+pub fn runtime_precision_receipt(r:Runtime,mode:str)->Option<str> needs {std.sys.Fs}{
+    if !altra.session.unchanged(r.program.model){return .None}
+    let graph=if r.program.graph.qwen2{"qwen2-decoder"}else if r.program.graph.qwen3{"qwen3-decoder"}else{"llama-decoder"}
+    let actual=match r.state.mode{.Scalar=>"scalar",.Fast=>"fast",.Q8Activation=>"q8a",.Q8Compat=>"q8compat",.Q8Zen4=>"q8zen4"}
+    if mode!=actual{return .None}
+    altra.precision_contract.report(std.enc.hex_32(r.program.identity),r.program.header,graph,actual,altra.kv.key_precision(r.state.kv),altra.kv.value_precision(r.state.kv),1,r.state.rope_factor)
 }
 pub fn runtime_position(r:Runtime)->u64 {position(r.state)}
 pub fn runtime_state_bytes(r:Runtime)->u64 {resident_state_bytes(r.state)}
@@ -829,6 +846,13 @@ pub fn qwen_stream_open(p:Program,input:u64,steps:u64)->QwenStream
     QwenStream{state:state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?,logits:[],
         input:input,steps:steps,generated:0,previous:.None,ended:false}
 }
+pub fn qwen_stream_open_bounded(p:Program,input:u64,steps:u64,limits:altra.qwen_http_profile.Limits)->QwenStream
+    needs {std.sys.Fs} fails {Error,altra.kv.Error}{
+    if !qwen_program_unchanged(p){fail .StaleModel}
+    if !altra.qwen_http_profile.admits(limits,input,steps)||limits.context!=p.capacity{fail .ContextFull}
+    QwenStream{state:state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?,logits:[],
+        input:input,steps:steps,generated:0,previous:.None,ended:false}
+}
 priv fn check_qwen_cursor(p:Program,c:QwenStream,deadline:u64) needs {std.sys.Fs,std.sys.Clock} fails {Error}{
     if !qwen_program_unchanged(p){fail .StaleModel}
     if c.state.identity!=p.identity||c.state.capacity!=p.capacity||c.state.mode!=.Q8Zen4{fail .StateIdentity}
@@ -943,6 +967,7 @@ pub fn ordinary_policy_generate(p:Program,c:altra.unified.Config,format:altra.ge
     if allocated!=altra.kv.resident_bytes(state.kv){fail .StateIdentity}
     let status=altra.generation_output.finish(c.model,c.expected_sha,emitted,format,ended)?
     if status!=0{return status}
+    if altra.session.unchanged(p.model){if altra.precision_contract.report(expected,p.header,"llama-decoder",altra.feature_flags.mode_name(c.mode),altra.kv.key_precision(state.kv),altra.kv.value_precision(state.kv),1,state.rope_factor) is .Some(receipt){std.sys.Stdio.eprintln("ALTRA precision-state $receipt")}}
     std.sys.Stdio.eprintln("ALTRA policy-storage {\"schema\":1,\"model_sha256\":${std.json.encode(expected)},\"K_precision\":${std.json.encode(altra.kv.precision_name(c.k_precision))},\"V_precision\":${std.json.encode(altra.kv.precision_name(c.v_precision))},\"rope_factor\":${state.rope_factor},\"committed_positions\":${state.position},\"reserved_kv_payload_bytes\":${altra.kv.reserved_bytes(state.kv)},\"allocated_kv_payload_bytes\":$allocated,\"f32_workspace_reservation\":true,\"prefill_batch\":1,\"decode_batch\":1,\"no_truncation\":true,\"no_context_reset\":true,\"quality_scope\":\"bounded explicit qualified graph path\"}")
     0
 }

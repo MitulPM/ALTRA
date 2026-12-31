@@ -1,0 +1,35 @@
+namespace altra.context_range_cli
+pub fn run(path:str,sha:str,policy_raw:str,k:str,v:str,action:str,raw:[str])->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    let .Some(policy)=altra.llama_dense.rope_policy(policy_raw) else{return 2}
+    let .Some(kt)=altra.kv.precision(k) else{return 2}
+    let .Some(vt)=altra.kv.precision(v) else{return 2}
+    if !altra.local_artifact.valid_sha(sha)||(action!="lattice"&&action!="execute"){return 2}
+    let qwen=sha==altra.llama_dense.qwen_official_sha()
+    if policy==.Original&&sha!=altra.openai_subset.official_sha()&&!qwen{return 2}
+    if (qwen||policy!=.Original)&&(kt!=.F32||vt!=.F32){return 2}
+    if action=="lattice"&&raw.len()!=0{return 2}
+    if action=="execute"&&(raw.len()==0||raw.len()>altra.kv.MAX_CONTEXT){return 2}
+    let ids=Vec.new<u64>()
+    for t in raw{let .Some(n):Option<u64>=try std.num.parse_u64(t) else{return 2};ids.push(n)}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
+    let info=altra.llama_dense.preflight_rope(path,1,policy)?
+    if policy!=.Original&&(info.dims.vocab!=32000||info.dims.embedding!=288||info.dims.layers!=6||info.dims.kv_heads!=6||info.dims.head_dim!=48||info.original_context!=128||info.dims.context!=128*info.factor){return 2}
+    if action=="lattice"{
+        let .Some(fp)=altra.local_artifact.fingerprint(path) else{return 2}
+        if fp.sha256!=sha||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+        let out=altra.llama_dense.context_range_lattice(info,sha,kt,vt)
+        if (try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+        std.sys.Stdio.write_out("$out\n")?;return 0
+    }
+    for id in ids{if id>=info.dims.vocab{return 2}}
+    let f=altra.llama_dense.fit(info.dims,ids.len())?
+    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes+2*f.state_bytes+16*1024*1024)?
+    let p=altra.llama_dense.compile_rope(move map,ids.len(),policy)?
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha{return 2}
+    let out=altra.llama_dense.context_range_execute(p,kt,vt,ids)?
+    std.sys.Stdio.write_out("$out\n")?
+    0
+}

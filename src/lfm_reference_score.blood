@@ -1,0 +1,80 @@
+namespace altra.lfm_reference_score
+// Exact pinned dense LFM model, separate explicit arithmetic diagnostics. All logits
+// are actual teacher-forced graph outputs and exported as exact F32LE bits.
+// Numeric comparisons and quality acceptance are separate evidence.
+priv struct Ranked{id:u64,logit:f32}
+priv fn better(a:Ranked,b:Ranked)->bool{a.logit>b.logit||(a.logit==b.logit&&a.id<b.id)}
+priv fn bits(values:[f32])->Option<Vec<u8>>{
+    let bytes=Vec.with_capacity<u8>(values.len()*4)
+    for v in values{
+        if !std.f32.is_finite(v){return .None}
+        let u=std.f32.to_bits(v)
+        for i in 0..4{bytes.push(((u>>(i*8).to_u32())&255).to_u8())}
+    }
+    .Some(move bytes)
+}
+priv fn row(logits:[f32],target:u64,pos:u64,input:u64,top:u64,full:bool)->Option<str>{
+    if logits.len()!=128000{return .None}
+    let .Some(s)=altra.scoring.score(logits,target) else{return .None}
+    let log_z=logits[target].to_f64()-s.log_probability
+    let ranked=Vec.new<Ranked>()
+    for id in 0..logits.len(){ranked.insert_top_k(Ranked{id:id,logit:logits[id]},top,better)}
+    let .Some(raw)=bits(logits) else{return .None}
+    let hash=std.enc.hex_str(std.crypto.sha256(raw))
+    let out="{\"position\":${pos},\"input_id\":${input},\"target_id\":${target},\"greedy_id\":${s.best},\"target_rank\":${s.rank},\"target_log_probability\":${s.log_probability},\"target_probability\":${std.f64.exp(s.log_probability)},\"target_logit\":${logits[target]},\"logits_f32le_sha256\":${std.json.encode(hash)},\"logits_count\":128000,\"logits_f32le_hex\":"
+    if full{out.push(std.json.encode(std.enc.hex_str(raw)))}else{out.push("null")}
+    out.push(",\"top_k\":[")
+    for i in 0..ranked.len(){
+        if i>0{out.push(",")}
+        let r=ranked[i];let lp=r.logit.to_f64()-log_z
+        out.push("{\"id\":${r.id},\"logit\":${r.logit},\"log_probability\":${lp},\"probability\":${std.f64.exp(lp)}}")
+    }
+    out.push("]}")
+    .Some(out)
+}
+pub fn run(path:str,sha:str,arithmetic:str,raw_top:str,mode:str,raw_ids:[str])->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError}{
+    if sha!="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"||raw_ids.len()<2||raw_ids.len()>9||(mode!="summary"&&mode!="full")||(arithmetic!="fast"&&arithmetic!="compat"){return 2}
+    let .Some(top):Option<u64>=try std.num.parse_u64(raw_top) else{return 2}
+    if top==0||top>32{return 2}
+    let ids=Vec.new<u64>()
+    for raw in raw_ids{let .Some(id):Option<u64>=try std.num.parse_u64(raw) else{return 2};if id>=128000{return 2};ids.push(id)}
+    let model=altra.session.open(path,3*1024*1024*1024,256*1024*1024)?
+    let program=altra.lfm.program_compile(move model)?
+    defer{let _:Option<()>=try altra.lfm.program_close(move program)}
+    let .Some(initial)=altra.lfm.program_digest(program) else{return 2}
+    if std.enc.hex_str(initial)!=sha{return 2}
+    let data=altra.lfm.program_view(program)
+    let header=altra.lfm.program_header(program)
+    let .Some(idx)=altra.gguf.metadata_index(header,"tokenizer.ggml.tokens") else{return 2}
+    let token_md=header.metadata[idx]
+    let .Ok(vocab)=altra.gguf.metadata_strings(data,header,"tokenizer.ggml.tokens") else{return 2}
+    if vocab.len()!=128000||token_md.value_offset>data.len()||token_md.value_len>data.len()-token_md.value_offset{return 2}
+    let vocab_hash=std.enc.hex_str(std.crypto.sha256(data[token_md.value_offset..token_md.value_offset+token_md.value_len]))
+    let state=altra.lfm.state_new(128)?
+    let compat=altra.lfm.compat_state_new(128)?
+    let out="{\"schema\":1,\"profile\":\"pinned-dense-lfm-reference-score\",\"artifact_sha256\":${std.json.encode(sha)},\"context\":128,\"workers\":1,\"vocabulary_count\":128000,\"vocabulary_metadata_value_sha256\":${std.json.encode(vocab_hash)},\"arithmetic\":${std.json.encode(arithmetic)},\"full_logits_exported\":${mode=="full"},\"teacher_forced\":true,\"numeric_comparison_performed\":false,\"quality_gate_passed\":false,\"positions\":["
+    let sum:f64=0.0
+    for i in 0..ids.len()-1{
+        let logits=if arithmetic=="compat"{altra.lfm.step_compat_compiled(program,mut compat,ids[i],true)?}else{altra.lfm.step_compiled(program,mut state,ids[i],true,1)?}
+        let .Some(s)=altra.scoring.score(logits,ids[i+1]) else{return 2}
+        sum+=s.log_probability
+        let .Some(text)=row(logits,ids[i+1],i+1,ids[i],top,mode=="full") else{return 2}
+        if !altra.lfm.program_unchanged(program){return 2}
+        if i>0{out.push(",")};out.push(text)
+    }
+    let .Some(final_hash)=altra.lfm.program_digest(program) else{return 2}
+    if std.enc.hex_str(final_hash)!=sha{return 2}
+    let nll=-sum/(ids.len()-1).to_f64();let ppl=std.f64.exp(nll)
+    out.push("],\"mean_nll\":${nll},\"perplexity\":${if std.f64.is_finite(ppl){"${ppl}"}else{"null"}}}\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+test "dense reference score rank ties are ordered by token ID and F32 bits are exact"{
+    let ranked=Vec.new<Ranked>()
+    for id in 0..4{ranked.insert_top_k(Ranked{id:id,logit:if id==3{2.0}else{1.0}},3,better)}
+    assert ranked.len()==3&&ranked[0].id==3&&ranked[1].id==0&&ranked[2].id==1
+    let .Some(raw)=bits([1.0f32,0.0,-2.0]) else{assert false;return}
+    assert std.enc.hex_str(raw)=="0000803f00000000000000c0"
+}

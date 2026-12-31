@@ -340,7 +340,7 @@ pub fn run_mode(path:str,requested_port:u64,connections:u64,arithmetic:altra.ref
     if arithmetic!=.F32Scalar && arithmetic!=.X86Q8Activation{return 2}
     let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{std.sys.Stdio.eprintln("ALTRA_HTTP_TOKEN must contain a random 64-character lowercase hex secret.");return 2}
     if !altra.local_http.valid_token(secret){std.sys.Stdio.eprintln("ALTRA_HTTP_TOKEN must contain a random 64-character lowercase hex secret.");return 2}
-    let model=altra.session.open(path,64*1024*1024,32*1024*1024)?
+    let .Some(model):Option<altra.session.MappedModel>=try altra.session.open(path,64*1024*1024,32*1024*1024) else{std.sys.Stdio.eprintln("Tiny model admission refused: check host/cgroup/process address-space budget; no listener.");return 2}
     defer{let cleanup:Option<()>=try altra.session.close(move model);if cleanup.is_none(){std.sys.Stdio.eprintln("Mapping cleanup failed.")}}
     let .Ok(header)=altra.gguf.inspect(altra.session.view_of(model)) else{return 2}
     altra.reference.validate_model(altra.session.view_of(model),header)?

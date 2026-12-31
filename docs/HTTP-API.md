@@ -446,3 +446,7 @@ is fabricated or used. `tests/verify_http_transport.py` independently
 exercises actual admitted Tiny and Qwen HTTP malformed request, body
 and context refusal, trickle read timeout, synchronous disconnect and
 next-request recovery.
+
+## Explicit configured Qwen resident context
+
+`serve-local-qwen-api-context <exact Qwen2.5 GGUF> <port> <connections> <context> <max-prompt> <max-output>` admits context 129–256, prompt 65–240 and output 1–32, with prompt + output <= context. CPU-only, one resident request, 90-second boundary deadline, exact pinned model and observed memory admission before listening. Legacy 128/64/16 and 30-second bounds remain unchanged. The separate [13-route OpenAPI contract](openapi-qwen-api-context-v1.json) defines the envelope; actual limits appear in `configured_profile` and `active_configuration`. No truncation, context shift, cloud fallback, tools or general agent compatibility. Token APIs support up to configured context IDs. Test with `python3 tests/verify_qwen_context_api.py /local/altra /models/Qwen.gguf`.
