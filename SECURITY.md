@@ -16,6 +16,8 @@ Please allow maintainers an opportunity to investigate before publicly disclosin
 
 ## Security boundaries
 
+See the [development threat model](docs/THREAT-MODEL.md) for exact entry-point controls, evidence and unqualified risks.
+
 - Treat model metadata, packed tensors, file lengths, shapes and offsets as untrusted inputs; validate bounds, integer arithmetic and supported formats before use.
 - Model files are immutable. Budget RAM/VRAM allocations and protect in-flight device buffers and transaction state.
 - Do not bypass operating-system or hardware protections, require root for ordinary execution, or log private prompts by default.

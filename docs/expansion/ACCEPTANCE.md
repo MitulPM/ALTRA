@@ -138,7 +138,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C22-R6 | PARTIAL | Existing CLI tracing/calibration plus score/model-info/quant-row; full redacted export missing. |
 | C23-R1 | PARTIAL | Local-only, no hidden network/cloud; no independently qualified general service/TLS yet. |
 | C23-R2 | PARTIAL | Native loopback authentication, strict limits and exact OpenAI subset with no secret logging; scoped roles/full key management/rate limiting/TLS absent. |
-| C23-R3 | PARTIAL | Defensive GGUF/split/Safetensors preflight and no code execution; full threat-model and fuzz qualification incomplete. |
+| C23-R3 | ACCEPTED | docs/THREAT-MODEL.md covers each required untrusted surface, trust/authority, existing defensive tests and residual risks; no arbitrary deserialization, model/template code, external media or untrusted plugin execution in admitted workflows. Fuzz/security certification separately C23-R6. |
 | C23-R4 | PARTIAL | Existing strict refusal/cancellation/recovery and native hash; physical device loss/restart gates open. |
 | C23-R5 | PARTIAL | Read-only nofollow source, owner-scoped local checkpoints; no full platform sandboxing. |
 | C23-R6 | PARTIAL | existing local privacy and limits; full cross-platform/security qualification incomplete. |
@@ -153,7 +153,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C25-R3 | PARTIAL | Only Linux local package; no platform manager or OCI acceptance. |
 | C25-R4 | PARTIAL | Linux x64/ARM64 toolchain pins and actual reference tests; Windows/macOS ABI/driver/older ISA floor missing. |
 | C25-R5 | PARTIAL | Existing archive hash and same-built-binary packaging reproducibility; signed SBOM/update/rollback absent. |
-| C25-R6 | PARTIAL | Linux separate binary and native codec library, no Python/Node/model weights runtime; optional backend/platform distribution incomplete. |
+| C25-R6 | PARTIAL | Linux separate binary, native codec library and independently built unsigned portable ZIP; actual fresh archived generation, no Python/Node/weights runtime. Mac/Windows archive gate pending, optional packs and broader distribution tracked separately. |
 | C26-R1 | PARTIAL | Native versioned support-matrix binds exact model/target/mode/operation and evidence; full operator/device/architecture matrix and automatic expansion not yet complete. |
 | C26-R2 | ACCEPTED | Native versioned support-matrix emits all seven explicit status tiers (installed, source/build, synthetic, compile-only, experimental/partial, unsupported, hardware-blocked), evidence and negative limits per record, unknown combinations unqualified; no current availability inference. Wider registry coverage in C26-R1. |
 | C26-R3 | PARTIAL | existing explicit actual vs synthetic distinction; release CI grid not complete. |
@@ -183,4 +183,4 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C30-R3 | PARTIAL | existing pinned toolchain and tests; compatibility policy/contract incomplete. |
 | C30-R4 | PARTIAL | source/license and frozen spec provenance; release/backward compatibility not complete. |
 | C30-R5 | PARTIAL | Pinned BLOOD and applicable MIT license notices; automated inventory absent. |
-| C30-R6 | PARTIAL | Existing issue templates and docs; unsupported-combination diagnostic contract remains incomplete. |
+| C30-R6 | ACCEPTED | Public compatibility issue template gives exact unsupported-combination vocabulary, evidence tier, commit/model/target/flags and redacted disposable reproduction; development/security guidance and closed-contribution policy retained. |

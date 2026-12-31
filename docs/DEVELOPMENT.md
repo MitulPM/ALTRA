@@ -9,3 +9,16 @@ This repository starts at the planning stage. No engine implementation is author
 - Record exact model and benchmark settings, baseline commit, raw measured results, failures and ablations. No synthetic result is production proof.
 - Store local models, private traces and binary build outputs outside tracked source. Keep a license and attribution inventory for adopted code.
 - Public release and licensing require a separate decision. The repository does not promise contribution or distribution support yet.
+
+### Reporting unsupported combinations
+
+Use the repository compatibility issue template, native support-matrix
+(scoped evidence) and doctor --json (current local observations). Include
+exact commit, toolchain, public artifact digest, model family/quantization,
+target/backend/flags and minimal disposable reproduction. Distinguish
+unsupported, hardware blocked, compile-only, synthetic fixture, partial
+and verified native behavior. Preserve failure evidence; redact model/host
+paths, prompts, outputs and credentials. Security issues use private
+reporting under SECURITY.md. External contributions are still closed;
+the existing development and contribution guidance applies when the
+owner opens them.
