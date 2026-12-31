@@ -95,9 +95,9 @@ def verify(path, model):
             src[n-1]=math.nan
             before=bytes(packed)
             assert enc(code,src,n,packed,b)==4 and bytes(packed)==before
-        assert flags(20)==1 and flags(21)==1 and flags(23)==1 and flags(4)==0 and row(8,63)==0
-        # New CLI IQ3/IQ4 bulk support must not silently change the frozen v1 ABI.
-        for code,n in ((20,32),(21,256),(23,256)):
+        assert all(flags(c)==1 for c in (16,17,20,21,22,23)) and flags(4)==0 and row(8,63)==0
+        # New CLI IQ2/IQ3/IQ4 bulk support must not silently change the frozen v1 ABI.
+        for code,n in ((16,256),(17,256),(20,32),(21,256),(22,256),(23,256)):
             size=row(code,n);assert size>0
             src=(F32*n)(*([0.125]*n));packed=(U8*size)(*([0xA5]*size))
             before=bytes(packed);assert enc(code,src,n,packed,size)==3 and bytes(packed)==before and trap()==0
@@ -139,7 +139,7 @@ def verify(path, model):
         leave()
     return {"schema":1,"library_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),
             "model_sha256":SHA,"version":"1.0","threaded_codec_roundtrips":80,
-            "exact_gguf_preflight":True,"iq4_v1_decode_only_transactional":True,"iq3s_v1_decode_only_transactional":True,"transactional_refusal":True,"pointer_traps":True,"exports":exports,"export_gate_passed":exact,
+            "exact_gguf_preflight":True,"iq4_v1_decode_only_transactional":True,"iq3s_v1_decode_only_transactional":True,"iq2_v1_decode_only_transactional":True,"transactional_refusal":True,"pointer_traps":True,"exports":exports,"export_gate_passed":exact,
             "windows_alias_lookup_refused":windows_alias_refusal}
 
 if __name__=="__main__":

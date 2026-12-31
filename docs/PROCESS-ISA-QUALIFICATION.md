@@ -22,6 +22,13 @@ The explicit workflow `x86-isa-emulation.yml` extracts the exact official
 Ubuntu 24.04 Noble-updates QEMU 8.2.2 package, pinned size 14,709,858 and SHA256
 `5bb397f66063efa349f6fd5cb3b68cd96f29edd0994e4ba5115cf0859a716bf0`
 ([Canonical package download](https://packages.ubuntu.com/noble-updates/amd64/qemu-user-static/download)).
+The initial hosted S65 download failed HTTP 404 before any emulation
+([preserved receipt](evidence/qemu-s65-hosted-failure.json)). The exact
+artifact is now fetched from Canonical’s immutable July 10, 2026 archive
+[snapshot](https://snapshot.ubuntu.com/), not a changed version or an
+unreviewed mirror. The full HTTPS stream was independently rehashed
+([receipt](evidence/qemu-snapshot-package-availability.json)); package
+version, length, SHA, extraction and runtime qualification gates are unchanged.
 No package installation, binfmt change or privileged emulation. A separate
 test-only C program compiled for baseline x86-64 samples real CPUID in
 each emulated process, with XGETBV guarded by CPUID.OSXSAVE. QEMU model

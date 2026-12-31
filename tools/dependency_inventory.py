@@ -13,7 +13,8 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
-    "https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1.18_amd64.deb": ("5bb397f66063efa349f6fd5cb3b68cd96f29edd0994e4ba5115cf0859a716bf0","QEMU GPL-2.0 upstream; bundled distro components separately licensed, not redistributed","optional hosted rootless emulated ISA qualification only"),
+    "https://github.com/NixOS/patchelf/releases/download/0.19.2/patchelf-0.19.2-x86_64.tar.gz": ("2abdc34fbe949c995a1baa4ec310896a085588a45a99cd0d726851bdfac2a4bb","GPL-3.0-or-later; upstream static artifact, no redistribution by ALTRA","optional hosted Nix ELF relocation test only"),
+    "https://snapshot.ubuntu.com/ubuntu/20260710T000000Z/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1.18_amd64.deb": ("5bb397f66063efa349f6fd5cb3b68cd96f29edd0994e4ba5115cf0859a716bf0","QEMU GPL-2.0 upstream; bundled distro components separately licensed, not redistributed","optional hosted rootless emulated ISA qualification only"),
     # Official pinned source license: https://github.com/openai/codex/blob/rust-v0.180.0/LICENSE
     "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-unknown-linux-musl.tar.gz": ("5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008","Apache-2.0 upstream source; bundled third-party notices not independently qualified","optional isolated named-host reference test only"),
     # Upstream pinned tag license: https://github.com/anomalyco/opencode/blob/v2.7.0/LICENSE
@@ -151,6 +152,30 @@ CODEX_OCI = {**OPENCODE_OCI,
     "scope":"optional hosted disposable nonroot network-none Codex named-host qualification only; not a bundled runtime",
     "script":"tests/verify_codex_docker.py","workflows":[".github/workflows/codex-docker-qualification.yml"],
 }
+NIX_OCI = {
+    "name":"Official Nix project OCI image (linux/amd64)",
+    "image":"docker.io/nixos/nix@sha256:0d27df6117ca4a3d8cf24ff931746dcaa0f3a3f1da7daab07e5599df34b30a6a",
+    "manifest_sha256":"0d27df6117ca4a3d8cf24ff931746dcaa0f3a3f1da7daab07e5599df34b30a6a",
+    "config_sha256":"9da8148e56d81375583fafb555e400c0a2b8bb5e6f1b861d9a8102de6bcf46c6",
+    "platform":"linux/amd64","version_label":"2.36.1",
+    "license":"Nix LGPL-2.1-or-later; image components individual licenses; no redistribution",
+    "identity_source":"https://hub.docker.com/r/nixos/nix",
+    "upstream":"https://github.com/NixOS/nix","scope":"optional hosted disposable offline Nix package qualification only",
+    "archive_sha256":None,"advisory_coordinate":None,"advisory_coverage_guaranteed":False,
+    "script":"tests/verify_nix_local.py","workflows":[".github/workflows/nix-local-qualification.yml"],
+}
+def reviewed_nix_oci(root):
+    parsed=ast.parse((root/NIX_OCI["script"]).read_text());values={}
+    for node in parsed.body:
+        if isinstance(node,ast.Assign):
+            for target in node.targets:
+                if isinstance(target,ast.Name) and target.id in ("NIX_IMAGE","NIX_IMAGE_ID"):
+                    if target.id in values:raise ValueError("Review changed Nix pin")
+                    values[target.id]=ast.literal_eval(node.value)
+    if values!={"NIX_IMAGE":NIX_OCI["image"],"NIX_IMAGE_ID":"sha256:"+NIX_OCI["config_sha256"]}:raise ValueError("Review changed Nix pin")
+    for workflow in NIX_OCI["workflows"]:
+        if not re.search(r"(?m)^\s*python3\s+tests/verify_nix_local\.py\s+--patcher\s",(root/workflow).read_text()):raise ValueError("Review Nix invocation")
+    return NIX_OCI.copy()
 def reviewed_oci_images(root):
     path=root/ARCH_OCI["script"]
     source=ast.parse(path.read_text(encoding="utf-8"),filename=str(path))
@@ -197,7 +222,7 @@ def reviewed_oci_images(root):
     for workflow in CODEX_OCI["workflows"]:
         if not re.search(r"(?m)^\s*python3\s+tests/verify_codex_docker\.py\s+--inputs\s",(root/workflow).read_text()):
             raise ValueError("Review changed hosted Codex Docker qualification invocation")
-    return [ARCH_OCI.copy(),OPENCODE_OCI.copy(),reviewed_fedora_oci(root),CODEX_OCI.copy()]
+    return [ARCH_OCI.copy(),OPENCODE_OCI.copy(),reviewed_fedora_oci(root),CODEX_OCI.copy(),reviewed_nix_oci(root)]
 
 def inventory(root):
     root = pathlib.Path(root)
@@ -207,6 +232,9 @@ def inventory(root):
     # package declaration currently has no package dependency list.
     if re.search(r"\b(dependencies|deps):",pkg):
         raise ValueError("Review new native package dependencies")
+    pocl_pins = "pocl-opencl-icd=5.0-2.1build3 libpocl2t64=5.0-2.1build3 libpocl2-common=5.0-2.1build3 ocl-icd-libopencl1=2.3.2-1build1"
+    if ("sudo apt-get install -y --no-install-recommends "+pocl_pins) not in (root/".github/workflows/native-ci.yml").read_text():
+        raise ValueError("Review changed explicit hosted CPU ICD package pins")
     sdk = tomllib.loads((root/"sdk/python/pyproject.toml").read_text())
     if sdk["project"]["dependencies"] != []:
         raise ValueError("Review new SDK runtime dependency")
@@ -305,7 +333,8 @@ def inventory(root):
                      "llamaindex_optional_wheel_pins":llamaindex_pins,"llamaindex_optional_witness":{"files":llamaindex_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "langchain_optional_witness":{"files":langchain_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "optional_local_signing":"system OpenSSL Ed25519 signature creation only when explicitly provided a private local key; native BLOOD verifies detached signature; no key bundled, no release publishing",
-                     "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},
+                     "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned",
+                     "opencl_cpu_qualification":{"direct_signed_ubuntu_noble_package_pins":pocl_pins,"scope":"optional hosted software CPU ICD verification only; no bundled ICD, physical GPU or complete transitive dependency qualification"}},
             "licenses":licenses,
             "actions":[{"pin":a,"license":ACTIONS[a],"workflows":sorted(set(w))} for a,w in sorted(actions.items())],
             "git_sources":reviewed_git_sources(root),

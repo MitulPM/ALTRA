@@ -63,6 +63,16 @@ def formula(path,archive,digest):
 end
 """
     path.write_text(body,encoding="ascii")
+def checksum_refusal(returncode,output,archive_sha):
+    # Require both exact digests and the manager's specific mismatch
+    # diagnostic, including the current Homebrew wording.
+    output=re.sub(r"\x1b\[[0-9;]*[A-Za-z]","",output).lower()
+    if returncode==0:return False
+    if "sha256 mismatch" in output:
+        return ("0"*64 in output and archive_sha in output)
+    return bool(re.search(r"reports different checksum:\s*"+("0"*64)+r"\b",output)
+                and re.search(r"sha-256 checksum of downloaded file:\s*"+archive_sha+r"\b",output))
+
 def verify(a):
     # Do not invoke the user's own package manager or override trust policy.
     assert platform.system()=="Darwin" and platform.machine()=="arm64"
@@ -119,7 +129,8 @@ def verify(a):
             installed_tap=Path(text([BREW,"--repository",tap],env));assert installed_tap.is_dir()
             installed_rb=installed_tap/"Formula"/(NAME+".rb");assert installed_rb.read_bytes()==rb.read_bytes()
             bad=call([BREW,"install","--formula","--build-from-source",fq],env,success=False)
-            assert bad.returncode!=0 and "SHA256 mismatch" in (bad.stdout+bad.stderr).decode(errors="replace"),(bad.returncode,(bad.stdout+bad.stderr).decode(errors="replace")[-1200:])
+            bad_log=(bad.stdout+bad.stderr).decode(errors="replace")
+            assert checksum_refusal(bad.returncode,bad_log,archsha),(bad.returncode,bad_log[-2500:])
             assert not keg_root.exists() and sha(archive)==archsha
             formula(rb,archive,archsha)
             commit_formula()

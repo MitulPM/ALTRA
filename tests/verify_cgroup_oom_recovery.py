@@ -61,11 +61,17 @@ def main(binary,tiny,qwen,out):
                 if q.child.poll() is not None or events()['oom_kill']>baseline['oom_kill']:break
                 if hog.poll() is not None:break
                 time.sleep(.01)
-            if hog.poll() is None:hog.terminate()
-            hog.wait(timeout=5); hog=None
+            # The pressure helper is the only other disposable process that may
+            # be killed by this cgroup. Account for its actual exit rather than
+            # assuming exactly one victim (S65 observed two kernel kills).
+            helper_terminate_sent=hog.poll() is None
+            if helper_terminate_sent:hog.terminate()
+            helper_exit=hog.wait(timeout=5);hog=None
             q.child.wait(timeout=10)
-            after=events();report.update({'victim_exit':q.child.returncode,'after_fault_events':after,'oom_kill_delta':after['oom_kill']-baseline['oom_kill'],'oom_delta':after['oom']-baseline['oom']});save()
-            assert q.child.returncode==-signal.SIGKILL and after['oom_kill']==baseline['oom_kill']+1 and after['oom']>baseline['oom']
+            after=events();kill_delta=after['oom_kill']-baseline['oom_kill'];oom_delta=after['oom']-baseline['oom']
+            accounted_kernel_victims=int(q.child.returncode==-signal.SIGKILL)+int(helper_exit==-signal.SIGKILL)
+            report.update({'victim_exit':q.child.returncode,'helper_exit':helper_exit,'helper_sigterm_sent':helper_terminate_sent,'accounted_kernel_victims':accounted_kernel_victims,'after_fault_events':after,'oom_kill_delta':kill_delta,'oom_delta':oom_delta});save()
+            assert q.child.returncode==-signal.SIGKILL and kill_delta==accounted_kernel_victims and kill_delta in (1,2) and oom_delta>=kill_delta and after.get('oom_group_kill',0)==baseline.get('oom_group_kill',0)
             assert {p.name:p.read_bytes() for p in history.glob('*.altra-session')}==before
             report['no_incomplete_commit']=True;save()
         finally:

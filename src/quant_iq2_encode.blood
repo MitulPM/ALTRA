@@ -1,0 +1,92 @@
+// Independent native weighted IQ2 family coordinate fit for pinned GGML
+// b13368 format constants (MIT; see docs/licenses/llama.cpp-MIT.txt).
+// Not an upstream quantizer search port. IQ2_XS and IQ2_XXS enforce even
+// sign parity, choosing a minimum weighted sign flip jointly with grid.
+namespace altra.quant_iq2_encode
+pub fn supported(c:u32)->bool{c==16||c==17||c==22}
+priv fn count(c:u32)->u64{if c==16{256}else if c==17{512}else{1024}}
+priv fn grid(c:u32,i:u64)->u64{if c==16{altra.quant_codebook.iq2xxs_grid(i)}else if c==17{altra.quant_codebook.iq2xs_grid(i)}else{altra.quant_codebook.iq2s_grid(i)}}
+priv fn mag(g:u64,j:u64)->u64{(g>>(8*j))&255}
+priv fn col(v:u64)->u64{if v==8{0}else if v==25{1}else{2}}
+priv fn finite(v:f64)->f64 fails {altra.cpu.CpuError}{if !std.f64.is_finite(v){fail .NonFiniteScale};v}
+@derive(Copy)
+priv struct Choice{index:u64,signs:u8}
+priv fn pick(c:u32,x:[f32],w:[f32],d:f64)->Choice fails {altra.cpu.CpuError}{
+    let costs=Vec.filled<f64>(24,0.0);let penalty=Vec.filled<f64>(24,0.0);let mask:u8=0;let parity:u8=0
+    let points:[f64;3]=[8.0,25.0,43.0]
+    for j in 0..8{
+        let y=std.f32.abs(x[j]).to_f64();let wt=w[j].to_f64()
+        if x[j]<0.0{mask|=1u8<<j.to_u8();parity^=1}
+        for k in 0..3{let t=d*points[k];let e=y-t;costs[j*3+k]=finite(wt*e*e)?;penalty[j*3+k]=finite(4.0*wt*y*t)?}
+    }
+    let best=Choice{index:0,signs:mask};let bestcost=std.f64.MAX
+    for i in 0..count(c){
+        let g=grid(c,i);let err:f64=0.0;let flip:u64=0;let extra=std.f64.MAX
+        for j in 0..8{
+            let k=j*3+col(mag(g,j));err+=costs[k]
+            if c!=22&&parity!=0&&penalty[k]<extra{extra=penalty[k];flip=j}
+        }
+        if c!=22&&parity!=0{err+=extra}
+        if err<bestcost{bestcost=err;best=Choice{index:i,signs:if c!=22&&parity!=0{mask^(1u8<<flip.to_u8())}else{mask}}}
+    }
+    best
+}
+priv fn fit(c:u32,x:[f32],w:[f32])->f64 fails {altra.cpu.CpuError}{
+    let peak:f64=0.0;for v in x{peak=std.num.max(peak,std.f32.abs(v).to_f64())}
+    if peak==0.0{return 0.0}
+    let d=peak/43.0;let xy:f64=0.0;let yy:f64=0.0
+    for j in 0..x.len()/8{
+        let p=pick(c,x[j*8..j*8+8],w[j*8..j*8+8],d)?;let g=grid(c,p.index)
+        for k in 0..8{
+            let q=mag(g,k).to_f64()*if (p.signs>>k.to_u8())&1==0{1.0}else{-1.0}
+            let wt=w[j*8+k].to_f64();xy=finite(xy+wt*q*x[j*8+k].to_f64())?;yy=finite(yy+wt*q*q)?
+        }
+    }
+    if yy<=0.0{fail .NonFiniteScale}
+    std.num.max(0.0,finite(xy/yy)?)
+}
+pub fn encode(c:u32,x:[f32],weights:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
+    if !supported(c){fail .UnsupportedFormat}
+    let bytes:u64=if c==16{66}else if c==17{74}else{82}
+    if x.len()!=256||out.len()!=bytes||(weights.len()!=0&&weights.len()!=256){fail .Shape}
+    let w=Vec.filled<f32>(256,1.0)
+    for i in 0..256{
+        if !std.f32.is_finite(x[i]){fail .NonFiniteInput}
+        if weights.len()!=0{if !std.f32.is_finite(weights[i])||weights[i]<=0.0||weights[i]>8192.0{fail .NonFiniteInput};w[i]=weights[i]}
+    }
+    let group:u64=if c==16{32}else{16}
+    let local=Vec.filled<f64>(256/group,0.0);let largest:f64=0.0
+    for i in 0..local.len(){let at=i*group;local[i]=fit(c,x[at..at+group],w[at..at+group])?;largest=std.num.max(largest,local[i])}
+    let bits=altra.quant_encode.fp16_bits((largest*8.0/31.0).to_f32())?
+    let base=altra.cpu.decode_f16(bits)?.to_f64()/8.0
+    let buf=Vec.filled<u8>(bytes,0);buf[0]=(bits&255).to_u8();buf[1]=(bits>>8).to_u8()
+    for g in 0..local.len(){
+        let k:u64=0;let best=std.f64.MAX
+        for s in 0..16{let e=std.f64.abs(local[g]-base*(2*s+1).to_f64());if e<best{k=s;best=e}}
+        let d=base*(2*k+1).to_f64();let aux:u32=(k.to_u32())<<28
+        if c!=16{let at=(if c==17{66}else{74})+g/2;buf[at]|=k.to_u8()<<(if g%2==0{0u8}else{4u8})}
+        for j in 0..group/8{
+            let at=g*group+j*8;let v=pick(c,x[at..at+8],w[at..at+8],d)?;let row=at/8
+            if c==16{buf[2+g*8+j]=v.index.to_u8();aux|=((v.signs&127).to_u32())<<(7*j).to_u32()}
+            else if c==17{let wire=v.index.to_u16()|((v.signs&127).to_u16()<<9);buf[2+row*2]=(wire&255).to_u8();buf[3+row*2]=(wire>>8).to_u8()}
+            else{buf[2+row]=(v.index&255).to_u8();buf[34+row]=v.signs;buf[66+row/4]|=(v.index>>8).to_u8()<<((row%4)*2).to_u8()}
+        }
+        if c==16{for j in 0..4{buf[6+g*8+j]=((aux>>(8*j).to_u32())&255).to_u8()}}
+    }
+    for i in 0..bytes{out[i]=buf[i]}
+}
+pub fn encode_weighted_row(c:u32,x:[f32],weights:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
+    if !supported(c){fail .UnsupportedFormat}
+    let .Some(layout)=altra.quant_formats.layout(c) else{fail .UnsupportedFormat}
+    if x.len()==0||x.len()%256!=0||weights.len()!=x.len()||out.len()!=x.len()/256*layout.bytes{fail .Shape}
+    for i in 0..x.len()/256{encode(c,x[i*256..(i+1)*256],weights[i*256..(i+1)*256],mut out[i*layout.bytes..(i+1)*layout.bytes])?}
+}
+test "native IQ2 family zero blocks and invalid weight bounds fail without output mutation"{
+    let x=Vec.filled<f32>(256,0.0)
+    for c in [16u32,17,22]{
+        let out=Vec.filled<u8>(if c==16{66}else if c==17{74}else{82},9)
+        encode(c,x,[],mut out)?;for b in out{assert b==0}
+        let bad=Vec.filled<f32>(256,1.0);bad[3]=0.0
+        assert (try encode(c,x,bad,mut out)).is_err();for b in out{assert b==0}
+    }
+}

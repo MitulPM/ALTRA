@@ -45,6 +45,7 @@ Usage:
   altra importance-save <absolute model> <trusted SHA> <new .altra-imatrix> <raw calibration IDs...>
   altra importance-merge <new .altra-imatrix> <matrix A> <SHA A> <matrix B> <SHA B>
   altra importance-show <matrix> <trusted matrix SHA>
+  altra quantize-iq2-importance <absolute input> <new output> <trusted model SHA> allow-lossy <16|17|22> <matrix> <trusted matrix SHA>
   altra quantize-iq3s-importance <absolute input> <new output> <trusted model SHA> allow-lossy 21 <matrix> <trusted matrix SHA>
   altra quantize-iq4-importance <absolute input> <new output> <trusted model SHA> allow-lossy <20|23> <matrix> <trusted matrix SHA>
   altra quantize-importance-matrix <absolute input> <new output> <trusted model SHA> allow-lossy <matrix> <trusted matrix SHA>
@@ -143,7 +144,7 @@ Usage:
   altra sandbox-probe <absolute disposable readable file>
   altra cpu-topology
   altra process-isa-check <baseline|sse4|avx|avx2|v3>
-  altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19> <backend:cpu> <device:cpu> <generate raw-ID options...>
+  altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19|win-below-normal|win-lowest> <backend:cpu> <device:cpu> <generate raw-ID options...>
   altra host-memory-probe
   altra host-session-proof
   altra plan <model.gguf> <context>
@@ -298,6 +299,7 @@ Usage:
   altra tune-rollback <registry> <name> <current-revision-sha> <certificate> <certificate-sha>
   altra check-calibration <certificate> <model>
   altra gpu-probe
+  altra opencl-cpu-q8-audit <exact Tiny GGUF> <SHA>  # software CPU ICD diagnostic only
   altra gpu-qualify
   altra gpu-model-probe <model.gguf>
   altra transfer-probe <model.gguf>
@@ -1348,6 +1350,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             std.sys.Stdio.eprintln("CPU calibration unavailable.")
             return 2
         }
+        if args[0]=="opencl-cpu-q8-audit"&&args.len()==3{return altra.gpu.cpu_icd_q8_audit(args[1],args[2])?}
         if args[0]=="gpu-qualify" && args.len()==1{return altra.gpu_probe.qualify_fixtures()?}
         if args[0] == "gpu-probe" && args.len() == 1 {
             altra.gpu_probe.run_probe()?
@@ -1413,6 +1416,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="importance-save"{return altra.llama_dense_cli.importance_save(args[1..args.len()])?}
         if args[0]=="importance-merge"{return altra.importance_store.run_merge(args[1..args.len()])?}
         if args[0]=="importance-show"{return altra.llama_dense_cli.importance_show(args[1..args.len()])?}
+        if args[0]=="quantize-iq2-importance"{return altra.llama_dense_cli.importance_iq2(args[1..args.len()])?}
         if args[0]=="quantize-iq3s-importance"{return altra.llama_dense_cli.importance_iq3s(args[1..args.len()])?}
         if args[0]=="quantize-iq4-importance"{return altra.llama_dense_cli.importance_iq4(args[1..args.len()])?}
         if args[0]=="quantize-importance-matrix"{return altra.llama_dense_cli.importance_reuse(args[1..args.len()])?}

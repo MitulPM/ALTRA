@@ -1,0 +1,85 @@
+namespace altra.cpu_priority
+// Native lower-only, explicit desktop controls. Thread priority on Windows
+// is relative to the existing process class. POSIX PRIO_PROCESS on macOS
+// applies to the disposable CLI process, not just its calling thread.
+priv fn desktop_shape(c:altra.unified.Config)->bool{
+    if c.expected_sha!=.Some(altra.openai_subset.official_sha())||c.mode!=.Scalar||c.workers!=1||altra.unified.alternate_policy(c)||c.context==0||c.context>128||c.ids.len()==0||c.steps==0||c.steps>32||c.ids.len()+c.steps>c.context{return false}
+    for id in c.ids{if id>=32000{return false}}
+    true
+}
+priv fn desktop_identity(c:altra.unified.Config)->bool needs {std.sys.Fs}{
+    let .Some(h)=altra.unified.read_header(c.model) else{return false}
+    if h.family!=.Tiny||h.size>64*1024*1024||!(try altra.reference.validate_sampling_header(h.bytes,h.model)).is_ok(){return false}
+    let .Some(f)=altra.local_artifact.fingerprint(c.model) else{return false}
+    f.sha256==altra.openai_subset.official_sha()&&f.bytes==h.size
+}
+priv fn mac_nice()->Option<i64> needs {PriorityIo}{
+    if std.os.target()!=.MacOs||std.os.host_cpu()!=.Aarch64{return .None}
+    let value=PriorityIo.get(0,0).to_i64()
+    if value< -20||value>19||value== -1{return .None}
+    .Some(value)
+}
+pub fn run_macos(c:altra.unified.Config,add:u64)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo,PriorityIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if std.os.target()!=.MacOs||std.os.host_cpu()!=.Aarch64||!desktop_shape(c){return 2}
+    let .Some(before)=mac_nice() else{return 2}
+    let .Some(next)=target(before,add) else{return 2}
+    if !desktop_identity(c)||mac_nice()!=.Some(before){return 2}
+    // Current CLI process only (who=0). No PID lookup or global setting.
+    if PriorityIo.set(0,0,next.to_i32())!=0||mac_nice()!=.Some(next){return 2}
+    std.sys.Stdio.eprintln("ALTRA cpu-priority-applied {\"schema\":1,\"scope\":\"calling-process-macos-arm64-tiny-scalar\",\"requested_nice_increase\":$add,\"before_nice\":$before,\"effective_nice\":$next,\"getpriority_verified\":true,\"whole_cli_process_scope\":true,\"other_processes_targeted\":false,\"host_settings_changed\":false,\"fallback\":false}")
+    let status=altra.unified.generate(c)?
+    if status!=0{return status}
+    if mac_nice()!=.Some(next){return 2}
+    std.sys.Stdio.eprintln("ALTRA cpu-priority-complete {\"schema\":1,\"effective_nice\":$next,\"verified_after_generation\":true,\"restore_attempted\":false,\"expires_with_cli_process\":true}")
+    0
+}
+priv struct WinObservation{tid:u32,priority:i32,class:u32}
+priv fn win_observe()->Option<WinObservation> needs {PriorityIo}{
+    if std.os.target()!=.Windows||std.os.host_cpu()!=.X86_64{return .None}
+    let .Some(thread)=PriorityIo.win_thread() else{return .None}
+    let .Some(process)=PriorityIo.win_process() else{return .None}
+    let tid=PriorityIo.win_id();let priority=PriorityIo.win_get_thread(thread);let class=PriorityIo.win_class(process)
+    // NORMAL, BELOW_NORMAL, IDLE class only. High/realtime and unexpected
+    // thread levels refuse. Pseudo handles are not owned and are never closed.
+    if tid==0||(class!=0x20&&class!=0x4000&&class!=0x40)||(priority!=0&&priority!= -1&&priority!= -2){return .None}
+    .Some(WinObservation{tid,priority,class})
+}
+priv fn win_target(current:i32,mode:str)->Option<i32>{
+    if current!=0&&current!= -1&&current!= -2{return .None}
+    let wanted=if mode=="win-below-normal"{-1i32}else if mode=="win-lowest"{-2i32}else{return .None}
+    if wanted>=current{return .None}
+    .Some(wanted)
+}
+priv fn same_win(a:WinObservation,b:WinObservation,priority:i32)->bool{a.tid==b.tid&&a.class==b.class&&b.priority==priority}
+pub fn run_windows(c:altra.unified.Config,mode:str)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo,PriorityIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if std.os.target()!=.Windows||std.os.host_cpu()!=.X86_64||!desktop_shape(c){return 2}
+    let .Some(before)=win_observe() else{return 2}
+    let .Some(next)=win_target(before.priority,mode) else{return 2}
+    if !desktop_identity(c){return 2}
+    let .Some(now)=win_observe() else{return 2}
+    if !same_win(before,now,before.priority){return 2}
+    let .Some(thread)=PriorityIo.win_thread() else{return 2}
+    if PriorityIo.win_set_thread(thread,next)==0{return 2}
+    let .Some(after)=win_observe() else{return 2}
+    if !same_win(before,after,next){return 2}
+    std.sys.Stdio.eprintln("ALTRA cpu-priority-applied {\"schema\":1,\"scope\":\"calling-thread-windows-x64-tiny-scalar\",\"tid\":${before.tid},\"requested_mode\":${std.json.encode(mode)},\"before_thread_priority\":${before.priority},\"effective_thread_priority\":$next,\"process_priority_class\":${before.class},\"get_thread_priority_and_process_class_verified\":true,\"other_threads_or_processes_targeted\":false,\"host_settings_changed\":false,\"fallback\":false}")
+    let status=altra.unified.generate(c)?
+    if status!=0{return status}
+    let .Some(end)=win_observe() else{return 2}
+    if !same_win(before,end,next){return 2}
+    std.sys.Stdio.eprintln("ALTRA cpu-priority-complete {\"schema\":1,\"tid\":${end.tid},\"effective_thread_priority\":${end.priority},\"process_priority_class\":${end.class},\"verified_after_generation\":true,\"restore_attempted\":false,\"expires_with_cli_process\":true}")
+    0
+}
+test "Windows relative priority can only lower onto two explicit known levels"{
+    assert win_target(0,"win-below-normal")==.Some(-1i32)
+    assert win_target(0,"win-lowest")==.Some(-2i32)
+    assert win_target(-1,"win-lowest")==.Some(-2i32)
+    assert win_target(-1,"win-below-normal").is_none()
+    assert win_target(-2,"win-lowest").is_none()
+    assert win_target(-2,"win-below-normal").is_none()
+    assert win_target(0,"win-high").is_none()&&win_target(-15,"win-lowest").is_none()&&win_target(2147483647,"win-lowest").is_none()
+}

@@ -260,6 +260,17 @@ pub fn run_policy(args:[str])->u8
     let .Some(batch):Option<u64>=try std.num.parse_u64(args[1]) else{return 2}
     let .Some(c)=altra.unified.parse(args[6..args.len()]) else{return 2}
     if args[3]!="inherit"{
+        if !std.os.linux(){
+            // Explicit desktop priorities have only the inherited mask;
+            // no platform claim of setting or validating hard affinity.
+            if args[0]!="inherit"||batch!=1||args[2]!="inherit"||args[4]!="cpu"||args[5]!="cpu"||c.workers!=1{return 2}
+            if std.os.target()==.MacOs{
+                let .Some(add)=altra.cpu_priority.delta(args[3]) else{return 2}
+                return altra.cpu_priority.run_macos(c,add)?
+            }
+            if std.os.target()==.Windows{return altra.cpu_priority.run_windows(c,args[3])?}
+            return 2
+        }
         let .Some(add)=altra.cpu_priority.delta(args[3]) else{return 2}
         if !validate_policy(args[0],batch,args[2],"inherit",args[4],args[5],c.workers)||batch!=1||c.workers!=1{return 2}
         return altra.cpu_priority.run(c,add)?

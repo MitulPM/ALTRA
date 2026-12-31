@@ -134,7 +134,7 @@ def verify(a):
         try:
             admitted=txt(dock("exec",consumer,"/bin/bash","/proof/rpm_consumer_local.sh","install",timeout=180))
             obs={k:v for k,v in (line.split("=",1) for line in admitted.splitlines() if line.startswith("ALTRA_"))}
-            assert obs["ALTRA_RPM_SIGNATURE_POLICY"]=="all" and obs["ALTRA_UNSIGNED_AND_UNKNOWN_KEY_REFUSED"]=="true" and obs["ALTRA_RPM_DUPLICATE_REFUSED"]=="true"
+            assert obs["ALTRA_RPM_IMAGE_SIGNATURE_POLICY"] in ("digest","signature","all") and obs["ALTRA_RPM_SIGNATURE_POLICY"]=="all" and obs["ALTRA_UNSIGNED_AND_UNKNOWN_KEY_REFUSED"]=="true" and obs["ALTRA_RPM_DUPLICATE_REFUSED"]=="true"
             assert obs["ALTRA_RPM_PACKAGE"]==f"{NAME}-{VERSION}.x86_64"
             libc=obs["ALTRA_RPM_GLIBC_RUNTIME"].split();assert libc[0]=="glibc" and tuple(map(int,libc[1].split(".")))>=tuple(map(int,meta["elf"]["required_libc6_minimum"].split(".")))
             def native(*args):return txt(dock("exec","--user","65534:65534",consumer,"/usr/bin/altra",*args))
@@ -151,7 +151,7 @@ def verify(a):
                       pinned_image=FEDORA_IMAGE,image_id=FEDORA_IMAGE_ID,direct_provisioned_tools=direct,
                       observed_builder_package_inventory=observed_inventory,builder_transitives_pre_pinned=False,
                       builder_network_off_before_build=True,private_test_signing_only=True,private_key_exported=False,
-                      actual_signature_enforcement=True,unsigned_and_unknown_key_refused=True,duplicate_install_refused=True,
+                      actual_signature_enforcement=True,explicit_strict_signature_policy=True,image_default_signature_policy=obs["ALTRA_RPM_IMAGE_SIGNATURE_POLICY"],unsigned_and_unknown_key_refused=True,duplicate_install_refused=True,
                       installed_package_inventory_and_keyring_restored=True,actual_native_unprivileged_ids=ids,
                       consumer_observations=obs,model_and_binary_unchanged=True,consumer_network="none",no_host_package_changes=True,
                       publication=False,release=False,oldest_rhel_or_isa_qualified=False)

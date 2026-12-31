@@ -16,6 +16,7 @@ on:
       - tests/verify_iq_model.py
       - tests/verify_native_iq4.py
       - tests/verify_native_iq3s.py
+      - tests/verify_native_iq2.py
       - tests/verify_importance_recipe.py
       - tests/verify_q4km_tiny.py
       - src/importance_quant.blood
@@ -74,6 +75,7 @@ jobs:
           done
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_native_iq4.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --output "$RUNNER_TEMP/native-iq4.json"
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_native_iq3s.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --output "$RUNNER_TEMP/native-iq3s.json"
+          "$RUNNER_TEMP/oracle/bin/python" tests/verify_native_iq2.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --output "$RUNNER_TEMP/native-iq2.json"
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_draft_conversion.py --altra "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/tiny.gguf" --reference "$ref" --output "$RUNNER_TEMP/draft-convert.json"
 
           quant=$(find "$RUNNER_TEMP/comparator" -name llama-quantize -type f -print -quit)
@@ -82,6 +84,14 @@ jobs:
           python3 tests/verify_rank_padding.py --binary "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-quantize "$quant"
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_role_audit.py --binary "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref"
           "$RUNNER_TEMP/oracle/bin/python" tests/verify_importance_store.py --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --reference-sha "$sha" --output "$RUNNER_TEMP/importance-store.json"
+      - name: Retain native IQ2 family observation
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-iq2-observation
+          path: ${{ runner.temp }}/native-iq2.json
+          if-no-files-found: warn
+          retention-days: 7
       - name: Retain native IQ3_S observation
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

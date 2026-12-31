@@ -251,4 +251,14 @@ jobs:
           python3 tests/verify_c_abi_v2.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$model" "$bin"
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_abi.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$bin" "$mini" "$model"
           python3 tests/verify_provider_abi.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$bin" "$model" "$mini/model.safetensors"
+      - name: Explicit software CPU OpenCL ICD (never GPU qualification)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This is the disposable Ubuntu hosted runner only. Exact packages
+          # are resolved and authenticated by Ubuntu signed archive metadata.
+          # It runs after all mandatory normal no-ICD native tests.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd=5.0-2.1build3 libpocl2t64=5.0-2.1build3 libpocl2-common=5.0-2.1build3 ocl-icd-libopencl1=2.3.2-1build1
+          python3 tests/verify_opencl_cpu_icd.py "$RUNNER_TEMP/altra" "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/opencl-cpu-icd.json"
 # No release publishing, hardware/OS claims or GPU passes inferred from this job.

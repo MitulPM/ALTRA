@@ -31,7 +31,7 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):dep.reviewed_git_sources(root)
     def test_reviewed_arch_oci_pin(self):
         images=dep.reviewed_oci_images(ROOT)
-        self.assertEqual(len(images),4)
+        self.assertEqual(len(images),5)
         for src in images:
             self.assertTrue(src["image"].endswith(src["manifest_sha256"]))
             self.assertIsNone(src["archive_sha256"])
@@ -62,7 +62,7 @@ class InventoryTests(unittest.TestCase):
             for file in [*dep.LICENSES,"package.blood","sdk/python/pyproject.toml","sdk/python/build-requirements.lock","tests/reference-oracle-requirements.lock","tests/unigram-reference-requirements.lock","tests/jsonschema-requirements.lock","tests/upstream-sdk-requirements.lock","docs/upstream-sdk-wheel-lock.json"]:
                 f=p/file;f.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/file,f)
             shutil.copytree(ROOT/".github/workflows",p/".github/workflows")
-            for name in [dep.SCOOP_GIT["script"],dep.ARCH_OCI["script"],dep.OPENCODE_OCI["script"],dep.FEDORA_OCI["script"],dep.CODEX_OCI["script"]]:
+            for name in [dep.SCOOP_GIT["script"],dep.ARCH_OCI["script"],dep.OPENCODE_OCI["script"],dep.FEDORA_OCI["script"],dep.CODEX_OCI["script"],dep.NIX_OCI["script"]]:
                 dst=p/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
             f=p/".github/workflows/native-ci.yml"
             old=f.read_text()

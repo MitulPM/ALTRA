@@ -1,0 +1,101 @@
+name: Native desktop lower-only priority qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/desktop-priority-qualification.yml', 'src/cpu_priority_desktop.blood', 'tests/verify_desktop_priority.py']
+permissions:
+  contents: read
+concurrency:
+  group: desktop-priority-qualification-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      BLOOD_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned native compiler and exact private test model
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          toolchain="$RUNNER_TEMP/blood-macos"
+          mkdir "$toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz -o "$RUNNER_TEMP/blood-macos.tar.gz"
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  $RUNNER_TEMP/blood-macos.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood-macos.tar.gz" -C "$toolchain"
+          "$toolchain/blood" --version
+          "$toolchain/blood" build -o "$RUNNER_TEMP/altra"
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf' -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | shasum -a 256 -c -
+      - name: Actual process-kernel nice observation and exact installed output
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_desktop_priority.py --binary "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/desktop-priority.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: macos-arm64-priority
+          path: ${{ runner.temp }}/desktop-priority.json
+          if-no-files-found: warn
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_WIN_DIRECT_LLD: '1'
+    steps:
+      - name: Preserve native LF source
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned native compiler, build, actual kernel priority and tokens
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "Not x64" }
+          $archive = Join-Path $env:RUNNER_TEMP "blood-win.zip"
+          $root = Join-Path $env:RUNNER_TEMP "blood-win"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip' -o $archive
+          if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b") { throw "Compiler archive hash mismatch" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $blood = Join-Path $root "bin\blood.exe"
+          & $blood --version
+          if ($LASTEXITCODE -ne 0) { throw "Compiler startup failed" }
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Missing native SDK" }
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $clang = Get-Command clang.exe -ErrorAction Stop
+          $env:BLOOD_CC = $clang.Source
+          $bin = Join-Path $env:RUNNER_TEMP "altra.exe"
+          & $blood build -o $bin
+          if ($LASTEXITCODE -ne 0) { throw "Native link failed" }
+          $model = Join-Path $env:RUNNER_TEMP "stories15M-q8_0.gguf"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf' -o $model
+          if ($LASTEXITCODE -ne 0) { throw "Official model download failed" }
+          if ((Get-FileHash $model -Algorithm SHA256).Hash.ToLowerInvariant() -ne "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6") { throw "Model hash mismatch" }
+          python tests/verify_desktop_priority.py --binary $bin --model $model --output (Join-Path $env:RUNNER_TEMP "desktop-priority.json")
+          if ($LASTEXITCODE -ne 0) { throw "Independent priority qualification failed" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-x64-priority
+          path: ${{ runner.temp }}/desktop-priority.json
+          if-no-files-found: warn

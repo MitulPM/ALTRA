@@ -20,6 +20,50 @@ def preflight():
         except OSError as e:assert e.errno in (errno.ENETUNREACH,errno.EHOSTUNREACH),e
         else:raise AssertionError('nonloopback connection succeeded')
     return {'interfaces':names,'effective_caps':caps,'real_loopback_tcp':True,'reserved_nonloopback_connect_refused':True,'credentials_absent':True}
+def message_diagnostics(req):
+    """Strictly structural evidence; never return text, arbitrary keys or role values."""
+    kinds=lambda v: 'string' if isinstance(v,str) else 'array' if isinstance(v,list) else 'object' if isinstance(v,dict) else 'null' if v is None else 'other'
+    byte_len=lambda v:len(v.encode("utf-8","surrogatepass")) if isinstance(v,str) else None
+    rows=[];flat=[];eligible=True
+    messages=req.get('messages')
+    if not isinstance(messages,list):return {'message_kind':kinds(messages),'pure_text_token_count_eligible':False},None
+    for m in messages[:64]:
+        if not isinstance(m,dict):
+            rows.append({'message_kind':kinds(m)});eligible=False;continue
+        role=m.get('role');known=role if isinstance(role,str) and role in ('system','user','assistant','developer','tool','function') else 'unknown'
+        c=m.get('content');row={'role':known,'content_kind':kinds(c),'known_extra_message_fields':sorted(set(m)&{'name','tool_calls','tool_call_id','refusal','reasoning_content','audio','id','providerState','cache_control'}),'unknown_message_fields_count':len(set(m)-{'role','content','name','tool_calls','tool_call_id','refusal','reasoning_content','audio','id','providerState','cache_control'})}
+        if isinstance(c,str):
+            row['utf8_bytes']=byte_len(c);row['has_nul']='\0' in c
+            if known not in ('system','user','assistant') or set(m)!={'role','content'} or row['has_nul']:eligible=False
+            flat.extend([known,c])
+        elif isinstance(c,list):
+            parts=[];plain=[]
+            for p in c[:64]:
+                if not isinstance(p,dict):parts.append({'part_kind':kinds(p)});eligible=False;continue
+                typ=p.get('type');typ=typ if isinstance(typ,str) and typ in ('text','image_url','input_audio','file','refusal','video_url','input_text','output_text') else 'unknown'
+                v=p.get('text');parts.append({'type':typ,'text_utf8_bytes':byte_len(v),'has_nul':isinstance(v,str) and '\0' in v,'known_extra_part_fields':sorted(set(p)&{'cache_control','image_url','input_audio','file','refusal','video_url','annotations'}),'unknown_part_fields_count':len(set(p)-{'type','text','cache_control','image_url','input_audio','file','refusal','video_url','annotations'})})
+                if typ!='text' or set(p)!={'type','text'} or not isinstance(v,str) or '\0' in v:eligible=False
+                else:plain.append(v)
+            row.update(part_count=len(c),parts=parts,part_list_truncated=len(c)>64)
+            if not c or len(c)>64 or known not in ('system','user','assistant') or set(m)!={'role','content'}:eligible=False
+            flat.extend([known,''.join(plain)])
+        else:eligible=False
+        rows.append(row)
+    if not messages or len(messages)>64:eligible=False
+    if len(flat)//2!=len(messages):eligible=False
+    if sum(byte_len(x) or 0 for x in flat)>32768:eligible=False
+    return {'message_kind':'array','message_count':len(messages),'message_list_truncated':len(messages)>64,'messages':rows,'pure_text_token_count_eligible':eligible},flat if eligible else None
+def actual_prompt_count(B,Q,flat,env):
+    if flat is None:return {'available':False,'reason':'not_pure_admitted_text'}
+    # Independent diagnostic only: no request rewriting, no inference/model
+    # weight mapped. Count exact native metadata-rendered IDs if admissible.
+    try:r=subprocess.run([str(B),'qwen-chat-tokenize',str(Q),'generate',*flat],env=env,capture_output=True,timeout=20)
+    except Exception as e:return {'available':False,'reason':type(e).__name__}
+    if r.returncode:return {'available':False,'reason':'native_template_refused','exit':r.returncode}
+    ids=r.stdout.split()
+    if not ids or not all(x.isdigit() for x in ids):return {'available':False,'reason':'invalid_native_token_output'}
+    return {'available':True,'rendered_prompt_tokens':len(ids),'native_profile_prompt_limit':480,'native_profile_context':512,'native_profile_output_limit':32}
+
 def run():
     base={'schema':1,'official_release':'v2.7.0','official_archive_sha256':'da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60','official_archive_bytes':131118988,'actual_agent_started':False,'native_requests':0,'named_host_accepted':False,'cloud_fallback':False,'real_credentials_used':False}
     try:base['isolation']=preflight()
@@ -46,6 +90,10 @@ def run():
                     raw=self.rfile.read(n);req=json.loads(raw);assert isinstance(req,dict)
                 except Exception:self.send_error(400);return
                 row={'keys':sorted(req),'request_sha256':digest(raw),'actual_model':req.get('model'),'stream':req.get('stream'),'tool_declarations':bool(req.get('tools'))}
+                shape,flat=message_diagnostics(req);row['message_diagnostics']=shape
+                if not req.get('tools'):
+                    row['native_prompt_diagnostic']=actual_prompt_count(B,Q,flat,baseenv)
+
                 if req.get('model')!=MODEL or req.get('tools'):
                     calls.append({**row,'guard_refusal':True,'reason':'model_or_tool_declarations'});self.send_error(422);return
                 c=http.client.HTTPConnection('127.0.0.1',native,timeout=130)

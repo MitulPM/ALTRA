@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; echo "RPM proof failed at line $LINENO (exit $rc): $BASH_COMMAND" >&2' ERR
 # Root only within a private network-none disposable Fedora consumer.
 test "$(id -u)" -eq 0
 test -f /.dockerenv
@@ -8,7 +9,11 @@ name=altra-local-rpm-proof
 doc=/usr/share/doc/$name
 state=/tmp/altra-rpm-state
 inventory() { rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | LC_ALL=C sort; }
-keys() { rpmkeys --list | LC_ALL=C sort; }
+keys() { rpmkeys --list 2>&1 | LC_ALL=C sort; }
+# Strengthen verification on every explicit package transaction; never
+# relax the image policy or write a system configuration file.
+strict_rpm() { rpm --define "_pkgverify_level all" "$@"; }
+strict_keys() { rpmkeys --define "_pkgverify_level all" "$@"; }
 digest() { sha256sum "$1" | cut -d' ' -f1; }
 if [[ "$1" = install ]]; then
   test ! -e /usr/bin/altra
@@ -17,7 +22,10 @@ if [[ "$1" = install ]]; then
   inventory >"$state/before"
   keys >"$state/keys-before"
   test -s "$state/before"
-  test "$(rpm --eval '%{_pkgverify_level}')" = all
+  default_policy=$(rpm --eval '%{_pkgverify_level}')
+  echo "ALTRA_RPM_IMAGE_SIGNATURE_POLICY=$default_policy"
+  case "$default_policy" in digest|signature|all) ;; *) exit 2;; esac
+  test "$(strict_rpm --eval '%{_pkgverify_level}')" = all
   echo "ALTRA_RPM_SIGNATURE_POLICY=all"
   echo "ALTRA_RPM_HOST=$(rpm -q rpm)"
   echo "ALTRA_RPM_GLIBC=$(rpm -q glibc)"
@@ -29,10 +37,10 @@ if [[ "$1" = install ]]; then
   if printf '%064d  %s\n' 0 /proof/signed.rpm | sha256sum --check --status; then exit 2; fi
   # Unmodified RPM 6 signature policy must independently refuse both the
   # exact unsigned development RPM and signed RPM without the local key.
-  if rpm -i /proof/unsigned.rpm >/tmp/unsigned.log 2>&1; then cat /tmp/unsigned.log; exit 2; fi
+  if strict_rpm -i /proof/unsigned.rpm >/tmp/unsigned.log 2>&1; then cat /tmp/unsigned.log; exit 2; fi
   cat /tmp/unsigned.log
   grep -Ei 'signature|verification|not trusted|not signed' /tmp/unsigned.log
-  if rpm -i /proof/signed.rpm >/tmp/untrusted.log 2>&1; then cat /tmp/untrusted.log; exit 2; fi
+  if strict_rpm -i /proof/signed.rpm >/tmp/untrusted.log 2>&1; then cat /tmp/untrusted.log; exit 2; fi
   cat /tmp/untrusted.log
   grep -Ei 'signature|verification|not trusted|nokey|not signed|not available' /tmp/untrusted.log
   if rpm -q "$name"; then exit 2; fi
@@ -42,9 +50,10 @@ if [[ "$1" = install ]]; then
   fp=$(cat /proof/fingerprint.txt);[[ "$fp" =~ ^[A-F0-9]{40}$ ]]
   rpmkeys --import /proof/local-proof.pub
   keys | grep -i "$fp"
-  rpmkeys --checksig /proof/signed.rpm
-  rpm -i /proof/signed.rpm
-  echo "ALTRA_RPM_PACKAGE=$(rpm -q "$name")"
+  strict_keys --checksig /proof/signed.rpm
+  strict_rpm -i /proof/signed.rpm
+  installed=$(rpm -q "$name")
+  echo "ALTRA_RPM_PACKAGE=$installed"
   rpm -V "$name"
   test "$(rpm -qf --qf '%{NAME}' /usr/bin/altra)" = "$name"
   test "$(stat -c '%u:%g:%a' /usr/bin/altra)" = "0:0:755"
@@ -53,7 +62,7 @@ if [[ "$1" = install ]]; then
   test "$(digest "$doc/SHA256SUMS")" = "$ALTRA_SUMS_SHA"
   # Reinstall of already-installed exact package without --replacepkgs
   # must fail and preserve the installed executable (no silent overwrite).
-  if rpm -i /proof/signed.rpm >/tmp/duplicate.log 2>&1; then cat /tmp/duplicate.log; exit 2; fi
+  if strict_rpm -i /proof/signed.rpm >/tmp/duplicate.log 2>&1; then cat /tmp/duplicate.log; exit 2; fi
   grep -Ei 'already installed' /tmp/duplicate.log
   test "$(digest /usr/bin/altra)" = "$ALTRA_BINARY_SHA"
   rpm -V "$name"

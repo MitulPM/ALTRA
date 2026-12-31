@@ -169,9 +169,14 @@ def verify(a):
         bad_cache=seed_cache(BAD,bad_manifest)
         refusal=manager("install",bad,"--no-update-scoop","--independent","--arch","64bit",success=False)
         refusal_log=(refusal.stdout+refusal.stderr).decode(errors="replace").lower()
-        assert refusal.returncode!=0 and "hash check failed" in refusal_log and archsha in refusal_log and "0"*64 in refusal_log,(refusal.returncode,refusal_log[-3000:])
+        # Pinned Scoop's outer script loses its subcommand's exit code
+        # in pwsh -File (observed status 0 on this real checksum failure).
+        # Require its exact refusal diagnostic AND independent absence of
+        # installed state and deletion of the rejected archive, not status.
+        assert "hash check failed" in refusal_log and re.search(r"expected:\s*"+("0"*64)+r"\b",refusal_log) and re.search(r"actual:\s*"+archsha+r"\b",refusal_log),(refusal.returncode,refusal_log[-3000:])
         assert not bad_cache.exists() # pinned downloader deletes rejected cached file
         assert not (scoop/"apps"/BAD/VERSION/"install.json").exists() and not (scoop/"apps"/BAD/VERSION/"bin"/"altra.exe").exists()
+        assert BAD not in txt(manager("list"))
         assert sha(archive)==archsha
         wanted=manifest(md,archive,archsha)
         seed_cache(NAME,wanted)
@@ -194,7 +199,8 @@ def verify(a):
         finally:
             if (app/VERSION/"install.json").is_file():manager("uninstall",NAME)
         assert not app.exists() and NAME not in txt(manager("list"))
-        missing=manager("prefix",NAME,success=False);assert missing.returncode!=0
+        missing=manager("prefix",NAME,success=False)
+        assert f"could not find app path for '{NAME}'" in (missing.stdout+missing.stderr).decode(errors="replace").lower()
         assert not list((scoop/"buckets").iterdir()) and not list((scoop/"shims").iterdir()) and not list((root/"global").iterdir())
         assert registry_environment()==before_registry and dict(os.environ)==before_env
         assert txt(call([*git,"-C",src,"rev-parse","HEAD"],env))==SCOOP_COMMIT and not txt(call([*git,"-C",src,"status","--porcelain"],env))
@@ -203,7 +209,7 @@ def verify(a):
                     scoop_version_banner_kind=banner_kind,scoop_release_tag="v0.5.3",
                     runner="GitHub-hosted Windows x64",binary_sha256=binary_sha,archive_sha256=archsha,model_sha256=SHA,
                     runtime_floor=floor,installed_payload_hashes=contents,install_receipt_sha256=receipt_sha,native_ids=ids,
-                    wrong_archive_digest_refused=True,actual_scoop_install=True,actual_scoop_uninstall=True,empty_buckets=True,
+                    wrong_archive_digest_refused=True,wrong_digest_cli_exit_status=refusal.returncode,missing_prefix_cli_exit_status=missing.returncode,actual_scoop_install=True,actual_scoop_uninstall=True,empty_buckets=True,
                     no_shim_or_path_registration=True,user_machine_environment_unchanged=True,original_inputs_unchanged=True,
                     owner_sentinel_unchanged=True,sudo_used=False,global_install=False,public_bucket=False,published=False)
 if __name__=="__main__":

@@ -1,0 +1,104 @@
+namespace altra.llama_dense
+
+// Opt-in two joined row partitions only during exact Qwen2 q8compat prefill.
+// Independent row arithmetic is the same native activation/weight quantized
+// kernel, including its ordered per-row lanes and reduction.
+pub struct QwenRows{
+    pub positions:u64
+    pub matvecs:u64
+    pub rows:u64
+    pub joined:u64
+    priv tids:Vec<u64>
+    priv sampled:u64
+    priv unknown:u64
+}
+pub fn qwen_rows_new()->QwenRows{QwenRows{positions:0,matvecs:0,rows:0,joined:0,tids:[],sampled:0,unknown:0}}
+pub fn qwen_row_workers_allowed()->bool needs {std.tasks.Tasks,std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    std.os.linux()&&std.tasks.Tasks.width()>=2&&altra.cpu_topology.validate_policy("inherit",2,"inherit","inherit","cpu","cpu",2)&&altra.unified.effective_workers(2,altra.host.discover())==2
+}
+pub fn qwen_row_extra()->u64{2*1024*1024}
+pub fn qwen_rows_valid(d:QwenRows,prompt:u64)->bool{
+    prompt>0&&d.positions==prompt&&d.matvecs==168*prompt+1&&d.rows==304128*prompt+151936&&d.joined==2*d.matvecs&&d.tids.len()>=2&&d.unknown==0&&d.sampled==2*(prompt+1)
+}
+pub fn qwen_rows_json(d:QwenRows)->str needs {std.tasks.Tasks}{
+    "{\"prefill_workers\":2,\"decode_workers\":1,\"task_pool_width\":${std.tasks.Tasks.width()},\"positions\":${d.positions},\"matvecs\":${d.matvecs},\"rows\":${d.rows},\"joined_partitions\":${d.joined},\"sampled_threads\":${d.sampled},\"unknown_threads\":${d.unknown},\"distinct_os_threads\":${d.tids.len()},\"extra_workspace_reserved_bytes\":${qwen_row_extra()},\"physical_simultaneity_measured\":false,\"host_settings_changed\":false,\"fallback\":false}"
+}
+priv struct QwenRowChunk{values:Vec<f32>,tid:Option<u64>}
+priv fn qwen_row_projection(data:[u8],t:Span,input:[f32],mut d:QwenRows)->Vec<f32>
+ needs {std.tasks.Tasks,std.sys.Fs} fails {Error,altra.cpu.CpuError}{
+    if t.code!=8||t.rows<2||input.len()!=t.cols||t.stride==0||std.tasks.Tasks.width()<2{fail Error.Shape}
+    let weights=span(data,t)?
+    if weights.len()!=t.rows*t.stride||std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
+    let sample=d.matvecs%168==0||t.rows==151936
+    let rows=t.rows;let row_bytes=t.stride
+    let chunks=std.tasks.all_n<QwenRowChunk,altra.cpu.CpuError>(2,2){worker=>
+        try{
+            let base=rows/2;let extra=rows%2
+            let first=worker*base+std.num.min(worker,extra)
+            let count=base+if worker<extra{1}else{0}
+            let values=Vec.filled<f32>(count,0.0)
+            if std.tasks.scope_cancelled(){fail .Cancelled}
+            altra.tiny_quant.matvec_q8_0_activations_lanes(weights[first*row_bytes..(first+count)*row_bytes],input,mut values)?
+            if std.tasks.scope_cancelled(){fail .Cancelled}
+            let tid:Option<u64>=.None
+            if sample{
+                let raw:Option<str>=try std.sys.Fs.read_text("/proc/thread-self/stat")
+                if raw is .Some(s){if altra.cpu_priority.parse_stat(s) is .Some(obs){tid=.Some(obs.tid)}}
+            }
+            QwenRowChunk{values:move values,tid:tid}
+        }
+    }
+    let parts=match move chunks{.Ok(xs)=>xs,.Err(e)=>fail e}
+    if parts.len()!=2||std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
+    let output=Vec.with_capacity<f32>(rows)
+    for chunk in parts{
+        for x in chunk.values{output.push(x)}
+        if sample{
+            d.sampled+=1
+            if chunk.tid is .Some(tid){if !d.tids.contains(tid){d.tids.push(tid)}}
+            else{d.unknown+=1}
+        }
+    }
+    if output.len()!=rows{fail Error.Shape}
+    d.matvecs+=1;d.rows+=rows;d.joined+=2
+    output
+}
+// Separate scoped graph to avoid changing task capabilities/default ordinary
+// graph. Same Qwen2 norm, bias, RoPE, scalar attention, separate SwiGLU/down,
+// and KV write order. Verified against the unchanged graph with full hashes.
+pub fn qwen_row_prefill_step(mut r:Runtime,id:u64,need_logits:bool,mut d:QwenRows)->Vec<f32>
+ needs {std.tasks.Tasks,std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error,altra.policy.AdmissionError}{
+    if !qwen_program_unchanged(r.program)||r.program.capacity>2048||r.state.mode!=.Q8Compat||r.state.comparator_swiglu||r.state.comparator_avx2||r.state.grouped_attention||r.state.rope_factor!=1||!r.state.valid||r.state.position!=d.positions||altra.kv.key_precision(r.state.kv)!=.F32||altra.kv.value_precision(r.state.kv)!=.F32||altra.session.accounting(r.program.model)?.workspace_reserved<r.program.fit.workspace_bytes+qwen_row_extra(){fail Error.StateIdentity}
+    let g=r.program.graph;let pos=r.state.position
+    if pos>=r.state.capacity||id>=g.dims.vocab{fail Error.ContextFull}
+    let data=altra.session.view_of(r.program.model)
+    let x=embedding(data,g.embedding,id)?
+    altra.kv.ensure(mut r.state.kv,pos)?
+    for i in 0..g.layers.len(){
+        let z=norm(data,g.layers[i].attn_norm,x,g.dims.epsilon,.Q8Compat)?
+        let q=qwen_row_projection(data,g.layers[i].q,z,mut d)?
+        let k=qwen_row_projection(data,g.layers[i].k,z,mut d)?
+        let v=qwen_row_projection(data,g.layers[i].v,z,mut d)?
+        add_bias(data,g.layers[i].q_bias,mut q)?;add_bias(data,g.layers[i].k_bias,mut k)?;add_bias(data,g.layers[i].v_bias,mut v)?
+        rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,true)?
+        rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,true)?
+        altra.kv.write(mut r.state.kv,i,pos,k,v)?
+        let a=attention(q,r.state.kv,i,pos,g.dims)?
+        let ao=qwen_row_projection(data,g.layers[i].out,a,mut d)?
+        for j in 0..x.len(){x[j]+=ao[j]}
+        let zz=norm(data,g.layers[i].ffn_norm,x,g.dims.epsilon,.Q8Compat)?
+        let gate=qwen_row_projection(data,g.layers[i].gate,zz,mut d)?
+        let up=qwen_row_projection(data,g.layers[i].up,zz,mut d)?
+        for j in 0..gate.len(){gate[j]=gate[j]/(1.0+std.f32.exp(-gate[j]))*up[j]}
+        let down=qwen_row_projection(data,g.layers[i].down,gate,mut d)?
+        for j in 0..x.len(){x[j]+=down[j]}
+    }
+    let logits=if need_logits{
+        let final=norm(data,g.final_norm,x,g.dims.epsilon,.Q8Compat)?
+        qwen_row_projection(data,g.output,final,mut d)?
+    }else{Vec.new<f32>()}
+    for v in logits{if !std.f32.is_finite(v){fail Error.NonFinite}}
+    if !qwen_program_unchanged(r.program){r.state.valid=false;fail Error.StaleModel}
+    r.state.position+=1;d.positions+=1
+    logits
+}

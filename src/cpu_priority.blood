@@ -2,11 +2,26 @@ namespace altra.cpu_priority
 // Linux nice is per-thread. Lower only the current CLI calling thread,
 // restricted to synchronous exact Tiny scalar execution. No OS-wide tuning,
 // other PID writes, elevation, automatic clipping or restoration by elevation.
+@repr(transparent) @derive(Copy)
+priv struct WinPriorityHandle{priv raw:u64}
 pub extern service PriorityIo{
-    @target(os:"linux")
+    @target(os:"linux",os:"macos")
     fn get(which:i32,who:u32)->i32="getpriority"
-    @target(os:"linux")
+    @target(os:"linux",os:"macos")
     fn set(which:i32,who:u32,nice:i32)->i32="setpriority"
+    @target(os:"windows")
+    fn win_thread()->Option<WinPriorityHandle>="GetCurrentThread"
+    @target(os:"windows")
+    fn win_process()->Option<WinPriorityHandle>="GetCurrentProcess"
+    @target(os:"windows")
+    fn win_id()->u32="GetCurrentThreadId"
+    @target(os:"windows")
+    fn win_get_thread(handle:WinPriorityHandle)->i32="GetThreadPriority"
+    @target(os:"windows")
+    fn win_set_thread(handle:WinPriorityHandle,priority:i32)->i32="SetThreadPriority"
+    @target(os:"windows")
+    fn win_class(handle:WinPriorityHandle)->u32="GetPriorityClass"
+
 }
 pub struct Observation{pub tid:u64,pub nice:i64}
 pub fn delta(raw:str)->Option<u64>{
