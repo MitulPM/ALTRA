@@ -10,7 +10,7 @@ Run `altra capabilities`, `altra help`, `altra inspect-gguf`, `altra inspect-saf
 
 ## Runtime
 
-ALTRA uses native BLOOD 0.0.28 with checked local GGUF loading, retained immutable file identity and system SHA-256 where artifact identity is required. The working CPU paths are TinyStories and official LFM2.5-2.6B Q8_0. The full pinned LFM2-8B-A1B Q8_0 source graph is implemented and synthetic full-graph plus real official selected-layer evidence is retained; full real model generation requires the complete verified checkpoint.
+ALTRA uses native BLOOD 0.0.28 with checked local GGUF loading, retained immutable file identity and native retained-descriptor SHA-256 where artifact identity is required. The working CPU paths are TinyStories and official LFM2.5-2.6B Q8_0. The full pinned LFM2-8B-A1B Q8_0 source graph is implemented and synthetic full-graph plus real official selected-layer evidence is retained; full real model generation requires the complete verified checkpoint.
 
 - Packed CPU scalar/SIMD/parallel/paired and layer-major batch kernels.
 - Causal grouped MoE selected expert execution, host range cache and measured deadline-aware predictor. No alteration to native routes or merge order.

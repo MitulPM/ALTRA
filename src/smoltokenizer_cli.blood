@@ -1,0 +1,75 @@
+namespace altra.smoltokenizer_cli
+
+pub fn usage()->str{
+    "smol-tokenize <model.gguf> <model|bos|no-bos> <text>\nsmol-token-count <model.gguf> <model|bos|no-bos> <text>\nsmol-tokenize-batch <model.gguf> <model|bos|no-bos> <texts...>\nsmol-detokenize <model.gguf> <skip|include> <token IDs...>"
+}
+priv fn read(path:str)->Option<altra.lfmtokenizer.SmolTokenizer> needs {std.sys.Fs,std.sys.Stdio}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File || st.len==0{return .None}
+    let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024)) else{return .None}
+    let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st) || (try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(t)=altra.lfmtokenizer.load_smol(prefix,h) else{
+        std.sys.Stdio.eprintln("Unsupported or unverified SmolLM tokenizer metadata.")
+        return .None
+    }
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st) || (try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(move t)
+}
+priv fn policy(raw:str)->Option<altra.lfmtokenizer.BosPolicy>{
+    match raw {"model"=>.Some(.Model),"bos"=>.Some(.Force),"no-bos"=>.Some(.Omit),_=>.None}
+}
+priv fn print_json(ids:[u64]) needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let out="["
+    for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")}
+    out.push("]\n")
+    std.sys.Stdio.write_out(out)?
+}
+priv fn error_name(e:altra.lfmtokenizer.TokError)->str{
+    match e {
+        .MissingVocab=>"missing_vocab",
+        .UnsupportedSpecialText=>"unsupported_special_text",
+        .LimitExceeded=>"limit_exceeded",
+        .UnsupportedText=>"unsupported_text",
+        _=>"invalid_tokenizer_or_input"
+    }
+}
+pub fn encode(path:str,mode:str,texts:[str],count_only:bool,batch:bool)->u8
+    needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if texts.len()==0 || texts.len()>512 || (!batch && texts.len()!=1){return 2}
+    let .Some(bos)=policy(mode) else{return 2}
+    let .Some(tok)=read(path) else{return 2}
+    let failed=false
+    for text in texts{
+        let result=altra.lfmtokenizer.encode_smol(tok,text,bos)
+        if result is .Err(e){
+            let reason=error_name(e)
+            if !batch{std.sys.Stdio.eprintln("SmolLM encode refused: $reason");return 2}
+            std.sys.Stdio.write_out("{\"error\":\"$reason\"}\n")?
+            failed=true
+            continue
+        }
+        let .Ok(ids)=result else{return 2}
+        if count_only{std.sys.Stdio.write_out("${ids.len()}\n")?}
+        else if batch{print_json(ids)?}
+        else{for id in ids{std.sys.Stdio.write_out("$id\n")?}}
+    }
+    if failed{2}else{0}
+}
+pub fn decode(path:str,mode:str,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if (mode!="skip" && mode!="include") || raw.len()>16384{return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for text in raw{
+        let n:Option<u64>=try std.num.parse_u64(text)
+        let .Some(id)=n else{return 2}
+        if id>=49152{return 2}
+        ids.push(id)
+    }
+    let .Some(tok)=read(path) else{return 2}
+    let .Ok(bytes)=altra.lfmtokenizer.decode_smol(tok,ids,mode=="include") else{return 2}
+    std.sys.Stdio.write_out(bytes)?
+    0
+}

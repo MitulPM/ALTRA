@@ -1,0 +1,236 @@
+namespace altra.lfmtokenizer
+
+// A separately admitted SmolLM byte-BPE variant. Shared byte-map, rank index,
+// vocabulary checks and decoder are reused; legacy LFM load/encode paths
+// remain unchanged. The exact independently inspected tokenizer metadata is
+// pinned, not the weight file (different quantizations may share tokenization).
+// Source contract: llama.cpp b13368 src/llama-vocab.cpp (SMOLLM) and
+// src/unicode.cpp (single Unicode-number split followed by GPT2 split).
+priv const SMOL_TOKENS_SHA:str="ac403cb506c1bf1789cd3c7221038a3449478d9559d9820c27d92929265ffda7"
+priv const SMOL_MERGES_SHA:str="40cab75b3f8a8779d02b36dfe163b5b9021d689d21a8cc7aa68710f8e869e74b"
+priv const SMOL_TYPES_SHA:str="ae307471395a980c5ffed849aa149a1741575993b4d18de8960c3f05ebd3f9fa"
+
+pub struct SmolTokenizer { priv inner:LfmTokenizer }
+@derive(Copy,Eq)
+pub enum BosPolicy { Model, Force, Omit }
+
+priv fn exact_metadata_sha(data:[u8],h:altra.gguf.ModelHeader,key:str,digest:str)->bool {
+    let .Some(i)=altra.gguf.metadata_index(h,key) else{return false}
+    let entry=h.metadata[i]
+    if entry.value_offset>data.len() || entry.value_len>data.len()-entry.value_offset{return false}
+    std.enc.hex_str(std.crypto.sha256(data[entry.value_offset..entry.value_offset+entry.value_len]))==digest
+}
+priv fn smol_known_key(k:str)->bool {
+    match k {
+        "tokenizer.ggml.add_space_prefix"|"tokenizer.ggml.add_bos_token"|
+        "tokenizer.ggml.model"|"tokenizer.ggml.pre"|"tokenizer.ggml.tokens"|
+        "tokenizer.ggml.token_type"|"tokenizer.ggml.merges"|
+        "tokenizer.ggml.bos_token_id"|"tokenizer.ggml.eos_token_id"|
+        "tokenizer.ggml.padding_token_id"|"tokenizer.ggml.unknown_token_id"|
+        "tokenizer.ggml.add_eos_token"|"tokenizer.ggml.remove_extra_whitespaces"=>true
+        _=>false
+    }
+}
+// The published Smol vocabulary lacks 21 standalone byte symbols (some are
+// invalid UTF-8 lead bytes, some control bytes, two valid high-plane lead
+// bytes). Unlike upstream's possible silent byte dropping, an input whose
+// ranked BPE ends in a missing symbol fails atomically with MissingVocab.
+priv fn validate_smol_vocab(tok:LfmTokenizer) fails {TokError}{
+    if tok.tokens.len()!=49152 || tok.tokens[0]!="<|endoftext|>" ||
+        tok.tokens[1]!="<|im_start|>" || tok.tokens[2]!="<|im_end|>"{fail .InvalidMetadata}
+    for i in 0..tok.tokens.len(){
+        if tok.token_types[i]!=(if i<17{3}else{1}){fail .InvalidMetadata}
+        if i>=17{
+            let text=tok.tokens[i]
+            let at:u64=0
+            while at<text.len(){
+                let rune=std.text.decode_char(text,at)
+                let j=rune.c.to_u64()
+                if j>=tok.inverse_bytes.len() || tok.inverse_bytes[j]==NONE_INDEX{fail .InvalidByteToken}
+                at+=rune.len
+            }
+        }
+    }
+    let missing=Vec.new<u64>()
+    for i in 0..tok.byte_chars.len(){
+        if lookup(tok.vocab,tok.byte_chars[i]).is_some(){normal_lookup(tok,tok.byte_chars[i])?}
+        else{missing.push(i)}
+    }
+    if missing!=[4,6,19,20,22,29,192,193,241,242,245,246,247,248,249,250,251,252,253,254,255]{
+        fail .InvalidMetadata
+    }
+    for rank in tok.ranks {
+        let key=rank.key
+        let split=key.find(" ") catch{NotFound=>fail .InvalidMerge}
+        let left=key[0..split]
+        let right=key[split+1..key.len()]
+        normal_lookup(tok,left)?
+        normal_lookup(tok,right)?
+        let joined=left.clone();joined.push(right)
+        normal_lookup(tok,joined)?
+    }
+}
+
+priv fn smol_load(data:[u8],h:altra.gguf.ModelHeader)->SmolTokenizer fails {TokError}{
+    let .Ok(kind)=altra.gguf.metadata_string(data,h,"tokenizer.ggml.model") else{fail .MissingMetadata}
+    let .Ok(pre)=altra.gguf.metadata_string(data,h,"tokenizer.ggml.pre") else{fail .MissingMetadata}
+    if kind!="gpt2" || pre!="smollm" || h.big_endian{fail .UnsupportedTokenizer}
+    // Do not silently ignore foreign normalization, byte-fallback or special
+    // token configuration. The separately stored chat template is not used.
+    for e in h.metadata {
+        if e.key.starts_with("tokenizer.ggml.") && !smol_known_key(e.key){fail .UnsupportedTokenizer}
+    }
+    if altra.gguf.metadata_bool(data,h,"tokenizer.ggml.add_space_prefix")!=.Ok(false) ||
+        altra.gguf.metadata_bool(data,h,"tokenizer.ggml.add_bos_token")!=.Ok(false) {fail .UnsupportedTokenizer}
+    reject_optional_true(data,h,"tokenizer.ggml.add_eos_token")?
+    reject_optional_true(data,h,"tokenizer.ggml.remove_extra_whitespaces")?
+    if altra.gguf.metadata_uint(data,h,"tokenizer.ggml.bos_token_id")!=.Ok(1) ||
+        altra.gguf.metadata_uint(data,h,"tokenizer.ggml.eos_token_id")!=.Ok(2) ||
+        altra.gguf.metadata_uint(data,h,"tokenizer.ggml.padding_token_id")!=.Ok(2) ||
+        altra.gguf.metadata_uint(data,h,"tokenizer.ggml.unknown_token_id")!=.Ok(0){fail .UnsupportedTokenizer}
+    if !exact_metadata_sha(data,h,"tokenizer.ggml.tokens",SMOL_TOKENS_SHA) ||
+        !exact_metadata_sha(data,h,"tokenizer.ggml.merges",SMOL_MERGES_SHA) ||
+        !exact_metadata_sha(data,h,"tokenizer.ggml.token_type",SMOL_TYPES_SHA){fail .UnsupportedTokenizer}
+    let .Ok(tokens)=altra.gguf.metadata_strings(data,h,"tokenizer.ggml.tokens") else{fail .InvalidMetadata}
+    let .Ok(merges)=altra.gguf.metadata_strings(data,h,"tokenizer.ggml.merges") else{fail .InvalidMetadata}
+    let .Ok(types)=altra.gguf.metadata_i32s(data,h,"tokenizer.ggml.token_type") else{fail .InvalidMetadata}
+    if tokens.len()!=49152 || merges.len()!=48900 || types.len()!=49152 {fail .InvalidMetadata}
+    // Preserve LFM's complete-byte and distinct PAD admission unchanged;
+    // SmolLM has separately pinned sparse bytes and explicitly shared EOS/PAD.
+    let inner=build(move tokens,merges,move types,1,2,.Some(2),false)?
+    validate_smol_vocab(inner)?
+    SmolTokenizer{inner:move inner}
+}
+pub fn load_smol(data:[u8],h:altra.gguf.ModelHeader)->Result<SmolTokenizer,TokError>{
+    try smol_load(data,h)
+}
+pub fn smol_vocab_size(t:SmolTokenizer)->u64 {t.inner.tokens.len()}
+pub fn smol_bos(t:SmolTokenizer)->u64 {t.inner.bos_id}
+pub fn smol_eos(t:SmolTokenizer)->u64 {t.inner.eos_id}
+pub fn smol_default_bos(t:SmolTokenizer)->bool {t.inner.default_bos}
+
+priv fn lower_contraction(cps:[Scalar],at:u64,end:u64)->u64{
+    if cps[at].cp!=39 || at+1>=end{return at}
+    let a=cps[at+1].cp
+    if a==115||a==116||a==109||a==100{return at+2}
+    if at+2>=end{return at}
+    let b=cps[at+2].cp
+    if (a==114&&b==101)||(a==118&&b==101)||(a==108&&b==108){return at+3}
+    at
+}
+priv fn append_piece(mut out:Vec<Piece>,cps:[Scalar],start:u64,end:u64) fails {TokError}{
+    if start>=end || end>cps.len(){fail .UnsupportedText}
+    let a=cps[start].start
+    let b=cps[end-1].end
+    if b-a>MAX_PIECE {fail .LimitExceeded}
+    out.push(Piece{start:a,end:b})
+}
+priv fn smol_segment(cps:[Scalar],start:u64,end:u64,mut out:Vec<Piece>) fails {TokError}{
+    // Number isolation is performed first; this splitter sees one nonnumber
+    // range at a time, so whitespace before a digit never attaches to it.
+    let i=start
+    while i<end{
+        let from=i
+        let contraction=lower_contraction(cps,i,end)
+        if contraction>i{i=contraction}
+        else{
+            let prefix=cps[i].cp==32 && i+1<end
+            let next=if prefix {i+1}else{i}
+            let kind=cps[next].kind
+            if kind==1 || kind==4{
+                i=next+1
+                while i<end && cps[i].kind==kind{i+=1}
+            }else if cps[i].kind==3{
+                i+=1
+                while i<end && cps[i].kind==3{i+=1}
+                // Greedy whitespace leaves one before an ordinary symbol
+                // only inside this segment. At segment end trailing whitespace
+                // remains together (especially before isolated numerals).
+                if i<end && i-from>1{i-=1}
+            }else{fail .UnsupportedText}
+        }
+        append_piece(mut out,cps,from,i)?
+    }
+}
+priv fn smol_split(text:str)->Vec<Piece> fails {TokError}{
+    if text.len()>MAX_TEXT{fail .LimitExceeded}
+    let table=unicode_full_table()
+    let cps=Vec.new<Scalar>()
+    let at:u64=0
+    while at<text.len(){
+        let rune=std.text.decode_char(text,at)
+        let .Some(kind)=unicode_class(table,rune.c) else{fail .UnsupportedText}
+        cps.push(Scalar{cp:rune.c,kind:kind,start:at,end:at+rune.len})
+        at+=rune.len
+    }
+    let pieces=Vec.new<Piece>()
+    let start:u64=0
+    for i in 0..cps.len(){
+        if cps[i].kind==2{
+            smol_segment(cps,start,i,mut pieces)?
+            append_piece(mut pieces,cps,i,i+1)?
+            start=i+1
+        }
+    }
+    smol_segment(cps,start,cps.len(),mut pieces)?
+    pieces
+}
+pub fn pretokenize_smol(text:str)->Result<Vec<Piece>,TokError>{try smol_split(text)}
+
+// Unlike LFM's ignore-merges whole-piece shortcut, SMOLLM must start with
+// byte symbols and follow actual ranked adjacent merges, even when a whole
+// piece already exists in its vocabulary. Reuse the same checked Symbol,
+// byte map, merge index and terminal ordinary-token lookup.
+priv fn smol_piece(tok:LfmTokenizer,text:str,piece:Piece,mut out:Vec<u64>) fails {TokError}{
+    let symbols=Vec.new<Symbol>()
+    for i in piece.start..piece.end{
+        symbols.push(Symbol{text:tok.byte_chars[text.byte(i).to_u64()].clone(),next:symbols.len()+1})
+    }
+    let stop=symbols.len()
+    while true{
+        let rank=NONE_INDEX
+        let selected=NONE_INDEX
+        let i:u64=0
+        while i<stop{
+            let j=symbols[i].next
+            if j>=stop{break}
+            let key=symbols[i].text.clone();key.push(" ");key.push(symbols[j].text)
+            if lookup(tok.ranks,key) is .Some(candidate){
+                if candidate<rank{rank=candidate;selected=i}
+            }
+            i=j
+        }
+        if selected==NONE_INDEX{break}
+        let j=symbols[selected].next
+        let merged=symbols[selected].text.clone()
+        merged.push(symbols[j].text)
+        symbols[selected].text=move merged
+        symbols[selected].next=symbols[j].next
+    }
+    let i:u64=0
+    while i<stop{
+        push_encoded_token(tok,mut out,symbols[i].text)?
+        i=symbols[i].next
+    }
+}
+priv fn smol_encode(t:SmolTokenizer,text:str,bos:BosPolicy)->Vec<u64> fails {TokError}{
+    // Known model-native role/control markers require explicit typed handling,
+    // not arbitrary string injection. This interface is ordinary plain text.
+    reject_special_literal(t.inner,text)?
+    let pieces=smol_split(text)?
+    let out=Vec.new<u64>()
+    if bos==.Force || (bos==.Model && t.inner.default_bos){out.push(t.inner.bos_id)}
+    for p in pieces{smol_piece(t.inner,text,p,mut out)?}
+    out
+}
+pub fn encode_smol(t:SmolTokenizer,text:str,bos:BosPolicy)->Result<Vec<u64>,TokError>{
+    try smol_encode(t,text,bos)
+}
+pub fn decode_smol(t:SmolTokenizer,ids:[u64],include_special:bool)->Result<Vec<u8>,TokError>{
+    // Shared checked decoder returns bytes without lossy UTF-8 replacement.
+    decode_bytes(t.inner,ids,include_special)
+}
+pub fn count_smol(t:SmolTokenizer,text:str,bos:BosPolicy)->Result<u64,TokError>{
+    let ids=try smol_encode(t,text,bos)
+    match move ids {.Ok(n)=>.Ok(n.len()),.Err(e)=>.Err(e)}
+}

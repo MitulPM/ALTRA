@@ -79,23 +79,23 @@ test "mapped source replacement is invalidated without touching the original map
         let m=open(a,16,0)?
         defer {let _:Option<()>=try close(move m)}
         assert unchanged(m)
+        let .Some(hash)=digest(m) else{assert false;return}
+        assert std.enc.hex_str(hash)=="9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a"
         std.sys.Fs.rename(b,a)?
         assert !unchanged(m)
+        assert digest(m).is_none()
         // Mapping stays attached to old inode, but now inadmissible.
         assert view_of(m)==[1u8,2,3,4]
     }
 }
 
-// Use the pinned Linux system SHA-256 implementation for artifact identity.
-// The retained FD and stable path are checked both before and after hashing.
-pub fn digest(model:MappedModel)->Option<[u8;32]> needs {std.sys.Fs,std.sys.Process} {
+// Hash the retained FD, not a separately reopened path. The pathname
+// and descriptor snapshot are checked before and after the native pass.
+pub fn digest(model:MappedModel)->Option<[u8;32]> needs {std.sys.Fs} {
     if !unchanged(model){return .None}
-    let .Some(hex)=altra.bench.hash_file(model.path) else{return .None}
+    let .Some(hash)=altra.local_artifact.digest_fd(model.fd,model.observed) else{return .None}
     if !unchanged(model){return .None}
-    let out:[u8;32]=[0;32]
-    let decoded=try std.enc.hex_decode(hex,mut out)
-    if decoded!=.Ok(32){return .None}
-    .Some(out)
+    .Some(hash)
 }
 
 pub struct ModelAccounting {

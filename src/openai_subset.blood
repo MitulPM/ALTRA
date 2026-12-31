@@ -1,7 +1,7 @@
 namespace altra.openai_subset
 
 // OpenAI wire-format subset only: one pinned local TinyStories model,
-// one raw token-ID prompt, greedy single completion, bounded non-streaming.
+// one raw token-ID prompt, greedy single completion, bounded optional live streaming.
 pub fn model_id()->str {"tinystories-llama-reference"}
 pub fn official_sha()->str {"2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"}
 @derive(Copy,Eq)
@@ -13,12 +13,13 @@ pub enum RequestError {
     ModelNotFound
     RawPromptRequired
     InvalidMaxTokens
-    StreamingUnsupported
+    InvalidStream
     GreedyOnly
     SingleChoiceOnly
     EchoUnsupported
 }
-pub fn parse(bytes:[u8])->altra.local_http.Generation fails {RequestError} {
+pub struct CompletionRequest {pub prompt:Vec<u64>,pub steps:u64,pub stream:bool}
+pub fn parse(bytes:[u8])->CompletionRequest fails {RequestError} {
     if bytes.len()==0||bytes.len()>altra.local_http.BODY_LIMIT{fail .Malformed}
     let stream=std.json.Cursor.new(bytes)
     let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{fail .Malformed}
@@ -29,6 +30,7 @@ pub fn parse(bytes:[u8])->altra.local_http.Generation fails {RequestError} {
     let model=false
     let ids:Option<Vec<u64>>=.None
     let steps:u64=altra.local_http.GENERATION_LIMIT
+    let streaming=false
     while true{
         let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{fail .Malformed}
         let .Some(field)=next else{break}
@@ -59,7 +61,8 @@ pub fn parse(bytes:[u8])->altra.local_http.Generation fails {RequestError} {
             if n==0||n>altra.local_http.GENERATION_LIMIT{fail .InvalidMaxTokens}
             steps=n
         } else if key=="stream" {
-            if (try std.json.Cursor.as_bool(field.value))!=.Ok(false){fail .StreamingUnsupported}
+            let .Ok(flag)=try std.json.Cursor.as_bool(field.value) else{fail .InvalidStream}
+            streaming=flag
         } else if key=="temperature"||key=="frequency_penalty"||key=="presence_penalty" {
             if (try std.json.Cursor.as_f64(field.value))!=.Ok(0.0){fail .GreedyOnly}
         } else if key=="top_p" {
@@ -72,7 +75,7 @@ pub fn parse(bytes:[u8])->altra.local_http.Generation fails {RequestError} {
     }
     if !model{fail .ModelRequired}
     let .Some(prompt)=ids else{fail .RawPromptRequired}
-    altra.local_http.Generation{prompt:move prompt,steps}
+    CompletionRequest{prompt:move prompt,steps,stream:streaming}
 }
 pub fn error(status:u64,code:str,message:str,param:Option<str>)->altra.local_http.Reply {
     let typ=if status==401{"authentication_error"}else if status>=500{"server_error"}else{"invalid_request_error"}
@@ -104,7 +107,7 @@ pub fn request_error(e:RequestError)->altra.local_http.Reply {
         .ModelNotFound=>error(404,"model_not_found","Requested model is not served by this instance.",.Some("model"))
         .RawPromptRequired=>error(400,"raw_token_prompt_required","prompt must be one nonempty array of 0..31999 integer token IDs (maximum 64).",.Some("prompt"))
         .InvalidMaxTokens=>error(400,"max_tokens_out_of_range","max_tokens must be an integer from 1 through 16.",.Some("max_tokens"))
-        .StreamingUnsupported=>error(400,"streaming_unsupported","This local endpoint does not stream. Use stream=false.",.Some("stream"))
+        .InvalidStream=>error(400,"invalid_stream_parameter","stream must be a Boolean.",.Some("stream"))
         .GreedyOnly=>error(400,"greedy_only","Supported controls: temperature=0, top_p=1, and zero penalties.",.None)
         .SingleChoiceOnly=>error(400,"single_choice_only","Only n=1 is implemented.",.Some("n"))
         .EchoUnsupported=>error(400,"echo_unsupported","Only echo=false is implemented.",.Some("echo"))
@@ -146,7 +149,9 @@ test "OpenAI raw token subset validates strict parameters and defaults" {
         "{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"stop\":[\"END\"]}",
         "{\"model\":\"tinystories-llama-reference\",\"prompt\":[1]}{}"
     ]{assert (try parse(std.bytes.of_str(invalid))).is_err()}
-    assert (try parse(std.bytes.of_str("{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"stream\":true}"))) is .Err(.StreamingUnsupported)
+    assert parse(std.bytes.of_str("{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"stream\":true}"))?.stream
+    assert !x.stream&&!y.stream
+    assert (try parse(std.bytes.of_str("{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"stream\":1}"))) is .Err(.InvalidStream)
     assert (try parse(std.bytes.of_str("{\"model\":\"other\",\"prompt\":[1]}"))) is .Err(.ModelNotFound)
 }
 test "OpenAI whole output byte boundary validates UTF8 and JSON text" {

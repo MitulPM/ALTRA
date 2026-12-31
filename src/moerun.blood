@@ -259,26 +259,16 @@ pub fn open_header(path:str,header_cap:u64) -> Program
 priv const OFFICIAL_BYTES:u64=8868428480
 priv const OFFICIAL_SHA256:[u8;32]=[60,22,246,139,54,58,187,25,206,74,33,14,28,104,20,112,63,112,58,52,73,202,102,231,145,50,200,154,80,106,111,32]
 pub fn open_verified(path:str,header_cap:u64) -> Program
-    needs {std.sys.Fs,std.sys.Process} fails {RunError,std.sys.IoError,altra.moe.MoeError} {
+    needs {std.sys.Fs} fails {RunError,std.sys.IoError,altra.moe.MoeError} {
     let program=open_header(path,header_cap)?
     errdefer {close(move program)}
     if program.observed.len!=OFFICIAL_BYTES {fail RunError.UnverifiedModel}
-    // The independent system digest is the authority. The bounded native
-    // pass additionally binds the actual opened descriptor used for execution.
+    // The trusted official LFS SHA256 above is the independent authority.
+    // A single native full scan hashes the exact descriptor used for execution,
+    // avoiding a second path reopen and duplicate complete-model read.
     if (try std.sys.Fs.lstat(path))!=.Ok(program.observed) {fail RunError.FileChanged}
-    if altra.bench.hash_file(path)!=.Some("3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20") {fail RunError.UnverifiedModel}
-    if (try std.sys.Fs.lstat(path))!=.Ok(program.observed) {fail RunError.FileChanged}
-    let digest=std.crypto.Sha256.new()
-    let at:u64=0
-    while at<program.observed.len {
-        let size=std.num.min(4*1024*1024,program.observed.len-at)
-        let bytes=std.sys.Fs.read_exact_at(program.fd,at,size)?
-        if bytes.len()!=size {fail RunError.InvalidFile}
-        digest.update(bytes)
-        at+=size
-    }
-    if digest.finish()!=OFFICIAL_SHA256 {fail RunError.UnverifiedModel}
-    if std.sys.Fs.stat_fd(program.fd)?!=program.observed {fail RunError.FileChanged}
+    if altra.local_artifact.digest_fd(program.fd,program.observed)!=.Some(OFFICIAL_SHA256) {fail RunError.UnverifiedModel}
+    if std.sys.Fs.stat_fd(program.fd)?!=program.observed || (try std.sys.Fs.lstat(path))!=.Ok(program.observed) {fail RunError.FileChanged}
     program.verified=true
     move program
 }

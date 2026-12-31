@@ -63,4 +63,9 @@ jobs:
           cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"
           python3 tests/verify_local_http.py "$bin" "$model"
           python3 tests/verify_cancel.py --binary "$bin" --model "$model" --output "$RUNNER_TEMP/cancel.json"
-# Explicitly does not call x64-only packaging scripts or assert OpenCL/device support.
+          python3 tests/verify_package.py --package-script scripts/package-linux.sh --binary "$bin" --model "$model" --output "$RUNNER_TEMP/package.json"
+          for kind in shared static; do
+            bash scripts/build-c-abi-linux.sh "$RUNNER_TEMP/altra-arm-abi-$kind" "$kind"
+            bash scripts/verify-c-abi-linux.sh "$RUNNER_TEMP/altra-arm-abi-$kind" "$model"
+          done
+# No OpenCL/device or other platform support inferred.

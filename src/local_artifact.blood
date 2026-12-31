@@ -9,22 +9,33 @@ pub fn valid_sha(text:str)->bool{
     true
 }
 pub struct Fingerprint {pub sha256:str,pub bytes:u64}
-pub fn fingerprint(path:str)->Option<Fingerprint> needs {std.sys.Fs} {
-    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
-    defer{std.sys.Fs.close_quiet(move fd)}
-    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
-    if st.kind!=.File||st.len==0{return .None}
+// Hash the exact descriptor already admitted by the caller. The caller
+// checks the named path against this same snapshot before/after when a
+// stable pathname is part of its identity contract.
+pub fn digest_fd(fd:std.os.Fd,st:std.sys.Stat)->Option<[u8;32]> needs {std.sys.Fs} {
+    if st.kind!=.File||st.len==0||(try std.sys.Fs.stat_fd(fd))!=.Ok(st){return .None}
     let sha=std.crypto.Sha256.new()
     let pos:u64=0
     while pos<st.len{
         if std.tasks.scope_cancelled(){return .None}
         let chunk=std.num.min(st.len-pos,1024*1024)
         let .Ok(buf)=try std.sys.Fs.read_exact_at(fd,pos,chunk) else{return .None}
+        if buf.len()!=chunk{return .None}
         sha.update(buf)
         pos+=chunk
     }
-    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
-    .Some(Fingerprint{sha256:std.enc.hex_str(sha.finish()),bytes:st.len})
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st){return .None}
+    .Some(sha.finish())
+}
+
+pub fn fingerprint(path:str)->Option<Fingerprint> needs {std.sys.Fs} {
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Some(sha)=digest_fd(fd,st) else{return .None}
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(Fingerprint{sha256:std.enc.hex_str(sha),bytes:st.len})
 }
 pub fn verify(path:str,expected:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     if !valid_sha(expected){std.sys.Stdio.eprintln("Expected a trusted lowercase SHA-256 digest.");return 2}
@@ -44,5 +55,25 @@ test "native file fingerprint matches known digest and rejects invalid expected 
         assert f.bytes==3
         assert valid_sha(f.sha256)
         assert !valid_sha("bad")
+    }
+}
+
+test "retained descriptor hashing uses bounded complete file and rejects stale snapshot or symlink" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.with_prefix("altra-native-sha")?
+        defer {std.test.TempDir.close_quiet(move dir)}
+        let path=dir.join("artifact")?
+        let link=dir.join("link")?
+        let data=Vec.filled<u8>(1024*1024+33,165)
+        std.sys.Fs.write(path,data)?
+        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+        defer {std.sys.Fs.close_quiet(move fd)}
+        let st=std.sys.Fs.stat_fd(fd)?
+        let .Some(hash)=digest_fd(fd,st) else{assert false;return}
+        assert std.enc.hex_str(hash)=="261266347a2591ecff189c31ce70a8271850c8907f5aef27247a84f814d081dc"
+        std.sys.Fs.symlink(path,link)?
+        assert fingerprint(link).is_none()
+        std.sys.Fs.write(path,[99])?
+        assert digest_fd(fd,st).is_none()
     }
 }

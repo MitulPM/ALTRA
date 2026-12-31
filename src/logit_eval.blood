@@ -1,0 +1,92 @@
+namespace altra.logit_eval
+
+// Independent numerical evaluation of explicit, caller-aligned logits.
+// Never infers model/prompt/vocab alignment from a file's length.
+pub struct Metrics {
+    pub count:u64
+    pub a_top:u64
+    pub b_top:u64
+    pub max_absolute:f64
+    pub mse:f64
+    pub kl_a_to_b:f64
+    pub kl_b_to_a:f64
+    pub cosine:Option<f64>
+}
+pub fn compare(a:[f64],b:[f64])->Option<Metrics>{
+    if a.len()==0||a.len()!=b.len()||a.len()>262144{return .None}
+    let ai:u64=0;let bi:u64=0
+    let ab:f64=0.0;let aa:f64=0.0;let bb:f64=0.0
+    let squared:f64=0.0;let max_err:f64=0.0
+    for i in 0..a.len(){
+        let x=a[i];let y=b[i]
+        // A generous finite logit bound avoids overflow in squared metrics.
+        if !std.f64.is_finite(x)||!std.f64.is_finite(y)||std.f64.abs(x)>1000000000.0||std.f64.abs(y)>1000000000.0{return .None}
+        if x>a[ai]{ai=i};if y>b[bi]{bi=i}
+        let d=x-y
+        max_err=std.num.max(max_err,std.f64.abs(d))
+        squared+=d*d;ab+=x*y;aa+=x*x;bb+=y*y
+    }
+    let sa:f64=0.0;let sb:f64=0.0
+    for i in 0..a.len(){sa+=std.f64.exp(a[i]-a[ai]);sb+=std.f64.exp(b[i]-b[bi])}
+    if sa<=0.0||sb<=0.0||!std.f64.is_finite(sa)||!std.f64.is_finite(sb){return .None}
+    let za=std.f64.ln(sa);let zb=std.f64.ln(sb)
+    let pab:f64=0.0;let qba:f64=0.0
+    for i in 0..a.len(){
+        let lp=a[i]-a[ai]-za;let lq=b[i]-b[bi]-zb
+        let p=std.f64.exp(lp);let q=std.f64.exp(lq)
+        pab+=p*(lp-lq);qba+=q*(lq-lp)
+    }
+    // Roundoff may be very slightly negative for equal distributions;
+    // materially negative values indicate a failed numeric contract.
+    if pab< -0.000000001||qba< -0.000000001||!std.f64.is_finite(pab)||!std.f64.is_finite(qba){return .None}
+    let cos:Option<f64>=if aa==0.0||bb==0.0{.None}else{.Some(ab/(std.f64.sqrt(aa)*std.f64.sqrt(bb)))}
+    .Some(Metrics{count:a.len(),a_top:ai,b_top:bi,max_absolute:max_err,mse:squared/a.len().to_f64(),kl_a_to_b:std.num.max(0.0,pab),kl_b_to_a:std.num.max(0.0,qba),cosine:cos})
+}
+
+pub fn parse(text:str,expected:u64)->Option<Vec<f64>>{
+    if text.len()>16*1024*1024||expected==0||expected>262144{return .None}
+    let rows=Vec.with_capacity<f64>(expected)
+    for line in text.lines(){
+        let s=line.trim()
+        if s.is_empty(){continue}
+        // Exact sequential token index and one value; no reordered/duplicate
+        // or missing token positions, no extra JSON or arbitrary fields.
+        let p=s.split(" ")
+        if p.len()!=2||rows.len()>=expected{return .None}
+        let .Some(id):Option<u64>=try std.num.parse_u64(p[0]) else{return .None}
+        let .Some(value):Option<f64>=try std.num.parse_f64(p[1]) else{return .None}
+        if id!=rows.len()||!std.f64.is_finite(value){return .None}
+        rows.push(value)
+    }
+    if rows.len()!=expected{return .None}
+    .Some(rows)
+}
+priv fn read(path:str,n:u64)->Option<Vec<f64>> needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>16*1024*1024{return .None}
+    let .Ok(bytes)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(text)=try std.bytes.to_str(bytes) else{return .None}
+    parse(text,n)
+}
+pub fn run(a:str,b:str,expected:u64)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if expected==0||expected>262144{return 2}
+    let .Some(x)=read(a,expected) else{return 2}
+    let .Some(y)=read(b,expected) else{return 2}
+    let .Some(m)=compare(x,y) else{return 2}
+    let cosine=if m.cosine is .Some(v){"${v}"}else{"null"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"count\":${m.count},\"alignment\":\"caller-asserted-same-vocabulary-and-position\",\"argmax_a\":${m.a_top},\"argmax_b\":${m.b_top},\"max_absolute\":${m.max_absolute},\"mse\":${m.mse},\"kl_a_to_b\":${m.kl_a_to_b},\"kl_b_to_a\":${m.kl_b_to_a},\"cosine\":${cosine},\"quality_gate_passed\":false}\n")?
+    0
+}
+test "logit evaluation has stable equal and divergent distributions"{
+    let .Some(a)=compare([1.0f64,2.0,3.0],[1.0f64,2.0,3.0]) else{assert false;return}
+    assert a.a_top==2&&a.b_top==2&&a.mse==0.0&&a.kl_a_to_b==0.0&&a.kl_b_to_a==0.0
+    let .Some(b)=compare([10000.0f64,9999.0],[-10000.0f64,-9999.0]) else{assert false;return}
+    assert b.a_top==0&&b.b_top==1&&b.kl_a_to_b>0.4&&b.kl_b_to_a>0.4
+    assert compare([1.0f64],[]).is_none()
+    assert parse("0 1.0\n1 -2.0\n",2).is_some()
+    assert parse("0 1.0\n0 2.0",2).is_none()
+    assert parse("0 1.0\n1 2.0\n2 3.0",2).is_none()
+}

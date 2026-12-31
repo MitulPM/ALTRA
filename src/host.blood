@@ -225,11 +225,25 @@ pub fn parse_cpu_budget(text: str) -> CpuBudget {
     out
 }
 
+// Missing platform observers must not infer capacity from unrelated files,
+// default values or a cross-compiled target's CPU count.
+priv fn unavailable(now:u64)->HardwareProfile {
+    HardwareProfile {
+        schema_version:1,captured_ns:now,cpu_model:.None,cpu_flags_first_processor:.None,
+        logical_cpus:.None,cpu_quota_us:.None,cpu_period_us:.None,cpu_quota_unlimited:.None,
+        host_memory:MemoryObservation {total_bytes:.None,available_bytes:.None,swap_total_bytes:.None,swap_free_bytes:.None},
+        cgroup_root_limit_bytes:.None,cgroup_root_memory_unlimited:.None,cgroup_root_current_bytes:.None,
+        available_ram_upper_bound_bytes:.None,gpu_nodes:[],dev_listing_read:false,
+        thermal_zones:[],thermal_listing_read:false,on_ac:.None
+    }
+}
+
 /// Read-only profile. GPU nodes are presence evidence, never a qualified backend.
 /// cgroup root counters only when self identifies the root; nested/unknown cgroups
 /// are not guessed. Observed host RAM remains only an upper bound, never authorization.
 pub fn discover() -> HardwareProfile needs { std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
+    if !std.os.linux(){return unavailable(now)}
     let cpuinfo = read_text_optional("/proc/cpuinfo") ?? ""
     let memory = parse_meminfo(read_text_optional("/proc/meminfo") ?? "")
     let limit: Option<u64> = .None
@@ -267,8 +281,8 @@ pub fn discover() -> HardwareProfile needs { std.sys.Fs, std.sys.Clock } {
     HardwareProfile {
         schema_version: 1
         captured_ns: now
-        cpu_model: field_value(cpuinfo, "model name")
-        cpu_flags_first_processor: field_value(cpuinfo, "flags")
+        cpu_model: if field_value(cpuinfo,"model name") is .Some(v){.Some(v)}else{field_value(cpuinfo,"Hardware")}
+        cpu_flags_first_processor: if field_value(cpuinfo,"flags") is .Some(v){.Some(v)}else{field_value(cpuinfo,"Features")}
         logical_cpus: cpus
         cpu_quota_us: quota_us
         cpu_period_us: period_us
@@ -430,4 +444,13 @@ test "energy counter wrap requires qualified continuity and one-wrap evidence" {
     assert energy_delta_uj(90, 7, 100, false, true) == .None
     assert energy_delta_uj(90, 7, 100, true, false) == .None
     assert energy_delta_uj(100, 7, 100, true, true) == .None
+}
+
+
+test "unsupported host observer has no fabricated resource capacity or GPU evidence" {
+    let p=unavailable(17)
+    assert p.captured_ns==17 && p.logical_cpus.is_none()
+    assert p.host_memory.total_bytes.is_none() && p.available_ram_upper_bound_bytes.is_none()
+    assert !p.dev_listing_read && p.gpu_nodes.len()==0 && !p.thermal_listing_read && p.thermal_zones.len()==0
+    assert p.on_ac.is_none() && p.cpu_flags_first_processor.is_none()
 }

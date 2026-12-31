@@ -1,7 +1,7 @@
 namespace altra.identity_cli
 // Explicit local model identity command. No model paths/prompts logged by
-// generation; this invocation hashes the operator-chosen file via system SHA.
-pub fn run(path:str)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+// generation; this invocation hashes the exact operator-chosen retained FD natively.
+pub fn run(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
     let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
     defer {std.sys.Fs.close_quiet(move fd)}
     let before=std.sys.Fs.stat_fd(fd)?
@@ -11,7 +11,9 @@ pub fn run(path:str)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails 
     let .Ok(h)=altra.gguf.inspect_header(prefix,before.len) else{return 2}
     let parse_ns=std.perf.now_ns()-start
     let hash_start=std.perf.now_ns()
-    let .Some(digest)=altra.bench.hash_file(path) else{return 2}
+    if std.sys.Fs.lstat(path)?!=before{return 2}
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,before) else{return 2}
+    let digest=std.enc.hex_str(hash)
     let hash_ns=std.perf.now_ns()-hash_start
     if std.sys.Fs.stat_fd(fd)?!=before || std.sys.Fs.lstat(path)?!=before{return 2}
     let arch=if (altra.gguf.metadata_string(prefix,h,"general.architecture")) is .Ok(a){a}else{"unknown"}
@@ -20,6 +22,6 @@ pub fn run(path:str)->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails 
        else if digest=="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"{"TinyStories reference checkpoint"}
        else{"Unknown artifact provenance; no automatic trust"}
     let template=if (altra.gguf.metadata_string(prefix,h,"tokenizer.chat_template")) is .Ok(t) {std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(t)))}else{"none"}
-    std.sys.Stdio.write_out("ALTRA model identity schema=1 sha256=${digest}; bytes=${before.len}; GGUF=${h.version}; architecture=${arch}; tensors=${h.tensor_count}; parse_ns=${parse_ns}; system_hash_ns=${hash_ns}; template_sha256=${template}\nsource=${source}\n")?
+    std.sys.Stdio.write_out("ALTRA model identity schema=1 sha256=${digest}; bytes=${before.len}; GGUF=${h.version}; architecture=${arch}; tensors=${h.tensor_count}; parse_ns=${parse_ns}; hash_ns=${hash_ns}; hash_method=blood-native-fd-sha256; template_sha256=${template}\nsource=${source}\n")?
     0
 }

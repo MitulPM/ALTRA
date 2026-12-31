@@ -143,3 +143,37 @@ Trace counts: I=69, G=37, C=6, P=0.
 | [16-thermal-power-optimization.md](specs/16-thermal-power-optimization.md) | 127305742a3ea4267390a5cea829d937e9be8f4810b8ad6d7253eaa555cda95b |
 | [17-runtime-reliability-distribution.md](specs/17-runtime-reliability-distribution.md) | e3b50aeb9dd2a60d910b331e79138d0f4d421efe375336e1a4a3d8d5d1ac6ba4 |
 | [18-integrated-performance-qualification.md](specs/18-integrated-performance-qualification.md) | 3186ed35da12dea4384f65af968931954c7353fc61bf33bd919fa98b64f49867 |
+
+## Post-v8 qualification progress (sprints 06–09)
+
+The frozen 18 specifications and original manifest do not change. The I/G/C
+counts describe the original source-scope trace. New narrow evidence may
+satisfy part of a G/C row, but does not silently close its broader acceptance:
+
+- S01-AC03 / S04-AC06 / S06-AC03 / S18-AC04: exact raw frozen TinyStories
+  15/15 and dense LFM 10/10 measured comparator pairs on the **explicit**
+  arithmetic variants passed. Original modes and failures retained, timing
+  boundaries remain unmatched. Full routed MoE and broad competitors still open.
+- S12-AC05/06: actual host read + foreground overlap, bounded one-stage worker
+  and exact rows on both small/official dense models. Warm OS cache, no
+  physical SSD or GPU overlap proof, default stays synchronous.
+- S14-AC06: actual Q4 KV trial changed the greedy token; Q8 matched one
+  case only. Exact default stays F32. No precision promotion.
+- S15-AC02: actual serial stochastic draft/target accept and reject path
+  with exhaustive finite-law fixtures. Grouped stochastic acceleration,
+  target distribution-quality qualification and MTP remain conditional.
+- S17/S18 CPU: real pinned TinyStories native tests, installed archive and
+  cancellation/restart on Linux x64; actual ARM64 source/CPU/HTTP/cancel
+  CI passed. Mac/Windows IR generation is compile-only. Physical GPU,
+  laptop sustained/thermal/energy, full-context/task and speed comparison
+  remain open.
+- Full official MoE: an explicit one-shot hosted qualification workflow is
+  prepared to acquire the exact pinned official file only in a disposable
+  public-standard Linux runner if storage permits. No model weights are
+  uploaded to the repo or released. Run outcome must be recorded separately;
+  workflow definition is not a pass.
+
+See the [expanded sprint 01](expansion/SPRINT-01.md),
+[02](expansion/SPRINT-02.md), [03](expansion/SPRINT-03.md) and
+[04](expansion/SPRINT-04.md) evidence; expanded requirements are separately
+tracked in [ACCEPTANCE.md](expansion/ACCEPTANCE.md).

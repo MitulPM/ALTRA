@@ -29,16 +29,21 @@ Usage:
   altra doctor [--json [--model <path>]]
   altra plan <model.gguf> <context>
   altra tokenize-model <model.gguf> <prompt>
+  altra smol-tokenize <model.gguf> <model|bos|no-bos> <text>
+  altra smol-token-count <model.gguf> <model|bos|no-bos> <text>
+  altra smol-tokenize-batch <model.gguf> <model|bos|no-bos> <texts...>
+  altra smol-detokenize <model.gguf> <skip|include> <IDs...>
   altra detokenize <model.gguf> <token IDs...>
   altra constrain-ids <tiny|lfm> <model> <JSON token alternatives> -- <prompt IDs...>
   altra constrain-json <TinyStories model> <boolean|string-enum JSON schema> -- <prompt IDs...>
+  altra logit-compare <reference logits> <candidate logits> <vocabulary-size>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
   altra sample-ids <tiny|lfm> <model> <steps> <options and IDs...> (see sample-ids-help)
   altra config-example <exact|fast|quiet>
   altra config-save <exact|fast|quiet> <new .altra-profile>
   altra config-show <profile>
   altra config-clone <profile> <new .altra-profile>
-  altra generate [--config <profile>] --model <path> --max-tokens <n> [--context <n>] [--threads <n>] [--mode scalar|fast|fused|q8a|compat] --ids <IDs...>
+  altra generate [--config <profile>] --model <path> --max-tokens <n> [--context <n>] [--threads <n>] [--mode scalar|fast|fused|q8a|compat|q8zen4] --ids <IDs...>
   altra profile
   altra telemetry
   altra storage-profile <path> <block-bytes> <repeats>
@@ -486,8 +491,7 @@ priv fn lfm_profile_run(path:str,steps:u64,requested:u64,ids:[str]) -> u8
         logits=altra.lfm.step_compiled(program,mut state,next,true,workers)?
     }
     let elapsed=std.perf.now_ns()-start
-    let st:Option<str>=try std.sys.Fs.read_text("/proc/self/status")
-    let peak=altra.host.parse_proc_kib(st ?? "","VmHWM")
+    let peak=altra.telemetry.memory().peak_rss_bytes
     let peak_text=if peak is .Some(bytes) {"$bytes"} else {"unknown"}
     std.sys.Stdio.write_out("ALTRA phase-profile schema=1 mode=cpu-simd worker_cap=${workers} process_peak_rss_bytes=${peak_text} setup_ns=${setup} prefill_ns=${prefill} first_token_ready_ns=${first} end_to_end_in_process_ns=${elapsed} prompt_count=${tokens.len()} output_count=${outputs.len()}\n")?
     for i in 0..decode_ns.len(){std.sys.Stdio.write_out("decode_token_index=${i+1} elapsed_ns=${decode_ns[i]}\n")?}
@@ -602,7 +606,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             std.sys.Stdio.write_out("${version_text()}\n")?
             return 0
         }
-        if args[0]=="serve-local" && args.len()==4{return altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}
+        if args[0]=="serve-local" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0] == "status" {
             std.sys.Stdio.write_out(readiness_text())?
             return 0
@@ -620,12 +624,15 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="quant-row" && args.len()==4{return altra.quant_cli.row_probe(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
         if args[0]=="model-info" && args.len()==2{return altra.unified.info(args[1])?}
         if args[0]=="plan" && args.len()==3{return altra.unified.plan(args[1],std.num.parse_u64(args[2])??0)?}
+        if (args[0]=="smol-tokenize" || args[0]=="smol-token-count" || args[0]=="smol-tokenize-batch") && args.len()>=4 {return altra.smoltokenizer_cli.encode(args[1],args[2],args[3..args.len()],args[0]=="smol-token-count",args[0]=="smol-tokenize-batch")?}
+        if args[0]=="smol-detokenize" && args.len()>=3{return altra.smoltokenizer_cli.decode(args[1],args[2],args[3..args.len()])?}
         if args[0]=="tokenize-model" && args.len()==3{return altra.unified.tokenize(args[1],args[2])?}
         if args[0]=="detokenize" && args.len()>=3{return altra.unified.detokenize(args[1],args[2..args.len()])?}
         if args[0]=="sample-ids-help" && args.len()==1{std.sys.Stdio.write_out(altra.sampling_cli.usage())?;return 0}
         if args[0]=="sample-ids" && args.len()>=6{return altra.sampling_cli.run(args[1],args[2],std.num.parse_u64(args[3]) ?? 0,args[4..args.len()])?}
         if args[0]=="constrain-ids" && args.len()>=6{return altra.constraint_cli.raw(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="constrain-json" && args.len()>=5{return altra.constraint_cli.json(args[1],args[2],args[3..args.len()])?}
+        if args[0]=="logit-compare" && args.len()==4{return altra.logit_eval.run(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="score" && args.len()>=4{return altra.scoring.run(args[1],args[2..args.len()])?}
         if args[0]=="config-save" && args.len()==3{return altra.profile_store.save_preset(args[1],args[2])?}
         if args[0]=="config-show" && args.len()==2{return altra.profile_store.show(args[1])?}

@@ -1,0 +1,78 @@
+namespace altra.openai_sse
+
+// Bounded UTF-8 accumulator: a token may contain only part of one scalar.
+// Complete prefix is emitted immediately, incomplete suffix (at most 3 B)
+// retained, malformed byte sequences fail closed. No replacement or replay.
+pub struct Utf8Pending {priv bytes:Vec<u8>}
+@derive(Copy,Eq)
+pub enum TextError {InvalidUtf8, TokenTooLarge, InvalidToken}
+pub fn new()->Utf8Pending {Utf8Pending{bytes:[]}}
+pub fn empty(p:Utf8Pending)->bool {p.bytes.len()==0}
+priv fn complete_prefix(data:[u8])->u64 fails {TextError} {
+    let pos:u64=0
+    while pos<data.len() {
+        let first=data[pos]
+        if first<128{pos+=1;continue}
+        let width:u64=if first>=194&&first<=223{2}else if first>=224&&first<=239{3}else if first>=240&&first<=244{4}else{fail .InvalidUtf8}
+        let available=std.num.min(width,data.len()-pos)
+        for i in 1..available {
+            let c=data[pos+i]
+            if c<128||c>191{fail .InvalidUtf8}
+            if i==1&&((first==224&&c<160)||(first==237&&c>159)||(first==240&&c<144)||(first==244&&c>143)){fail .InvalidUtf8}
+        }
+        if available<width{return pos}
+        pos+=width
+    }
+    pos
+}
+pub fn feed(mut p:Utf8Pending,bytes:[u8])->str fails {TextError} {
+    if bytes.len()>4096||p.bytes.len()>3{fail .TokenTooLarge}
+    let data=Vec.with_capacity<u8>(p.bytes.len()+bytes.len())
+    for x in p.bytes{data.push(x)}
+    for x in bytes{data.push(x)}
+    let boundary=complete_prefix(data)?
+    let .Ok(text)=try std.text.from_utf8_slice(data[0..boundary]) else{fail .InvalidUtf8}
+    p.bytes.clear()
+    for i in boundary..data.len(){p.bytes.push(data[i])}
+    text
+}
+pub fn feed_token(mut p:Utf8Pending,v:altra.tokenizer.Vocabulary,id:u64)->str fails {TextError} {
+    let .Ok(raw)=try altra.tokenizer.decode(v,[id]) else{fail .InvalidToken}
+    feed(mut p,raw.view_of())?
+}
+pub fn headers()->str{
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+}
+pub fn chunk(id:str,created:u64,text:str,finish:Option<str>)->str {
+    let reason=if finish is .Some(v){std.json.encode(v)}else{"null"}
+    "data: {\"id\":${std.json.encode(id)},\"object\":\"text_completion\",\"created\":${created},\"model\":${std.json.encode(altra.openai_subset.model_id())},\"choices\":[{\"text\":${std.json.encode(text)},\"index\":0,\"logprobs\":null,\"finish_reason\":${reason}}]}\n\n"
+}
+pub fn failure(reply:altra.local_http.Reply)->str {"data: ${reply.json}\n\n"}
+pub fn done()->str {"data: [DONE]\n\n"}
+test "SSE UTF8 token boundaries preserve scalar and reject invalid byte forms" {
+    let p=new()
+    assert feed(mut p,[65u8,226])?=="A"
+    assert !empty(p)
+    assert feed(mut p,[130u8])?==""
+    assert !empty(p)
+    assert feed(mut p,[172u8,66])?=="€B"&&empty(p)
+    assert feed(mut p,[240u8,159,153])?==""&&!empty(p)
+    assert (try feed(mut p,[65u8])) is .Err(.InvalidUtf8)
+    assert feed(mut p,[130u8])?=="🙂"&&empty(p)
+    for bytes in [[192u8,128],[237u8,160],[244u8,144],[128u8,128],[224u8,128]] {
+        assert (try feed(mut p,bytes)) is .Err(.InvalidUtf8)
+        assert empty(p)
+    }
+}
+test "SSE chunk encodes complete text, null finish, final reason and done separately" {
+    let frame=chunk("cmpl-test",42,"€\n\"",.None)
+    assert frame.starts_with("data: ")&&frame.ends_with("\n\n")
+    let raw=frame[6..frame.len()-2]
+    let d=std.json.Cursor.new(std.bytes.of_str(raw))
+    assert d.field("choices")?.index(0)?.field("text")?.as_str()?=="€\n\""
+    assert (try d.field("choices")?.index(0)?.field("finish_reason")?.as_null()).is_ok()
+    let end=chunk("cmpl-test",42,"",.Some("length"))
+    assert end.contains("\"finish_reason\":\"length\"")
+    assert done()=="data: [DONE]\n\n"
+    assert !headers().contains("Content-Length")&&headers().contains("Connection: close")
+}

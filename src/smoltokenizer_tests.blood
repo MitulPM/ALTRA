@@ -1,0 +1,67 @@
+namespace altra.lfmtokenizer
+
+test "smol tokenizer numbers are isolated before case-sensitive GPT2 contraction and whitespace rules" {
+    let text="I'm I'M 123!?\r\n\t a²b"
+    let pieces=smol_split(text)?
+    let expected:Vec<str>=["I","'m"," I","'","M"," ","1","2","3","!?","\r\n\t"," a","²","b"]
+    assert pieces.len()==expected.len()
+    for i in 0..pieces.len(){assert text[pieces[i].start..pieces[i].end]==expected[i]}
+    let text2="  １２３   café\u{00a0}世界"
+    let p2=smol_split(text2)?
+    let expected2:Vec<str>=["  ","１","２","３","  "," café","\u{00a0}","世界"]
+    assert p2.len()==expected2.len()
+    for i in 0..p2.len(){assert text2[p2[i].start..p2[i].end]==expected2[i]}
+}
+test "smol tokenizer uses ranked merges rather than LFM entire-piece short circuit" {
+    let values:Vec<str>=["a","b","ab","c","bc","<|bos|>","<|eos|>"]
+    let tok=build(move values,["b c"],[1,1,1,1,1,3,3],5,6,.None,false)?
+    let t=SmolTokenizer{inner:move tok}
+    let .Ok(encoded)=encode_smol(t,"ab",.Model) else{assert false;return}
+    assert encoded==[0,1]
+    let .Ok(abc)=encode_smol(t,"abc",.Force) else{assert false;return}
+    assert abc==[5,0,4]
+    let .Ok(n)=count_smol(t,"abc",.Force) else{assert false;return}
+    assert n==3
+    let .Ok(skip)=decode_smol(t,abc,false) else{assert false;return}
+    assert skip==[97,98,99]
+    let .Ok(include)=decode_smol(t,abc,true) else{assert false;return}
+    assert std.text.from_utf8(include)?=="<|bos|>abc"
+    assert encode_smol(t,"<|bos|>",.Model) is .Err(.UnsupportedSpecialText)
+    assert decode_smol(t,[99],false) is .Err(.InvalidToken)
+}
+test "smol tokenizer rejects unknown pretokenizer explicitly before BPE loading" {
+    let h=std.bytes.Bytes.new()
+    h.push_str("GGUF");h.push_u32_le(3);h.push_u64_le(0);h.push_u64_le(2)
+    for item in [("tokenizer.ggml.model","gpt2"),("tokenizer.ggml.pre","unknown")] {
+        h.push_u64_le(item.0.len());h.push_str(item.0);h.push_u32_le(8)
+        h.push_u64_le(item.1.len());h.push_str(item.1)
+    }
+    while h.len()%32!=0{h.push_byte(0)}
+    let .Ok(parsed)=altra.gguf.inspect(h.view_of()) else{assert false;return}
+    assert load_smol(h.view_of(),parsed) is .Err(.UnsupportedTokenizer)
+    assert load(h.view_of(),parsed) is .Err(.UnsupportedTokenizer)
+}
+test "smol tokenizer raw UTF8 boundaries, exact number facts and bounded pretoken" {
+    let .Ok(empty)=pretokenize_smol("") else{assert false;return}
+    assert empty.len()==0
+    let text="𐐀𐐨 𝟙𝟚𠀀🙂e\u{0301}"
+    let pieces=smol_split(text)?
+    let expected:Vec<str>=["𐐀𐐨"," ","𝟙","𝟚","𠀀","🙂","e","\u{0301}"]
+    assert pieces.len()==expected.len()
+    for i in 0..pieces.len(){assert text[pieces[i].start..pieces[i].end]==expected[i]}
+    let x=Vec.filled<u8>(1025,97)
+    assert pretokenize_smol(std.text.from_utf8(x)?) is .Err(.LimitExceeded)
+}
+test "smol tokenizer missing byte refuses all output and detokenizer preserves partial UTF8" {
+    let values:Vec<str>=["a","Ã","©","<|bos|>","<|eos|>"]
+    let tok=build(move values,[],[1,1,1,3,3],3,4,.None,false)?
+    let t=SmolTokenizer{inner:move tok}
+    // A successful initial token must not be returned when a later byte
+    // cannot be represented in the declared vocabulary.
+    assert encode_smol(t,"a!",.Force) is .Err(.MissingVocab)
+    let .Ok(left)=decode_smol(t,[1],false) else{assert false;return}
+    let .Ok(right)=decode_smol(t,[2],false) else{assert false;return}
+    let .Ok(both)=decode_smol(t,[1,2],false) else{assert false;return}
+    assert left==[195] && right==[169] && both==[195,169]
+    assert std.text.from_utf8(both)?=="é"
+}

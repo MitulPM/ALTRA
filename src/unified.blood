@@ -3,7 +3,7 @@ namespace altra.unified
 // Stable native entry points. Shape identification is NOT runtime approval;
 // old exact model validators still govern execution. No network or fallback.
 @derive(Copy, Eq)
-pub enum Family { Tiny, Dense, Moe, Unknown }
+pub enum Family { Tiny, Dense, Moe, LlamaExperimental, Unknown }
 
 pub struct Header {
     pub bytes: Vec<u8>
@@ -13,7 +13,7 @@ pub struct Header {
 }
 
 pub fn family_name(f:Family)->str {
-    match f {.Tiny=>"tinystories-llama-reference",.Dense=>"lfm2.5-dense-q8-reference",.Moe=>"lfm2-moe-pinned-q8",.Unknown=>"unsupported"}
+    match f {.Tiny=>"tinystories-llama-reference",.Dense=>"lfm2.5-dense-q8-reference",.Moe=>"lfm2-moe-pinned-q8",.LlamaExperimental=>"llama-dense-experimental",.Unknown=>"unsupported"}
 }
 
 pub fn classify(data:[u8],h:altra.gguf.ModelHeader)->Family {
@@ -28,6 +28,7 @@ pub fn classify(data:[u8],h:altra.gguf.ModelHeader)->Family {
     if arch=="lfm2moe" && h.tensor_count==256 &&
        altra.gguf.metadata_uint(data,h,"lfm2moe.embedding_length")==.Ok(2048) &&
        altra.gguf.metadata_uint(data,h,"lfm2moe.block_count")==.Ok(24){return .Moe}
+    if arch=="llama" {return .LlamaExperimental}
     .Unknown
 }
 
@@ -45,7 +46,7 @@ pub fn read_header(path:str)->Option<Header> needs {std.sys.Fs} {
 
 pub fn capabilities()->str {
     """
-{"schema":1,"engine":"ALTRA","registry":[{"family":"tinystories-llama-reference","operation":"cpu-raw","evidence":"real-source-reference","context_cap":128},{"family":"lfm2.5-dense-q8-reference","operation":"cpu-raw","evidence":"real-source-reference-comparator-gate-open","context_cap":8192},{"family":"lfm2-moe-pinned-q8","operation":"cpu-raw","evidence":"full-model-unqualified","context_cap":4096}],"formats":{"gguf":"v2-v3-little-endian-single-file-runtime; v3-big-endian-and-split-inspection-only","safetensors":"metadata-preflight-only"},"backends":{"cpu":"linux-x64-reference","opencl":"hardware-unqualified","cuda":"unsupported","metal":"unsupported","vulkan":"unsupported","rocm":"unsupported"},"quant_reference_row_decode_codes":32,"quant_reference_row_encode_codes":9,"native_http":"fixed-tiny-loopback-raw","constraints":"finite-token-grammar; tiny-boolean-and-string-enum","catalog":"native-offline-reference-only","profile_persistence":"explicit-private-no-replace","generic_llama":"experimental-gqa-cpu-real-smollm-output-comparator-unqualified","gguf_write":"native-le-split-merge","openai_completion_wire_subset":"pinned TinyStories raw greedy nonstream","openai_compatible":false,"anthropic_compatible":false,"universal_model_compatibility":false,"network_fallback":false}
+{"schema":1,"engine":"ALTRA","registry":[{"family":"tinystories-llama-reference","operation":"cpu-raw","evidence":"real-source-reference","context_cap":128},{"family":"lfm2.5-dense-q8-reference","operation":"cpu-raw","evidence":"real-source-reference-comparator-gate-open","context_cap":8192},{"family":"lfm2-moe-pinned-q8","operation":"cpu-raw","evidence":"full-model-unqualified","context_cap":4096}],"formats":{"gguf":"v2-v3-little-endian-single-file-runtime; v3-big-endian-and-split-inspection-only","safetensors":"metadata-preflight-only"},"backends":{"cpu":"linux-x64-and-arm64-reference-witnesses","opencl":"hardware-unqualified","cuda":"unsupported","metal":"unsupported","vulkan":"unsupported","rocm":"unsupported"},"quant_reference_row_decode_codes":32,"quant_reference_row_encode_codes":9,"native_http":"fixed-tiny-loopback-raw","constraints":"finite-token-grammar; tiny-boolean-and-string-enum","catalog":"native-offline-reference-only","profile_persistence":"explicit-private-no-replace","generic_llama":"experimental-gqa-cpu-real-smollm-output-comparator-unqualified","gguf_write":"native-le-split-merge","openai_completion_wire_subset":"pinned TinyStories raw greedy nonstream and true SSE","openai_compatible":false,"anthropic_compatible":false,"universal_model_compatibility":false,"network_fallback":false}
 """
 }
 
@@ -58,7 +59,7 @@ pub fn info(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoErro
 }
 
 @derive(Copy,Eq)
-pub enum Mode { Scalar, Fast, Fused, Q8Activation, Compat }
+pub enum Mode { Scalar, Fast, Fused, Q8Activation, Compat, Q8Zen4 }
 pub struct Config {
     pub model:str
     pub steps:u64
@@ -83,7 +84,7 @@ pub fn parse(raw:[str])->Option<Config> {
             while i<raw.len(){
                 if ids.len()>=8192{return .None}
                 let .Some(id):Option<u64>=try std.num.parse_u64(raw[i]) else{return .None}
-                if id>=128000{return .None}
+                if id>=262144{return .None}
                 ids.push(id);i+=1
             }
         } else {
@@ -94,7 +95,7 @@ pub fn parse(raw:[str])->Option<Config> {
             else if key=="--max-tokens" && steps.is_none() {let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>8192{return .None};steps=.Some(n)}
             else if key=="--context" && context.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>8192{return .None};context=.Some(n)}
             else if key=="--threads" && workers.is_none(){let .Some(n):Option<u64>=try std.num.parse_u64(item) else{return .None};if n==0||n>64{return .None};workers=.Some(n)}
-            else if key=="--mode" && mode.is_none(){mode=match item {"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"fused"=>.Some(.Fused),"q8a"=>.Some(.Q8Activation),"compat"=>.Some(.Compat),_=>return .None}}
+            else if key=="--mode" && mode.is_none(){mode=match item {"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"fused"=>.Some(.Fused),"q8a"=>.Some(.Q8Activation),"compat"=>.Some(.Compat),"q8zen4"=>.Some(.Q8Zen4),_=>return .None}}
             else{return .None}
         }
     }
@@ -133,7 +134,13 @@ pub fn fit(f:Family,model_bytes:u64,context:u64)->Option<Fit> {
 
 pub fn plan(path:str,context:u64)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError} {
     let .Some(h)=read_header(path) else{return 2}
-    let .Some(p)=fit(h.family,h.size,context) else{std.sys.Stdio.eprintln("No qualified shape/memory plan for requested context and model.");return 2}
+    let p:Fit=if h.family==.LlamaExperimental {
+        let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,context) else{std.sys.Stdio.eprintln("Experimental Llama graph preflight refused.");return 2}
+        Fit{state_bytes:f.state_bytes,workspace_bytes:f.scratch_bytes,headroom_bytes:256*1024*1024,total_bytes:h.size+f.workspace_bytes+256*1024*1024}
+    }else{
+        let .Some(f)=fit(h.family,h.size,context) else{std.sys.Stdio.eprintln("No qualified shape/memory plan for requested context and model.");return 2}
+        f
+    }
     let profile=altra.host.discover()
     let available=if profile.available_ram_upper_bound_bytes is .Some(b){"${b}"}else{"null"}
     let admissible=(profile.available_ram_upper_bound_bytes??0)>=p.total_bytes
@@ -149,6 +156,10 @@ pub fn tokenize(path:str,prompt:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails 
     } else if h.family==.Dense || h.family==.Moe {
         let .Ok(v)=altra.lfmtokenizer.load(h.bytes,h.model) else{return 2}
         let .Ok(n)=altra.lfmtokenizer.encode_unicode(v,prompt,true) else{return 2}
+        n
+    }else if h.family==.LlamaExperimental{
+        let .Ok(v)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return 2}
+        let .Ok(n)=altra.lfmtokenizer.encode_smol(v,prompt,.Model) else{return 2}
         n
     }else{return 2}
     for id in ids{std.sys.Stdio.write_out("${id}\n")?}
@@ -172,21 +183,33 @@ pub fn detokenize(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails
         let .Ok(v)=altra.lfmtokenizer.load(h.bytes,h.model) else{return 2}
         let .Ok(result)=altra.lfmtokenizer.decode_bytes(v,ids,false) else{return 2}
         std.sys.Stdio.write_out(result)?
+    }else if h.family==.LlamaExperimental{
+        let .Ok(v)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return 2}
+        let .Ok(result)=altra.lfmtokenizer.decode_smol(v,ids,false) else{return 2}
+        std.sys.Stdio.write_out(result)?
     }else{return 2}
     0
 }
 
 // CPU-only explicit policy. No silent unsupported flag, model or backend fallback.
 // Output IDs are written as real committed tokens; model bytes stay mapped once.
-pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
-    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError} {
+pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error} {
     let .Some(h)=read_header(config.model) else{return 2}
+    if h.family==.LlamaExperimental {
+        if config.workers!=1||config.mode==.Fused{return 2}
+        let raw=Vec.with_capacity<str>(config.ids.len())
+        for id in config.ids{raw.push("${id}")}
+        let mode=match config.mode {.Scalar=>"scalar",.Fast=>"fast",.Q8Activation=>"q8a",.Compat=>"q8compat",.Q8Zen4=>"q8zen4",.Fused=>return 2}
+        std.sys.Stdio.eprintln("Experimental metadata-driven Llama CPU path; model quality qualification is separate.")
+        return altra.llama_dense_cli.run(config.model,config.context,config.steps,mode,raw,false)?
+    }
     let .Some(p)=fit(h.family,h.size,config.context) else{return 2}
     let profile=altra.host.discover()
     if (profile.available_ram_upper_bound_bytes??0)<p.total_bytes {std.sys.Stdio.eprintln("Conservative memory admission refused.");return 2}
     let count=effective_workers(config.workers,profile)
     if h.family==.Tiny{
-        if config.mode==.Fused || config.mode==.Compat || config.workers!=1{return 2}
+        if config.mode==.Fused || config.mode==.Compat || config.mode==.Q8Zen4 || config.workers!=1{return 2}
         for id in config.ids{if id>=32000{return 2}}
         let map=altra.session.open(config.model,64*1024*1024,p.state_bytes+p.workspace_bytes)?
         defer{let _:Option<()>=try altra.session.close(move map)}
@@ -206,7 +229,8 @@ pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock
         }
         return 0
     }
-    if h.family!=.Dense||config.mode==.Q8Activation{return 2}
+    if h.family!=.Dense||config.mode==.Q8Activation||config.mode==.Q8Zen4{return 2}
+    for id in config.ids{if id>=128000{return 2}}
     if config.mode==.Compat&&(config.workers!=1||config.context>128){return 2}
     let map=altra.session.open(config.model,3*1024*1024*1024,p.state_bytes+p.workspace_bytes)?
     let program=altra.lfm.program_compile(move map)?
@@ -247,7 +271,7 @@ test "unified parser rejects missing duplicate unsafe and unknown options before
     assert parse(["--model","x","--max-tokens","2","--context","2","--ids","1"]).is_none()
     assert parse(["--model","x","--model","y","--max-tokens","2","--ids","1"]).is_none()
     assert parse(["--model","x","--max-tokens","2","--gpu","1","--ids","1"]).is_none()
-    assert parse(["--model","x","--max-tokens","2","--ids","1","129000"]).is_none()
+    assert parse(["--model","x","--max-tokens","2","--ids","1","262144"]).is_none()
     assert parse(["--model","x","--max-tokens","2","--threads","0","--ids","1"]).is_none()
 }
 test "fit estimates preserve context and reject unknown or excessive models" {

@@ -37,13 +37,15 @@ pub struct BenchmarkReport {
     pub fast_p95_ns: Option<u64>
 }
 
-pub fn absolute_path(path: str) -> bool {
-    if !path.starts_with("/") || path.len() > 4096 { return false }
+priv fn absolute_path_for(path:str,flavor:std.path.PathFlavor)->bool {
+    let absolute=if flavor==.Windows {std.path.is_fully_qualified_win(path)}else{std.path.is_abs_in(flavor,path)}
+    if !absolute || path.len() > 4096 { return false }
     for i in 0..path.len() {
         if path.byte(i) < 32 || path.byte(i) == 127 { return false }
     }
     true
 }
+pub fn absolute_path(path:str)->bool {absolute_path_for(path,std.path.host_flavor())}
 
 priv fn decimal_id(text: str, vocab: u64) -> Option<u64> {
     if text.len() == 0 || text.len() > 10 { return .None }
@@ -73,25 +75,9 @@ pub fn parse_tokens(bytes: [u8], steps: u64, vocab: u64, eos: u64) -> Option<Vec
     .Some(ids)
 }
 
-pub fn hash_file(path: str) -> Option<str> needs {std.sys.Fs, std.sys.Process} {
-    let before: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-    let .Some(st) = before else { return .None }
-    if st.kind != .File { return .None }
-    let cmd = std.sys.command("/usr/bin/sha256sum")
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, path)
-    std.sys.timeout(mut cmd, 120000000000)
-    let result: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 8192)
-    let .Some(output) = result else { return .None }
-    if output.status != (.Code {code: 0}) || output.truncated || output.timed_out || output.spawn.is_some() { return .None }
-    let after: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-    if after != before { return .None }
-    if output.stdout.len() < 66 { return .None }
-    let digest: Option<str> = try std.text.from_utf8_slice(output.stdout[0..64])
-    if digest is .Some(hex) {
-        let decoded: Option<Vec<u8>> = try std.enc.hex_decode_vec(hex)
-        if decoded.is_some() { return .Some(hex) }
-    }
+// Native descriptor-bound identity remains outside timed benchmark phases.
+pub fn hash_file(path:str)->Option<str> needs {std.sys.Fs} {
+    if altra.local_artifact.fingerprint(path) is .Some(v){return .Some(v.sha256.clone())}
     .None
 }
 
@@ -245,9 +231,13 @@ test "typed process timeout is not a launch failure" {
     assert error_kind(.NotFound) == .LaunchFailure
 }
 test "literal arguments and nearest rank summary" {
-    assert absolute_path("/tmp/a model;not shell")
-    assert !absolute_path("../model")
-    assert !absolute_path("/tmp/a\nb")
+    assert absolute_path_for("/tmp/a model;not shell",.Posix)
+    assert !absolute_path_for("../model",.Posix)
+    assert !absolute_path_for("/tmp/a\nb",.Posix)
+    assert absolute_path_for("C:/Users/local/model.gguf",.Windows)
+    assert !absolute_path_for("C:model.gguf",.Windows)
+    assert !absolute_path_for("/model.gguf",.Windows)
+    assert !absolute_path_for("C:/model\n.gguf",.Windows)
     assert percentile([90,20,60,30,40],50) == .Some(40)
     assert percentile([90,20,60,30,40],95) == .Some(90)
 }

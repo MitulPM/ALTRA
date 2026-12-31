@@ -16,8 +16,8 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C02-R4 | PARTIAL | TQ/Q1/Q2/MX/NVFP4/F8/PTQ row oracle from pinned b13368; fork namespace and actual models remain. |
 | C02-R5 | PARTIAL | Existing exact LFM tensor role checks and row codecs; no general mixed-model/GPU role matrix. |
 | C02-R6 | PARTIAL | Explicit q8a vs fp32, F32 KV default and experimental quant KV; broader compute/cache/backend types remain. |
-| C03-R1 | PARTIAL | unified candidate registry and metadata-driven Llama dense graph with checked roles/dims/GQA; broad registry and graph families incomplete. |
-| C03-R2 | PARTIAL | TinyStories, dense LFM, experimental real SmolLM/GQA with 4/6 exact comparator cases; full MoE and other families remain. |
+| C03-R1 | PARTIAL | Unified candidate registry and metadata-driven Llama dense graph, common generate/plan route and separate exact validators; broad architecture registry incomplete. |
+| C03-R2 | PARTIAL | TinyStories, dense LFM, experimental real SmolLM/GQA and explicit numerical modes; full MoE whole checkpoint and other families still open. |
 | C03-R3 | PARTIAL | Existing LFM MoE/shortconv/GQA and general dense Llama GQA/RoPE/SwiGLU; broader encoder, sparse/MLA/SSM family coverage incomplete. |
 | C03-R4 | PARTIAL | Exact selected dense/LFM roles plus native Llama tied/explicit output and GQA; broader numerical semantics incomplete. |
 | C03-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
@@ -34,11 +34,11 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C05-R4 | PARTIAL | Native LE split/merge preserved actual TinyStories artifact byte-for-byte and external payload comparison; metadata edit, auxiliary conversions and broader formats remain. |
 | C05-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C05-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C06-R1 | PARTIAL | Existing bounded Tiny tokenizer and specific LFM BPE; general families absent. |
-| C06-R2 | PARTIAL | Existing specific special-token semantics; no general policy/FIM. |
-| C06-R3 | PARTIAL | LFM Unicode 127 official cases; broader multilingual/other tokenizer families remain. |
+| C06-R1 | PARTIAL | Native Tiny and two exact GPT2/BPE variants (LFM and SmolLM), real reference ID parity; general WordPiece/unigram and arbitrary variants absent. |
+| C06-R2 | PARTIAL | Pinned BOS/EOS/PAD and model/force/omit Smol policy, explicit control token constraints; broader FIM/chat and special token policy incomplete. |
+| C06-R3 | PARTIAL | 116/116 admitted Smol multilingual/whitespace raw ID vectors and 47 byte roundtrips exact, four lossy upstream inputs deliberately refused; prior LFM 127/127, broader variants incomplete. |
 | C06-R4 | PARTIAL | detokenize and byte-safe sampled chunks; general UTF8 streaming not fully qualified. |
-| C06-R5 | PARTIAL | tokenize-model, detokenize, existing LFM chat tokens; no SDK/general template. |
+| C06-R5 | PARTIAL | Unified tokenize-model/detokenize; Smol batch/count/explicit policy, LFM chat tokenize; SDK/general templates missing. |
 | C06-R6 | PARTIAL | unified.read_header + header-only tokenization; generic provenance/cache contract incomplete. |
 | C07-R1 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C07-R2 | PARTIAL | Existing LFM native plain system/user/assistant template; tools and broader roles absent. |
@@ -58,12 +58,12 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C09-R4 | PARTIAL | existing explicit checkpoint/restore and page constraints; shift/sliding and full range missing. |
 | C09-R5 | PARTIAL | existing revision-bound snapshot/recovery with no default persistence; audited encryption/retention open. |
 | C09-R6 | PARTIAL | existing local restart parity, exact cache identity; full context lattice unqualified. |
-| C10-R1 | PARTIAL | Linux x64 native only; no other OS/architecture artifact acceptance. |
-| C10-R2 | PARTIAL | existing scalar/SIMD CPU; runtime full ISA ladder not qualified. |
-| C10-R3 | PARTIAL | existing read-only Linux host profile; NUMA/heterogeneous details not comprehensive. |
+| C10-R1 | PARTIAL | Actual Linux x64 and ARM64 CPU reference/native CI; Windows and macOS target IR only, no link/runtime acceptance. |
+| C10-R2 | PARTIAL | Linux explicit generic CPU build tested on capable host and optimized default remains; older CPUs/ISA runtime dispatch ladder not fully validated. |
+| C10-R3 | PARTIAL | Linux ARM Features and existing procfs quota/memory observations; other platform values explicitly unavailable, NUMA/heterogeneous incomplete. |
 | C10-R4 | PARTIAL | explicit thread request/clamp; separate phases/priority/affinity options incomplete. |
-| C10-R5 | PARTIAL | native verify-model streaming SHA; platform abstraction still Linux-centric. |
-| C10-R6 | PARTIAL | Linux package test only; cross-platform and >4GiB real installed validation incomplete. |
+| C10-R5 | PARTIAL | Native retained-FD SHA and guarded OS-specific probes/loader code, actual Windows/macOS IR generation only; trustworthy non-Linux admission/platform API semantics missing. |
+| C10-R6 | PARTIAL | Actual Linux x64 and ARM64 native smoke, Windows/macOS IR only; ARM installed ABI/package candidate, older ISA and full platform matrix incomplete. |
 | C11-R1 | PARTIAL | OpenCL native source only, no physical device; all other backends unimplemented. |
 | C11-R2 | PARTIAL | existing topology/CPU refusal and probe; real heterogeneous qualification open. |
 | C11-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
@@ -89,10 +89,10 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C14-R5 | PARTIAL | native CLI has no UI dependency; stable versioned complete command contract not yet. |
 | C14-R6 | PARTIAL | model-info, plan, verify-model and doctor; full exact backend resource checks open. |
 | C15-R1 | PARTIAL | Authenticated native raw health/models/capabilities and fixed exact Tiny /v1/models; no dynamic model selection or full readiness contract. |
-| C15-R2 | PARTIAL | Actual OpenAI-format raw-token non-stream completion subset for pinned Tiny; chat, SSE, normal text prompt and full API/SDK support absent. |
+| C15-R2 | PARTIAL | Actual raw-token OpenAI completion wire subset with genuine incremental SSE, disconnect cancellation and valid finish semantics for pinned Tiny only. Chat, general text and broad API/SDK support absent. |
 | C15-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C15-R4 | PARTIAL | Bounded native HTTP plus unsupported parameters, modified-artifact refusal, peer reset/recovery; inference deadline at boundaries, no streaming disconnect cancellation. |
-| C15-R5 | PARTIAL | Native raw and finite constrained JSON via CLI; no HTTP schema/streamed tool/reasoning integration. |
+| C15-R4 | PARTIAL | Native bounded auth/header/body/inference deadline, true incremental SSE peer disconnect and model-mutation error; full hard cancellation/concurrency/protocol scope incomplete. |
+| C15-R5 | PARTIAL | Actual Tiny streamed completion and finite constrained JSON/raw grammar CLI; service schema-constrained streaming/tools/reasoning absent. |
 | C15-R6 | PARTIAL | Versioned native custom /altra/v1 endpoints and local docs; NDJSON/Ollama/Kobold and OpenAPI absent. |
 | C16-R1 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C16-R2 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
@@ -107,7 +107,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C17-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C17-R6 | PARTIAL | Bounded serial HTTP limits and startup readiness, existing memory admission/recovery; no multi-model graceful drain/restart state. |
 | C18-R1 | PARTIAL | Native seven-export row codec/version/GGUF preflight C ABI v1, caller ownership and transactional outputs; model/context/sampler handles and lifecycle absent. |
-| C18-R2 | PARTIAL | Native BLOOD shared and static library, byte-identical generated header and actual independent C11 clients; cross-platform/full model ABI remain. |
+| C18-R2 | PARTIAL | Native BLOOD cdylib and generated C header + actual independent consumer; cross-platform and full model ABI remain. |
 | C18-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C18-R4 | PARTIAL | ABI row codecs/preflight and capability flags only; no batch inference/tokenizer/embedding/callback API. |
 | C18-R5 | PARTIAL | Version negotiation and small native row library; formal deprecation lifecycle and full SDK absent. |
@@ -132,7 +132,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C21-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C22-R1 | PARTIAL | existing pinned benchmark matrix and local internal ablations; full competitive hardware tests open. |
 | C22-R2 | PARTIAL | Native score teacher-forced rank/probability/PPL and Llama score IDs; full logit export and per-layer oracle broader comparisons incomplete. |
-| C22-R3 | PARTIAL | Native perplexity over explicit IDs; KLD/representative tasks/model quality suite incomplete. |
+| C22-R3 | PARTIAL | Native teacher-forced perplexity, bounded caller-aligned logit KL/MSE/cosine; real 512-token synthetic Smol workload only, task quality and broader contexts/model matrix incomplete. |
 | C22-R4 | PARTIAL | Existing phase/telemetry/transfer and power unknown semantics; real hardware/concurrency not qualified. |
 | C22-R5 | PARTIAL | Frozen comparator manifest exact raw token IDs and reproducibility; representative dataset/version coverage incomplete. |
 | C22-R6 | PARTIAL | Existing CLI tracing/calibration plus score/model-info/quant-row; full redacted export missing. |
@@ -148,16 +148,16 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C24-R4 | PARTIAL | existing explicit unknown and driver enumeration; broad error codes/diagnostics incomplete. |
 | C24-R5 | PARTIAL | existing exact identity/qualification; full profiling/multi-OS validation incomplete. |
 | C24-R6 | PARTIAL | Native doctor JSON and CLI memory/phase/status, explicit no physical GPU; UI and complete decision explanations open. |
-| C25-R1 | PARTIAL | existing Linux reproducible package archive from same binary; other artifacts incomplete. |
+| C25-R1 | PARTIAL | Linux x64 and ARM64 actual CPU reference, ARM package candidate; no signed artifacts or Windows/macOS packages. |
 | C25-R2 | PARTIAL | existing Linux build toolchain pinned; Windows/macOS packages absent. |
 | C25-R3 | PARTIAL | Only Linux local package; no platform manager or OCI acceptance. |
-| C25-R4 | PARTIAL | Linux minimal dependencies documented, doctor and explicit CPU path; other OS and ABI floor missing. |
+| C25-R4 | PARTIAL | Linux x64/ARM64 toolchain pins and actual reference tests; Windows/macOS ABI/driver/older ISA floor missing. |
 | C25-R5 | PARTIAL | Existing archive hash and same-built-binary packaging reproducibility; signed SBOM/update/rollback absent. |
 | C25-R6 | PARTIAL | Linux separate binary and native codec library, no Python/Node/model weights runtime; optional backend/platform distribution incomplete. |
 | C26-R1 | PARTIAL | capabilities JSON + v8 trace; complete per-model/device evidence registry not implemented. |
 | C26-R2 | PARTIAL | existing native tests and independent raw comparator witness; full real/hardware matrix missing. |
 | C26-R3 | PARTIAL | existing explicit actual vs synthetic distinction; release CI grid not complete. |
-| C26-R4 | PARTIAL | Actual Linux x64 GitHub Actions run green using pinned BLOOD, raw CPU fixture and local server/cancel/install smoke; other platform/physical/device/model matrix absent. |
+| C26-R4 | PARTIAL | Actual Linux x64 and ARM64 GitHub Actions run green with 300 native tests and real CPU model/reference operations; physical GPU, Mac/Win install and broader model/agent qualification missing. |
 | C26-R5 | PARTIAL | existing pinned manifests and SHA; candidate release promotion/certification missing. |
 | C26-R6 | PARTIAL | Research inventory pinned upstream and no implicit download; automation and tracking contract not implemented. |
 | C27-R1 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |

@@ -104,7 +104,7 @@ try:
     good={"model":MODEL_ID,"prompt":[1,9038,2501],"max_tokens":8}
     expect_error(port,"POST","/v1/completions",401,"invalid_api_key",good,auth=False)
     expect_error(port,"POST","/v1/completions",404,"model_not_found",dict(good,model="other"))
-    expect_error(port,"POST","/v1/completions",400,"streaming_unsupported",dict(good,stream=True))
+    expect_error(port,"POST","/v1/completions",400,"invalid_stream_parameter",dict(good,stream=1))
     expect_error(port,"POST","/v1/completions",400,"raw_token_prompt_required",dict(good,prompt="text"))
     expect_error(port,"POST","/v1/completions",400,"raw_token_prompt_required",dict(good,prompt=[[1],[2]]))
     expect_error(port,"POST","/v1/completions",400,"max_tokens_out_of_range",dict(good,max_tokens=17))
@@ -118,7 +118,7 @@ try:
     assert first["choices"]==second["choices"] and first["usage"]==second["usage"]
     out,err=p.communicate(timeout=20)
     assert p.returncode==0 and out==b"" and env["ALTRA_HTTP_TOKEN"].encode() not in err
-    print("18 actual authenticated connection checks; pinned model list, raw-token completion schema, direct native token/text parity, unique IDs, usage, strict bad input, explicit stream/chat/Responses/Anthropic refusals; clean exit")
+    print("18 actual authenticated connection checks; pinned model list, raw-token completion schema, direct native token/text parity, unique IDs, usage, strict bad input, invalid stream type/chat/Responses/Anthropic refusals; clean exit")
 finally:
     if p.poll() is None:p.kill();p.wait()
 
@@ -129,16 +129,18 @@ with tempfile.TemporaryDirectory(prefix="altra-openai-") as tmp:
     raw=bytearray(Path(model).read_bytes());raw[-1]^=1
     changed.write_bytes(raw)
     assert hashlib.sha256(raw).hexdigest()!=SHA
-    p,port=server_start(changed,3)
+    p,port=server_start(changed,4)
     try:
         status,res,_=request(port,"GET","/v1/models")
         assert status==200 and res=={"object":"list","data":[]}
         expect_error(port,"POST","/v1/completions",503,"model_unavailable",
             {"model":MODEL_ID,"prompt":[1],"max_tokens":1})
+        expect_error(port,"POST","/v1/completions",503,"model_unavailable",
+            {"model":MODEL_ID,"prompt":[1],"max_tokens":1,"stream":True})
         status,res,_=request(port,"POST","/altra/v1/generate",{"input_ids":[1],"max_tokens":1})
         assert status==200 and len(res["token_ids"])==1
         out,err=p.communicate(timeout=20)
         assert p.returncode==0 and out==b"" and env["ALTRA_HTTP_TOKEN"].encode() not in err
-        print("Disposable modified same-shape artifact: OpenAI list empty and completion refused; legacy raw route still works")
+        print("Disposable modified same-shape artifact: OpenAI list empty and both streaming/nonstream completion refused; legacy raw route still works")
     finally:
         if p.poll() is None:p.kill();p.wait()

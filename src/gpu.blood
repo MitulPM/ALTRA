@@ -1,6 +1,6 @@
 namespace altra.gpu
 
-/// Optional Linux x86-64 OpenCL ICD, never selected as a CPU fallback.
+/// Optional Linux OpenCL ICD (64-bit ABI), cross-platform GPU paths unqualified, never selected as a CPU fallback.
 pub extern service Loader {
     fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
     fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
@@ -37,6 +37,7 @@ pub extern service CL {
 
 @derive(Copy)
 pub enum State {
+    UnsupportedTarget
     LoaderMissing
     SymbolMissing
     NoPlatform
@@ -53,9 +54,20 @@ pub struct Probe {
     pub devices: u32
 }
 
+// Every POSIX loader primitive must be compile-time target gated, not
+// just dlopen. Windows IR may still emit unreachable-to-users cleanup
+// and symbol helpers; guards keep unsupported targets free of POSIX imports.
+priv fn loader_symbol(handle:u64,name:std.ffi.CStr)->u64 needs {Loader} {
+    if !std.os.linux(){return 0}
+    Loader.symbol(handle,name)
+}
+priv fn loader_close(handle:u64)->i32 needs {Loader} {
+    if !std.os.linux(){return -1}
+    Loader.close(handle)
+}
 priv fn inspect(handle: u64) -> Probe needs { Loader, CL } {
-    let platform_fn = Loader.symbol(handle, c"clGetPlatformIDs")
-    let device_fn = Loader.symbol(handle, c"clGetDeviceIDs")
+    let platform_fn = loader_symbol(handle, c"clGetPlatformIDs")
+    let device_fn = loader_symbol(handle, c"clGetDeviceIDs")
     if platform_fn == 0 || device_fn == 0 {
         return Probe { state: .SymbolMissing, platforms: 0, devices: 0 }
     }
@@ -97,12 +109,13 @@ priv fn inspect(handle: u64) -> Probe needs { Loader, CL } {
 }
 
 pub fn probe() -> Probe needs { Loader, CL } {
+    if !std.os.linux(){return Probe {state:.UnsupportedTarget,platforms:0,devices:0}}
     let handle = Loader.open(c"libOpenCL.so.1", 2)
     if handle == 0 {
         return Probe { state: .LoaderMissing, platforms: 0, devices: 0 }
     }
     let result = inspect(handle)
-    let closed = Loader.close(handle)
+    let closed = loader_close(handle)
     if closed != 0 {
         return Probe { state: .ApiError(closed), platforms: result.platforms, devices: result.devices }
     }
@@ -125,6 +138,7 @@ test "OpenCL discovery does not invent GPUs" {
 /// Checked reference GPU operation; GPU execution is never replaced by CPU work.
 @derive(Copy)
 pub enum KernelError {
+    UnsupportedTarget
     InvalidShape
     BudgetExceeded
     LoaderMissing
@@ -144,6 +158,13 @@ pub enum KernelError {
     UnsupportedFormat
 }
 
+priv fn open_checked()->u64 needs {Loader} fails {KernelError} {
+    if !std.os.linux(){fail .UnsupportedTarget}
+    let handle=Loader.open(c"libOpenCL.so.1",2)
+    if handle==0{fail .LoaderMissing}
+    handle
+}
+
 priv fn checked_status(code: i32) fails { KernelError } {
     if code != 0 { fail KernelError.Driver(code) }
 }
@@ -155,7 +176,7 @@ priv fn checked_handle(ptr: u64, status: i32) -> u64 fails { KernelError } {
 }
 
 priv fn get_symbol(handle: u64, name: std.ffi.CStr) -> u64 needs { Loader } fails { KernelError } {
-    let sym = Loader.symbol(handle, name)
+    let sym = loader_symbol(handle, name)
     if sym == 0 { fail KernelError.MissingSymbol }
     sym
 }
@@ -289,8 +310,7 @@ pub fn matvec_f32(weights: [f32], input: [f32], rows: u32, cols: u32, mut output
     }
     validate_finite(weights)?
     validate_finite(input)?
-    let handle = Loader.open(c"libOpenCL.so.1", 2)
-    if handle == 0 { fail KernelError.LoaderMissing }
+    let handle = open_checked()?
     defer close_native(handle)
     // Caller's output remains untouched if driver reports a failed submit.
     let staging = Vec.new<f32>()
@@ -302,7 +322,7 @@ pub fn matvec_f32(weights: [f32], input: [f32], rows: u32, cols: u32, mut output
 }
 
 priv fn close_native(handle: u64) needs { Loader } {
-    let _status = Loader.close(handle)
+    let _status = loader_close(handle)
 }
 
 test "GPU matvec never silently substitutes CPU work; native submit when driver exposes GPU" {
@@ -375,8 +395,7 @@ pub fn matvec_q8_0(weights: [u8], input: [f32], rows: u32, cols: u32, mut output
     if device_bytes + staging_bytes > budget_bytes || device_bytes + staging_bytes > 536870912 {
         fail KernelError.BudgetExceeded
     }
-    let handle = Loader.open(c"libOpenCL.so.1", 2)
-    if handle == 0 { fail KernelError.LoaderMissing }
+    let handle = open_checked()?
     defer close_native(handle)
     let stage = Vec.new<f32>()
     for _ in 0..output.len() { stage.push(0.0) }
@@ -399,8 +418,7 @@ pub fn partitioned_q8_0(weights: [u8], input: [f32], rows: u32, cols: u32, gpu_r
     if device_bytes + stage_bytes > budget_bytes || device_bytes + stage_bytes > 536870912 {
         fail KernelError.BudgetExceeded
     }
-    let handle = Loader.open(c"libOpenCL.so.1", 2)
-    if handle == 0 { fail KernelError.LoaderMissing }
+    let handle = open_checked()?
     defer close_native(handle)
     let all = Vec.new<f32>()
     for _ in 0..output.len() { all.push(0.0) }
@@ -571,8 +589,7 @@ priv fn open_packed_session_on(weights:[u8],rows:u32,cols:u32,format:u32,budget_
     if device_bytes+obytes > budget_bytes || device_bytes+obytes > 536870912 {
         fail KernelError.BudgetExceeded
     }
-    let loader = Loader.open(c"libOpenCL.so.1", 2)
-    if loader == 0 { fail KernelError.LoaderMissing }
+    let loader = open_checked()?
     errdefer close_native(loader)
     let device = first_gpu(loader)?
     if expected_device.is_some() && expected_device!=.Some(device) {fail KernelError.StaleGeneration}
@@ -729,7 +746,7 @@ pub fn close_q8_session(move session: Q8Session) needs { Loader, CL } fails { Ke
         CL.release(free_program, program),
         CL.release(free_queue, queue),
         CL.release(free_context, context),
-        Loader.close(loader)
+        loader_close(loader)
     ]
     for rc in statuses {
         if first == 0 && rc != 0 { first = rc }
@@ -863,8 +880,7 @@ pub struct DeviceLimits {
 }
 
 pub fn q8_device_limits() -> DeviceLimits needs { Loader, CL } fails { KernelError } {
-    let loader = Loader.open(c"libOpenCL.so.1", 2)
-    if loader == 0 { fail KernelError.LoaderMissing }
+    let loader = open_checked()?
     defer close_native(loader)
     let device = first_gpu(loader)?
     let info = get_symbol(loader, c"clGetDeviceInfo")?
@@ -1092,8 +1108,7 @@ priv fn info_bool(fp: u64, dev: u64, key: u32) -> Result<bool, InfoError> needs 
 /// reference executor. The raw unified-memory flag is not inferred UMA
 /// topology, available memory, or proof of simultaneous host/device access.
 pub fn describe_first_gpu() -> DeviceDescriptor needs { Loader, CL } fails { KernelError } {
-    let loader = Loader.open(c"libOpenCL.so.1", 2)
-    if loader == 0 { fail KernelError.LoaderMissing }
+    let loader = open_checked()?
     defer close_native(loader)
     let gpu = first_gpu(loader)?
     let info = get_symbol(loader, c"clGetDeviceInfo")?
@@ -1917,6 +1932,7 @@ priv fn may_fallback(error:KernelError) -> bool {
     match error {
         .NoGpu=>true
         .LoaderMissing=>true
+        .UnsupportedTarget=>true
         .MissingSymbol=>true
         .BudgetExceeded=>true
         .Driver(_)=>true
@@ -2950,8 +2966,7 @@ pub fn can_admit_multi_resident(device_used:u64,host_used:u64,device_budget:u64,
 
 pub fn new_multi_resident_cache(device_budget:u64,host_budget:u64,max_tensors:u64) -> MultiResidentCache needs {Loader,CL} fails {KernelError} {
     if device_budget==0||host_budget==0||device_budget>std.u64.MAX-host_budget||max_tensors==0||max_tensors>4096 {fail KernelError.BudgetExceeded}
-    let loader=Loader.open(c"libOpenCL.so.1",2)
-    if loader==0{fail KernelError.LoaderMissing}
+    let loader = open_checked()?
     errdefer close_native(loader)
     let device=first_gpu(loader)?
     let info=get_symbol(loader,c"clGetDeviceInfo")?
@@ -3034,7 +3049,7 @@ pub fn close_multi_resident_cache(move cache:MultiResidentCache) needs {Loader,C
         let result=try close_q8_session(move session)
         if result is .Err(e){if first.is_none(){first=.Some(e)}}
     })
-    let closed=Loader.close(loader)
+    let closed=loader_close(loader)
     if first is .Some(e){fail e}
     checked_status(closed)?
 }
