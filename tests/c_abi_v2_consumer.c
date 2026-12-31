@@ -53,7 +53,7 @@ int main(int argc, char **argv) {
     assert(altra_context_reset_v2(context)==1);
     assert(altra_context_position_v2(context,&pos)==1 && pos==0);
     assert(altra_context_close_v2(context)==1 && altra_context_close_v2(context)==6);
-    assert(altra_capabilities_v2()==63);
+    assert(altra_capabilities_v2()==127);
     uint64_t seq=0,seq2=0,sampler=0,sampler2=0;
     altra_c_abi_v2_SamplerConfig sample_cfg={sizeof(sample_cfg),0x20000u,42,40,2.5,.98,.01,1.1,64,0};
     assert(altra_sequence_open_v2(model,&cfg,&seq)==1);
@@ -96,6 +96,24 @@ int main(int argc, char **argv) {
     cb.count=0;cb.mode=0;
     assert(altra_sequence_generate_callback_v2(seq,sampler,prompt,2,3,callback,(uint64_t)(uintptr_t)&cb,out,4,&count)==1);
     assert(count==3 && out[0]==727 && out[1]==471 && out[2]==263 && out[3]==999 && cb.count==3);
+    assert(altra_sequence_reset_v2(seq)==1 && altra_sequence_reset_v2(seq2)==1);
+    assert(altra_sampler_reset_v2(sampler)==1 && altra_sampler_reset_v2(sampler2)==1);
+    const uint64_t seqs[]={seq,seq2},samplers[]={sampler,sampler2};
+    const uint64_t prompts[]={1,9038,1,15043},lengths[]={2,2};
+    const uint32_t steps[]={3,2};
+    uint64_t batch_out[]={999,999,999,999,999,999},counts[]={999,999};
+    const uint64_t wrong_samplers[]={sampler,seq2};
+    assert(altra_sequence_generate_batch_v2(seqs,2,wrong_samplers,2,prompts,4,lengths,2,steps,2,batch_out,6,counts,2)==6);
+    assert(counts[0]==999 && counts[1]==999 && batch_out[0]==999);
+    assert(altra_sequence_position_v2(seq,&pos)==1 && pos==0);
+    assert(altra_sequence_position_v2(seq2,&pos)==1 && pos==0);
+    assert(altra_sequence_generate_batch_v2(seqs,2,samplers,2,prompts,4,lengths,2,steps,2,batch_out,6,counts,2)==1);
+    assert(counts[0]==3 && counts[1]==2 && batch_out[0]==727 && batch_out[1]==471 && batch_out[2]==263 && batch_out[5]==999);
+    assert(altra_sequence_position_v2(seq,&pos)==1 && pos==5);
+    assert(altra_sequence_position_v2(seq2,&pos)==1 && pos==4);
+    assert(altra_sequence_reset_v2(seq2)==1 && altra_sampler_reset_v2(sampler2)==1);
+    assert(altra_sequence_generate_v2(seq2,sampler2,prompts+2,2,2,out,4,&count)==1);
+    assert(count==2 && batch_out[3]==out[0] && batch_out[4]==out[1]);
     assert(altra_sequence_close_v2(seq)==1 && altra_sequence_close_v2(seq)==6);
     assert(altra_sampler_close_v2(sampler)==1 && altra_sampler_close_v2(sampler)==6);
     assert(altra_sampler_close_v2(sampler2)==1);
@@ -103,6 +121,6 @@ int main(int argc, char **argv) {
     assert(altra_sequence_reset_v2(seq2)==6 && altra_sequence_close_v2(seq2)==1);
     assert(altra_v2_last_trap_code()==0);
     altra_v2_thread_leave();
-    puts("C11 native model/context/token/generation and sequence/sampler/pull cancel/callback lifecycle PASS");
+    puts("C11 native model/context/token/generation and sequence/sampler/pull cancel/callback/batch lifecycle PASS");
     return 0;
 }

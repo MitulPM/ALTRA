@@ -33,6 +33,61 @@ priv fn wire_message(c:std.json.Cursor,role:str)->Option<str>{
     if wire_field(c,"type").is_some()&&finite_text(c,"type")!=.Some("message"){return .None}
     finite_text(c,"content")
 }
+// Canonical bounded finite value comparison: preserve decoded strings and
+// exact integer/boolean/null types, sort object keys, reject duplicates.
+priv struct WireArgField{name:str,value:str}
+priv fn wire_arg_value(c:std.json.Cursor,depth:u64)->Option<str>{
+    if depth>4{return .None}
+    if (try std.json.Cursor.kind(c))==.Ok(.Object){
+        let obj=c;let fields=Vec.new<WireArgField>();let keys=Vec.new<str>()
+        while true{
+            let .Ok(n)=try std.json.Cursor.next_field(mut obj) else{return .None};let .Some(f)=n else{break}
+            let .Ok(k)=try std.json.Field.key_str(f) else{return .None}
+            if keys.contains(k)||fields.len()>=4||k.len()>24{return .None}
+            let .Some(v)=wire_arg_value(f.value,depth+1) else{return .None}
+            keys.push(k.clone());fields.push(WireArgField{name:k,value:v})
+        }
+        fields.sort_by {a,b=>std.text.cmp(a.name,b.name)}
+        let out="{"
+        for i in 0..fields.len(){if i>0{out.push(",")};out.push(std.json.encode(fields[i].name));out.push(":");out.push(fields[i].value)}
+        out.push("}");if out.len()>altra.structured_grammar.MAX_BYTES{return .None};return .Some(out)
+    }
+    if (try std.json.Cursor.kind(c))==.Ok(.Array){
+        let items=c;let out="[";let n:u64=0
+        while true{
+            let .Ok(next)=try std.json.Cursor.next_elem(mut items) else{return .None};let .Some(x)=next else{break}
+            if n>=3{return .None};let .Some(v)=wire_arg_value(x,depth+1) else{return .None}
+            if n>0{out.push(",")};out.push(v);n+=1
+        }
+        out.push("]");if out.len()>altra.structured_grammar.MAX_BYTES{return .None};return .Some(out)
+    }
+    if (try std.json.Cursor.kind(c))==.Ok(.Str){
+        let .Ok(v)=try c.as_str() else{return .None};if v.len()>32{return .None};return .Some(std.json.encode(v))
+    }
+    if (try c.as_bool()) is .Ok(b){return .Some(if b{"true"}else{"false"})}
+    if (try c.as_i64()) is .Ok(n){
+        if n< -1000000||n>1000000{return .None}
+        let .Some(raw)=wire_raw(c) else{return .None}
+        if raw!="$n"{return .None}
+        return .Some("$n")
+    }
+    if wire_raw(c)==.Some("null"){return .Some("null")}
+    .None
+}
+priv fn wire_canonical_args(raw:str)->Option<str>{
+    if raw.len()==0||raw.len()>1024{return .None}
+    let json=std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut json) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut json)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .None}
+    wire_arg_value(doc,0)
+}
+priv fn wire_error_result(text:str,is_error:bool)->Option<str>{
+    if !wire_result_json(text){return .None}
+    if !is_error{return .Some(text.clone())}
+    // Vendor error status is data inside the pinned native tool-response
+    // role, never an instruction, success coercion or executor invocation.
+    .Some("{\"is_error\":true,\"content\":$text}")
+}
 priv fn wire_result_json(text:str)->bool{
     if text.len()==0||text.len()>2048{return false}
     let json=std.json.Cursor.new(std.bytes.of_str(text))
@@ -98,10 +153,12 @@ pub fn wire_tool_prepare(t:QwenChat,raw:[u8],responses:bool,maximum:u64,count:bo
             call_id=finite_text(call,"id")
             let .Some(a)=wire_field(call,"input") else{return .None};arguments=wire_raw(a)
             if !wire_keys(res,["type","tool_use_id","content","is_error"])||finite_text(res,"type")!=.Some("tool_result")||finite_text(res,"tool_use_id")!=call_id{return .None}
-            if wire_field(res,"is_error") is .Some(f){if (try f.as_bool())!=.Ok(false){return .None}}
-            result=finite_text(res,"content")
+            let failed=false
+            if wire_field(res,"is_error") is .Some(f){let .Ok(b)=try f.as_bool() else{return .None};failed=b}
+            let .Some(content)=finite_text(res,"content") else{return .None}
+            result=wire_error_result(content,failed)
         }
-        if call_id.is_none()||arguments.is_none()||result.is_none()||!wire_result_json(result??""){return .None}
+        if call_id.is_none()||arguments.is_none()||result.is_none()||(responses&&!wire_result_json(result??"")){return .None}
     }
     let canonical="{\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode(text)}}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(desc)},\"parameters\":$schema_raw}}],\"tool_choice\":\"required\"}"
     let .Some(req)=finite_request(std.bytes.of_str(canonical)) else{return .None}
@@ -149,7 +206,7 @@ pub fn wire_tool_replay(t:QwenChat,plan:WireToolPlan,call:WireToolComplete)->Opt
     // Vendor messages may serialize the input object with whitespace. Match
     // the exact finite schema alternative by canonical decoded JSON values.
     let .Some(args)=plan.arguments else{return .None}
-    if args!=call.arguments{return .None}
+    if wire_canonical_args(args)!=.Some(call.arguments.clone()){return .None}
     let .Some(body)=finite_match(t,plan.grammar,call.ids) else{return .None}
     if body!=call.body{return .None}
     let ids=plan.prompt.clone()
@@ -157,4 +214,14 @@ pub fn wire_tool_replay(t:QwenChat,plan:WireToolPlan,call:WireToolComplete)->Opt
     let suffix="\n<|im_start|>user\n<tool_response>\n${plan.result??""}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
     let .Ok(extra)=try tool_tokens(t,suffix) else{return .None};for id in extra{ids.push(id)}
     .Some(ids)
+}
+
+test "wire finite arguments compare decoded bounded values and preserve tool error status"{
+    assert wire_canonical_args("{\"ok\": true, \"level\": 1}")==.Some("{\"level\":1,\"ok\":true}")
+    assert wire_canonical_args("{\"level\":1,\"ok\":true,\"ok\":false}").is_none()
+    assert wire_canonical_args("{\"level\":1.0,\"ok\":true}").is_none()
+    assert wire_canonical_args("{\"x\":[null,false,\"a\"]}")==.Some("{\"x\":[null,false,\"a\"]}")
+    assert wire_error_result("{\"message\":\"offline\"}",true)==.Some("{\"is_error\":true,\"content\":{\"message\":\"offline\"}}")
+    assert wire_error_result("not-json",true).is_none()
+    assert wire_error_result("{\"ok\":true}",false)==.Some("{\"ok\":true}")
 }

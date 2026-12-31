@@ -1,0 +1,32 @@
+namespace altra.kv_block_cli
+pub fn run(path:str,sha:str,capacity:u64,steps:u64,k:str,v:str,raw:[str],compare:bool,range:bool)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if sha!=altra.openai_subset.official_sha()||capacity==0||capacity>128||steps==0||steps>16||raw.len()==0||raw.len()>capacity||steps-1>capacity-raw.len(){return 2}
+    let .Some(kt)=altra.kv.block_precision(k) else{return 2}
+    let .Some(vt)=altra.kv.block_precision(v) else{return 2}
+    if kt!=.Q8Block&&kt!=.Q4Block&&vt!=.Q8Block&&vt!=.Q4Block{return 2}
+    let ids=Vec.new<u64>()
+    for t in raw{let .Some(i):Option<u64>=try std.num.parse_u64(t) else{return 2};if i>=32000{return 2};ids.push(i)}
+    if range&&(raw.len()!=capacity||steps!=1){return 2}
+    let fit=altra.llama_dense.preflight(path,capacity)?
+    let map=altra.session.open(path,26671328,fit.workspace_bytes+if range{2*fit.state_bytes+16*1024*1024}else if compare{2*fit.state_bytes}else{0})?
+    let p=altra.llama_dense.compile(move map,capacity)?
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha{return 2}
+    let out=if range{altra.llama_dense.context_range_execute(p,kt,vt,ids)?}else if compare{altra.llama_dense.kv_precision_compare(p,kt,vt,ids,steps)?}else{altra.llama_dense.kv_precision_generate(p,kt,vt,ids,steps)?}
+    std.sys.Stdio.write_out("$out\n")?;0
+}
+pub fn codec(kind:str,raw:[str])->u8 needs {std.sys.Stdio} fails {std.sys.IoError,altra.kv.Error}{
+    let .Some(p)=altra.kv.block_precision(kind) else{return 2}
+    if (p!=.Q8Block&&p!=.Q4Block)||raw.len()==0||raw.len()>256||raw.len()%32!=0{return 2}
+    let values=Vec.new<f32>()
+    for t in raw{let .Some(n):Option<u64>=try std.num.parse_u64(t) else{return 2};if n>4294967295{return 2};values.push(std.f32.from_bits(n.to_u32()))}
+    let q=altra.kv.block_encode(values,p)?
+    let b=altra.kv.block_decode_part(q.packed,q.scales,0,values.len(),p)?
+    let scales="["
+    for i in 0..q.scales.len(){if i>0{scales.push(",")};scales.push("${std.f32.to_bits(q.scales[i])}")};scales.push("]")
+    let decoded="["
+    for i in 0..b.len(){if i>0{decoded.push(",")};decoded.push("${std.f32.to_bits(b[i])}")};decoded.push("]")
+    std.sys.Stdio.write_out("{\"schema\":1,\"packed_hex\":${std.json.encode(std.enc.hex_str(q.packed))},\"scale_f32_bits\":$scales,\"decoded_f32_bits\":$decoded}\n")?;0
+}

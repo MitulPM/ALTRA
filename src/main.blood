@@ -68,6 +68,10 @@ Usage:
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
+  altra extension-catalog-init <new private catalog>
+  altra extension-catalog-install <catalog> <manifest> <trusted SHA>
+  altra extension-catalog-list <catalog>
+  altra extension-catalog-run <catalog> <id> <trusted module SHA> <model> <trusted model SHA> <timeout-ms>
   altra extension-adapter-register <absolute manifest> <trusted SHA>
   altra extension-adapter-run <manifest> <trusted SHA> <model> <trusted model SHA> <timeout-ms>
   altra extension-adapter-worker <manifest> <SHA> <model> <model SHA>  # internal declarative worker
@@ -315,6 +319,10 @@ Usage:
   altra llama-stochastic <exact-Tiny> <sha> <context> <steps 1..8> <seed> <greedy|normal|speculative> <summary|trace> <IDs...>
   altra llama-rope-run <derived-model> <trusted-sha> <linear:2|linear:4> <context> <steps> <IDs...>
   altra llama-rope-score <derived-model> <trusted-sha> <linear:2|linear:4> <context> <positions-csv> <IDs...>
+  altra llama-kv-block-run <model> <SHA> <context> <steps> <K> <V> <IDs...>
+  altra llama-kv-block-range <model> <SHA> <context> 1 <K> <V> <exact context IDs...>
+  altra llama-kv-block-compare <model> <SHA> <context> <steps> <K> <V> <IDs...>
+  altra kv-block-codec <kv-q8-block32|kv-q4-block32> <f32-bits...>
   altra llama-kv-run-ids <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
   altra llama-kv-compare <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
   altra kv-precision-codec <f16|bf16> <decimal FP32 bit words...>
@@ -922,6 +930,10 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return 0
         }
         if args[0]=="feature-flags" && args.len()==1 {std.sys.Stdio.write_out(altra.feature_flags.json())?;return 0}
+        if args[0]=="extension-catalog-init"{return altra.extension_adapter.catalog_init(args[1..args.len()])?}
+        if args[0]=="extension-catalog-install"{return altra.extension_adapter.catalog_install(args[1..args.len()])?}
+        if args[0]=="extension-catalog-list"{return altra.extension_adapter.catalog_list(args[1..args.len()])?}
+        if args[0]=="extension-catalog-run"{return altra.extension_adapter.catalog_run(args[1..args.len()])?}
         if args[0]=="extension-adapter-register"{return altra.extension_adapter.register(args[1..args.len()])?}
         if args[0]=="extension-adapter-run"{return altra.extension_adapter.run(args[1..args.len()])?}
         if args[0]=="extension-adapter-worker"{return altra.extension_adapter.worker(args[1..args.len()])?}
@@ -1156,6 +1168,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="llama-context-range"&&args.len()>=7{return altra.context_range_cli.run(args[1],args[2],args[3],args[4],args[5],args[6],args[7..args.len()])?}
         if args[0]=="llama-stochastic"&&args.len()>=9{return altra.stochastic_model_cli.run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,args[6],args[7],args[8..args.len()])?}
         if (args[0]=="llama-rope-run"||args[0]=="llama-rope-score")&&args.len()>=7{return altra.rope_cli.run(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5],args[6..args.len()],args[0]=="llama-rope-score")?}
+        if (args[0]=="llama-kv-block-run"||args[0]=="llama-kv-block-compare"||args[0]=="llama-kv-block-range")&&args.len()>=8{return altra.kv_block_cli.run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5],args[6],args[7..args.len()],args[0]=="llama-kv-block-compare",args[0]=="llama-kv-block-range")?}
+        if args[0]=="kv-block-codec"&&args.len()>=3{return altra.kv_block_cli.codec(args[1],args[2..args.len()])?}
         if (args[0]=="llama-kv-run-ids"||args[0]=="llama-kv-compare")&&args.len()>=8{return altra.kv_precision_cli.run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5],args[6],args[7..args.len()],args[0]=="llama-kv-compare")?}
         if args[0]=="kv-precision-codec"&&args.len()>=3{return altra.kv_precision_cli.codec(args[1],args[2..args.len()])?}
         if args[0]=="lfm-kv-trial" && args.len()>=4 {

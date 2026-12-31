@@ -10,6 +10,8 @@ SPKI=bytes.fromhex("302a300506032b6570032100")
 MAX_DOC=1024*1024
 FILES={"MANIFEST.json","SIGNATURE.ed25519","SBOM.cdx.json","DEPENDENCIES.json","QUALIFICATION-RECEIPT.json","QUALIFICATION-LOG.json"}
 ZERO="0"*64
+PROVENANCE_FILES={"BUILD-PROVENANCE.json","BUILD-LOG.txt"}
+MAX_BUILD_LOG=16*1024*1024
 
 def require(condition,message):
     if not condition:raise ValueError(message)
@@ -88,16 +90,44 @@ def sbom(files,exe,target,lock_raw):
       "metadata":{"component":{"type":"application","bom-ref":"altra-native-dev","name":"ALTRA","version":"0.0.1-dev","hashes":[{"alg":"SHA-256","content":digest(files[exe])}],"licenses":[{"license":{"id":"Apache-2.0"}}]},
        "properties":[{"name":"altra:target","value":target},{"name":"altra:scope","value":"exact archive members and repository-declared inputs only; OS transitive dependencies not inventoried"},{"name":"altra:runtime-declarations","value":json.dumps(lock.get("runtime",{}),sort_keys=True)}]},
       "components":components})
-def manifest(data,archive_sha,files,exe,target,receipt,log,lock_raw,sbom_raw):
+def build_provenance_check(raw,build_log,files,exe,target,lock_raw):
+    p=obj(raw)
+    require(raw==canonical(p),"observed build receipt must be canonical")
+    require(p.get("schema")==1 and p.get("kind")=="altra-local-observed-build-provenance" and p.get("target")==target,"observed build receipt schema/target")
+    require(p.get("build_invocation_observed") is True and p.get("exit_status")==0 and p.get("source_unchanged") is True and p.get("toolchain_unchanged") is True,"actual successful unchanged build observation required")
+    require(p.get("command")==["blood","build","-o","<new-private-output>/altra"] and type(p.get("elapsed_ns")) is int and p["elapsed_ns"]>0,"build invocation evidence")
+    require(p.get("compiler_rebuild_reproducible") is False and p.get("complete_os_transitive_sbom") is False and p.get("release_authority") is False and p.get("published") is False,"invented release/reproducibility authority")
+    source=p["source"];require(source["source_manifest_sha256"]==digest(files["SOURCE-SHA256SUMS"]) and source["dependency_lock_sha256"]==digest(lock_raw),"observed build source/inventory mismatch")
+    require(p["binary"]=={"sha256":digest(files[exe]),"bytes":len(files[exe])} and p["build_log"]=={"sha256":digest(build_log),"bytes":len(build_log)},"observed binary/build-log binding mismatch")
+    known={"linux-x64":"6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b","linux-arm64":"657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"}
+    require(target in known and p["official_blood_archive"]["sha256"]==known[target] and valid_sha(p["official_blood_installed_tree_sha256"]) and type(p["official_blood_member_count"]) is int and p["official_blood_member_count"]>0,"official toolchain binding absent")
+    cfg=p["configuration"];require(cfg["offline"] is True and cfg["ambient_environment_inherited"] is False and cfg["fresh_cache_not_asserted"] is True and cfg["cpu_profile"] in ("generic","optimized"),"observed build configuration")
+    require(set(p["tools"])=={"blood","clang","linker"},"observed tool identities incomplete")
+    for t in p["tools"].values():
+        require(valid_sha(t["executable"]["sha256"]) and type(t["executable"]["bytes"]) is int and t["executable"]["bytes"]>0 and valid_sha(t["version"]["output_sha256"]) and isinstance(t["linked_libraries"]["files"],dict),"observed tool fingerprint invalid")
+        for f in t["linked_libraries"]["files"].values():require(valid_sha(f["sha256"]) and type(f["bytes"]) is int and f["bytes"]>0,"observed linked library fingerprint invalid")
+    require("0.0.28" in p["tools"]["blood"]["version"]["first_line"],"observed compiler version")
+    return p
+
+def envelope_limit(name):
+    if name=="SIGNATURE.ed25519":return 64
+    if name=="BUILD-LOG.txt":return MAX_BUILD_LOG
+    return MAX_DOC
+def manifest(data,archive_sha,files,exe,target,receipt,log,lock_raw,sbom_raw,provenance=None,build_log=None):
     meta=obj(files["BUILD-METADATA.json"]);r=receipt_check(receipt,log,archive_sha,data,files,exe)
-    return canonical({"schema":1,"kind":"altra-detached-local-development-candidate","algorithm":"Ed25519",
+    result={"schema":1,"kind":"altra-detached-local-development-candidate","algorithm":"Ed25519",
         "archive_sha256":archive_sha,"archive_bytes":len(data),"target":target,"version":meta["version"],
         "binary_sha256":digest(files[exe]),"source_manifest_sha256":digest(files["SOURCE-SHA256SUMS"]),
         "declared_blood_toolchain":meta["declared_blood_toolchain"],"license_files_sha256":license_hashes(files),
         "dependencies_sha256":digest(lock_raw),"sbom_sha256":digest(sbom_raw),"qualification_receipt_sha256":digest(receipt),
         "qualification_log_sha256":digest(log),"baseline_archive_sha256":r["baseline_archive_sha256"],
         "source_to_binary_rebuild_verified":False,"complete_os_transitive_sbom":False,"release_authority":False,
-        "published":False,"weights_bundled":False})
+        "published":False,"weights_bundled":False}
+    require((provenance is None)==(build_log is None),"observed receipt and log must be supplied together")
+    if provenance is not None:
+        build_provenance_check(provenance,build_log,files,exe,target,lock_raw)
+        result.update({"schema":2,"build_provenance_sha256":digest(provenance),"build_log_sha256":digest(build_log),"observed_source_to_binary_build":True,"independent_attestation":False})
+    return canonical(result)
 def check_source(source,files):
     src=portable.plain_path(source);require(src.is_dir(),"source checkout expected")
     paths=sorted([*src.joinpath("src").glob("*.blood"),src/"package.blood"])
@@ -109,7 +139,10 @@ def sign(a):
     data,archive_sha,files,exe,target=archive_data(a.archive)
     receipt=safe_regular(a.receipt,MAX_DOC,owner_private=True);log=safe_regular(a.log,MAX_DOC,owner_private=True)
     lock=check_source(a.source,files);sb=sbom(files,exe,target,lock)
-    m=manifest(data,archive_sha,files,exe,target,receipt,log,lock,sb)
+    require((a.build_provenance is None)==(a.build_log is None),"observed receipt and log required together")
+    prov=safe_regular(a.build_provenance,MAX_DOC,owner_private=True) if a.build_provenance else None
+    blog=safe_regular(a.build_log,MAX_BUILD_LOG,owner_private=True) if a.build_log else None
+    m=manifest(data,archive_sha,files,exe,target,receipt,log,lock,sb,prov,blog)
     key=portable.plain_path(a.private_key);safe_regular(key,16384,owner_private=True)
     # Explicit operator-provided local key. Never generate or export a
     # private key, never create a production signing identity.
@@ -118,30 +151,35 @@ def sign(a):
     out=new_dir(a.envelope)
     for name,raw in (("MANIFEST.json",m),("DEPENDENCIES.json",lock),("SBOM.cdx.json",sb),("QUALIFICATION-RECEIPT.json",receipt),("QUALIFICATION-LOG.json",log)):
         write_new(out/name,raw)
+    if prov is not None:
+        write_new(out/"BUILD-PROVENANCE.json",prov);write_new(out/"BUILD-LOG.txt",blog)
     sig=call(["openssl","pkeyutl","-sign","-rawin","-inkey",key,"-in",out/"MANIFEST.json"],20)
     require(len(sig)==64,"invalid Ed25519 signature")
     write_new(out/"SIGNATURE.ed25519",sig)
-    return {"status":"local-detached-signed","manifest_sha256":digest(m),"public_key_hex":der[len(SPKI):].hex(),"release_authority":False,"published":False}
+    return {"status":"local-detached-signed","manifest_sha256":digest(m),"public_key_hex":der[len(SPKI):].hex(),"release_authority":False,"published":False,"observed_build_provenance":prov is not None}
 
 def verified(a):
     require(valid_sha(a.public_key),"independently trusted raw Ed25519 public key required")
-    envelope=private_dir(a.envelope);require({p.name for p in envelope.iterdir()}==FILES,"unexpected/incomplete envelope")
-    raw={k:safe_regular(envelope/k,64 if k=="SIGNATURE.ed25519" else MAX_DOC,owner_private=True) for k in FILES}
+    envelope=private_dir(a.envelope);names={p.name for p in envelope.iterdir()}
+    require(names in (FILES,FILES|PROVENANCE_FILES),"unexpected/incomplete envelope")
+    raw={k:safe_regular(envelope/k,envelope_limit(k),owner_private=True) for k in names}
     data,archive_sha,files,exe,target=archive_data(a.archive)
     expected_sbom=sbom(files,exe,target,raw["DEPENDENCIES.json"])
     require(expected_sbom==raw["SBOM.cdx.json"],"SBOM does not match exact archive/inventory")
-    expected=manifest(data,archive_sha,files,exe,target,raw["QUALIFICATION-RECEIPT.json"],raw["QUALIFICATION-LOG.json"],raw["DEPENDENCIES.json"],expected_sbom)
+    expected=manifest(data,archive_sha,files,exe,target,raw["QUALIFICATION-RECEIPT.json"],raw["QUALIFICATION-LOG.json"],raw["DEPENDENCIES.json"],expected_sbom,raw.get("BUILD-PROVENANCE.json"),raw.get("BUILD-LOG.txt"))
     require(expected==raw["MANIFEST.json"] and len(raw["SIGNATURE.ed25519"])==64,"manifest binding mismatch")
     native=portable.plain_path(a.native);require(stat.S_ISREG(native.lstat().st_mode),"trusted native verifier required")
     proof=obj(call([native,"candidate-verify-signature",envelope/"MANIFEST.json",digest(expected),a.public_key,envelope/"SIGNATURE.ed25519"]))
     require(proof=={"schema":1,"algorithm":"Ed25519","manifest_sha256":digest(expected),"trusted_public_key_sha256":digest(bytes.fromhex(a.public_key)),"signature_verified":True,"release_authority":False},"unexpected native verification proof")
     # Re-read exact signed material after external verifier returns.
-    require(all(safe_regular(envelope/k,64 if k=="SIGNATURE.ed25519" else MAX_DOC,owner_private=True)==v for k,v in raw.items()),"signed material changed")
+    require(all(safe_regular(envelope/k,envelope_limit(k),owner_private=True)==v for k,v in raw.items()),"signed material changed")
     return envelope,archive_sha,files,exe,target,proof,raw
 
 def receipt(out):
     envelope,sha,files,exe,target,proof,raw=out
-    return {"schema":1,"archive_sha256":sha,"binary_sha256":digest(files[exe]),"target":target,"executable":exe,"manifest_sha256":proof["manifest_sha256"],"trusted_public_key_sha256":proof["trusted_public_key_sha256"],"detached_signature_verified":True,"release_authority":False,"published":False,"model_cache_preservation":"always"}
+    r={"schema":1,"archive_sha256":sha,"binary_sha256":digest(files[exe]),"target":target,"executable":exe,"manifest_sha256":proof["manifest_sha256"],"trusted_public_key_sha256":proof["trusted_public_key_sha256"],"detached_signature_verified":True,"release_authority":False,"published":False,"model_cache_preservation":"always"}
+    if "BUILD-PROVENANCE.json" in raw:r.update({"schema":2,"observed_build_provenance_sha256":digest(raw["BUILD-PROVENANCE.json"]),"observed_build_log_sha256":digest(raw["BUILD-LOG.txt"]),"independent_attestation":False})
+    return r
 def exact_install_receipt(out):
     _,sha,files,exe,target,_,_=out
     return {"schema":1,"archive_sha256":sha,"binary_sha256":digest(files[exe]),"target":target,"executable":exe,"network_used":False,"signed":False,"published":False}
@@ -234,6 +272,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="command",required=True)
     s=sub.add_parser("sign");s.add_argument("--archive",required=True,type=Path);s.add_argument("--envelope",required=True,type=Path)
     for flag in ("source","private-key","receipt","log"):s.add_argument("--"+flag,required=True,type=Path)
+    s.add_argument("--build-provenance",type=Path);s.add_argument("--build-log",type=Path)
     for cmd in ("verify","install","uninstall","stage","promote","rollback"):
         q=sub.add_parser(cmd)
         for flag in ("archive","envelope","native"):q.add_argument("--"+flag,required=True,type=Path)

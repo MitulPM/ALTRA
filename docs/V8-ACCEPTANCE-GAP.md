@@ -1,17 +1,17 @@
 # Frozen v8 independent acceptance gap audit
 
-Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. This is not a fresh target-laptop or all-criteria rerun.
+Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. This is not a fresh target-laptop or all-criteria rerun.
 
 A = documentary evidence supports the criterion as written within the frozen selected-model scope; P = partial or missing complete proof; X = actual hardware/target witness required (may also involve unfinished source); Q = explicit failed/held quality gate. A is a provisional audit determination, not a rerun on this commit, target laptop certification, or addition to the separate 180 ledger.
 
 | Status | Count |
 |---|---:|
-| A: Documentary qualified scoped criterion | 48 |
-| P: Partial / combined evidence missing | 29 |
+| A: Documentary qualified scoped criterion | 50 |
+| P: Partial / combined evidence missing | 27 |
 | X: External target-hardware qualification required | 30 |
 | Q: Numerical/quality gate held | 5 |
 
-**48/112 documentary scoped criteria, 64 held; no claim that the v8 product is 100% accepted.**
+**50/112 documentary scoped criteria, 62 held; no claim that the v8 product is 100% accepted.**
 
 | Spec | A | P | X | Q |
 |---|---:|---:|---:|---:|
@@ -31,7 +31,7 @@ A = documentary evidence supports the criterion as written within the frozen sel
 | 14 | 3 | 1 | 1 | 2 |
 | 15 | 3 | 2 | 1 | 0 |
 | 16 | 3 | 2 | 2 | 0 |
-| 17 | 5 | 2 | 1 | 0 |
+| 17 | 7 | 0 | 1 | 0 |
 | 18 | 4 | 3 | 1 | 0 |
 
 ## Criterion-level disposition
@@ -136,14 +136,14 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S16-AC05 | X | QUALIFICATION-MATRIX; sprint-06-cancel.json | Actual CPU cancellation/pressure; true device idle/resume proof absent. |
 | S16-AC06 | X | QUALIFICATION-MATRIX; qualify_sustained.py | Physical paired sustained laptop thermal/energy experiment unavailable. |
 | S16-AC07 | A | NEGATIVE-RESULTS; QUALIFICATION-MATRIX | Conservative controller no unmeasured energy/thermal claim; no unqualified optimized policy promotion. |
-| S17-AC01 | P | PORTABLE-PACKAGES; C-ABI; PORTABILITY | Compiler pin/native ABI actual, same-binary reproducible packaging; independent compiler/build reproducibility unproved. |
+| S17-AC01 | A | evidence/sprint-42-independent-rebuild.json; evidence/sprint-42-abi.json; BUILD-PROVENANCE; C-ABI | Actual exact source/toolchain observed warm and independent empty-cache native rebuild, byte-identical 7,102,664-byte executable; separate native v2 ABI independent builds also exact, generated header and foreign consumers passed. Same-host Linux scope; not independent host bootstrap or engine acceptance. |
 | S17-AC02 | A | IMMUTABLE-SEALED-MAPPING; CLI-CONTRACT; C01-R5 | Immutable ordinary model policy with explicit hostile default limitation, safe scoped sealed option/early refusals. |
 | S17-AC03 | A | sprint-06-cancel.json; CHECKPOINTS; CPU-RESOURCE-REFUSAL | Actual loading/prefill/decode signal, exact committed IDs, clean restart and explicit CPU release. |
 | S17-AC04 | A | DESKTOP-OPENCL; CPU-RESOURCE-REFUSAL; SUPPORT-MATRIX | Spec allows unsupported fallback clearly reported; actual CPU resource refusal and no unqualified GPU recovery promotion; not device qualification. |
 | S17-AC05 | A | CLI-CONTRACT; THREAT-MODEL; LOCAL-LOGGING | Actual semantic output/exit and privacy; optional acquisition explicit only. |
 | S17-AC06 | A | PORTABLE-PACKAGES; sprint-36-portable-install.json; PORTABILITY | Actual disposable Linux x64 installation and genuine generation, dependencies/checksums; earlier ARM64 package proof. |
 | S17-AC07 | X | QUALIFICATION-MATRIX; PORTABILITY | Actual physical laptop install/force CPU/GPU not done; hosted OS smoke not laptop. |
-| S17-AC08 | P | PORTABLE-PACKAGES; NATIVE-BENCHMARK; sprint-36-portable-install.json | Actual local size/startup/resource and cancel, integrated idle/repeated invocation target laptop profile not retained. |
+| S17-AC08 | A | evidence/sprint-42-installed-resources.json; PORTABLE-PACKAGES; NATIVE-BENCHMARK | Actual installed exact archive and native executable sizes, six startup and eight generation repeats with per-child real CPU/RSS/wall, two measured authenticated server idle windows and actual generation, cooperative loading/prefill/decode cancellation, deadline and exact restart. Shared Linux CPU only, uncontrolled OS cache, no physical target-laptop claim. |
 | S18-AC01 | A | QUALIFICATION-MATRIX; benchmark_profiles.json; sprint-06-tiny-quality.json | Pinned manifests, artifact/workload identities, actual baseline outputs before tuning. |
 | S18-AC02 | A | sprint-36-portable-install.json; sprint-06-cancel.json; CHECKPOINTS | Actual installed CPU generation and clean recovery; no laptop claim. |
 | S18-AC03 | X | DESKTOP-OPENCL; QUALIFICATION-MATRIX | Physical laptop cooperative GPU full-model gate missing. |

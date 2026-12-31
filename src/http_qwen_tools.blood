@@ -120,6 +120,7 @@ priv fn handle_tool_wire(fd:std.os.Fd,p:altra.llama_dense.Program,t:altra.lfmtok
     let .Some(prompt)=altra.lfmtokenizer.wire_tool_replay(t,plan,ledger[i].call) else{return respond(fd,tool_error(proto,400))?}
     if !altra.qwen_http_profile.admits(l,prompt.len(),if proto==.Count{1}else{plan.requested}){return respond(fd,tool_error(proto,400))?}
     if proto==.Count{return respond(fd,altra.qwen_wire.count(prompt.len()))?}
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(p).workspace_bytes{return respond(fd,tool_error(proto,503))?}
     if plan.stream{
         let okay=stream_qwen_prompt(fd,p,t,prompt,plan.requested,if proto==.Responses{.Responses}else{.Messages},false,.None,l)?
         if okay{ledger[i].used=true};return okay

@@ -249,10 +249,11 @@ priv fn context_config(c:Context)->ContextConfig{
 }
 
 @export("altra_capabilities_v2")
-pub fn capabilities()->u64{63}
+pub fn capabilities()->u64{127}
 // Bit 0 core model/context; bit 1 tokenize/decode; bit 2 sequence/sampler;
 // bit 3 pull stream with synchronous cancel; bit 4 config introspection;
-// bit 5 synchronous bounded foreign callback with transactional prefix.
+// bit 5 synchronous bounded foreign callback with transactional prefix;
+// bit 6 bounded independent-sequence transactional batch (serial compute).
 
 @export("altra_sampler_open_v2")
 pub fn sampler_open(c:SamplerConfig,mut out:u64)->u32{
@@ -401,4 +402,92 @@ pub fn sequence_generate_callback(h:u64,sampler:u64,prompt:[u64],n:u32,callback:
             TokenCallback.notify(callback,token,index,user)
         })
     }
+}
+
+// A batch has 1–4 distinct sequences and distinct samplers, one owner thread,
+// no retained caller memory/foreign callback. Stage all lanes before mutation.
+// Each lane uses the exact same native sampling/state engine as single generate.
+priv struct BatchPending {
+    sequence:u64
+    sampler:u64
+    slot:u64
+    offset:u64
+    value:SampledPending
+}
+
+priv fn stage_batch_lane(h:u64,sampler:u64,prompt:[u64],n:u64)->Result<SampledPending,u32>{
+    let .Some(result)=std.hot.try_with_box<Sequence,Result<SampledPending,u32>>(h,|c|->Result<SampledPending,u32>{
+        if c.cancelled{return .Err(CANCELLED)}
+        if c.core.state.position==0&&prompt.len()==0{return .Err(SHAPE)}
+        if prompt.len()+n>c.core.limit-c.core.state.position{return .Err(LIMIT)}
+        let snapshot=Context{model:c.core.model,limit:c.core.limit,arithmetic:c.core.arithmetic,
+          state:altra.reference.State{position:c.core.state.position,keys:c.core.state.keys.clone(),values:c.core.state.values.clone()},logits:c.core.logits.clone()}
+        let hist=c.history.clone()
+        let .Some(v)=std.hot.try_with_box<Sampler,Result<SampledPending,u32>>(sampler,|s|->Result<SampledPending,u32>{
+            let sampler_snapshot=Sampler{config:s.config.clone(),rng:altra.sampling.snapshot_random(s.rng)}
+            let .Some(p)=std.hot.try_with_box<Model,Result<SampledPending,u32>>(snapshot.model,|m|->Result<SampledPending,u32>{
+                stage_sampled(m,snapshot,hist,sampler_snapshot,prompt,n,|_t,_i|->u32{0})
+            }) else{return .Err(STALE)}
+            p
+        }) else{return .Err(STALE)}
+        v
+    }) else{return .Err(STALE)}
+    result
+}
+
+// Checked layout: prompt IDs are concatenated in lane order. Output has
+// reserved lane segments of max_tokens[i] elements; tails remain untouched.
+// Caller counts has exactly one entry per lane. No handle can participate
+// twice, ensuring independent RNG and KV state, no conflicting updates.
+@export("altra_sequence_generate_batch_v2")
+pub fn sequence_generate_batch(sequences:[u64],samplers:[u64],prompt:[u64],prompt_lengths:[u64],max_tokens:[u32],mut output:[u64],mut counts:[u64])->u32{
+    let width=sequences.len()
+    if width==0||width>4||prompt.len()>512||output.len()>512{return LIMIT}
+    if samplers.len()!=width||prompt_lengths.len()!=width||max_tokens.len()!=width||counts.len()!=width{return SHAPE}
+    let prompt_total=0u64;let output_total=0u64
+    for i in 0..width{
+        let n=max_tokens[i].to_u64();let p=prompt_lengths[i]
+        if n==0{return SHAPE}
+        if p>128||n>128{return LIMIT}
+        for j in 0..i{if sequences[i]==sequences[j]||samplers[i]==samplers[j]{return INVALID}}
+        prompt_total=prompt_total+p;output_total=output_total+n
+    }
+    if prompt.len()!=prompt_total{return SHAPE}
+    if output.len()<output_total{return BUFFER}
+    for t in prompt{if t>=32000{return INVALID}}
+    let staged=Vec.with_capacity<BatchPending>(width)
+    let in_at=0u64;let out_at=0u64
+    for i in 0..width{
+        let p=prompt_lengths[i];let n=max_tokens[i].to_u64()
+        let v=stage_batch_lane(sequences[i],samplers[i],prompt[in_at..in_at+p],n)
+        if v is .Err(e){return e}
+        let .Ok(value)=v else{return COMPUTE}
+        staged.push(BatchPending{sequence:sequences[i],sampler:samplers[i],slot:i,offset:out_at,value:move value})
+        in_at=in_at+p;out_at=out_at+n
+    }
+    // All native work has completed successfully. The leases are owned by
+    // this calling thread; this API never calls foreign code or yields to
+    // another caller. Handles cannot become stale between stage and commit
+    // in a valid call. Outputs are not touched until every lane is staged.
+    let tokens=Vec.with_capacity<Vec<u64>>(width)
+    let offsets=Vec.with_capacity<u64>(width)
+    let slots=Vec.with_capacity<u64>(width)
+    for i in 0..width{
+        let .Ok(p)=try staged.pop() else{return COMPUTE}
+        tokens.push(p.value.pending.tokens.clone());offsets.push(p.offset);slots.push(p.slot)
+        let .Some(status)=std.hot.try_with_box_mut<Sampler,u32>(p.sampler,|mut s|->u32{
+            s.rng=altra.sampling.snapshot_random(p.value.rng);OK
+        }) else{return STALE}
+        if status!=OK{return status}
+        let .Some(status)=std.hot.try_with_box_mut<Sequence,u32>(p.sequence,|mut c|->u32{
+            c.core.state=move p.value.pending.state;c.core.logits=move p.value.pending.logits;c.history=move p.value.history;OK
+        }) else{return STALE}
+        if status!=OK{return status}
+    }
+    for i in 0..width{
+        let t=tokens[i];let at=offsets[i]
+        for j in 0..t.len(){output[at+j]=t[j]}
+        counts[slots[i]]=t.len()
+    }
+    OK
 }

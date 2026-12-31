@@ -3,9 +3,11 @@ namespace altra.extension_adapter
 // the same Linux kernel-resolved ALTRA executable, not a manifest command.
 priv const ABI:u64=1
 priv const MAGIC:str="ALTRA_ADAPTER_V1:gguf-scalar-metadata-projection"
+priv const SAFE_MAGIC:str="ALTRA_ADAPTER_V1:safetensors-structure-projection"
+priv const MARKER:str="ALTRA_ADAPTER_CATALOG_V1\n"
 priv const CAP:u64=65536
 priv struct Field{alias:str,key:str}
-priv struct Manifest{id:str,fields:Vec<Field>}
+priv struct Manifest{id:str,fields:Vec<Field>,safe:bool}
 priv fn label(s:str,limit:u64)->bool{
     if s.len()==0||s.len()>limit{return false}
     let b=std.bytes.of_str(s)
@@ -21,20 +23,21 @@ priv fn metadata_key(s:str)->bool{
 }
 priv fn parse(text:str)->Option<Manifest>{
     let lines=text.split("\n")
-    if lines.len()<4||lines.len()>11||lines[0]!=MAGIC||!lines[1].starts_with("id=")||lines[lines.len()-1]!=""{return .None}
+    if lines.len()<4||lines.len()>11||(lines[0]!=MAGIC&&lines[0]!=SAFE_MAGIC)||!lines[1].starts_with("id=")||lines[lines.len()-1]!=""{return .None}
+    let safe=lines[0]==SAFE_MAGIC
     let id=lines[1][3..lines[1].len()].clone()
     if !label(id,32){return .None}
     let fields=Vec.new<Field>();let aliases=Vec.new<str>()
     for i in 2..lines.len()-1{
         if !lines[i].starts_with("field="){return .None}
         let field=lines[i][6..lines[i].len()].clone();let parts=field.split(":")
-        if parts.len()!=2||!label(parts[0],32)||!metadata_key(parts[1])||aliases.contains(parts[0]){return .None}
+        if parts.len()!=2||!label(parts[0],32)||!(if safe{parts[1]=="tensor_count"||parts[1]=="payload_bytes"||parts[1]=="metadata_count"||parts[1]=="data_offset"}else{metadata_key(parts[1])})||aliases.contains(parts[0]){return .None}
         aliases.push(parts[0].clone());fields.push(Field{alias:parts[0].clone(),key:parts[1].clone()})
     }
     if fields.len()==0||fields.len()>8{return .None}
-    .Some(Manifest{id:id,fields:move fields})
+    .Some(Manifest{id:id,fields:move fields,safe:safe})
 }
-priv fn manifest(path:str,sha:str)->Option<Manifest> needs {std.sys.Fs}{
+priv fn manifest_bytes(path:str,sha:str)->Option<Vec<u8>> needs {std.sys.Fs}{
     if !altra.model_catalog.plain_ancestors(path)||!altra.local_artifact.valid_sha(sha){return .None}
     let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
     defer{std.sys.Fs.close_quiet(move fd)}
@@ -42,6 +45,12 @@ priv fn manifest(path:str,sha:str)->Option<Manifest> needs {std.sys.Fs}{
     if st.kind!=.File||st.len==0||st.len>4096||st.mode&18!=0||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
     let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
     if std.enc.hex_str(std.crypto.sha256(raw))!=sha||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
+    if parse(text).is_none(){return .None}
+    .Some(move raw)
+}
+priv fn manifest(path:str,sha:str)->Option<Manifest> needs {std.sys.Fs}{
+    let .Some(raw)=manifest_bytes(path,sha) else{return .None}
     let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
     parse(text)
 }
@@ -51,6 +60,7 @@ priv fn projection(m:Manifest,model:str,sha:str,extension_sha:str)->Option<str> 
     defer{std.sys.Fs.close_quiet(move fd)}
     let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
     if st.kind!=.File||st.len==0||st.len>3*1024*1024*1024||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+    if m.safe{return project_safetensors(m,fd,st,model,sha,extension_sha)}
     let n=std.num.min(st.len,16*1024*1024)
     let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,n) else{return .None}
     let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{return .None}
@@ -72,10 +82,27 @@ priv fn projection(m:Manifest,model:str,sha:str,extension_sha:str)->Option<str> 
     if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
     out.push("}}\n");.Some(out)
 }
+priv fn project_safetensors(m:Manifest,fd:std.os.Fd,st:std.sys.Stat,model:str,sha:str,extension_sha:str)->Option<str> needs {std.sys.Fs}{
+    let .Some(before):Option<altra.safetensors.ModelInfo>=try altra.safetensors.inspect_fd(fd,st) else{return .None}
+    let .Ok(proof)=try std.sys.Fs.read_exact_at(fd,0,before.data_offset) else{return .None}
+    let .Some(digest)=altra.local_artifact.digest_fd(fd,st) else{return .None}
+    if std.enc.hex_str(digest)!=sha{return .None}
+    let .Some(after):Option<altra.safetensors.ModelInfo>=try altra.safetensors.inspect_fd(fd,st) else{return .None}
+    let .Ok(again)=try std.sys.Fs.read_exact_at(fd,0,after.data_offset) else{return .None}
+    if again!=proof||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(model))!=.Ok(st){return .None}
+    let out="{\"schema\":1,\"adapter_abi\":$ABI,\"adapter_id\":${std.json.encode(m.id)},\"adapter_sha256\":${std.json.encode(extension_sha)},\"model_sha256\":${std.json.encode(sha)},\"metadata_only\":true,\"runtime_admission\":false,\"fields\":{"
+    for i in 0..m.fields.len(){
+        let f=m.fields[i]
+        let value=match f.key{"tensor_count"=>after.tensors.len(),"payload_bytes"=>after.payload_bytes,"metadata_count"=>after.metadata_count,"data_offset"=>after.data_offset,_=>return .None}
+        if i>0{out.push(",")}
+        out.push("${std.json.encode(f.alias)}:{\"schema\":1,\"status\":\"safetensors-inspection-only\",\"key\":${std.json.encode(f.key)},\"runtime_verified\":false,\"typed\":{\"type\":\"u64-decimal\",\"value\":\"$value\"}}")
+    }
+    out.push("}}\n");.Some(out)
+}
 pub fn register(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     if args.len()!=2{return 2}
     let .Some(m)=manifest(args[0],args[1]) else{return 2}
-    std.sys.Stdio.write_out("{\"schema\":1,\"adapter_abi\":$ABI,\"id\":${std.json.encode(m.id)},\"sha256\":${std.json.encode(args[1])},\"fields\":${m.fields.len()},\"kind\":\"declarative-gguf-scalar-metadata-projection\",\"executable_extension\":false,\"automatic_discovery\":false,\"persistent_registration\":false,\"trust_origin_attested\":false}\n")?
+    std.sys.Stdio.write_out("{\"schema\":1,\"adapter_abi\":$ABI,\"id\":${std.json.encode(m.id)},\"sha256\":${std.json.encode(args[1])},\"fields\":${m.fields.len()},\"kind\":${std.json.encode(if m.safe{"declarative-safetensors-structure-projection"}else{"declarative-gguf-scalar-metadata-projection"})},\"executable_extension\":false,\"automatic_discovery\":false,\"persistent_registration\":false,\"trust_origin_attested\":false}\n")?
     0
 }
 pub fn worker(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
@@ -100,7 +127,7 @@ priv fn valid_response(raw:[u8],m:Manifest,extension:str,model:str)->bool{
     if !fields.is_object()||fields.len()!=m.fields.len(){return false}
     for f in m.fields{
         let .Ok(row)=try fields.get(f.alias) else{return false}
-        if !row.is_object()||strfield(row,"key")!=.Some(f.key.clone())||strfield(row,"status")!=.Some("metadata-inspection-only"){return false}
+        if !row.is_object()||strfield(row,"key")!=.Some(f.key.clone())||strfield(row,"status")!=.Some(if m.safe{"safetensors-inspection-only"}else{"metadata-inspection-only"}){return false}
         let .Ok(v)=try row.get("runtime_verified") else{return false}
         if v.as_bool()!=.Some(false)||(try row.get("typed")).is_err(){return false}
     }
@@ -158,7 +185,7 @@ pub fn probe(mode:str)->u8 needs {std.sys.Process,std.sys.Stdio} fails {std.sys.
     // BLOOD run_bytes discards captured prefix on a timed-out child. Its
     // explicit timed_out result is authoritative; direct probe observes start.
     let timeout=mode=="timeout"&&r.timed_out&&r.spawn.is_none()
-    let sample=Manifest{id:"probe",fields:[Field{alias:"name",key:"general.name"}]}
+    let sample=Manifest{id:"probe",fields:[Field{alias:"name",key:"general.name"}],safe:false}
     let invalid=mode=="invalid"&&r.status==(.Code{code:0})&&!valid_response(r.stdout,sample,"","")
     if !crash&&!timeout&&!invalid{return 2}
     std.sys.Stdio.write_out("{\"schema\":1,\"controlled_probe\":${std.json.encode(mode)},\"child_terminated\":$crash,\"child_timed_out\":$timeout,\"invalid_protocol\":$invalid,\"child_status\":${std.json.encode("${r.status}")},\"start_marker_retained\":${r.stdout==std.bytes.of_str("probe-started\n")},\"parent_alive\":true,\"fallback\":false,\"arbitrary_plugin_executed\":false}\n")?
@@ -169,4 +196,116 @@ test "declarative adapter refuses unknown ABI, commands, duplicate aliases and p
     assert parse("$MAGIC\nid=meta\ncommand=/bin/sh\n").is_none()
     assert parse("$MAGIC\nid=meta\nfield=a:general.name\nfield=a:general.architecture\n").is_none()
     assert parse("$MAGIC\nid=meta\nfield=a:../../secret\n").is_none()
+}
+
+// Explicit private, append-only owner-selected adapter catalog. A reference
+// is immutable content, not "latest": callers select id AND trusted SHA.
+priv fn store(dir:str)->Option<std.sys.Stat> needs {std.sys.Fs}{
+    let .Some(before)=altra.model_catalog.private_dir(dir) else{return .None}
+    let .Some(marker)=altra.model_catalog.read_private_file(std.path.join(dir,"ALTRA-ADAPTER-CATALOG"),64) else{return .None}
+    let .Some(after)=altra.model_catalog.private_dir(dir) else{return .None}
+    if marker!=std.bytes.of_str(MARKER)||!altra.model_catalog.same_dir(before,after){return .None}
+    .Some(after)
+}
+pub fn catalog_init(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=1||!altra.model_catalog.plain_ancestors(args[0]){return 2}
+    let dir=args[0];let .Some(parent)=std.path.parent_view(dir) else{return 2}
+    let .Ok(p)=try std.sys.Fs.lstat(parent) else{return 2}
+    if p.kind!=.Dir||p.mode&18!=0{return 2}
+    match (try std.sys.Fs.lstat(dir)){.Ok(_)=>return 2,.Err(e)=>{if e.kind!=.NotFound{return 2}}}
+    if (try std.sys.Fs.create_dir_mode(dir,448)).is_err(){return 2}
+    let .Some(created)=altra.model_catalog.private_dir(dir) else{return 2}
+    let .Ok(after)=try std.sys.Fs.lstat(parent) else{return 2}
+    if after.kind!=.Dir||after.dev!=p.dev||after.inode!=p.inode||after.inode_hi!=p.inode_hi||after.mode&18!=0{return 2}
+    let marker=std.path.join(dir,"ALTRA-ADAPTER-CATALOG")
+    let .Ok(fd)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(marker),.CreateNew,384) else{return 2}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(MARKER))).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return 2}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_err()||(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))).is_err(){return 2}
+    let .Some(end)=store(dir) else{return 2}
+    if !altra.model_catalog.same_dir(created,end){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"catalog_version\":1,\"created_private_catalog\":true}\n")?
+    0
+}
+priv fn installed_path(dir:str,id:str,sha:str)->str{std.path.join(dir,"$id.$sha.adapter")}
+priv fn resolve(dir:str,id:str,sha:str)->Option<str> needs {std.sys.Fs}{
+    if !label(id,32)||!altra.local_artifact.valid_sha(sha){return .None}
+    let .Some(before)=store(dir) else{return .None}
+    let path=installed_path(dir,id,sha)
+    let .Some(raw)=altra.model_catalog.read_private_file(path,4096) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=sha{return .None}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
+    let .Some(m)=parse(text) else{return .None}
+    let .Some(after)=store(dir) else{return .None}
+    if m.id!=id||!altra.model_catalog.same_dir(before,after){return .None}
+    .Some(path)
+}
+priv fn validated_names(dir:str)->Option<Vec<str>> needs {std.sys.Fs}{
+    let .Ok(entries)=try std.sys.Fs.list(dir) else{return .None}
+    if entries.len()>129{return .None}
+    let names=Vec.new<str>()
+    for e in entries{
+        if e.name=="ALTRA-ADAPTER-CATALOG"{continue}
+        let parts=e.name.split(".")
+        if parts.len()!=3||parts[2]!="adapter"||resolve(dir,parts[0],parts[1]).is_none(){return .None}
+        names.push(e.name.clone())
+    }
+    names.sort()
+    .Some(move names)
+}
+pub fn catalog_install(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=3{return 2}
+    let dir=args[0];let sha=args[2]
+    let .Some(before)=store(dir) else{return 2}
+    let .Some(raw)=manifest_bytes(args[1],sha) else{return 2}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return 2}
+    let .Some(m)=parse(text) else{return 2}
+    let dst=installed_path(dir,m.id,sha)
+    let .Some(names)=validated_names(dir) else{return 2}
+    if names.len()>=128{return 2}
+    match (try std.sys.Fs.lstat(dst)){.Ok(_)=>return 2,.Err(e)=>{if e.kind!=.NotFound{return 2}}}
+    let .Ok(temp)=try std.sys.AtomicFile.create(dst,384) else{return 2}
+    let (name,fd)=std.sys.AtomicFile.into_parts(move temp)
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let linked=false
+    defer{if !linked{let _:Option<()>=try std.sys.Fs.remove_os(name)}}
+    if (try std.sys.Fs.write_all(fd,raw)).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return 2}
+    let .Ok(written)=try std.sys.Fs.stat_fd(fd) else{return 2}
+    if written.kind!=.File||written.len!=raw.len()||(try std.sys.Fs.stat_os(name))!=.Ok(written){return 2}
+    let .Ok(readback)=try std.sys.Fs.open_os(name,.ReadNonBlockNoFollow) else{return 2}
+    defer{std.sys.Fs.close_quiet(move readback)}
+    if (try std.sys.Fs.stat_fd(readback))!=.Ok(written)||(try std.sys.Fs.read_exact_at(readback,0,raw.len()))!=.Ok(raw){return 2}
+    let .Some(after)=store(dir) else{return 2}
+    if !altra.model_catalog.same_dir(before,after)||manifest(args[1],sha).is_none(){return 2}
+    if (try std.sys.Fs.link_os(name,std.path.OsPath.from_str(dst))).is_err(){return 2}
+    linked=true
+    let cleaned:Option<()>=try std.sys.Fs.remove_os(name)
+    let synced:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+    if cleaned.is_none()||synced.is_none()||resolve(dir,m.id,sha).is_none(){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"catalog_version\":1,\"id\":${std.json.encode(m.id)},\"sha256\":${std.json.encode(sha)},\"adapter_abi\":$ABI,\"installed\":true,\"durable\":true,\"temporary_clean\":true,\"automatic_discovery\":false}\n")?
+    0
+}
+pub fn catalog_list(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=1{return 2}
+    let dir=args[0];let .Some(before)=store(dir) else{return 2}
+    let .Some(names)=validated_names(dir) else{return 2}
+    let out="{\"schema\":1,\"catalog_version\":1,\"verified_entries\":["
+    for i in 0..names.len(){
+        let parts=names[i].split(".")
+        if parts.len()!=3||parts[2]!="adapter"{return 2}
+        let .Some(path)=resolve(dir,parts[0],parts[1]) else{return 2}
+        let .Some(m)=manifest(path,parts[1]) else{return 2}
+        if i>0{out.push(",")}
+        out.push("{\"id\":${std.json.encode(m.id)},\"sha256\":${std.json.encode(parts[1])},\"adapter_abi\":$ABI,\"kind\":${std.json.encode(if m.safe{"safetensors-structure-projection"}else{"gguf-scalar-metadata-projection"})}}")
+    }
+    let .Some(after)=store(dir) else{return 2}
+    if !altra.model_catalog.same_dir(before,after){return 2}
+    out.push("],\"automatic_discovery\":false,\"implicit_latest\":false}\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+pub fn catalog_run(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    if args.len()!=6{return 2}
+    let .Some(path)=resolve(args[0],args[1],args[2]) else{return 2}
+    run([path,args[2].clone(),args[3].clone(),args[4].clone(),args[5].clone()])?
 }

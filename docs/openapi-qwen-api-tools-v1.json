@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Explicit native Qwen finite-tool API",
-    "version": "1.0.0",
-    "description": "Pinned CPU Qwen context512 prompt480 output32, one finite closed schema required/named tool; actual resident masked token selection, client result replay only, no external executor/stateful previous response."
+    "version": "1.1.0",
+    "description": "Pinned CPU Qwen context512 prompt480 output32, one finite closed schema required/named tool; actual resident masked token selection, client result replay only, no external executor/stateful previous response. Actual client-reported tool errors replayed as explicit inert JSON data, no dedicated reasoning channel for this pinned checkpoint."
   },
   "servers": [
     {
@@ -3366,6 +3366,12 @@
           },
           "active_configuration": {
             "$ref": "#/components/schemas/ConfiguredActive"
+          },
+          "tool_error_result_replay": {
+            "const": true
+          },
+          "reasoning_channel_supported": {
+            "const": false
           }
         },
         "required": [
@@ -3379,15 +3385,16 @@
           "concurrent_inference",
           "network_fallback",
           "loopback_only",
+          "diagnostics",
+          "tokenizer_routes",
+          "tokenizer_special_decode",
+          "apply_template",
           "openai_models_subset",
           "openai_chat_completions_subset",
           "openai_chat_completions_streaming_subset",
           "openai_chat_default_temperature",
           "openai_chat_default_max_tokens",
           "persistent_kv",
-          "tokenizer_routes",
-          "tokenizer_special_decode",
-          "apply_template",
           "openai_responses_subset",
           "anthropic_messages_subset",
           "anthropic_count_tokens_subset",
@@ -3396,7 +3403,9 @@
           "previous_response_id",
           "tools_supported",
           "configured_profile",
-          "active_configuration"
+          "active_configuration",
+          "tool_error_result_replay",
+          "reasoning_channel_supported"
         ],
         "additionalProperties": true
       },
@@ -5742,7 +5751,7 @@
                               "maxLength": 2048
                             },
                             "is_error": {
-                              "const": false
+                              "type": "boolean"
                             }
                           },
                           "required": [
@@ -5941,7 +5950,7 @@
                               "maxLength": 2048
                             },
                             "is_error": {
-                              "const": false
+                              "type": "boolean"
                             }
                           },
                           "required": [

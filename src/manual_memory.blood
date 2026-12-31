@@ -2,7 +2,12 @@ namespace altra.manual_memory
 priv const HEAD:u64=256*1024*1024
 priv fn key(s:str)->bool{s=="--load-mode"||s=="--fit"||s=="--ram-limit"||s=="--vram-limit"||s=="--expert-cache"||s=="--expert-cpu-share"||s=="--prefetch"||s=="--placement"||s=="--overlap"||s=="--fallback"}
 pub fn requested(raw:[str])->bool{
-    for s in raw{if s=="--ids"{return false};if key(s){return true}};false
+    let i:u64=0
+    if raw.len()>0&&raw[0]=="--env"{i=1}
+    if i<raw.len()&&raw[i]=="--config"{i+=2}
+    else if i<raw.len()&&raw[i]=="--named-profile"{i+=4}
+    while i<raw.len(){let k=raw[i];if k=="--ids"{return false};if key(k){return true};if k=="--stdin"||k=="--ids-stdin"||k=="--interactive"{i+=1}else{i+=2}}
+    false
 }
 priv fn vals(s:str,allowed:[str])->bool{for a in allowed{if s==a{return true}};false}
 priv fn reject(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Manual memory refused: $reason; no fallback.");2}

@@ -1,0 +1,50 @@
+namespace altra.kv
+// Symmetric native block32 KV payload (NOT GGML weight encoding).
+// Unsigned codes offset by 127/7; unused top code is never emitted.
+pub struct BlockEncoding{pub packed:Vec<u8>,pub scales:Vec<f32>}
+pub fn block_encode(x:[f32],p:Precision)->BlockEncoding fails {Error}{
+    if !is_block(p)||x.len()==0||x.len()%32!=0||x.len()>8192{fail .Shape}
+    let limit=if p==.Q8Block{127.0f32}else{7.0f32}
+    let packed=Vec.new<u8>();let scales=Vec.new<f32>()
+    for block in 0..x.len()/32{
+        let high=0.0f32
+        for i in 0..32{let v=x[block*32+i];if !std.f32.is_finite(v){fail .NonFinite};high=std.num.max(high,std.f32.abs(v))}
+        let scale=if high==0.0{1.0}else{high/limit}
+        if !std.f32.is_finite(scale)||scale<=0.0{fail .NonFinite}
+        scales.push(scale)
+        let low:u8=0
+        for i in 0..32{
+            let v=std.num.max(-limit,std.num.min(limit,std.f32.round(x[block*32+i]/scale)))
+            let code=(v.to_i32()+limit.to_i32()).to_u8()
+            if p==.Q8Block{packed.push(code)}else if i%2==0{low=code}else{packed.push(low|code<<4)}
+        }
+    }
+    BlockEncoding{packed:move packed,scales:move scales}
+}
+pub fn block_decode_part(packed:[u8],scales:[f32],offset:u64,count:u64,p:Precision)->Vec<f32> fails {Error}{
+    if !is_block(p)||count==0||offset>scales.len()*32||count>scales.len()*32-offset||packed.len()!=block_packed(p,scales.len()*32){fail .Shape}
+    let out=Vec.new<f32>()
+    let limit=if p==.Q8Block{127i32}else{7i32}
+    for j in offset..offset+count{
+        let code=if p==.Q8Block{packed[j]}else if j%2==0{packed[j/2]&15}else{packed[j/2]>>4}
+        if code.to_i32()>limit*2{fail .Shape}
+        let scale=scales[j/32]
+        if !std.f32.is_finite(scale)||scale<=0.0{fail .NonFinite}
+        let v=(code.to_i32()-limit).to_f32()*scale
+        if !std.f32.is_finite(v){fail .NonFinite}
+        out.push(v)
+    }
+    out
+}
+test "native block KV stores actual packed payload with separate scales and exact prefix copy"{
+    let s=new_typed(2,32,17,.Q8Block,.Q4Block)?
+    assert reserved_bytes(s)==2*2*16*(36+20)
+    let k=Vec.filled<f32>(32,2.0);let v=Vec.filled<f32>(32,-3.0)
+    for i in 0..17{ensure(mut s,i)?;write(mut s,0,i,k,v)?}
+    assert allocated_payload_bytes(s)==reserved_bytes(s)
+    let c=copy_prefix(s,17,17)?
+    assert c.pages[1].kq==s.pages[1].kq&&c.pages[1].ks==s.pages[1].ks&&c.pages[1].vq==s.pages[1].vq&&c.pages[1].vs==s.pages[1].vs
+    assert s.pages[0].k.len()==0&&s.pages[0].v.len()==0&&s.pages[0].k16.len()==0
+    assert (try copy_prefix_as(s,17,17,.Q4Block,.Q8Block)).is_err()
+    assert key_decoded(s,0,16)?==key_decoded(c,0,16)?
+}

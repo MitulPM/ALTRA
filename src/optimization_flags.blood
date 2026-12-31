@@ -2,7 +2,14 @@ namespace altra.optimization_flags
 priv fn control(k:str)->bool{
     let keys:Vec<str>=["--ctx-size","--batch-size","--ubatch-size","--kv-type-k","--kv-type-v","--activation-type","--kv-offload","--flash-attn","--rope-scaling","--context-shift","--spec-type","--draft-model","--draft-sha256","--draft-depth","--draft-device","--draft-kv","--draft-confidence-bp","--seed","--strict","--deadline","--power-profile","--thermal-limit","--profile","--trace","--no-cache"];keys.contains(k)
 }
-pub fn requested(raw:[str])->bool{for s in raw{if s=="--ids"{return false};if control(s){return true}};false}
+pub fn requested(raw:[str])->bool{
+    let i:u64=0
+    if raw.len()>0&&raw[0]=="--env"{i=1}
+    if i<raw.len()&&raw[i]=="--config"{i+=2}
+    else if i<raw.len()&&raw[i]=="--named-profile"{i+=4}
+    while i<raw.len(){let k=raw[i];if k=="--ids"{return false};if control(k){return true};if k=="--stdin"||k=="--ids-stdin"||k=="--interactive"{i+=1}else{i+=2}}
+    false
+}
 priv fn reject(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Optimization policy refused: $reason; no fallback.");2}
 priv fn ids_json(ids:[u64])->str{let out="[";for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")};out.push("]");out}
 priv fn lookup(history:[u64],depth:u64)->Vec<u64>{

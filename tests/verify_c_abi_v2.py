@@ -11,6 +11,107 @@ class SamplerConfig(C.Structure):
     _fields_=[("size",U32),("version",U32),("seed",U64),("top_k",U64),
               ("temperature",C.c_double),("top_p",C.c_double),("min_p",C.c_double),
               ("repetition_penalty",C.c_double),("repeat_last_n",U32),("reserved",U32)]
+def verify_parallel_host_threads(lib,raw,expected_greedy,prompts,expected_sampled):
+    """Real overlapping native calls, independent owner-thread handles, two rounds."""
+    p8,p64=C.POINTER(U8),C.POINTER(U64); B=C.byref
+    def f(name,args,result=U32):
+        op=getattr(lib,"altra_"+name+"_v2");op.argtypes=args;op.restype=result;return op
+    mo=f("model_open",[p8,SZ,p64]);mc=f("model_close",[U64])
+    co=f("context_open",[U64,C.POINTER(Config),p64]);cc=f("context_close",[U64]);cp=f("context_position",[U64,p64]);cr=f("context_reset",[U64])
+    so=f("sampler_open",[C.POINTER(SamplerConfig),p64]);sc=f("sampler_close",[U64]);sr=f("sampler_reset",[U64])
+    qo=f("sequence_open",[U64,C.POINTER(Config),p64]);qc=f("sequence_close",[U64]);qp=f("sequence_position",[U64,p64]);qr=f("sequence_reset",[U64])
+    g=f("generate",[U64,p64,SZ,U32,p64,SZ,p64]);qg=f("sequence_generate",[U64,U64,p64,SZ,U32,p64,SZ,p64])
+    qcb=f("sequence_generate_callback",[U64,U64,p64,SZ,U32,U64,U64,p64,SZ,p64]); Callback=C.CFUNCTYPE(U32,U64,U64,U64)
+    enter=lib.altra_v2_thread_enter;leave=lib.altra_v2_thread_leave;trap=lib.altra_v2_last_trap_code
+    def ids(values):return (U64*len(values))(*values)
+    def out():return (U64*4)(999,999,999,999)
+    handles=[[None,None] for _ in range(2)]; rows=[[None,None] for _ in range(2)]; arrivals=[set(),set()]; errors=[]
+    rendezvous=threading.Barrier(2,timeout=30); callback_overlap=threading.Barrier(2,timeout=30)
+    lock=threading.Lock()
+    def worker(lane):
+        native_tid=threading.get_native_id()
+        try:
+            for round_no in range(2):
+                assert enter()==0
+                try:
+                    # Every owner thread snapshots its own authorized model. No
+                    # library-owned buffer is passed to the caller or other thread.
+                    model,context,sequence,sampler=U64(999),U64(999),U64(999),U64(999)
+                    source=(U8*len(raw)).from_buffer_copy(raw)
+                    cfg=Config(16,0x20000,16,0);scfg=SamplerConfig(64,0x20000,42,40,2.5,.98,.01,1.1,64,0)
+                    assert mo(source,len(source),B(model))==1
+                    source[0]=0;del source
+                    assert co(model,B(cfg),B(context))==1
+                    assert qo(model,B(cfg),B(sequence))==1
+                    assert so(B(scfg),B(sampler))==1
+                    owned=[model.value,context.value,sequence.value,sampler.value]
+                    handles[round_no][lane]=owned
+                    rendezvous.wait()
+                    foreign=handles[round_no][1-lane];pos=U64(999)
+                    assert cp(foreign[1],B(pos))==6 and pos.value==999
+                    assert qp(foreign[2],B(pos))==6 and pos.value==999
+                    assert mc(foreign[0])==sc(foreign[3])==6 and trap()==0
+                    generated=out();count=U64(999)
+                    assert g(context,ids([1,9038]),2,3,generated,4,B(count))==1
+                    assert count.value==3 and list(generated)==expected_greedy+[999]
+                    assert cp(context,B(pos))==1 and pos.value==5
+                    assert cr(context)==1 and cp(context,B(pos))==1 and pos.value==0
+                    # Both callbacks must be in flight on their respective native
+                    # threads at once. A serialized engine or re-routed callback
+                    # cannot satisfy this rendezvous.
+                    delivered=[];cancel=(lane==round_no);tag=(round_no+1)*100+lane
+                    @Callback
+                    def notify(token,index,user):
+                        try:
+                            assert threading.get_native_id()==native_tid and user==tag and index==len(delivered)
+                            delivered.append(token)
+                            if index==0:
+                                with lock:arrivals[round_no].add(native_tid)
+                                callback_overlap.wait()
+                                return 1 if cancel else 0
+                            return 0
+                        except BaseException as e:
+                            with lock:errors.append((lane,round_no,"callback",repr(e)))
+                            return 99
+                    generated=out();count=U64(999)
+                    rendezvous.wait()
+                    expected=expected_sampled[lane];prompt=prompts[lane]
+                    status=qcb(sequence,sampler,ids(prompt),len(prompt),3,C.cast(notify,C.c_void_p).value,tag,generated,4,B(count))
+                    prefix=expected[:1] if cancel else expected
+                    assert status==(10 if cancel else 1) and count.value==len(prefix)
+                    assert delivered==prefix and list(generated)==prefix+[999]*(4-len(prefix))
+                    assert qp(sequence,B(pos))==1 and pos.value==len(prompt)+len(prefix)
+                    if cancel:
+                        generated=out();count=U64(999)
+                        assert qg(sequence,sampler,None,0,1,generated,4,B(count))==10
+                        assert count.value==999 and list(generated)==[999]*4
+                        assert qr(sequence)==1 and sr(sampler)==1
+                        assert qg(sequence,sampler,ids(prompt),len(prompt),3,generated,4,B(count))==1
+                        assert count.value==3 and list(generated)==expected+[999]
+                    # Ensure both owners finish the overlap before destroying
+                    # every resource. Repeated closes must be explicit STALE.
+                    rendezvous.wait()
+                    assert qc(sequence)==1 and qc(sequence)==6
+                    assert sc(sampler)==1 and sc(sampler)==6
+                    assert cc(context)==1 and cc(context)==6
+                    assert mc(model)==1 and mc(model)==6
+                    assert trap()==0
+                    rows[round_no][lane]={"native_tid":native_tid,"greedy":expected_greedy,"callback":delivered,"cancelled":cancel,"closed_and_stale":True,"foreign_handles_refused":True}
+                finally:leave()
+                rendezvous.wait()
+        except BaseException as e:
+            with lock:errors.append((lane,"worker",repr(e)))
+            rendezvous.abort();callback_overlap.abort()
+    workers=[threading.Thread(target=worker,args=(i,)) for i in range(2)]
+    for t in workers:t.start()
+    for t in workers:t.join(timeout=90)
+    assert not any(t.is_alive() for t in workers), "native ABI worker did not finish"
+    assert not errors,errors
+    assert all(all(item is not None for item in row) for row in rows),rows
+    assert all(len(x)==2 for x in arrivals),arrivals
+    assert len({h for round_handles in handles for owned in round_handles for h in owned})==16,handles
+    return {"owner_threads":2,"rounds_per_thread":2,"coincident_native_callbacks":[sorted(x) for x in arrivals],"independent_lifecycle":rows,"all_16_handles_unique_and_released":True,"caller_owned_outputs":True}
+
 def verify(libpath,model,cli):
     raw=model.read_bytes();assert hashlib.sha256(raw).hexdigest()==SHA
     lib=C.CDLL(str(libpath.resolve()))
@@ -18,7 +119,7 @@ def verify(libpath,model,cli):
            "context_reset","token_count","tokenize","detokenize","generate","capabilities",
            "sampler_open","sampler_close","sampler_reset","sampler_config",
            "sequence_open","sequence_close","sequence_reset","sequence_cancel",
-           "sequence_position","sequence_config","sequence_generate","sequence_generate_callback"}
+           "sequence_position","sequence_config","sequence_generate","sequence_generate_callback","sequence_generate_batch"}
     export={line.split()[-1] for line in subprocess.check_output(["nm","-D","--defined-only",str(libpath)],text=True).splitlines() if len(line.split())==3}
     assert export=={"altra_"+s+"_v2" for s in names}|{"altra_v2_"+s for s in
         ("thread_enter","thread_leave","last_trap_code","last_trap_msg","cdylib_last_trap")}
@@ -37,6 +138,7 @@ def verify(libpath,model,cli):
     qo=bind("sequence_open",[U64,C.POINTER(Config),p64]);qc=bind("sequence_close",[U64]);qr=bind("sequence_reset",[U64]);qx=bind("sequence_cancel",[U64]);qp=bind("sequence_position",[U64,p64]);qf=bind("sequence_config",[U64,C.POINTER(Config)])
     qg=bind("sequence_generate",[U64,U64,p64,SZ,U32,p64,SZ,p64])
     qcb=bind("sequence_generate_callback",[U64,U64,p64,SZ,U32,U64,U64,p64,SZ,p64])
+    qbatch=bind("sequence_generate_batch",[p64,SZ,p64,SZ,p64,SZ,p64,SZ,C.POINTER(U32),SZ,p64,SZ,p64,SZ])
     Callback=C.CFUNCTYPE(U32,U64,U64,U64)
     enter=lib.altra_v2_thread_enter;enter.argtypes=[];enter.restype=C.c_int32
     leave=lib.altra_v2_thread_leave;leave.argtypes=[];leave.restype=None
@@ -106,7 +208,7 @@ def verify(libpath,model,cli):
         assert co(m,B(cfg),B(h))==1 and h.value!=stale
         assert cp(stale,B(n))==6
         # Additive independent sequence/sampler lifecycle and pull streaming.
-        assert cap()==63 and C.sizeof(SamplerConfig)==64
+        assert cap()==127 and C.sizeof(SamplerConfig)==64
         sequence=U64(987);sequence2=U64(987);sampler=U64(987);sampler2=U64(987)
         gcfg=SamplerConfig(64,0x20000,42,0,0.,1.,0.,1.,64,0)
         bad=SamplerConfig(64,0x20000,42,0,float("nan"),1.,0.,1.,64,0)
@@ -209,6 +311,47 @@ def verify(libpath,model,cli):
         st,nn,xx=cbcall();assert (st,nn,xx[:nn],xx[nn:])==(1,len(sampled),sampled,[999999]*(6-len(sampled)))
         assert delivered==sampled and qpos(sequence)==len(sampled)+2
         assert not callback_faults and active_refusals==[(6,987,6,6,6,6,6,6,0)]*3, (callback_faults,active_refusals)
+        # Separate prompts, independent RNG/state, different lengths and continuation.
+        def restart_both():
+            assert qr(sequence)==qr(sequence2)==sr(sampler)==sr(sampler2)==1
+        restart_both()
+        prompt_a,prompt_b=[1,9038],[1,15043]
+        expected_a=qids(sequence,sampler,prompt_a,3)[2][:3]
+        expected_b=qids(sequence2,sampler2,prompt_b,2)[2][:2]
+        next_a=qids(sequence,sampler,[],1)[2][0];next_b=qids(sequence2,sampler2,[],1)[2][0]
+        assert expected_a==sampled
+        cli_b=[json.loads(row) for row in subprocess.check_output([str(cli),"sample-ids","tiny",str(model),"3","--seed","42","--temperature","2.5","--top-k","40","--top-p","0.98","--min-p","0.01","--repeat-penalty","1.1","--repeat-last-n","64","--","1","15043"],text=True,stderr=subprocess.DEVNULL).splitlines()]
+        expected_b3=[row["id"] for row in cli_b if row.get("type")=="token"]
+        assert expected_b+[next_b]==expected_b3
+        def batch(seqids=None,sampids=None,prompt=None,lengths=(2,2),steps=(3,2),cap=8,countlen=2):
+            qh=[sequence.value,sequence2.value] if seqids is None else seqids
+            sh=[sampler.value,sampler2.value] if sampids is None else sampids
+            prompt=prompt_a+prompt_b if prompt is None else prompt
+            x=output(cap);nn=(U64*countlen)(*([987]*countlen));st=qbatch(ids(qh),len(qh),ids(sh),len(sh),ids(prompt) if prompt else None,len(prompt),ids(lengths),len(lengths),(U32*len(steps))(*steps),len(steps),x,cap,nn,countlen)
+            return st,list(nn),list(x)
+        restart_both()
+        assert batch(seqids=[sequence.value,sequence.value])==(4,[987,987],[999999]*8)
+        assert batch(sampids=[sampler.value,sampler.value])==(4,[987,987],[999999]*8)
+        assert batch(lengths=(2,1))==(2,[987,987],[999999]*8)
+        assert batch(steps=(3,0))==(2,[987,987],[999999]*8)
+        assert batch(prompt=[1,9038,1,32000])==(4,[987,987],[999999]*8)
+        assert batch(cap=4)==(8,[987,987],[999999]*4)
+        assert batch(countlen=1)==(2,[987],[999999]*8)
+        assert batch(sampids=[sampler.value,h.value])==(6,[987,987],[999999]*8)
+        assert batch(seqids=[sequence.value,h.value])==(6,[987,987],[999999]*8)
+        assert qx(sequence2)==1 and batch()==(10,[987,987],[999999]*8)
+        assert qpos(sequence)==qpos(sequence2)==0 and qr(sequence2)==1
+        foreign_batch=[]
+        def worker4():
+            assert enter()==0
+            try:foreign_batch.append(batch())
+            finally:leave()
+        t=threading.Thread(target=worker4);t.start();t.join()
+        assert foreign_batch==[(6,[987,987],[999999]*8)]
+        assert batch()==(1,[3,2],expected_a+expected_b+[999999]*3)
+        assert qpos(sequence)==5 and qpos(sequence2)==4
+        assert batch(prompt=[],lengths=(0,0),steps=(1,1))==(1,[1,1],[next_a,next_b]+[999999]*6)
+        assert qpos(sequence)==6 and qpos(sequence2)==5
         assert qc(sequence)==1 and qc(sequence)==6 and qc(sampler)==6
         assert sc(sampler)==1 and sc(sampler2)==1
         assert mc(m)==1 and mc(m)==6
@@ -219,6 +362,7 @@ def verify(libpath,model,cli):
         assert mo(None,len(raw),B(m))==0 and trap()!=0
         assert ver()==0x20000 and trap()==0
     finally:leave()
+    threaded=verify_parallel_host_threads(lib,raw,observed,[prompt_a,prompt_b],[sampled,expected_b3])
     return {"schema":1,"library_sha256":hashlib.sha256(libpath.read_bytes()).hexdigest(),"model_sha256":SHA,
             "exports":sorted(export),"actual_cli_generation_parity":observed,"continued_token":first_extra,
             "transactional_error_and_buffer_refusal":True,"ownership_after_caller_buffer_release":True,
@@ -228,7 +372,10 @@ def verify(libpath,model,cli):
             "sampled_pull_matches_batch":True,"sampler_and_sequence_transaction_refusal":True,"config_introspection_capabilities":True,
             "synchronous_foreign_callback_cli_parity":delivered,"callback_cancel_committed_prefix":sampled[:2],
             "callback_error_rollback_rng_kv_output":True,"callback_active_handle_reentry_refusals":active_refusals,
-            "callback_foreign_thread_refusal":True,"callback_pointer_validation":True}
+            "callback_foreign_thread_refusal":True,"callback_pointer_validation":True,
+            "native_multi_sequence_batch_tokens":[expected_a,expected_b],"native_multi_sequence_batch_continuation":[next_a,next_b],
+            "batch_staged_all_lanes_before_commit":True,"batch_duplicate_layout_capacity_thread_and_late_refusals":True,
+            "parallel_owner_threads":threaded}
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("library",type=Path);p.add_argument("model",type=Path);p.add_argument("cli",type=Path)
     a=p.parse_args();print(json.dumps(verify(a.library,a.model,a.cli),sort_keys=True))

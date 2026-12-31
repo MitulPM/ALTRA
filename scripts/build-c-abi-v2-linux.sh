@@ -26,7 +26,7 @@ expected = {
   "context_position", "context_reset", "token_count", "tokenize", "detokenize",
   "generate", "capabilities", "sampler_open", "sampler_close", "sampler_reset",
   "sampler_config", "sequence_open", "sequence_close", "sequence_reset",
-  "sequence_cancel", "sequence_position", "sequence_config", "sequence_generate", "sequence_generate_callback"}
+  "sequence_cancel", "sequence_position", "sequence_config", "sequence_generate", "sequence_generate_callback", "sequence_generate_batch"}
 assert set(names)=={"altra_"+n+"_v2" for n in expected} and len(names)==len(expected)
 new, count = re.subn(r', "altra_abi_version_v1".*?"altra_gguf_preflight_v1"', 
                      ', '+', '.join('"'+x+'"' for x in names), old)
