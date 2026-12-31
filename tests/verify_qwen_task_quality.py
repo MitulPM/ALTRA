@@ -43,6 +43,8 @@ def main():
     p=argparse.ArgumentParser()
     for field in ("binary","server","model","output"):p.add_argument("--"+field,required=True,type=pathlib.Path)
     p.add_argument("--binary-sha",required=True)
+    p.add_argument("--task-id",choices=[t[0] for t in TASKS])
+    p.add_argument("--mode",choices=["q8zen4","q8compat","q8a","scalar","fast","q8serial-swiglu"],default="q8zen4")
     a=p.parse_args()
     a.binary=a.binary.resolve();a.server=a.server.resolve();a.model=a.model.resolve()
     assert sha(a.binary)==a.binary_sha and sha(a.model)==SHA
@@ -62,7 +64,7 @@ def main():
          "--no-prefill-assistant","--no-reasoning-preserve","--no-context-shift","--no-cache-prompt",
          "-ctk","f32","-ctv","f32","-fa","off"]
     report={"binary_sha256":a.binary_sha,"model_sha256":SHA,"reference_version":ver,
-      "reference_executable_sha256":sha(a.server),"protocol_sha256":sha(__file__),"effective":{"context":cap,"mode":"q8zen4","cpu_workers":1,"reference_ubatch":1,"kv":"f32","temperature":0,"seed":1},
+      "reference_executable_sha256":sha(a.server),"protocol_sha256":sha(__file__),"effective":{"context":cap,"mode":a.mode,"cpu_workers":1,"reference_ubatch":1,"kv":"f32","temperature":0,"seed":1},
       "corpus":TASKS,"tasks":[],"scope":"Exact case-sensitive string or strict JSON answer, plus actual EOS; no retries/rubric tuning or code execution. Native vs reference raw completion IDs must match independently. Former LP gate remains negative. No broad model, performance or long-context semantic quality claim."}
     def persist():
         a.output.write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n")
@@ -79,6 +81,7 @@ def main():
         else:raise RuntimeError("reference startup timeout")
         # Sequential inference; reference process stays resident but idle during native.
         for tid,kind,system,user,want,budget in TASKS:
+            if a.task_id is not None and tid!=a.task_id:continue
             messages=[{"role":"system","content":system},{"role":"user","content":user}]
             args=["system",system,"user",user]
             prompt=query("/apply-template",{"messages":messages,"add_generation_prompt":True})["prompt"]
@@ -90,7 +93,7 @@ def main():
             expected=query("/completion",{"prompt":tokens,"n_predict":budget,"temperature":0,"top_k":0,"top_p":1,"min_p":0,"repeat_penalty":1,"seed":1,"cache_prompt":False,"return_tokens":True})
             # Execute native ordinary chat, then decode its exact emitted IDs. Not a fresh generation.
             start=time.monotonic()
-            generated=subprocess.run([a.binary,"qwen-chat-ids",a.model,str(cap),str(budget),"q8zen4",*args],capture_output=True,timeout=600)
+            generated=subprocess.run([a.binary,"qwen-chat-ids",a.model,str(cap),str(budget),a.mode,*args],capture_output=True,timeout=600)
             wall=time.monotonic()-start
             actual=list(map(int,generated.stdout.splitlines())) if generated.returncode==0 else []
             native_bytes=subprocess.check_output([a.binary,"qwen-detokenize",a.model,"skip",*map(str,actual)],timeout=120) if actual else b""
@@ -113,10 +116,10 @@ def main():
                 "reference_pass":reference_eos and grade(expected.get("content") or "",want)}
             report["tasks"].append(row);persist()
             print(json.dumps({k:row[k] for k in ("id","prompt_tokens","native_text","reference_text","native_eos","reference_eos","native_pass","reference_pass","exact_token_ids")},ensure_ascii=False),flush=True)
-        report["summary"]={"tasks":len(TASKS),"native_pass":sum(x["native_pass"] for x in report["tasks"]),
+        report["summary"]={"tasks":len(report["tasks"]),"native_pass":sum(x["native_pass"] for x in report["tasks"]),
             "reference_pass":sum(x["reference_pass"] for x in report["tasks"]),
             "exact_token_ids":sum(x["exact_token_ids"] for x in report["tasks"]),
-            "all_task_quality_gate_passed":all(x["native_pass"] and x["reference_pass"] and x["exact_token_ids"] and x["exact_decoded_text"] for x in report["tasks"])}
+            "all_task_quality_gate_passed":len(report["tasks"])==len(TASKS) and all(x["native_pass"] and x["reference_pass"] and x["exact_token_ids"] and x["exact_decoded_text"] for x in report["tasks"])}
         assert sha(a.model)==SHA and sha(a.binary)==a.binary_sha
         report["original_unchanged"]=True
         persist();print(json.dumps(report["summary"]),flush=True)

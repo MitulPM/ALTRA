@@ -80,34 +80,52 @@ def verify(a):
             header+=struct.pack("<Q",len(name))+name+struct.pack("<IQIQ",1,n//4,0,0);header+=bytes((-len(header))%32)
             sentinel_bytes=b"highBOUNDARY"
             assert len(sentinel_bytes)==12
+            # Measure a bounded *closed-file* probe. Some filesystems
+            # preallocate extents while open; Apple documents delayed
+            # zero-fill on non-sparse HFS+. Never extend a nonsparse file
+            # based on OS name or on allocation before close.
             with huge.open("xb") as f:
                 mark_sparse(huge,f);f.write(header)
-                # Confirm actual sparse allocation on this filesystem before
-                # ever constructing a >4GiB logical extent.
-                f.seek(len(header)+(1<<20));f.write(b"P");f.flush();os.fsync(f.fileno())
-                assert allocation(huge)<256*1024,"filesystem cannot demonstrate bounded sparse allocation"
-                f.seek(len(header)+(1<<32)-4);f.write(sentinel_bytes);f.flush();os.fsync(f.fileno())
-            allocated=allocation(huge);assert huge.stat().st_size==len(header)+n and allocated<1024*1024
-            readonly(huge);before_huge=huge.stat()
-            actual=[]
-            for at,data in (((1<<32)-8,b"\0"*4),((1<<32)-4,sentinel_bytes),(1<<32,sentinel_bytes[4:])):
-                observed=json.loads(run(exe,["inspect-tensor-range",huge,name.decode(),at,len(data)],env))
-                assert observed=={"schema":1,"tensor":"large-f32","tensor_bytes":n,"tensor_relative_offset":at,"absolute_file_offset":len(header)+at,
-                  "bytes_read":len(data),"sha256":hashlib.sha256(data).hexdigest(),"full_tensor_verified":False,"generation_admitted":False}
-                actual.append(observed)
-            for at,count in ((n-1,2),(n,1),(1<<32,0),(1<<64,1)):
-                run(exe,["inspect-tensor-range",huge,name.decode(),at,count],env,2)
-            after_huge=huge.stat();after_model=dest.stat()
-            assert after_huge.st_size==before_huge.st_size and after_huge.st_mtime_ns==before_huge.st_mtime_ns and allocation(huge)==allocated
+                f.seek(len(header)+(16<<20));f.write(b"P");f.flush();os.fsync(f.fileno())
+            probe_logical=huge.stat().st_size;probe_allocated=allocation(huge)
+            sparse_available=probe_allocated<1024*1024 and probe_logical==len(header)+(16<<20)+1
+            actual=[];allocated=None;logical=None;refusals=0
+            if sparse_available:
+                # Keep a conservative independent guard against filling a
+                # runner with an unexpected nonsparse allocation (>4GiB).
+                # Linux tmpfs can have less free, so only demand this guard
+                # on Darwin, where the previous sparse probe failed.
+                if platform.system()=="Darwin":
+                    sparse_available=shutil.disk_usage(private).free>(5<<30)
+            if sparse_available:
+                with huge.open("r+b") as f:
+                    f.seek(len(header)+(1<<32)-4);f.write(sentinel_bytes);f.flush();os.fsync(f.fileno())
+                allocated=allocation(huge);assert huge.stat().st_size==len(header)+n and allocated<1024*1024,(allocated,huge.stat().st_size)
+                readonly(huge);before_huge=huge.stat()
+                for at,data in (((1<<32)-8,b"\0"*4),((1<<32)-4,sentinel_bytes),(1<<32,sentinel_bytes[4:])):
+                    observed=json.loads(run(exe,["inspect-tensor-range",huge,name.decode(),at,len(data)],env))
+                    assert observed=={"schema":1,"tensor":"large-f32","tensor_bytes":n,"tensor_relative_offset":at,"absolute_file_offset":len(header)+at,
+                      "bytes_read":len(data),"sha256":hashlib.sha256(data).hexdigest(),"full_tensor_verified":False,"generation_admitted":False}
+                    actual.append(observed)
+                for at,count in ((n-1,2),(n,1),(1<<32,0),(1<<64,1)):
+                    run(exe,["inspect-tensor-range",huge,name.decode(),at,count],env,2);refusals+=1
+                after_huge=huge.stat();logical=after_huge.st_size
+                assert after_huge.st_size==before_huge.st_size and after_huge.st_mtime_ns==before_huge.st_mtime_ns and allocation(huge)==allocated
+            else:
+                # This is an explicit partial capability receipt for a
+                # Darwin runner, not success of the >4GiB range test.
+                assert platform.system()=="Darwin",("filesystem sparse capability unavailable",probe_logical,probe_allocated)
+                readonly(huge)
+            after_model=dest.stat()
             assert before_model.st_size==after_model.st_size and before_model.st_mtime_ns==after_model.st_mtime_ns and sha(dest)==SHA and sha(exe)==binsha
             assert sentinel.read_bytes()==b"keep" and list(cache.iterdir())==[sentinel] and not list(home.iterdir())
             assert source_before=={str(x):{"sha256":sha(x),"size":x.stat().st_size,"mtime_ns":x.stat().st_mtime_ns} for x in (binary,model)}
-            return {"schema":1,"kind":"actual-installed-platform-smoke","passed":True,"system":platform.system(),"arch":platform.machine(),
+            return {"schema":1,"kind":"actual-installed-platform-smoke","passed":sparse_available,"core_passed":True,"system":platform.system(),"arch":platform.machine(),
               "binary_sha256":binsha,"model_sha256":SHA,"actual_native_output_ids":ids,"manual_private_install":True,"archive_package_install_claim":False,
-              "unicode_path_categories":["non-BMP","combining-mark","CJK","Devanagari"],"unicode_binary_model_sparse_path_verified":True,"read_only_model_and_sparse":True,
+              "unicode_path_categories":["non-BMP","combining-mark","CJK","Devanagari"],"unicode_binary_model_path_verified":True,"unicode_binary_model_sparse_path_verified":sparse_available,"read_only_model_and_sparse":sparse_available,"read_only_model":True,
               "observed_opencl_status":d["opencl"]["status"],"gpu_execution_tested":False,"native_cpu_reference_generation":True,"physical_gpu_driver_absence_qualified":False,
-              "large_sparse_file_logical_bytes":after_huge.st_size,"large_sparse_file_allocated_bytes":allocated,"large_sparse_tensor_bytes":n,
-              "actual_range_probes":actual,"range_boundary_refusals":4,"wrong_digest_refused":True,"source_and_private_cache_unchanged":True,
+              "sparse_probe_logical_bytes":probe_logical,"sparse_probe_allocated_bytes":probe_allocated,"large_sparse_range_qualified":sparse_available,"large_sparse_file_logical_bytes":logical,"large_sparse_file_allocated_bytes":allocated,"large_sparse_tensor_bytes":n if sparse_available else None,
+              "actual_range_probes":actual,"range_boundary_refusals":refusals,"wrong_digest_refused":True,"source_and_private_cache_unchanged":True,
               "unsupported_physical_isa_execution_refusal_qualified":False,"cross_os_qualification_claim":False}
         finally:
             # Windows readonly files must be made deletable in disposable

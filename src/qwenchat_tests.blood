@@ -6,7 +6,7 @@ priv fn qwen_chat_fixture()->QwenChat fails {TokError}{
     let types=Vec.filled<i32>(259,1)
     types[256]=3;types[257]=3;types[258]=3
     let inner=build(move values,[],move types,256,258,.Some(256),false)?
-    QwenChat{tokenizer:QwenTokenizer{inner:move inner},start_id:257}
+    QwenChat{tokenizer:QwenTokenizer{inner:move inner},start_id:257,template:"{% if messages[0]['role'] != 'system' %}{{'<|im_start|>system\\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\\n'}}{% endif %}{% for message in messages %}{{'<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|im_start|>assistant\\n'}}{% endif %}"}
 }
 
 test "qwen chat exact render includes empty system, multi-turn roles and no extra BOS or reasoning suffix" {

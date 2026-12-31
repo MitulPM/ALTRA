@@ -1,0 +1,222 @@
+namespace altra.lfmtokenizer
+
+// Pure bounded Jinja subset: no effects, arbitrary calls, attribute traversal,
+// includes/imports, filesystem, network, eval, filters or shell. Metadata Qwen2
+// has known tool branches; those are structurally parsed, never executed by
+// the plain-message profile. Untrusted overrides reject unsupported statements.
+@derive(Copy,Eq)
+priv enum JKind{Text,Output,Stmt}
+priv struct JToken{kind:JKind,text:str}
+priv struct JEnvironment{generation:bool,index:Option<u64>}
+priv const JINJA_MAX:u64=8192
+priv const JINJA_FUEL:u64=32768
+priv fn j_ws(b:u8)->bool{b==32||b==9||b==10||b==13||b==11||b==12}
+priv fn j_str(bytes:[u8])->Option<str>{let .Ok(s)=try std.text.from_utf8_slice(bytes) else{return .None};.Some(s.clone())}
+priv fn j_normalize(template:str)->Option<str>{
+    if template.len()==0||template.len()>JINJA_MAX{return .None}
+    let raw=std.bytes.of_str(template);let out=std.bytes.Bytes.new();let i:u64=0
+    while i<raw.len(){if raw[i]==13{out.push_byte(10);if i+1<raw.len()&&raw[i+1]==10{i+=1}}else{out.push_byte(raw[i])};i+=1}
+    let bytes=out.view_of();let n=bytes.len();if n>0&&bytes[n-1]==10{return j_str(bytes[0..n-1])};j_str(bytes)
+}
+priv fn j_lex(template:str)->Option<Vec<JToken>>{
+    let .Some(normalized)=j_normalize(template) else{return .None}
+    let x=std.bytes.of_str(normalized);let out=Vec.new<JToken>();let at:u64=0;let strip_next=false
+    while at<x.len(){
+        if out.len()>=512{return .None}
+        let start=at;let i=at
+        while i+1<x.len(){if x[i]==123&&(x[i+1]==123||x[i+1]==37||x[i+1]==35){break};i+=1}
+        if i+1>=x.len(){i=x.len()}
+        let left=start;let right=i
+        if strip_next{while left<right&&j_ws(x[left]){left+=1};strip_next=false}
+        if i+2<x.len()&&x[i+2]==45{while right>left&&j_ws(x[right-1]){right-=1}}
+        if right>left{let .Some(text)=j_str(x[left..right]) else{return .None};out.push(JToken{kind:.Text,text:text})}
+        if i==x.len(){break}
+        let marker=x[i+1];let begin=i+2+if i+2<x.len()&&x[i+2]==45{1u64}else{0u64}
+        let end=begin;let quote:u8=0;let escaped=false;let found=false
+        while end+1<x.len(){
+            let b=x[end]
+            if marker!=35{
+                if quote!=0{
+                    if escaped{escaped=false}else if b==92{escaped=true}else if b==quote{quote=0}
+                    end+=1;continue
+                }
+                if b==34||b==39{quote=b;end+=1;continue}
+            }
+            if b==(if marker==123{125u8}else{marker})&&x[end+1]==125{found=true;break}
+            end+=1
+        }
+        if !found{return .None}
+        let last=end;if last>begin&&x[last-1]==45{last-=1;strip_next=true}
+        if marker!=35{let .Some(raw)=j_str(x[begin..last]) else{return .None};let text=raw.trim();if text.len()==0{return .None};out.push(JToken{kind:if marker==123{.Output}else{.Stmt},text:text.clone()})}
+        at=end+2
+    }
+    .Some(out)
+}
+// Structure validation includes inactive blocks. Known pinned Qwen metadata
+// permits only its unexecuted tool for-loops and set statement; overrides do not.
+priv fn j_structure(tokens:[JToken],known_qwen:bool)->bool{
+    let stack=Vec.new<str>();let elses=Vec.new<bool>()
+    for t in tokens{
+        if t.kind!=.Stmt{continue};let s=t.text
+        if s.starts_with("if "){if stack.len()>=16{return false};stack.push("if");elses.push(false)}
+        else if s.starts_with("for "){
+            if s!="for message in messages"&&!(known_qwen&&(s=="for tool in tools"||s=="for tool_call in message.tool_calls")){return false}
+            if stack.len()>=16{return false};stack.push("for");elses.push(false)
+        }else if s=="else"||s.starts_with("elif "){
+            if stack.len()==0||stack[stack.len()-1]!="if"||elses[elses.len()-1]{return false};if s=="else"{elses[elses.len()-1]=true}
+        }else if s=="endif"||s=="endfor"{
+            if stack.len()==0||stack[stack.len()-1]!=(if s=="endif"{"if"}else{"for"}){return false};let _=try stack.pop();let _=try elses.pop()
+        }else if !(known_qwen&&s=="set tool_call = tool_call.function"){return false}
+    };stack.len()==0
+}
+// Find an operator only outside strings, brackets and parentheses.
+priv fn j_top(s:str,op:str)->Option<u64>{
+    let x=std.bytes.of_str(s);let target=std.bytes.of_str(op);let quote:u8=0;let escaped=false;let depth:u64=0;let i:u64=0
+    while i<x.len(){let c=x[i]
+        if quote!=0{if escaped{escaped=false}else if c==92{escaped=true}else if c==quote{quote=0};i+=1;continue}
+        if c==34||c==39{quote=c;i+=1;continue}
+        if depth==0&&i+target.len()<=x.len()&&x[i..i+target.len()]==target{return .Some(i)}
+        if c==40||c==91{depth+=1}else if c==41||c==93{if depth==0{return .None};depth-=1};i+=1
+    };.None
+}
+priv fn j_outer(s:str)->Option<str>{
+    let x=std.bytes.of_str(s);if x.len()<2||x[0]!=40||x[x.len()-1]!=41{return .None}
+    let quote:u8=0;let escaped=false;let depth:u64=0
+    for i in 0..x.len(){let c=x[i]
+        if quote!=0{if escaped{escaped=false}else if c==92{escaped=true}else if c==quote{quote=0};continue}
+        if c==34||c==39{quote=c;continue};if c==40{depth+=1}else if c==41{if depth==0{return .None};depth-=1;if depth==0&&i+1!=x.len(){return .None}}
+    };if depth!=0||quote!=0{return .None};.Some(s[1..s.len()-1].trim().clone())
+}
+priv fn j_literal(s:str)->Option<str>{
+    let x=std.bytes.of_str(s);if x.len()<2||(x[0]!=34&&x[0]!=39)||x[x.len()-1]!=x[0]{return .None}
+    let out=std.bytes.Bytes.new();let i:u64=1
+    while i+1<x.len(){let c=x[i];if c==x[0]{return .None}
+        if c==92{i+=1;if i+1>=x.len(){return .None};let e=x[i];let v:u8=match e{110=>10,114=>13,116=>9,92=>92,34=>34,39=>39,_=>return .None};out.push_byte(v)}else{out.push_byte(c)};i+=1
+    };j_str(out.view_of())
+}
+priv fn j_atom(raw:str,messages:[ChatMessage],env:JEnvironment)->Option<str>{
+    let s=raw.trim();if s.starts_with("'")||s.starts_with("\""){return j_literal(s)}
+    let index:Option<u64>=if s.starts_with("messages[0]"){.Some(0u64)}else{env.index}
+    let .Some(i)=index else{return .None};if i>=messages.len(){return .None};let m=messages[i]
+    if s=="message.role"||s=="message['role']"||s=="message[\"role\"]"||s=="messages[0]['role']"||s=="messages[0].role"||s=="messages[0][\"role\"]"{return .Some(role_name(m.role))}
+    if s=="message.content"||s=="message['content']"||s=="message[\"content\"]"||s=="messages[0]['content']"||s=="messages[0].content"||s=="messages[0][\"content\"]"{return .Some(m.content.clone())}
+    .None
+}
+priv fn j_expr(raw:str,messages:[ChatMessage],env:JEnvironment,depth:u64)->Option<str>{
+    if depth>32{return .None};let s=raw.trim();if s.len()==0{return .None}
+    if j_outer(s) is .Some(inner){return j_expr(inner,messages,env,depth+1)}
+    if j_top(s,"+") is .Some(i){let .Some(a)=j_expr(s[0..i],messages,env,depth+1) else{return .None};let .Some(b)=j_expr(s[i+1..s.len()],messages,env,depth+1) else{return .None};if a.len()+b.len()>MAX_TEXT{return .None};a.push(b);return .Some(a)}
+    j_atom(s,messages,env)
+}
+priv fn j_bool(raw:str,messages:[ChatMessage],env:JEnvironment,depth:u64)->Option<bool>{
+    if depth>32{return .None};let s=raw.trim();if s.len()==0{return .None}
+    if j_outer(s) is .Some(inner){return j_bool(inner,messages,env,depth+1)}
+    if j_top(s," or ") is .Some(i){let .Some(a)=j_bool(s[0..i],messages,env,depth+1) else{return .None};if a{return .Some(true)};return j_bool(s[i+4..s.len()],messages,env,depth+1)}
+    if j_top(s," and ") is .Some(i){let .Some(a)=j_bool(s[0..i],messages,env,depth+1) else{return .None};if !a{return .Some(false)};return j_bool(s[i+5..s.len()],messages,env,depth+1)}
+    if s.starts_with("not ")||s.starts_with("not("){let .Some(a)=j_bool(s[3..s.len()],messages,env,depth+1) else{return .None};return .Some(!a)}
+    for op in ["==","!="]{if j_top(s,op) is .Some(i){let .Some(a)=j_expr(s[0..i],messages,env,depth+1) else{return .None};let .Some(b)=j_expr(s[i+2..s.len()],messages,env,depth+1) else{return .None};return .Some(if op=="=="{a==b}else{a!=b})}}
+    if s=="add_generation_prompt"{return .Some(env.generation)}
+    if s=="true"||s=="True"{return .Some(true)}
+    if s=="false"||s=="False"||s=="tools"||s=="message.tool_calls"{return .Some(false)}
+    if s=="loop.first"||s=="loop.last"{let .Some(i)=env.index else{return .None};return .Some(if s=="loop.first"{i==0}else{i+1==messages.len()})}
+    let .Some(v)=j_expr(s,messages,env,depth+1) else{return .None};.Some(v.len()!=0)
+}
+// First sibling block boundary after a controlling statement. Whole structure
+// already checked, including unexecuted branches.
+priv fn j_boundary(tokens:[JToken],start:u64,end:u64)->Option<u64>{
+    let depth:u64=0
+    for i in start..end{let t=tokens[i];if t.kind!=.Stmt{continue};let s=t.text
+        if s.starts_with("if ")||s.starts_with("for "){depth+=1}
+        else if s=="endif"||s=="endfor"{if depth==0{return .Some(i)};depth-=1}
+        else if depth==0&&(s=="else"||s.starts_with("elif ")){return .Some(i)}
+    };.None
+}
+priv fn j_run(tokens:[JToken],start:u64,end:u64,messages:[ChatMessage],env:JEnvironment,mut out:str,mut fuel:u64,depth:u64)->bool{
+    if depth>16{return false};let i=start
+    while i<end{
+        if fuel==0{return false};fuel-=1;let t=tokens[i]
+        if t.kind==.Text{if out.len()+t.text.len()>MAX_TEXT{return false};out.push(t.text);i+=1;continue}
+        if t.kind==.Output{let .Some(v)=j_expr(t.text,messages,env,0) else{return false};if out.len()+v.len()>MAX_TEXT{return false};out.push(v);i+=1;continue}
+        if t.text.starts_with("for "){
+            let .Some(close)=j_boundary(tokens,i+1,end) else{return false};if tokens[close].text!="endfor"||t.text!="for message in messages"{return false}
+            for m in 0..messages.len(){if !j_run(tokens,i+1,close,messages,JEnvironment{generation:env.generation,index:.Some(m)},mut out,mut fuel,depth+1){return false}}
+            i=close+1;continue
+        }
+        if t.text.starts_with("if "){
+            let branch=i;let chosen=false
+            while true{
+                let tag=tokens[branch].text;let .Some(close)=j_boundary(tokens,branch+1,end) else{return false}
+                if !chosen{
+                    let cond=true
+                    if tag!="else"{let prefix=if tag.starts_with("if "){3u64}else{5u64};let .Some(value)=j_bool(tag[prefix..tag.len()],messages,env,0) else{return false};cond=value}
+                    if cond{if !j_run(tokens,branch+1,close,messages,env,mut out,mut fuel,depth+1){return false};chosen=true}
+                }
+                if tokens[close].text=="endif"{i=close+1;break}
+                if tokens[close].text!="else"&&!tokens[close].text.starts_with("elif "){return false};branch=close
+            };continue
+        }
+        // No active unsupported statement, even in a known model template.
+        return false
+    };true
+}
+priv fn jinja_render(template:str,messages:[ChatMessage],generation:bool,known_qwen:bool)->Option<str>{
+    if messages.len()==0||messages.len()>MAX_MESSAGES{return .None}
+    let .Some(tokens)=j_lex(template) else{return .None};if !j_structure(tokens,known_qwen){return .None}
+    let out="";let fuel=JINJA_FUEL
+    if !j_run(tokens,0,tokens.len(),messages,JEnvironment{generation:generation,index:.None},mut out,mut fuel,0){return .None};.Some(out)
+}
+
+// Named template override is a caller-pinned, bounded local data manifest,
+// not a runtime loader. No path from the template language can be opened.
+priv fn j_variant(raw:[u8],name:str)->Option<str>{
+    if !altra.model_catalog.valid_alias(name)||name=="metadata"{return .None}
+    let cursor=std.json.Cursor.new(raw);let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .None}
+    let schema=false;let variants=false;let selected:Option<str>=.None
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .None};let .Some(f)=next else{break};let key=try std.json.Field.key_str(f)
+        if key==.Ok("schema")&&!schema{if (try std.json.Cursor.as_u64(f.value))!=.Ok(1u64){return .None};schema=true}
+        else if key==.Ok("variants")&&!variants{
+            let v=f.value;if (try std.json.Cursor.kind(v))!=.Ok(.Object){return .None};let seen=Vec.new<str>()
+            while true{
+                let .Ok(n)=try std.json.Cursor.next_field(mut v) else{return .None};let .Some(e)=n else{break};let .Ok(k)=try std.json.Field.key_str(e) else{return .None}
+                if !altra.model_catalog.valid_alias(k)||k=="metadata"||seen.contains(k)||seen.len()>=8{return .None};seen.push(k.clone())
+                let .Ok(s)=try std.json.Cursor.as_str(e.value) else{return .None};let .Some(tokens)=j_lex(s) else{return .None};if !j_structure(tokens,false){return .None}
+                if k==name{selected=.Some(s.clone())}
+            }
+            if seen.len()==0{return .None};variants=true
+        }else{return .None}
+    };if !schema||!variants{return .None};selected
+}
+priv fn j_messages(raw:[str])->Option<Vec<ChatMessage>>{
+    if raw.len()==0||raw.len()%2!=0||raw.len()>MAX_MESSAGES*2{return .None};let out=Vec.new<ChatMessage>()
+    for i in 0..raw.len()/2{let role:ChatRole=match raw[i*2]{"system"=>.System,"user"=>.User,"assistant"=>.Assistant,_=>return .None};out.push(ChatMessage{role:role,content:raw[i*2+1].clone()})};.Some(out)
+}
+pub fn jinja_command(path:str,sha:str,variant:str,manifest:str,msha:str,mode:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let qwen=sha==altra.llama_dense.qwen_official_sha()
+    if !qwen&&sha!="a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220"{return 2}
+    if mode!="generate"&&mode!="complete"{return 2};let generation=mode=="generate";let .Some(msgs)=j_messages(raw) else{return 2}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2};let .Some(fp)=altra.local_artifact.fingerprint(path) else{return 2}
+    if fp.sha256!=sha||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    let template=if qwen{let .Ok(t)=load_qwen_chat(h.bytes,h.model) else{return 2};if (try validate_qwen_chat(t,msgs,generation)).is_err(){return 2};t.template.clone()}
+      else{let .Ok(t)=load_smol_chat(h.bytes,h.model) else{return 2};if (try validate_smol_chat(t,msgs,generation)).is_err(){return 2};t.template.clone()}
+    let known_qwen=qwen
+    if variant=="metadata"{if manifest!="-"||msha!="-"{return 2}}
+    else{
+        if !altra.local_artifact.valid_sha(msha){return 2};let .Some(data)=finite_file(manifest,32768) else{return 2};if finite_sha(data)!=msha{return 2}
+        let .Some(selected)=j_variant(data,variant) else{return 2};template=selected;known_qwen=false
+    }
+    let .Some(rendered)=jinja_render(template,msgs,generation,known_qwen) else{return 2}
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){return 2};std.sys.Stdio.write_out(rendered)?;0
+}
+
+test "bounded Jinja subset executes actual loops conditions trim and escaped interpolation"{
+    let msgs=[ChatMessage{role:.User,content:"hello {{ 1+1 }} 世界"},ChatMessage{role:.Assistant,content:"yes"}]
+    let template="start \n {%- for message in messages %}{% if loop.first and message.role == 'user' %}{{ 'U:' + message['content'] + '\\n' }}{% elif not loop.first %}{{message.role + ':' + message.content}}{% endif %}{% endfor %}{% if add_generation_prompt %}!{% endif %}{# harmless #}"
+    assert jinja_render(template,msgs,true,false)==.Some("startU:hello {{ 1+1 }} 世界\nassistant:yes!")
+    assert jinja_render("{% include '/etc/passwd' %}",msgs,false,false).is_none()
+    assert jinja_render("{{ message.__class__ }}",msgs,false,false).is_none()
+    assert jinja_render("{% if false %}{% set v=1 %}{% endif %}",msgs,false,false).is_none()
+    assert jinja_render("{{ 'x' + 'y' }}",msgs,false,false)==.Some("xy")
+}

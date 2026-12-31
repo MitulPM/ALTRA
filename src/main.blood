@@ -180,6 +180,7 @@ Usage:
   altra smol-detokenize <model.gguf> <skip|include> <IDs...>
   altra qwen-detokenize <model.gguf> <skip|include> <IDs...>
   altra smol-chat-help
+  altra template-render <model.gguf> <SHA> <metadata|variant> <manifest|-> <manifest-SHA|-> <generate|complete> <role> <text>...
   altra smol-chat-render <model.gguf> <generate|complete> <role> <text>...
   altra qwen-classify <absolute qwen.gguf> <trusted SHA> <context> <prompt> <label> <label> [label...]
   altra qwen-fim-inspect <absolute coder.gguf> <trusted SHA> <context> <prefix-file> <suffix-file>
@@ -204,6 +205,7 @@ Usage:
   altra qwen-chat <model.gguf> <context> <steps> <mode> <role> <text>...
   altra smol-chat-ids <model.gguf> <context> <steps> <mode> <role> <text>...
   altra qwen-chat-ids <model.gguf> <context> <steps> <mode> <role> <text>...
+    q8serial-swiglu: exact pinned Qwen2 CPU opt-in arithmetic experiment, context<=384, no default change
   altra detokenize <model.gguf> <token IDs...>
   altra constrain-ids <tiny|lfm> <model> <JSON token alternatives> -- <prompt IDs...>
   altra constrain-json <TinyStories model> <bounded JSON Schema> -- <prompt IDs...>
@@ -1045,6 +1047,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="plan" && args.len()==3{return altra.unified.plan(args[1],std.num.parse_u64(args[2])??0)?}
         if args[0]=="smol-chat-help" && args.len()==1{std.sys.Stdio.write_out(altra.smolchat_cli.usage())?;return 0}
+        if args[0]=="template-render"&&args.len()>=9{return altra.lfmtokenizer.jinja_command(args[1],args[2],args[3],args[4],args[5],args[6],args[7..args.len()])?}
         if (args[0]=="smol-chat-render" || args[0]=="smol-chat-tokenize") && args.len()>=5{return altra.smolchat_cli.format(args[1],args[2],args[3..args.len()],args[0]=="smol-chat-tokenize")?}
         if args[0]=="tool-capabilities"&&args.len()==2{return altra.lfmtokenizer.tool_capabilities(args[1])?}
         if args[0]=="qwen-tool-prepare"&&args.len()==3{return altra.lfmtokenizer.tool_prepare(args[1],args[2])?}

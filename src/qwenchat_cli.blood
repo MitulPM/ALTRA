@@ -1,7 +1,7 @@
 namespace altra.qwenchat_cli
 
 pub fn usage()->str{
-    "qwen-chat-render <model.gguf> <generate|complete> <role> <message>...\nqwen-chat-tokenize <model.gguf> <generate|complete> <role> <message>...\nqwen-chat <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4> <role> <message>...\nqwen-chat-ids <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4> <role> <message>..."
+    "qwen-chat-render <model.gguf> <generate|complete> <role> <message>...\nqwen-chat-tokenize <model.gguf> <generate|complete> <role> <message>...\nqwen-chat <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu> <role> <message>...\nqwen-chat-ids <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat|q8zen4|q8serial-swiglu> <role> <message>..."
 }
 priv fn messages(raw:[str])->Option<Vec<altra.lfmtokenizer.ChatMessage>>{
     if raw.len()==0 || raw.len()%2!=0 || raw.len()>512{return .None}
@@ -55,7 +55,9 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
     fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
     if capacity==0 || capacity>altra.kv.MAX_CONTEXT || steps==0 || steps>=capacity{return 2}
     let .Some(msgs)=messages(raw) else{return 2}
-    let .Some(m)=execution_mode(rawmode) else{return 2}
+    let serial=rawmode=="q8serial-swiglu"
+    if serial&&capacity>384{return 2}
+    let .Some(m)=execution_mode(if serial{"q8zen4"}else{rawmode}) else{return 2}
     let .Some(prepared)=altra.prompt_inspect.chat(path,msgs,true,.Qwen2Experimental) else{
         std.sys.Stdio.eprintln("Chat prompt pre-admission refused: model/template/role/control literal. No weights mapped.")
         return 2
@@ -94,7 +96,7 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
         return 2
     }
     let digest=std.enc.hex_32(altra.llama_dense.model_sha256(p))
-    let r=altra.llama_dense.start(move p,m)?
+    let r=if serial{altra.llama_dense.start_qwen_serial_swiglu(move p)?}else{altra.llama_dense.start(move p,m)?}
     defer {let closed:Option<()>=try altra.llama_dense.runtime_close(move r);if closed.is_none(){std.sys.Stdio.eprintln("Qwen2 chat runtime close failed.")}}
     std.sys.Stdio.eprintln("Qwen2 chat template_sha=${altra.lfmtokenizer.qwen_chat_template_sha()} model_sha=$digest prompt_tokens=${ids.len()} context=$capacity mode=$rawmode")
     let logits=Vec.new<f32>()

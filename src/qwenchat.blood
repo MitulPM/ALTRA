@@ -1,14 +1,14 @@
 namespace altra.lfmtokenizer
 
 // Exact no-tools branch of official Qwen2.5-0.5B-Instruct GGUF
-// revision 9217f5db79a29953eb74d5343926648285ec7e67. This is not Jinja;
+// revision 9217f5db79a29953eb74d5343926648285ec7e67. Native bounded Jinja subset;
 // it admits only typed plain alternating user/assistant chat with optional
 // leading system (including explicitly empty system). Tools and media refuse.
 priv const QWEN_CHAT_SHA:str="d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4"
 priv const QWEN_CHAT_LEN:u64=2509
 
 priv const QWEN_DEFAULT_SYSTEM:str="You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
-pub struct QwenChat { priv tokenizer:QwenTokenizer,priv start_id:u64 }
+pub struct QwenChat { priv tokenizer:QwenTokenizer,priv start_id:u64,priv template:str }
 priv fn load_qwen_chat_inner(data:[u8],h:altra.gguf.ModelHeader)->QwenChat fails {TokError}{
     let .Ok(tpl)=altra.gguf.metadata_string(data,h,"tokenizer.chat_template") else{fail .UnsupportedTemplate}
     if tpl.len()!=QWEN_CHAT_LEN || std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(tpl)))!=QWEN_CHAT_SHA {
@@ -21,7 +21,7 @@ priv fn load_qwen_chat_inner(data:[u8],h:altra.gguf.ModelHeader)->QwenChat fails
         t.inner.tokens[151644]!="<|im_start|>" || t.inner.tokens[t.inner.bos_id]!="<|endoftext|>" || t.inner.tokens[t.inner.eos_id]!="<|im_end|>"{
         fail .UnsupportedTemplate
     }
-    QwenChat{tokenizer:move t,start_id:151644}
+    QwenChat{tokenizer:move t,start_id:151644,template:tpl.clone()}
 }
 pub fn load_qwen_chat(data:[u8],h:altra.gguf.ModelHeader)->Result<QwenChat,TokError>{try load_qwen_chat_inner(data,h)}
 
@@ -54,19 +54,7 @@ priv fn validate_qwen_chat(t:QwenChat,messages:[ChatMessage],generation:bool) fa
 }
 priv fn render_qwen_chat_inner(t:QwenChat,messages:[ChatMessage],generation:bool)->str fails {TokError}{
     validate_qwen_chat(t,messages,generation)?
-    let out=""
-    // The exact no-tools branch inserts its default system only when absent.
-    // A supplied empty system remains empty; no standalone BOS is emitted.
-    if messages[0].role!=.System{
-        out.push("<|im_start|>system\n");out.push(QWEN_DEFAULT_SYSTEM);out.push("<|im_end|>\n")
-    }
-    for m in messages{
-        out.push("<|im_start|>")
-        out.push(role_name(m.role));out.push("\n")
-        out.push(m.content)
-        out.push("<|im_end|>\n")
-    }
-    if generation{out.push("<|im_start|>assistant\n")}
+    let .Some(out)=jinja_render(t.template,messages,generation,true) else{fail .UnsupportedTemplate}
     out
 }
 pub fn render_qwen_chat(t:QwenChat,messages:[ChatMessage],generation:bool)->Result<str,TokError>{

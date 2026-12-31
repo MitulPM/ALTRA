@@ -360,6 +360,7 @@ pub fn model_bytes(p:Program)->[u8] from {p}{altra.session.view_of(p.model)}
 priv struct State {
     priv identity:[u8;32]
     priv mode:Mode
+    priv comparator_swiglu:bool
     priv rope_factor:u64
     priv kv:altra.kv.Store
     priv position:u64
@@ -375,7 +376,7 @@ priv fn state_for_precision(g:Graph,identity:[u8;32],capacity:u64,mode:Mode,kt:a
     if (mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4) && !g.q8_only{fail Error.UnsupportedEncoding}
     if mode==.Q8Zen4 && g.dims.head_dim!=64 && !g.qwen3{fail Error.UnsupportedMetadata}
     let store=altra.kv.new_typed(g.dims.layers,g.dims.kv_heads*g.dims.head_dim,capacity,kt,vt)?
-    State{identity:identity,mode:mode,rope_factor:g.rope_factor,kv:move store,position:0,capacity:capacity,valid:true}
+    State{identity:identity,mode:mode,comparator_swiglu:false,rope_factor:g.rope_factor,kv:move store,position:0,capacity:capacity,valid:true}
 }
 priv fn position(s:State)->u64 {s.position}
 priv fn resident_state_bytes(s:State)->u64 {altra.kv.resident_bytes(s.kv)}
@@ -386,6 +387,15 @@ pub linear struct Runtime { priv program:Program, priv state:State }
 pub fn start(move p:Program,mode:Mode)->Runtime needs {std.sys.Fs} fails {Error,altra.kv.Error} {
     errdefer {let _:Option<()>=try close(move p)}
     let state=state_for(p.graph,p.identity,p.capacity,mode)?
+    Runtime{program:move p,state:move state}
+}
+// Explicit CPU arithmetic experiment for the exact published Qwen2 Q8
+// artifact, never the default q8zen4 path, never persistent state.
+pub fn start_qwen_serial_swiglu(move p:Program)->Runtime needs {std.sys.Fs} fails {Error,altra.kv.Error}{
+    errdefer {let _:Option<()>=try close(move p)}
+    if !p.graph.qwen2||std.enc.hex_32(p.identity)!=qwen_official_sha()||p.capacity>384||p.graph.rope_factor!=1{fail .UnsupportedMetadata}
+    let state=state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?
+    state.comparator_swiglu=true
     Runtime{program:move p,state:move state}
 }
 // Complete role inventory from an already admitted generic decoder graph;
@@ -429,7 +439,7 @@ pub fn role_audit(p:Program,expected:str)->str needs {std.sys.Fs} fails {Error,a
     out
 }
 pub fn runtime_precision_receipt(r:Runtime,mode:str)->Option<str> needs {std.sys.Fs}{
-    if !altra.session.unchanged(r.program.model){return .None}
+    if r.state.comparator_swiglu||!altra.session.unchanged(r.program.model){return .None}
     let graph=if r.program.graph.qwen2{"qwen2-decoder"}else if r.program.graph.qwen3{"qwen3-decoder"}else{"llama-decoder"}
     let actual=match r.state.mode{.Scalar=>"scalar",.Fast=>"fast",.Q8Activation=>"q8a",.Q8Compat=>"q8compat",.Q8Zen4=>"q8zen4"}
     if mode!=actual{return .None}
@@ -744,7 +754,12 @@ priv fn graph_step_collect(data:[u8],g:Graph,identity:[u8;32],mut state:State,to
         let gate=multiply(data,g.layers[i].gate,zz,state.mode)?
         let up=multiply(data,g.layers[i].up,zz,state.mode)?
         // Match the original frozen scalar order for the historical witness.
-        for j in 0..gate.len(){gate[j]=gate[j]/(1.0+std.f32.exp(-gate[j]))*up[j]}
+        for j in 0..gate.len(){
+            if state.comparator_swiglu{
+                let .Some(v)=altra.compat_zen4_math.swiglu(gate[j],up[j]) else{fail Error.NonFinite}
+                gate[j]=v
+            }else{gate[j]=gate[j]/(1.0+std.f32.exp(-gate[j]))*up[j]}
+        }
         if moments.len()!=0{
             for j in 0..gate.len(){
                 let v=gate[j].to_f64()
@@ -1087,7 +1102,7 @@ pub fn kv_precision_compare(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precisio
         if n==p.graph.dims.eos||i+1==steps{break}
         if i==0{
             let copy=altra.kv.copy_prefix_as(typed.kv,typed.position,p.capacity,kt,vt)?
-            let cached=State{identity:typed.identity,mode:typed.mode,rope_factor:typed.rope_factor,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
+            let cached=State{identity:typed.identity,mode:typed.mode,comparator_swiglu:typed.comparator_swiglu,rope_factor:typed.rope_factor,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
             let bad=typed.identity
             bad[0]=bad[0]^1
             let denied:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,bad,mut cached,n)
@@ -1198,4 +1213,10 @@ pub fn qwen3_http_step(p:Program,mut c:Qwen3HttpCursor,id:u64,deadline:u64)->Vec
     if !qwen3_program_unchanged(p){fail .StaleModel}
     if std.perf.now_ns()>=deadline{fail .Budget}
     logits
+}
+
+test "Qwen2 actual independent serial comparator SwiGLU bit vectors" {
+    assert altra.compat_zen4_math.swiglu(std.f32.from_bits(0x3f4ac690),std.f32.from_bits(0x3e81529a))==.Some(std.f32.from_bits(0x3e0d023a))
+    assert altra.compat_zen4_math.swiglu(std.f32.from_bits(0xbe0b12f6),std.f32.from_bits(0x3eca8779))==.Some(std.f32.from_bits(0xbccd2190))
+    assert altra.compat_zen4_math.swiglu(std.f32.from_bits(0x3eed93bd),std.f32.from_bits(0x3d99577c))==.Some(std.f32.from_bits(0x3caebe38))
 }

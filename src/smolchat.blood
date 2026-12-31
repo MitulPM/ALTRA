@@ -2,11 +2,11 @@ namespace altra.lfmtokenizer
 
 // Exact plain ChatML template branch from the official HF SmolLM 135M
 // Instruct v0.2 Q8_0 artifact, revision 53066c72a815622e28d006aefbe32df6dd4b1835.
-// No generic Jinja execution, FIM, tools, multimodal fields or reasoning mode.
+// Native bounded Jinja subset; no general Jinja, FIM, tools, media or reasoning.
 priv const SMOL_CHAT_SHA:str="153280e3ff55d19da1398bdb3914ee2a51b80429bfaedde11d7d216c39db80f3"
 priv const SMOL_CHAT_LEN:u64=196
 
-pub struct SmolChat { priv tokenizer:SmolTokenizer }
+pub struct SmolChat { priv tokenizer:SmolTokenizer,priv template:str }
 priv fn load_chat(data:[u8],h:altra.gguf.ModelHeader)->SmolChat fails {TokError}{
     let .Ok(tpl)=altra.gguf.metadata_string(data,h,"tokenizer.chat_template") else{fail .UnsupportedTemplate}
     if tpl.len()!=SMOL_CHAT_LEN || std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(tpl)))!=SMOL_CHAT_SHA {
@@ -19,7 +19,7 @@ priv fn load_chat(data:[u8],h:altra.gguf.ModelHeader)->SmolChat fails {TokError}
         t.inner.tokens[t.inner.bos_id]!="<|im_start|>" || t.inner.tokens[t.inner.eos_id]!="<|im_end|>"{
         fail .UnsupportedTemplate
     }
-    SmolChat{tokenizer:move t}
+    SmolChat{tokenizer:move t,template:tpl.clone()}
 }
 pub fn load_smol_chat(data:[u8],h:altra.gguf.ModelHeader)->Result<SmolChat,TokError>{try load_chat(data,h)}
 
@@ -50,16 +50,7 @@ priv fn validate_smol_chat(t:SmolChat,messages:[ChatMessage],generation:bool) fa
 }
 priv fn render_smol_chat_inner(t:SmolChat,messages:[ChatMessage],generation:bool)->str fails {TokError}{
     validate_smol_chat(t,messages,generation)?
-    let out=""
-    // Unlike the LFM template, SmolLM does not insert a leading standalone
-    // BOS and does not skip an explicitly supplied empty system message.
-    for m in messages{
-        out.push("<|im_start|>")
-        out.push(role_name(m.role));out.push("\n")
-        out.push(m.content)
-        out.push("<|im_end|>\n")
-    }
-    if generation{out.push("<|im_start|>assistant\n")}
+    let .Some(out)=jinja_render(t.template,messages,generation,false) else{fail .UnsupportedTemplate}
     out
 }
 pub fn render_smol_chat(t:SmolChat,messages:[ChatMessage],generation:bool)->Result<str,TokError>{

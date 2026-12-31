@@ -34,3 +34,9 @@ is independent testing tooling, not part of native inference. Its wall times
 are descriptive only: comparator resident vs native fresh process is not a
 fair speed comparison. No benchmark win, general quality approval, default
 promotion, unsupported hardware, or C22-R3 whole-requirement acceptance follows.
+
+For an unchanged single-task regression use `--task-id retrieval`. This
+does not certify the complete seven-task gate. An explicit alternative
+arithmetic policy may be tested with `--mode q8serial-swiglu`; it is a
+separate diagnostic, not the historical mode. The existing native q8zen4
+292-token retrieval negative remains a frozen separate witness.

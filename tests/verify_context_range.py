@@ -71,7 +71,11 @@ def verify(binary,tiny,qwen=None):
             # corresponds to the prior observed uninterrupted state.
             if pos-1 in b:assert row["prefix_sha256"]==rows[b.index(pos-1)]["uninterrupted_state_sha256"]
         assert all(r[key] for key in ("changed_model_refused","changed_K_and_V_dtype_refused","changed_rope_refused","over_capacity_refused_without_mutation"))
-        assert not r["physical_rss_measured"] and not r["semantic_long_context_quality_verified"]
+        assert not r["semantic_long_context_quality_verified"]
+        assert r["raw_cache_payload_exact"] and r["actual_live_pair_payload_bytes"]==2*perpos[-1]
+        assert r["populated_prefix_invalidations"]==sum(pos>1 for pos in b)
+        assert all(row["cached_raw_payload_sha256"]==row["uninterrupted_raw_payload_sha256"] and row["wrong_model_dtype_rope_refused_without_mutation"] for row in rows)
+        if sys.platform.startswith("linux"):assert r["physical_rss_measured"] and r["observed_process_memory"]["after_clone_release"]["peak_rss_bytes"]>0
         assert rows[-1]["uninterrupted_state_sha256"]==r["last_state_sha256"] and rows[-1]["argmax"]==r["last_argmax"]
         runs.append(dict(sha=sha,policy=policy,k=k,v=v,actual_positions=cap,full_model_engine_context=cap==min(8192,d["model_context"]),cache_boundaries=b,
                          actual_allocated_kv_bytes=perpos[-1],reserved_kv_bytes=expected[0],all_boundary_state_plus_logits_bit_exact=True,last_argmax=r["last_argmax"]))
@@ -114,5 +118,5 @@ def verify(binary,tiny,qwen=None):
                 actual_graph_positions=sum(x["actual_positions"] for x in runs),actual_cached_boundaries=sum(len(x["cache_boundaries"]) for x in runs),actual_graph_runs=runs,
                 every_actual_position_payload_matches=True,all_cached_boundary_state_and_logits_bit_exact=True,changed_model_dtype_rope_refused=True,
                 full_original_and_linear_Tiny_context_observed=True,full_Qwen_8192_graph_context_observed=qwen_full,Qwen_reduced_precision_not_admitted=True,
-                broader_dtype_or_model_quality_claimed=False,physical_rss_measured=False,original_artifacts_unchanged=True)
+                broader_dtype_or_model_quality_claimed=False,physical_rss_measured=sys.platform.startswith("linux"),original_artifacts_unchanged=True)
 if __name__=="__main__":print(json.dumps(verify(*sys.argv[1:]),indent=2))

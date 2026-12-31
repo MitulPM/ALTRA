@@ -116,6 +116,19 @@ def inventory(root):
     for path, digest in langchain_witness_files.items():
         if hashlib.sha256((root/path).read_bytes()).hexdigest()!=digest:
             raise ValueError("Review changed optional LangChain witness lock: "+path)
+    langchain_wheels=json.loads((root/"docs/langchain-sdk-wheel-lock.json").read_text())
+    langchain_pins=[]
+    for wheel in langchain_wheels:
+        if not SHA256.fullmatch(wheel["sha256"]):raise ValueError("LangChain wheel hash")
+        langchain_pins.append({"requirement":wheel["project"]+"=="+wheel["version"],"sha256":wheel["sha256"],"license":"optional upstream wheel; no redistribution, release license review pending","scope":"isolated optional actual consumer witness only"})
+    jinja_pins=[
+        {"requirement":"Jinja2==3.1.6","sha256":"85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67","license":"BSD-3-Clause","scope":"independent optional template oracle only"},
+        {"requirement":"MarkupSafe==3.0.4","sha256":"8e124f974786f831d6043728e38296969d3579db8896fe004682f5758e613581","license":"BSD-3-Clause","scope":"independent optional template oracle only"},
+    ]
+    jinja_lines=[line.strip() for line in (root/"tests/jinja-oracle-requirements.lock").read_text().splitlines() if line.strip() and not line.startswith("#")]
+    if jinja_lines!=[f"{x['requirement']} --hash=sha256:{x['sha256']}" for x in jinja_pins]:raise ValueError("Review changed Jinja oracle pins")
+    jinja_wheels=json.loads((root/"docs/jinja-oracle-wheel-lock.json").read_text())
+    if [(x["project"]+"=="+x["version"],x["sha256"]) for x in jinja_wheels]!=[(x["requirement"],x["sha256"]) for x in jinja_pins]:raise ValueError("Jinja wheel metadata mismatch")
     return {"schema":1,"scope":"repository-declared dependencies, source attribution and direct CI qualification inputs",
             "runtime":{"engine":"BLOOD 0.0.28","native_external_packages":[],
                        "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
@@ -123,6 +136,7 @@ def inventory(root):
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
             "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],"unigram_reference_test_only":[unigram_pin],"jsonschema_test_only":schema_pins,"upstream_sdk_optional_test_only":upstream_sdk_pins,
+                     "jinja_oracle_optional_test_only":jinja_pins,"langchain_optional_wheel_pins":langchain_pins,
                      "langchain_optional_witness":{"files":langchain_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "optional_local_signing":"system OpenSSL Ed25519 signature creation only when explicitly provided a private local key; native BLOOD verifies detached signature; no key bundled, no release publishing",
                      "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},

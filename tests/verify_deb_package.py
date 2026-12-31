@@ -24,6 +24,37 @@ def exact_tar(raw):
             assert x.isfile() and x.size<=64*1024*1024
             f=t.extractfile(x); assert f; files[name]=f.read(); assert len(files[name])==x.size
     return files
+def namespace_transaction(root,package,env,tiny,binsha):
+    # Explicit opt-in: namespace root maps solely to current unprivileged
+    # caller, no sudo, mount or host package database access.
+    assert os.getuid()!=0 and os.getuid()==os.geteuid() and os.getgid()==os.getegid()
+    prefix=["/usr/bin/unshare","--user","--map-root-user"]
+    for name,real in (("uid",os.getuid()),("gid",os.getgid())):
+        observed=call([*prefix,"/bin/cat","/proc/self/"+name+"_map"],env)
+        assert [tuple(map(int,row.split())) for row in observed.decode().splitlines()]==[(0,real,1)]
+    private=root/"namespace-transaction";admin=private/"var/lib/dpkg"
+    admin.mkdir(parents=True);(admin/"info").mkdir();(admin/"updates").mkdir();(admin/"status").touch()
+    status=admin/"status";log=root/"namespace-dpkg.log";hoststatus=Path("/var/lib/dpkg/status")
+    before=sha(hoststatus) if hoststatus.is_file() else None
+    cmd=[*prefix,"/usr/bin/dpkg","--root="+str(private),"--no-triggers","--log="+str(log)]
+    helper_env={**env,"PATH":"/usr/sbin:/sbin:/usr/bin:/bin"}
+    call([*cmd,"--unpack",package],helper_env)
+    assert "Status: install ok unpacked" in status.read_text()
+    exe=private/"usr/bin/altra";assert sha(exe)==binsha and exe.stat().st_uid==os.getuid()
+    assert call([exe,"version"],env).decode().strip()=="ALTRA 0.0.1 (development build)"
+    doctor=json.loads(call([exe,"doctor","--json"],env));assert doctor["build"]["sha256"]==binsha
+    ids=list(map(int,call([exe,"run-ids",tiny,"8","1","9038","2501"],env,timeout=120).split()));assert ids==IDS
+    # No simulated installed dependency record; empty private root refuses.
+    q=subprocess.run([*cmd,"--configure","altra-dev"],capture_output=True,env=helper_env,timeout=60)
+    assert q.returncode!=0 and b"Package libc6 is not installed" in q.stderr and "Status: install ok unpacked" in status.read_text(),(q.returncode,q.stderr,status.read_text())
+    call([*cmd,"--remove","altra-dev"],helper_env)
+    assert not exe.exists() and "Package: altra-dev" not in status.read_text()
+    assert (sha(hoststatus) if hoststatus.is_file() else None)==before
+    return {"status":"rootless-user-namespace-dpkg-unpack-native-execution-configure-refusal-remove",
+            "namespace_uid_mapping":"0:"+str(os.getuid())+":1","namespace_gid_mapping":"0:"+str(os.getgid())+":1",
+            "unpack_succeeded":True,"installed_payload_sha256":binsha,"native_ids":ids,"dependency_configuration_qualified":False,
+            "configure_exit":q.returncode,"configure_refused_missing_libc6":True,"remove_succeeded":True,"host_dpkg_status_unchanged":True,
+            "sudo_used":False,"system_install":False}
 def verify(a):
     assert os.geteuid()!=0,"rootless witness required"
     assert sha(a.tiny)==MODEL_SHA; binsha=sha(a.binary);provsha=sha(a.provenance);logsha=sha(a.log)
@@ -85,6 +116,7 @@ def verify(a):
             err=p.stderr.decode(errors="replace")
             assert "error setting ownership" in err and "Status: install ok not-installed" in status,(p.returncode,err,status)
             transaction={"status":"rootless-dpkg-ownership-refusal","exit":p.returncode,"dependency_configuration_qualified":False,"error":"error setting ownership; isolated status not-installed"}
+        namespace=namespace_transaction(root,one,env,a.tiny,binsha) if a.user_namespace else None
         # Every failure must happen before any new output is created, except
         # the already-existing directory case (never overwrite).
         cases=[]
@@ -109,14 +141,16 @@ def verify(a):
         assert list(cache.iterdir())==[sentinel]
         return {"schema":1,"kind":"actual-rootless-debian-development-package","passed":True,"archive_sha256":sha(one),"archive_bytes":one.stat().st_size,"same_binary_package_byte_identical":True,
           "binary_sha256":binsha,"provenance_sha256":provsha,"source_manifest_sha256":receipt["source_manifest_sha256"],"target":receipt["target"],"package_fields":fields,"runtime_contract":receipt["runtime_contract"],
-          "observed_host_glibc":call(["/usr/bin/getconf","GNU_LIBC_VERSION"]).decode().strip(),"actual_dpkg_version":call(["/usr/bin/dpkg","--version"]).decode().splitlines()[0],"actual_dpkg_deb_extraction":True,"isolated_dpkg_transaction":transaction,"payload_file_count":len(data),
+          "observed_host_glibc":call(["/usr/bin/getconf","GNU_LIBC_VERSION"]).decode().strip(),"actual_dpkg_version":call(["/usr/bin/dpkg","--version"]).decode().splitlines()[0],"actual_dpkg_deb_extraction":True,"isolated_dpkg_transaction":transaction,"user_namespace_dpkg_transaction":namespace,"payload_file_count":len(data),
           "exact_native_quality_ids":tokens,"model_sha256":MODEL_SHA,"doctor":{"build_sha256":doctor["build"]["sha256"],"host":doctor["host"],"opencl":doctor["opencl"]},"negative_cases":cases,"original_model_binary_provenance_and_cache_unchanged":True,
           "sudo_used":False,"system_install":False,"model_weights_bundled":False,"maintainer_scripts":False,"published":False,"signed":False}
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("packager","source","binary","provenance","log","tiny","output"):p.add_argument("--"+name,type=Path,required=True)
+    p.add_argument("--user-namespace",action="store_true",help="explicit private single-ID namespace package-manager transaction")
     a=p.parse_args()
-    for k,v in vars(a).items():setattr(a,k,v.absolute())
+    for k,v in vars(a).items():
+        if isinstance(v,Path):setattr(a,k,v.absolute())
     r=verify(a)
     with a.output.open("x") as f:json.dump(r,f,sort_keys=True,indent=2);f.write("\n")
     print(json.dumps(r,sort_keys=True))

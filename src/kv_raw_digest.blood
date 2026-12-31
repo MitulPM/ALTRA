@@ -1,0 +1,63 @@
+namespace altra.kv
+
+// Bounded exact physical KV payload fingerprint. Includes each allocated
+// vector and unused initialized slots, independent of decoded values.
+// Hashing is incremental per 4096 elements, never a full-cache duplicate.
+priv fn raw_count(mut sha:std.crypto.Sha256,n:u64){
+    let b=std.bytes.Bytes.with_capacity(8);b.push_u64_le(n);sha.update(b.view_of())
+}
+priv fn raw_f32(mut sha:std.crypto.Sha256,values:[f32]){
+    raw_count(mut sha,values.len())
+    let at:u64=0
+    while at<values.len(){
+        let n=std.num.min(values.len()-at,4096);let b=std.bytes.Bytes.with_capacity(n*4)
+        for v in values[at..at+n]{b.push_u32_le(std.f32.to_bits(v))}
+        sha.update(b.view_of());at+=n
+    }
+}
+priv fn raw_u16(mut sha:std.crypto.Sha256,values:[u16]){
+    raw_count(mut sha,values.len())
+    let at:u64=0
+    while at<values.len(){
+        let n=std.num.min(values.len()-at,4096);let b=std.bytes.Bytes.with_capacity(n*2)
+        for v in values[at..at+n]{b.push_u16_le(v)}
+        sha.update(b.view_of());at+=n
+    }
+}
+priv fn raw_u8(mut sha:std.crypto.Sha256,values:[u8]){
+    raw_count(mut sha,values.len())
+    let at:u64=0
+    while at<values.len(){let n=std.num.min(values.len()-at,16384);sha.update(values[at..at+n]);at+=n}
+}
+pub fn raw_payload_digest(s:Store)->str{
+    let sha=std.crypto.Sha256.new()
+    let head=std.bytes.Bytes.with_capacity(128)
+    head.push_str("ALTRA-KV-RAW-ALLOCATED-PAGES-V1")
+    head.push_u64_le(s.layers);head.push_u64_le(s.width);head.push_u64_le(s.capacity);head.push_u64_le(s.pages.len())
+    let k=precision_name(s.kt);let v=precision_name(s.vt)
+    head.push_u64_le(k.len());head.push_str(k);head.push_u64_le(v.len());head.push_str(v)
+    sha.update(head.view_of())
+    for page in s.pages{
+        raw_f32(mut sha,page.k);raw_f32(mut sha,page.v);raw_u16(mut sha,page.k16);raw_u16(mut sha,page.v16)
+        raw_u8(mut sha,page.kq);raw_u8(mut sha,page.vq);raw_f32(mut sha,page.ks);raw_f32(mut sha,page.vs)
+    }
+    std.enc.hex_str(sha.finish())
+}
+
+test "raw allocated KV payload identity distinguishes typed bits and spare slots"{
+    let s=new_typed(1,32,17,.F16,.BF16)?
+    let before=raw_payload_digest(s)
+    ensure(mut s,0)?
+    assert raw_payload_digest(s)!=before
+    let a=Vec.filled<f32>(32,0.25);let b=Vec.filled<f32>(32,0.5)
+    write(mut s,0,0,a,b)?
+    let exact=raw_payload_digest(s)
+    let copy=copy_prefix(s,1,17)?;assert raw_payload_digest(copy)==exact
+    s.pages[0].k16[32]=s.pages[0].k16[32]^1
+    assert raw_payload_digest(s)!=exact&&raw_payload_digest(copy)==exact
+    let c=copy_prefix(s,1,17)?;assert raw_payload_digest(c)==exact
+    let packed=new_typed(1,32,17,.Q8Block,.Q4Block)?
+    ensure(mut packed,0)?;write(mut packed,0,0,a,b)?
+    let p=raw_payload_digest(packed);packed.pages[0].kq[0]=packed.pages[0].kq[0]^1
+    assert raw_payload_digest(packed)!=p
+}

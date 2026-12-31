@@ -64,11 +64,12 @@ def verify(binary,model):
         for row in r["cache_boundary_checks"]:
             assert row["cached_state_sha256"]==row["uninterrupted_state_sha256"]
             assert row["cached_logits_sha256"]==row["uninterrupted_logits_sha256"]
-        ranges.append(dict(k=k,v=v,actual_graph_positions=128,actual_page_payload_bytes=reserve(128,k,v),f32_payload_bytes=reserve(128,"f32","f32"),actual_cache_boundary_count=r["cache_boundary_count"],cache_state_logits_exact=True))
+            assert row["cached_raw_payload_sha256"]==row["uninterrupted_raw_payload_sha256"] and row["wrong_model_dtype_rope_refused_without_mutation"]
+        ranges.append(dict(k=k,v=v,actual_graph_positions=128,actual_page_payload_bytes=reserve(128,k,v),f32_payload_bytes=reserve(128,"f32","f32"),actual_cache_boundary_count=r["cache_boundary_count"],cache_state_logits_exact=True,raw_payload_exact=r["raw_cache_payload_exact"],observed_process_memory=r["observed_process_memory"],physical_rss_measured=r["physical_rss_measured"]))
     # Existing ordinary and typed CLI cannot silently select this explicitly
     # experimental precision profile or an unqualified Qwen model.
     invoke("llama-kv-run-ids",model,SHA,16,1,Q8,Q4,1,ok=False)
     invoke("llama-kv-block-run","/no-model", "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e",16,1,Q8,Q4,1,ok=False)
     invoke("llama-kv-block-run",model,SHA,16,1,"f32","f32",1,ok=False)
-    return dict(schema=1,binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),model_sha256=SHA,independent_codecs=codec,actual_quality_runs=runs,actual_full_context_runs=ranges,quality_exact_runs=sum(x["exact_argmax_and_free_generation"] for x in runs),quality_failed_runs=sum(not x["exact_argmax_and_free_generation"] for x in runs),broader_quality_claimed=False,physical_rss_measured=False)
+    return dict(schema=1,binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),model_sha256=SHA,independent_codecs=codec,actual_quality_runs=runs,actual_full_context_runs=ranges,quality_exact_runs=sum(x["exact_argmax_and_free_generation"] for x in runs),quality_failed_runs=sum(not x["exact_argmax_and_free_generation"] for x in runs),broader_quality_claimed=False,physical_rss_measured=all(x["physical_rss_measured"] for x in ranges))
 if __name__=="__main__":print(json.dumps(verify(*sys.argv[1:]),indent=2))
