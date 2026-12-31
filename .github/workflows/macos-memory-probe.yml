@@ -2,7 +2,7 @@ name: Experimental macOS ARM64 native CPU qualification
 on:
   push:
     branches: [develop]
-    paths: [.github/workflows/macos-memory-probe.yml, src/host_platform_cpu.blood, tests/verify_desktop_cpu_topology.py, tests/verify_installed_platform_smoke.py]
+    paths: [.github/workflows/macos-memory-probe.yml, src/host_platform_cpu.blood, tests/verify_desktop_cpu_topology.py, tests/verify_installed_platform_smoke.py, tests/verify_homebrew_local.py, scripts/package-portable.py]
   workflow_dispatch:
 permissions:
   contents: read
@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           bin="$RUNNER_TEMP/altra"
           model="$RUNNER_TEMP/stories15M-q8_0.gguf"
-          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf -o "$model"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$model"
           echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | shasum -a 256 -c -
           "$bin" verify-model "$model" 2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6
           "$bin" doctor --json | tee "$RUNNER_TEMP/doctor.json" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["host"]["target_os"]=="macos" and d["host"]["available_ram_upper_bound_bytes"] is not None and d["opencl"]["execution_tested"] is False'
@@ -68,6 +68,11 @@ jobs:
           python3 tests/verify_portable_installer.py "$bin" "$model"
           python3 tests/verify_installed_platform_smoke.py --binary "$bin" --tiny "$model" --output "$RUNNER_TEMP/installed-platform-smoke.json"
           "$bin" host-memory-probe
+      - name: Actual disposable Homebrew local candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_homebrew_local.py --packager scripts/package-portable.py --binary "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/homebrew-local.json"
       - name: Installed session regression and direct native host tests
         shell: bash
         run: |
@@ -104,4 +109,12 @@ jobs:
           )
           blood test "${host_tests[@]}" --engine native | tee "$RUNNER_TEMP/host-tests.txt"
           grep -E 'picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0' "$RUNNER_TEMP/host-tests.txt"
+      - name: Retain local Homebrew receipt only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: local-homebrew-receipt
+          path: ${{ runner.temp }}/homebrew-local.json
+          if-no-files-found: warn
+          retention-days: 7
 # Model admission/CPU reference and specific session/host proofs only; not full platform or GPU qualification.

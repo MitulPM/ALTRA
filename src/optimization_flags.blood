@@ -1,6 +1,6 @@
 namespace altra.optimization_flags
 priv fn control(k:str)->bool{
-    let keys:Vec<str>=["--ctx-size","--batch-size","--ubatch-size","--kv-type-k","--kv-type-v","--activation-type","--kv-offload","--flash-attn","--rope-scaling","--context-shift","--context-keep","--context-shift-drop","--spec-type","--draft-model","--draft-sha256","--draft-depth","--draft-device","--draft-kv","--draft-confidence-bp","--seed","--strict","--deadline","--power-profile","--thermal-limit","--profile","--trace","--no-cache"];keys.contains(k)
+    let keys:Vec<str>=["--ctx-size","--batch-size","--ubatch-size","--kv-type-k","--kv-type-v","--activation-type","--kv-offload","--flash-attn","--rope-scaling","--context-shift","--context-keep","--context-shift-drop","--spec-type","--draft-model","--draft-sha256","--draft-depth","--draft-context","--draft-threads","--draft-quant","--draft-device","--draft-kv","--draft-confidence-bp","--seed","--strict","--deadline","--power-profile","--thermal-limit","--profile","--trace","--no-cache"];keys.contains(k)
 }
 pub fn requested(raw:[str])->bool{
     let i:u64=0
@@ -92,7 +92,7 @@ priv fn thermal_ok(limit:u64)->bool needs {std.sys.Fs,std.sys.Clock,altra.host.M
 pub fn run(raw:[str])->u8
  needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
  fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
-    let rest=Vec.new<str>();let seen=Vec.new<str>();let spec="off";let draft="";let dsha="";let depth:u64=0;let device="cpu";let kv="f32";let conf:u64=0;let seed:u64=0;let strict=true;let deadline:u64=120000;let thermal:u64=0;let trace=false;let ram=std.u64.MAX;let batch:u64=1;let ubatch:u64=1;let shift=false;let keep:Option<u64>=.None;let drop:Option<u64>=.None
+    let rest=Vec.new<str>();let seen=Vec.new<str>();let spec="off";let draft="";let dsha="";let depth:u64=0;let device="cpu";let kv="f32";let draft_context:Option<u64>=.None;let draft_threads="1";let draft_quant="q8-tokenizer-exact";let conf:u64=0;let seed:u64=0;let strict=true;let deadline:u64=120000;let thermal:u64=0;let trace=false;let ram=std.u64.MAX;let batch:u64=1;let ubatch:u64=1;let shift=false;let keep:Option<u64>=.None;let drop:Option<u64>=.None
     let i:u64=0
     if raw.len()>=4&&(raw[0]=="--profile"||raw[0]=="--named-profile"){rest.push("--named-profile");for k in 1..4{rest.push(raw[k].clone())};i=4}
     else if raw.len()>=2&&raw[0]=="--config"{rest.push(raw[0].clone());rest.push(raw[1].clone());i=2}
@@ -112,6 +112,9 @@ pub fn run(raw:[str])->u8
         else if k=="--draft-model"{draft=v.clone()}
         else if k=="--draft-sha256"{dsha=v.clone()}
         else if k=="--draft-depth"{depth=std.num.parse_u64(v)??99;if depth>4{return reject("draft-depth")}}
+        else if k=="--draft-context"{let n=std.num.parse_u64(v)??0;if n==0||n>128{return reject("draft-context")};draft_context=.Some(n)}
+        else if k=="--draft-threads"{if v!="1"{return reject("draft-threads-unqualified")};draft_threads=v.clone()}
+        else if k=="--draft-quant"{if v!="q8-tokenizer-exact"&&v!="q8-header-exact"&&v!="q4k-converted-ffn-down"{return reject("draft-quant-unqualified")};draft_quant=v.clone()}
         else if k=="--draft-device"{device=v.clone()}
         else if k=="--draft-kv"{kv=v.clone()}
         else if k=="--draft-confidence-bp"{conf=std.num.parse_u64(v)??10001;if conf>10000{return reject("confidence")}}
@@ -128,7 +131,7 @@ pub fn run(raw:[str])->u8
     if !seen.contains("--ubatch-size"){ubatch=batch}
     if ubatch>batch{return reject("microbatch-exceeds-logical-batch")}
     if batch>1&&spec!="off"{return reject("grouped-prefill-incompatible-with-speculation")}
-    if device!="cpu"||kv!="f32"||(spec=="off"&&depth!=0)||(spec!="off"&&depth==0)||(spec!="separate"&&(draft!=""||dsha!=""||conf!=0))||(spec=="separate"&&(draft==""||!altra.local_artifact.valid_sha(dsha)||thermal!=0)){return reject("incompatible-draft-controls")}
+    if device!="cpu"||kv!="f32"||(spec=="off"&&depth!=0)||(spec!="off"&&depth==0)||(spec!="separate"&&(draft!=""||dsha!=""||conf!=0||draft_context.is_some()||seen.contains("--draft-threads")||seen.contains("--draft-quant")))||(spec=="separate"&&(draft==""||!altra.local_artifact.valid_sha(dsha)||thermal!=0)){return reject("incompatible-draft-controls")}
     if !thermal_ok(thermal){return reject("thermal-limit-unobserved-or-exceeded")}
     if altra.generate_input.requested(rest)||!altra.cli_help.generate_shape(rest){return reject("raw-id-scope")}
     if shift{
@@ -152,9 +155,11 @@ pub fn run(raw:[str])->u8
     for id in c.ids{if id>=32000{return reject("token-id")}}
     std.sys.Stdio.eprintln("ALTRA optimization-state {\"spec_type\":${std.json.encode(spec)},\"draft_depth\":$depth,\"strict\":$strict,\"seed\":$seed,\"seed_effect\":\"greedy-independent\",\"deadline_ms\":$deadline,\"deadline_scope\":\"native-inference-safe-boundary\",\"power_profile\":\"inherit\",\"thermal_limit_millideg_c\":$thermal,\"persistent_cache\":false,\"trace\":$trace,\"batch_size\":$batch,\"ubatch_size\":$ubatch,\"kv_offload\":false,\"flash_attention\":false,\"context_shift\":false,\"fallback\":false}")
     if spec=="separate"{
-        let args:Vec<str>=[c.model.clone(),altra.openai_subset.official_sha(),draft,dsha,"${c.context}","${c.steps}","$depth","$conf","cpu","1","f32","q8-tokenizer-exact","$ram","refuse"]
+        let dc=draft_context??c.context
+        if dc>c.context||c.ids.len()+c.steps>dc{return reject("draft-context-before-model-map")}
+        let args:Vec<str>=[c.model.clone(),altra.openai_subset.official_sha(),draft,dsha,"${c.context}","${c.steps}","$depth","$conf","cpu",draft_threads,"f32",draft_quant,"$ram","refuse"]
         for id in c.ids{args.push("$id")}
-        return altra.separate_draft.run_controlled(args,trace,deadline*1000000)?
+        return altra.separate_draft.run_controlled_context(args,trace,deadline*1000000,dc)?
     }
     target_run(c,spec,depth,trace,deadline*1000000,thermal,ram,batch,ubatch,seen.contains("--batch-size")||seen.contains("--ubatch-size"))?
 }

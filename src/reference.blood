@@ -65,6 +65,15 @@ pub fn validate_model(data: [u8], header: altra.gguf.ModelHeader) fails { Refere
     validate_roles(header)?
 }
 
+// Opt-in independent bounded F32 state. Existing public default remains 128.
+pub fn bounded_state_bytes(context:u64)->Option<u64>{
+    if context==0||context>128{return .None}
+    .Some(6*context*288*8)
+}
+pub fn state_new_bounded(context:u64)->State fails {ReferenceError}{
+    if bounded_state_bytes(context).is_none(){fail .UnsupportedShape}
+    State{position:0,keys:Vec.filled<f32>(6*context*288,0.0),values:Vec.filled<f32>(6*context*288,0.0)}
+}
 pub fn state_new() -> State {
     State {
         position: 0
@@ -159,8 +168,11 @@ priv fn rotate(mut a: [f32], pos: u64) fails { ReferenceError } {
 }
 
 priv fn attention(q: [f32], k: [f32], v: [f32], layer: u64, pos: u64) -> Vec<f32> fails { ReferenceError } {
+    if k.len()!=v.len()||k.len()%(6*288)!=0||q.len()!=288||layer>=6{fail .UnsupportedShape}
+    let capacity=k.len()/(6*288)
+    if bounded_state_bytes(capacity).is_none()||pos>=capacity{fail .UnsupportedShape}
     let out = Vec.filled<f32>(288, 0.0)
-    let layer_start = layer * 128 * 288
+    let layer_start = layer * capacity * 288
     for head in 0..6 {
         let h0 = head * 48
         let logits = Vec.filled<f32>(pos + 1, 0.0)
@@ -212,8 +224,10 @@ pub fn step_trace_scalar(data:[u8],header:altra.gguf.ModelHeader,mut state:State
 priv fn step_body(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64,
     arithmetic:Arithmetic,emit_logits:bool,collect:bool,mut trace:Vec<Vec<f32>>)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
     let pos = state.position
-    if pos >= 128 { fail .ContextFull }
-    if state.keys.len() != 6 * 128 * 288 || state.values.len() != 6 * 128 * 288 { fail .UnsupportedShape }
+    if state.keys.len()!=state.values.len()||state.keys.len()%(6*288)!=0 {fail .UnsupportedShape}
+    let capacity=state.keys.len()/(6*288)
+    if bounded_state_bytes(capacity).is_none(){fail .UnsupportedShape}
+    if pos>=capacity{fail .ContextFull}
     let x = embed(data, header, token)?
     if collect{trace.push(x.clone())}
     for layer in 0..6 {
@@ -224,7 +238,7 @@ priv fn step_body(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:
         let v = multiply(data, header, "${prefix}.attn_v.weight", z, 288, arithmetic)?
         rotate(mut q, pos)?
         rotate(mut k, pos)?
-        let offset = layer * 128 * 288 + pos * 288
+        let offset = layer * capacity * 288 + pos * 288
         for d in 0..288 {
             state.keys[offset + d] = k[d]
             state.values[offset + d] = v[d]
@@ -350,4 +364,12 @@ test "nonterminal Q8 prefill commits identical KV and terminal logits; invalid s
         assert std.f32.to_bits(ordinary.keys[i])==std.f32.to_bits(optimized.keys[i])
         assert std.f32.to_bits(ordinary.values[i])==std.f32.to_bits(optimized.values[i])
     }
+}
+
+test "bounded draft KV state exact stride capacity and invalid bounds" {
+    assert bounded_state_bytes(0).is_none()&&bounded_state_bytes(129).is_none()
+    let .Ok(s)=try state_new_bounded(11) else{assert false;return}
+    assert s.position==0&&s.keys.len()==6*11*288&&s.values.len()==6*11*288
+    assert bounded_state_bytes(11)==.Some((s.keys.len()+s.values.len())*4)
+    assert state_new().keys.len()==6*128*288
 }

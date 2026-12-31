@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Exact local Homebrew keg install on disposable hosted macOS only; no publication."""
+import argparse, hashlib, json, os, platform, re, stat, subprocess, sys, tempfile, zipfile
+from pathlib import Path, PurePosixPath
+
+SHA="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+IDS=[263,931,29892,727,471,263,2217,7826]
+NAME="altra-local-dev-proof"
+BREW="/opt/homebrew/bin/brew"
+def sha(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+def call(args,env,timeout=120,success=True):
+    p=subprocess.run(list(map(str,args)),env=env,capture_output=True,timeout=timeout)
+    if success:assert p.returncode==0,(str(args[0]),p.returncode,(p.stdout+p.stderr).decode(errors="replace")[-2000:])
+    return p
+def text(args,env):return call(args,env).stdout.decode().strip()
+def macho_floor(exe,env):
+    load=text(["/usr/bin/otool","-l",exe],env)
+    # Do not infer a minimum OS from the host version. Capture the
+    # exact binary Mach-O version command and dynamically linked paths.
+    blocks=re.split(r"(?m)^Load command \d+\s*$",load)[1:]
+    floors=[]
+    for b in blocks:
+        if re.search(r"(?m)^\s*cmd LC_BUILD_VERSION\s*$",b):
+            v=re.search(r"(?m)^\s*minos (\d+(?:\.\d+){1,2})\s*$",b)
+            assert v;floors.append(v.group(1))
+        elif re.search(r"(?m)^\s*cmd LC_VERSION_MIN_MACOSX\s*$",b):
+            v=re.search(r"(?m)^\s*version (\d+(?:\.\d+){1,2})\s*$",b)
+            assert v;floors.append(v.group(1))
+    assert len(floors)==1,"exact single Mach-O deployment minimum expected"
+    dylibs=[]
+    for line in text(["/usr/bin/otool","-L",exe],env).splitlines()[1:]:
+        m=re.fullmatch(r"\s*(.+) \(compatibility version [^,]+, current version [^)]+\)\s*",line)
+        assert m;dylibs.append(m.group(1))
+    assert dylibs and all(x.startswith(("/usr/lib/","/System/Library/")) for x in dylibs)
+    host=text(["/usr/bin/sw_vers","-productVersion"],env)
+    version=lambda x:tuple(map(int,x.split(".")))+tuple([0]*(3-len(x.split("."))))
+    assert version(host)>=version(floors[0])
+    return {"mach_o_declared_minimum_macos":floors[0],"observed_host_macos":host,"macho_required_dylibs":dylibs,
+            "deployment_minimum_independently_executed":False,"actual_host_cpu_execution":True}
+def formula(path,archive,digest):
+    # Archive URI based on a locally-generated private path, not a remote tap.
+    assert archive.resolve().is_file() and len(digest)==64 and all(c in "0123456789abcdef" for c in digest)
+    uri=archive.resolve().as_uri();assert uri.startswith("file:///") and all(c not in uri for c in ('"','\\','\n','\r','#'))
+    body=f"""class AltraLocalDevProof < Formula
+  desc "Temporary ALTRA local native development proof"
+  homepage "https://github.com/MitulPM/ALTRA"
+  url "{uri}"
+  version "0.0.1"
+  sha256 "{digest}"
+  license "Apache-2.0"
+  keg_only "local development qualification; avoid global links"
+  depends_on :macos
+  depends_on arch: :arm64
+  def install
+    bin.install "bin/altra"
+    pkgshare.install "LICENSE", "NOTICE", "IMPLEMENTATION.md", "SOURCE-SHA256SUMS",
+                     "BUILD-METADATA.json", "SHA256SUMS", "licenses"
+  end
+  test do
+    assert_equal "ALTRA 0.0.1 (development build)", shell_output("#{{bin}}/altra version").strip
+  end
+end
+"""
+    path.write_text(body,encoding="ascii")
+def verify(a):
+    # Do not invoke the user's own package manager or override trust policy.
+    assert platform.system()=="Darwin" and platform.machine()=="arm64"
+    assert os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("RUNNER_OS")=="macOS" and os.geteuid()!=0
+    runner=Path(os.environ["RUNNER_TEMP"]).resolve()
+    assert a.binary.resolve().is_relative_to(runner) and a.model.resolve().is_relative_to(runner)
+    assert Path(BREW).is_file() and sha(a.model)==SHA
+    binsha=sha(a.binary);original={p:sha(p) for p in (a.binary,a.model)}
+    with tempfile.TemporaryDirectory(prefix="altra-homebrew-proof-",dir=runner) as tmp:
+        root=Path(tmp);cache=root/"brew-cache";logs=root/"brew-logs";owner=root/"owner-data";owner.mkdir()
+        sentinel=owner/"retain.txt";sentinel.write_bytes(b"retain exact owner data")
+        env={k:v for k,v in os.environ.items() if k in ("HOME","USER","LOGNAME","SHELL","TMPDIR","PATH","LANG","LC_ALL","CI","GITHUB_ACTIONS","RUNNER_OS","RUNNER_TEMP")}
+        env.update({"HOMEBREW_NO_AUTO_UPDATE":"1","HOMEBREW_NO_ANALYTICS":"1","HOMEBREW_NO_INSTALL_CLEANUP":"1",
+                    "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK":"1","HOMEBREW_NO_INSTALL_UPGRADE":"1","HOMEBREW_CACHE":str(cache),"HOMEBREW_LOGS":str(logs)})
+        version=text([BREW,"--version"],env).splitlines()[0]
+        prefix=Path(text([BREW,"--prefix"],env)).resolve();cellar=Path(text([BREW,"--cellar"],env)).resolve()
+        assert prefix==Path("/opt/homebrew") and cellar==prefix/"Cellar"
+        keg_root=cellar/NAME;global_link=prefix/"bin/altra";opt_link=prefix/"opt"/NAME
+        assert not keg_root.exists() and not opt_link.exists() and not opt_link.is_symlink()
+        before_global=(global_link.is_symlink(),os.readlink(global_link) if global_link.is_symlink() else None,sha(global_link) if global_link.is_file() else None)
+        before_inventory=text([BREW,"list","--formula","--versions"],env).splitlines()
+        assert not any(l.split()[0]==NAME for l in before_inventory if l)
+        out=root/"archive";call([sys.executable,a.packager,a.binary,out],env)
+        archives=list(out.glob("*.zip"));assert len(archives)==1
+        archive=archives[0];archsha=sha(archive);assert (out/(archive.name+".sha256")).read_text().split()==[archsha,archive.name]
+        # Verify archive is the exact reviewed native binary and documentation, no links or data.
+        with zipfile.ZipFile(archive) as z:
+            contents={}
+            for item in z.infolist():
+                p=PurePosixPath(item.filename);mode=item.external_attr>>16
+                assert not p.is_absolute() and len(p.parts)>=2 and ".." not in p.parts and "\\" not in item.filename
+                assert stat.S_ISREG(mode) and item.file_size<64*1024*1024
+                assert p.parts[0]=="altra-0.0.1-dev-macos-arm64"
+                rel=PurePosixPath(*p.parts[1:]).as_posix();assert rel not in contents
+                contents[rel]=hashlib.sha256(z.read(item)).hexdigest()
+            assert contents["bin/altra"]==binsha
+            assert set(contents)=={"bin/altra","LICENSE","NOTICE","IMPLEMENTATION.md","SOURCE-SHA256SUMS","BUILD-METADATA.json","SHA256SUMS",
+                "licenses/llama.cpp-MIT.txt","licenses/BLOOD-MIT.txt","licenses/BLOOD-THIRD-PARTY-NOTICES.md","licenses/BLOOD-UNICODE-LICENSE.txt","licenses/Arm-Optimized-Routines-LICENSE.txt"}
+        rb=root/(NAME+".rb")
+        formula(rb,archive,"0"*64)
+        bad=call([BREW,"install","--formula","--build-from-source",rb],env,success=False)
+        assert bad.returncode!=0 and "SHA256 mismatch" in (bad.stdout+bad.stderr).decode(errors="replace"),(bad.returncode,(bad.stdout+bad.stderr).decode(errors="replace")[-1200:])
+        assert not keg_root.exists() and sha(archive)==archsha
+        formula(rb,archive,archsha)
+        try:
+            call([BREW,"install","--formula","--build-from-source",rb],env,timeout=180)
+            actual_inventory=text([BREW,"list","--formula","--versions"],env).splitlines()
+            assert set(actual_inventory)-set(before_inventory)=={NAME+" 0.0.1"} and set(before_inventory).issubset(actual_inventory)
+            dirs=list(keg_root.iterdir());assert len(dirs)==1 and dirs[0].name=="0.0.1"
+            keg=dirs[0];exe=keg/"bin/altra";receipt=keg/"INSTALL_RECEIPT.json"
+            assert receipt.is_file() and sha(exe)==binsha
+            # Homebrew formula is keg-only: ensure no global command was replaced.
+            current_global=(global_link.is_symlink(),os.readlink(global_link) if global_link.is_symlink() else None,sha(global_link) if global_link.is_file() else None)
+            assert current_global==before_global
+            actual_docs={p.relative_to(keg/"share"/NAME).as_posix():sha(p) for p in (keg/"share"/NAME).rglob("*") if p.is_file()}
+            assert actual_docs=={key:value for key,value in contents.items() if key!="bin/altra"}
+            native={k:v for k,v in env.items() if not k.startswith("HOMEBREW_")}
+            native.update({"HOME":str(owner),"XDG_CACHE_HOME":str(owner)})
+            assert text([exe,"version"],native)=="ALTRA 0.0.1 (development build)"
+            doctor=json.loads(text([exe,"doctor","--json","--model",a.model],native));assert doctor["build"]["sha256"]==binsha and doctor["model"]["artifact"]["sha256"]==SHA and not doctor["model"]["loaded"]
+            ids=list(map(int,call([exe,"run-ids",a.model,"8","1","9038","2501"],native,timeout=120).stdout.split()));assert ids==IDS
+            call([BREW,"test","--force",rb],env)
+            receipt_sha=sha(receipt)
+            runtime_floor=macho_floor(exe,native)
+        finally:
+            # Only the newly created exact name on this disposable runner.
+            if keg_root.exists():call([BREW,"uninstall","--formula",rb],env)
+        assert not keg_root.exists() and not opt_link.exists() and not opt_link.is_symlink()
+        assert text([BREW,"list","--formula","--versions"],env).splitlines()==before_inventory
+        assert (global_link.is_symlink(),os.readlink(global_link) if global_link.is_symlink() else None,sha(global_link) if global_link.is_file() else None)==before_global
+        assert {p:sha(p) for p in original}==original and sentinel.read_bytes()==b"retain exact owner data" and list(owner.iterdir())==[sentinel]
+        return {"schema":1,"kind":"actual-local-homebrew-keg","passed":True,"brew_version":version,"runner":"GitHub-hosted macOS ARM64","binary_sha256":binsha,
+                "archive_sha256":archsha,"model_sha256":SHA,"runtime_floor":runtime_floor,"install_receipt_sha256":receipt_sha,"native_ids":ids,"archive_checksum_mismatch_refused":True,
+                "formula_test_passed":True,"actual_brew_install":True,"actual_brew_uninstall":True,"prior_formula_inventory_unchanged":True,
+                "original_model_and_binary_unchanged":True,"owner_data_unchanged":True,"global_link_unchanged":True,"no_bundled_model":True,
+                "sudo_used":False,"public_tap":False,"signed_release":False,"published":False,"older_macos_qualified":False}
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    for n in ("packager","binary","model","output"):p.add_argument("--"+n,type=Path,required=True)
+    a=p.parse_args();r=verify(a)
+    with a.output.open("x") as f:json.dump(r,f,indent=2);f.write("\n")
+    print(json.dumps(r,sort_keys=True))

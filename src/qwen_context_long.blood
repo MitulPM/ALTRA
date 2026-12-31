@@ -1,0 +1,119 @@
+namespace altra.llama_dense
+
+// Narrow actual long-context graph diagnostic. Uses the existing pinned
+// Qwen q8compat arithmetic; unused nonterminal vocabulary heads may be
+// skipped, but no attention/KV/transformer layer or position is omitted.
+priv fn long_compat_clone(s:State,identity:[u8;32],mode:Mode,kt:altra.kv.Precision,vt:altra.kv.Precision)->State
+ fails {Error,altra.kv.Error}{
+    if !s.valid||s.identity!=identity||mode!=.Q8Compat||s.mode!=mode||s.rope_factor!=1||
+        s.comparator_swiglu||s.comparator_avx2||kt!=.F32||vt!=.F32{fail .StateIdentity}
+    State{identity:s.identity,mode:s.mode,comparator_swiglu:false,comparator_avx2:false,avx2_fault_stage:0,rope_factor:1,
+        kv:altra.kv.copy_prefix_as(s.kv,s.position,s.capacity,kt,vt)?,position:s.position,capacity:s.capacity,valid:true}
+}
+priv fn long_compat_step(p:Program,mut s:State,id:u64,need_logits:bool)->Vec<f32>
+ needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    if !qwen_program_unchanged(p)||s.mode!=.Q8Compat||s.rope_factor!=1||s.comparator_swiglu||s.comparator_avx2{fail .StaleModel}
+    let moments=Vec.new<f64>()
+    let logits=graph_step_impl(altra.session.view_of(p.model),p.graph,p.identity,mut s,id,mut moments,need_logits)?
+    if !qwen_program_unchanged(p){s.valid=false;fail .StaleModel}
+    if (need_logits&&logits.len()!=151936)||(!need_logits&&logits.len()!=0){fail .StateIdentity}
+    logits
+}
+priv fn long_compat_refuse(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Qwen long context refused: $reason; no fallback.");2}
+pub fn context_long_compat_run(path:str,sha:str,ram:u64,limit_ms:u64,ids:[u64])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    let cap=ids.len()
+    if sha!=qwen_official_sha()||cap==0||cap>1024||limit_ms==0||limit_ms>600000{return long_compat_refuse("exact-Qwen-q8compat-F32-1-to-1024")}
+    for id in ids{if id>=151936{return long_compat_refuse("token-id")}}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return long_compat_refuse("source-stat")}
+    if st.kind!=.File||st.len!=675710816{return long_compat_refuse("exact-model-size")}
+    let dims=Dimensions{embedding:896,feed_forward:4864,layers:24,heads:14,kv_heads:2,head_dim:64,rotary_dim:64,context:32768,vocab:151936,eos:151645,theta:1000000.0,epsilon:0.000001}
+    let f=fit(dims,cap)?
+    let kv_reserved=((cap+15)/16)*24*16*128*8
+    if f.state_bytes!=kv_reserved{return long_compat_refuse("payload-geometry")}
+    // The ordinary graph reserve + two full-state equivalents explicitly
+    // conservatively covers staged full-head and no-head clones, plus bounded
+    // diagnostics. No model copies, disk spill, or context truncation.
+    let workspace=f.workspace_bytes+2*kv_reserved+16*1024*1024
+    let total=st.len+workspace+256*1024*1024
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return long_compat_refuse("RAM-cap-before-model-content-io")}
+    let map=altra.session.open(path,st.len,workspace)?
+    let p=compile(move map,cap)?;defer{let _:Option<()>=try close(move p)}
+    if !qwen_program_unchanged(p)||std.enc.hex_32(p.identity)!=sha||p.capacity!=cap||p.graph.rope_factor!=1{return long_compat_refuse("model-identity")}
+    let acc=altra.session.accounting(p.model)?
+    if acc.workspace_reserved!=workspace||acc.mapped_bytes!=st.len||acc.ledger.ready.host+256*1024*1024!=total{return long_compat_refuse("lease-accounting")}
+    let w=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move w)}
+    let start=std.sys.Clock.now();let deadline=limit_ms*1000000
+    let state=state_for(p.graph,p.identity,p.capacity,.Q8Compat)?
+    let before_memory=altra.telemetry.memory();let live_memory=before_memory;let live_pair:u64=0
+    let last=Vec.new<f32>();let rows="[";let payload="[";let checks:u64=0;let populated:u64=0;let skipped:u64=0;let skip_pairs:u64=0
+    for i in 0..cap{
+        if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"qwen-long-prefill",0)}
+        if range_selected(i+1,cap){
+            let prior=range_state_digest(p,state)?
+            let raw_prior=altra.kv.raw_payload_digest(state.kv)
+            let clone=long_compat_clone(state,p.identity,.Q8Compat,.F32,.F32)?
+            if range_state_digest(p,clone)?!=prior||altra.kv.raw_payload_digest(clone.kv)!=raw_prior{return long_compat_refuse("raw-prefix-copy")}
+            let bad=p.identity;bad[0]=bad[0]^1
+            let denied:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,bad,mut clone,ids[i])
+            let k_denied:Option<State>=try long_compat_clone(clone,p.identity,.Q8Compat,.F16,.F32)
+            let v_denied:Option<State>=try long_compat_clone(clone,p.identity,.Q8Compat,.F32,.BF16)
+            let m_denied:Option<State>=try long_compat_clone(clone,p.identity,.Q8Zen4,.F32,.F32)
+            clone.rope_factor=2
+            let rope:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut clone,ids[i])
+            clone.rope_factor=1
+            if denied.is_some()||k_denied.is_some()||v_denied.is_some()||m_denied.is_some()||rope.is_some()||clone.position!=i||!clone.valid||
+                range_state_digest(p,clone)?!=prior||altra.kv.raw_payload_digest(clone.kv)!=raw_prior||
+                altra.kv.raw_payload_digest(state.kv)!=raw_prior{return long_compat_refuse("populated-invalidation")}
+            if i>0{populated+=1}
+            // Actual paired no-head transition at an early page crossing and
+            // late populated context. It must produce zero logits and exact
+            // raw/decoded state compared with full-head continuation below.
+            let prove_skip=i+1==17||(i+1==cap-1&&cap>18)
+            let skip_raw="";let skip_state=""
+            if prove_skip{
+                let short=long_compat_clone(state,p.identity,.Q8Compat,.F32,.F32)?
+                let none=long_compat_step(p,mut short,ids[i],false)?
+                if none.len()!=0||short.position!=i+1{return long_compat_refuse("skip-transition")}
+                skip_raw=altra.kv.raw_payload_digest(short.kv);skip_state=range_state_digest(p,short)?
+                skip_pairs+=1
+            }
+            if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"qwen-long-prefix-check",0)}
+            let cached=long_compat_step(p,mut clone,ids[i],true)?
+            last=long_compat_step(p,mut state,ids[i],true)?
+            let a_raw=altra.kv.raw_payload_digest(state.kv);let b_raw=altra.kv.raw_payload_digest(clone.kv)
+            let a_state=range_state_digest(p,state)?;let b_state=range_state_digest(p,clone)?
+            let a_logit=range_logits_digest(last);let b_logit=range_logits_digest(cached)
+            if a_raw!=b_raw||a_state!=b_state||a_logit!=b_logit||state.position!=i+1||clone.position!=i+1{return long_compat_refuse("cached-continuation-exactness")}
+            if prove_skip&&(skip_raw!=a_raw||skip_state!=a_state){return long_compat_refuse("no-head-versus-full-state")}
+            if i+1==cap{
+                live_memory=altra.telemetry.memory()
+                live_pair=altra.kv.allocated_payload_bytes(state.kv)+altra.kv.allocated_payload_bytes(clone.kv)
+                if live_pair!=2*kv_reserved{return long_compat_refuse("two-live-payloads")}
+            }
+            if checks>0{rows.push(",")};checks+=1
+            rows.push("{\"position\":${i+1},\"prefix_positions\":$i,\"prefix_raw_payload_sha256\":${std.json.encode(raw_prior)},\"prefix_state_sha256\":${std.json.encode(prior)},\"uninterrupted_raw_payload_sha256\":${std.json.encode(a_raw)},\"cached_raw_payload_sha256\":${std.json.encode(b_raw)},\"uninterrupted_state_sha256\":${std.json.encode(a_state)},\"cached_state_sha256\":${std.json.encode(b_state)},\"uninterrupted_logits_sha256\":${std.json.encode(a_logit)},\"cached_logits_sha256\":${std.json.encode(b_logit)},\"argmax\":${kv_argmax(last)?},\"wrong_model_dtype_mode_rope_refused_without_mutation\":true,\"populated_prefix\":${i>0},\"paired_no_head_state_exact\":$prove_skip,\"no_head_raw_payload_sha256\":${if prove_skip{std.json.encode(skip_raw)}else{"null"}},\"no_head_state_sha256\":${if prove_skip{std.json.encode(skip_state)}else{"null"}}}")
+        }else{
+            let none=long_compat_step(p,mut state,ids[i],false)?
+            if none.len()!=0{return long_compat_refuse("unused-head-materialized")}
+            skipped+=1
+        }
+        let allocated=altra.kv.allocated_payload_bytes(state.kv)
+        let expected=((i+16)/16)*24*16*128*8
+        if state.position!=i+1||allocated!=expected||altra.kv.resident_bytes(state.kv)!=allocated{return long_compat_refuse("actual-page-position")}
+        if i>0{payload.push(",")};payload.push("$allocated")
+        // Progress is diagnostic only, not partial output. Emit actual
+        // committed positions at fixed page-group boundaries.
+        if (i+1)%128==0&&i+1<cap{std.sys.Stdio.eprintln("ALTRA actual long Qwen graph positions ${i+1}/$cap")}
+    }
+    rows.push("]");payload.push("]")
+    let final_raw=altra.kv.raw_payload_digest(state.kv);let final_state=range_state_digest(p,state)?
+    let over:Option<Vec<f32>>=try long_compat_step(p,mut state,ids[0],true)
+    if over.is_some()||state.position!=cap||altra.kv.raw_payload_digest(state.kv)!=final_raw||range_state_digest(p,state)?!=final_state||
+        !qwen_program_unchanged(p)||live_pair!=2*kv_reserved||checks+skipped!=cap{return long_compat_refuse("overcapacity-or-state-mutation")}
+    if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"qwen-long-finish",0)}
+    let after=altra.telemetry.memory()
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"Qwen-actual-long-context-graph\",\"model_sha256\":${std.json.encode(sha)},\"arithmetic\":\"q8compat\",\"capacity\":$cap,\"actual_graph_positions\":${state.position},\"primary_full_head_positions\":$checks,\"primary_unused_head_skipped_positions\":$skipped,\"paired_no_head_checks\":$skip_pairs,\"actual_page_payload_bytes_by_position\":$payload,\"reserved_KV_payload_bytes\":$kv_reserved,\"actual_two_live_payload_bytes\":$live_pair,\"cache_checks\":$rows,\"cache_boundary_count\":$checks,\"populated_invalidations\":$populated,\"last_raw_payload_sha256\":${std.json.encode(final_raw)},\"last_state_sha256\":${std.json.encode(final_state)},\"last_logits_sha256\":${std.json.encode(range_logits_digest(last))},\"last_argmax\":${kv_argmax(last)?},\"over_capacity_refused_without_mutation\":true,\"workspace_reserved_bytes\":$workspace,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"admitted_total_bytes\":$total,\"observed_process_memory\":{\"scope\":\"whole-process-not-KV-attribution\",\"before_KV\":${range_memory(before_memory)},\"both_final_caches\":${range_memory(live_memory)},\"after_clone_release\":${range_memory(after)}},\"full_requested_context_executed\":true,\"full_engine_8192_context_executed\":false,\"semantic_long_context_quality_claimed\":false,\"default_changed\":false,\"fallback\":false}\n")?
+    0
+}
