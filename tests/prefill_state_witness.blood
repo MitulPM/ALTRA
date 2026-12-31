@@ -1,0 +1,46 @@
+namespace altra.prefill_state_witness
+
+priv fn same(a:altra.reference.State,b:altra.reference.State)->bool{
+    if a.position!=b.position||a.keys.len()!=b.keys.len()||a.values.len()!=b.values.len(){return false}
+    for i in 0..a.keys.len(){
+        if std.f32.to_bits(a.keys[i])!=std.f32.to_bits(b.keys[i])||std.f32.to_bits(a.values[i])!=std.f32.to_bits(b.values[i]){return false}
+    }
+    true
+}
+pub fn main()->u8 fails {std.sys.IoError,altra.policy.AdmissionError,altra.cpu.CpuError,altra.reference.ReferenceError}{
+    provide {std.sys.Host,std.Unsafe,altra.host.MemoryIo}{
+        let args=std.os.args()
+        if args.len()!=1{return 2}
+        let model=altra.session.open(args[0],64*1024*1024,32*1024*1024)?
+        defer {let _:Option<()>=try altra.session.close(move model)}
+        let .Some(digest)=altra.session.digest(model) else{return 2}
+        if std.enc.hex_32(digest)!=altra.openai_subset.official_sha(){return 2}
+        let data=altra.session.view_of(model)
+        let .Ok(h)=altra.gguf.inspect(data) else{return 2}
+        altra.reference.validate_model(data,h)?
+        // Full reference projection establishes finite output head on this map.
+        let smoke=altra.reference.state_new()
+        let _=altra.reference.step_mode(data,h,mut smoke,1,.X86Q8Activation)?
+        let checks:u64=0
+        let logit_checks:u64=0
+        let prompts:Vec<Vec<u64>>=[[1u64,9038,2501],[1u64,306,1724],[1u64,9038,2501,306,1724,29892,304,263,913,727,471,264,828,29889,13,1]]
+        for ids in prompts{
+            let a=altra.reference.state_new()
+            let b=altra.reference.state_new()
+            for i in 0..ids.len()-1 {
+                let _=altra.reference.step_mode(data,h,mut a,ids[i],.X86Q8Activation)?
+                altra.reference.step_prefill_q8(data,h,mut b,ids[i])?
+                if !same(a,b){return 3}
+                checks+=a.keys.len()+a.values.len()
+            }
+            let la=altra.reference.step_mode(data,h,mut a,ids[ids.len()-1],.X86Q8Activation)?
+            let lb=altra.reference.step_mode(data,h,mut b,ids[ids.len()-1],.X86Q8Activation)?
+            if !same(a,b)||la.len()!=lb.len()||la.len()!=32000{return 3}
+            checks+=a.keys.len()+a.values.len()
+            for j in 0..la.len(){if std.f32.to_bits(la[j])!=std.f32.to_bits(lb[j]){return 3};logit_checks+=1}
+        }
+        if !altra.session.unchanged(model){return 3}
+        std.sys.Stdio.write_out("{\"kv_values_bit_equal\":${checks},\"terminal_logit_values_bit_equal\":${logit_checks},\"prompts\":3,\"model_sha256\":${std.json.encode(std.enc.hex_32(digest))}}\n")?
+        return 0
+    }
+}

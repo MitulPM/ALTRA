@@ -156,6 +156,20 @@ pub fn step(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token:
 }
 
 pub fn step_mode(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token: u64, arithmetic: Arithmetic) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
+    step_body(data,header,mut state,token,arithmetic,true)?
+}
+
+// Only for the exact pinned immutable TinyStories Q8 artifact whose full
+// output head passed the startup projection. All preceding layer operations,
+// KV writes and final RMSNorm still execute, and no position commits before
+// the activation validation. Other artifacts or arithmetic retain full logits.
+pub fn step_prefill_q8(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64)
+    fails {ReferenceError,altra.cpu.CpuError} {
+    let _empty=step_body(data,header,mut state,token,.X86Q8Activation,false)?
+}
+
+priv fn step_body(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64,
+    arithmetic:Arithmetic,emit_logits:bool)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
     let pos = state.position
     if pos >= 128 { fail .ContextFull }
     if state.keys.len() != 6 * 128 * 288 || state.values.len() != 6 * 128 * 288 { fail .UnsupportedShape }
@@ -184,6 +198,19 @@ pub fn step_mode(data: [u8], header: altra.gguf.ModelHeader, mut state: State, t
         for d in 0..288 { x[d] += down[d] }
     }
     let final_x = norm(data, header, "output_norm.weight", x)?
+    if !emit_logits {
+        // A previously executed full head and exact model digest establish
+        // finite immutable Q8 scales. Retain the tensor extents and activation
+        // checks. For each block the exact integer sum is bounded by 32*128*127;
+        // the finite half scales are <=65504, and 9 scaled block terms
+        // cannot overflow f32. No skipped output could fail finiteness after
+        // these checks on the startup-qualified immutable head.
+        let t=tensor(header,"output.weight",288,32000)?
+        if arithmetic!=.X86Q8Activation||t.type_code!=8||span(data,t)?.len()!=32000*9*34{fail .BadTensor}
+        altra.tiny_quant.validate_activation_blocks(final_x)?
+        state.position+=1
+        return Vec.new<f32>()
+    }
     let logits = multiply(data, header, "output.weight", final_x, 32000, arithmetic)?
     // The position is the commit boundary; tentative slots are never read by
     // an earlier committed token and are overwritten on retry.
@@ -212,4 +239,71 @@ test "reference state reserves bounded per-layer context" {
     assert s.position == 0
     assert s.keys.len() == 221184
     assert s.values.len() == 221184
+}
+
+// Synthetic graph witness only: deliberately alias fixture spans so graph
+// arithmetic is exercised without model distribution or GGUF parser claims.
+priv fn prefill_fixture()->(Vec<u8>,altra.gguf.ModelHeader) {
+    let output_size:u64=32000*9*34
+    let bytes=Vec.filled<u8>(output_size+288*4,0)
+    for b in 0..output_size/34{
+        let at=b*34
+        bytes[at]=0x00
+        bytes[at+1]=0x14
+        bytes[at+2]=((b*7)%255).to_u8()
+        bytes[at+3]=((b*19+1)%255).to_u8()
+        bytes[at+33]=((b*13+3)%255).to_u8()
+    }
+    for i in 0..288 {
+        bytes[output_size+4*i+2]=128
+        bytes[output_size+4*i+3]=63
+    }
+    let tensors=Vec.new<altra.gguf.TensorDesc>()
+    tensors.push(altra.gguf.TensorDesc{name:"token_embd.weight",dims:[288,32000],type_code:8,relative_offset:0,offset:0,byte_len:output_size})
+    tensors.push(altra.gguf.TensorDesc{name:"output.weight",dims:[288,32000],type_code:8,relative_offset:0,offset:0,byte_len:output_size})
+    tensors.push(altra.gguf.TensorDesc{name:"output_norm.weight",dims:[288],type_code:0,relative_offset:output_size,offset:output_size,byte_len:288*4})
+    for layer in 0..6{
+        for role in ["attn_norm","ffn_norm"]{
+            tensors.push(altra.gguf.TensorDesc{name:"blk.${layer}.${role}.weight",dims:[288],type_code:0,relative_offset:output_size,offset:output_size,byte_len:288*4})
+        }
+        for role in ["attn_q","attn_k","attn_v","attn_output"]{
+            tensors.push(altra.gguf.TensorDesc{name:"blk.${layer}.${role}.weight",dims:[288,288],type_code:8,relative_offset:0,offset:0,byte_len:288*9*34})
+        }
+        for role in ["ffn_gate","ffn_up"]{
+            tensors.push(altra.gguf.TensorDesc{name:"blk.${layer}.${role}.weight",dims:[288,768],type_code:8,relative_offset:0,offset:0,byte_len:768*9*34})
+        }
+        tensors.push(altra.gguf.TensorDesc{name:"blk.${layer}.ffn_down.weight",dims:[768,288],type_code:8,relative_offset:0,offset:0,byte_len:288*24*34})
+    }
+    let count=tensors.len()
+    (move bytes,altra.gguf.ModelHeader{version:3,tensor_count:count,metadata_count:0,alignment:32,data_offset:0,metadata:[],tensors:move tensors})
+}
+
+test "nonterminal Q8 prefill commits identical KV and terminal logits; invalid shape does not commit" {
+    let (bytes,header)=prefill_fixture()
+    let ordinary=state_new()
+    let optimized=state_new()
+    for id in [1u64,9038,2501]{
+        let _logits=step_mode(bytes,header,mut ordinary,id,.X86Q8Activation)?
+        step_prefill_q8(bytes,header,mut optimized,id)?
+        assert ordinary.position==optimized.position
+        for i in 0..ordinary.keys.len(){
+            assert std.f32.to_bits(ordinary.keys[i])==std.f32.to_bits(optimized.keys[i])
+            assert std.f32.to_bits(ordinary.values[i])==std.f32.to_bits(optimized.values[i])
+        }
+    }
+    let saved=header.tensors[1].byte_len
+    header.tensors[1].byte_len=saved-34
+    let refused:Option<()>=try step_prefill_q8(bytes,header,mut optimized,306)
+    assert refused.is_none() && optimized.position==3
+    header.tensors[1].byte_len=saved
+    let invalid:Option<()>=try step_prefill_q8(bytes,header,mut optimized,32000)
+    assert invalid.is_none() && optimized.position==3
+    let expected=step_mode(bytes,header,mut ordinary,306,.X86Q8Activation)?
+    let actual=step_mode(bytes,header,mut optimized,306,.X86Q8Activation)?
+    assert expected.len()==32000&&actual.len()==32000&&optimized.position==4
+    for i in 0..actual.len(){assert std.f32.to_bits(actual[i])==std.f32.to_bits(expected[i])}
+    for i in 0..ordinary.keys.len(){
+        assert std.f32.to_bits(ordinary.keys[i])==std.f32.to_bits(optimized.keys[i])
+        assert std.f32.to_bits(ordinary.values[i])==std.f32.to_bits(optimized.values[i])
+    }
 }

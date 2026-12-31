@@ -23,6 +23,26 @@ priv fn rounded_half_scale(x: f32) -> f32 fails { altra.cpu.CpuError } {
     altra.cpu.decode_f16(h.to_u16())?
 }
 
+// Validate exactly the activation-side preconditions of a Q8 projection,
+// without materializing encoded bytes. Used when a pinned, startup-proven
+// output head is not consumed at a nonterminal prefill position.
+pub fn validate_activation_blocks(input:[f32]) fails {altra.cpu.CpuError} {
+    if input.len()==0 || input.len()%32!=0 {fail .Shape}
+    for b in 0..input.len()/32 {
+        let largest=activation_max(input,b*32)?
+        let _=rounded_half_scale(largest/127.0)?
+    }
+}
+
+priv fn activation_max(input:[f32],off:u64)->f32 fails {altra.cpu.CpuError} {
+    let largest:f32=0.0
+    for i in 0..32{
+        if !std.f32.is_finite(input[off+i]) {fail .NonFiniteInput}
+        largest=std.num.max(largest,std.f32.abs(input[off+i]))
+    }
+    largest
+}
+
 priv fn quantized_signed(x: f32) -> i32 {
     let magnitude = std.f32.abs(x)
     let low = std.f32.floor(magnitude).to_i32()
@@ -52,11 +72,7 @@ priv fn matvec_policy(weights: [u8], input: [f32], mut output: [f32], lanes:bool
     let scales = Vec.filled<f32>(blocks,0.0)
     for b in 0..blocks {
         let off = b*32
-        let largest: f32 = 0.0
-        for i in 0..32 {
-            if !std.f32.is_finite(input[off+i]) { fail .NonFiniteInput }
-            largest = std.num.max(largest,std.f32.abs(input[off+i]))
-        }
+        let largest=activation_max(input,off)?
         let scale = rounded_half_scale(largest/127.0)?
         scales[b] = scale
         if scale != 0.0 {
@@ -206,4 +222,18 @@ test "signed SIMD activation block and lane policies exactly preserve scalar bit
             for r in 0..rows {assert std.f32.to_bits(actual[r])==std.f32.to_bits(expected[r])}
         }
     }
+}
+
+test "prefill activation validation retains Q8 quantizer refusal and zero semantics" {
+    let x=Vec.filled<f32>(32,0.0)
+    validate_activation_blocks(x)?
+    assert (try validate_activation_blocks(x[0..31])).is_err()
+    x[1]=std.f32.from_bits(0x7fc00000)
+    assert (try validate_activation_blocks(x)).is_err()
+    x[1]=std.f32.from_bits(0x7f800000)
+    assert (try validate_activation_blocks(x)).is_err()
+    x[1]=10000000.0
+    assert (try validate_activation_blocks(x)).is_err()
+    x[1]=0.00000001
+    validate_activation_blocks(x)?
 }

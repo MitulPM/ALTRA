@@ -58,12 +58,12 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C09-R4 | PARTIAL | existing explicit checkpoint/restore and page constraints; shift/sliding and full range missing. |
 | C09-R5 | PARTIAL | existing revision-bound snapshot/recovery with no default persistence; audited encryption/retention open. |
 | C09-R6 | PARTIAL | existing local restart parity, exact cache identity; full context lattice unqualified. |
-| C10-R1 | PARTIAL | Actual Linux x64 and ARM64 CPU reference/native CI; actual Windows x64 and macOS ARM64 CPU generation; Windows capacity regression passed, macOS session regression open. |
+| C10-R1 | PARTIAL | Actual Linux x64 and ARM64 CPU reference/native CI; actual Windows x64 and macOS ARM64 CPU generation; Windows capacity regression and Mac installed session/native host regressions passed. Broader architecture/device matrix incomplete. |
 | C10-R2 | PARTIAL | Linux explicit generic CPU build tested on capable host and optimized default remains; older CPUs/ISA runtime dispatch ladder not fully validated. |
 | C10-R3 | PARTIAL | Linux ARM Features and existing procfs quota/memory observations; other platform values explicitly unavailable, NUMA/heterogeneous incomplete. |
 | C10-R4 | PARTIAL | explicit thread request/clamp; separate phases/priority/affinity options incomplete. |
-| C10-R5 | PARTIAL | Native retained-FD SHA and target-guarded Mac/Win host memory observer probe with exact ABI IR; actual macOS ARM64 and Windows x64 native memory observation passed; Windows actual ordinary admission/refusal/recovery and generation passed; macOS generation passed, session regression remains open. |
-| C10-R6 | PARTIAL | Actual Linux x64 and ARM64 CPU reference generation, installed package and shared/static C ABI; actual Windows x64 and macOS ARM64 CPU reference generation; Windows admission tests passed, Mac session tests open; packages/ABI and full matrix incomplete. |
+| C10-R5 | PARTIAL | Native retained-FD SHA and target-guarded Mac/Win host memory observer probe with exact ABI IR; actual macOS ARM64 and Windows x64 native memory observation passed; Windows and Mac actual ordinary admission/refusal/recovery and generation passed (Mac installed proof separated from compiler). Broader platform and device qualification open. |
+| C10-R6 | PARTIAL | Actual Linux x64 and ARM64 CPU reference generation, installed package and shared/static C ABI; actual Windows x64 and macOS ARM64 CPU reference generation; Windows admission tests and Mac installed session/native host tests passed; Mac/Windows CLI packages, Windows exact ABI exports and full matrix incomplete. |
 | C11-R1 | PARTIAL | OpenCL native source only, no physical device; all other backends unimplemented. |
 | C11-R2 | PARTIAL | existing topology/CPU refusal and probe; real heterogeneous qualification open. |
 | C11-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
@@ -108,7 +108,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C17-R6 | PARTIAL | Bounded serial HTTP limits and startup readiness, existing memory admission/recovery; no multi-model graceful drain/restart state. |
 | C18-R1 | PARTIAL | Native seven-export row codec/version/GGUF preflight C ABI v1, caller ownership and transactional outputs; model/context/sampler handles and lifecycle absent. |
 | C18-R2 | PARTIAL | Linux x64/ARM64 native shared and static artifacts, generated C header and foreign consumer; exact Linux shared export allowlist and 80 threaded ctypes codec roundtrips; Mac ARM64 shared/static C and ctypes passed (52920297545); Windows DLL links, but five extra unprefixed runtime aliases violate strict export gate. Model ABI separately open. |
-| C18-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
+| C18-R3 | ACCEPTED | Dependency-free Python wheel 0.0.1 built and installed offline; actual native CLI/tokenizer/count/generate/digest refusal, loopback models/health/raw/text/SSE and bad-bearer refusal passed; no engine/weights bundled. Optional other bindings follow stable ABI. |
 | C18-R4 | PARTIAL | ABI row codecs/preflight and capability flags only; no batch inference/tokenizer/embedding/callback API. |
 | C18-R5 | PARTIAL | Version negotiation and small native row library; formal deprecation lifecycle and full SDK absent. |
 | C18-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
@@ -154,8 +154,8 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C25-R4 | PARTIAL | Linux x64/ARM64 toolchain pins and actual reference tests; Windows/macOS ABI/driver/older ISA floor missing. |
 | C25-R5 | PARTIAL | Existing archive hash and same-built-binary packaging reproducibility; signed SBOM/update/rollback absent. |
 | C25-R6 | PARTIAL | Linux separate binary and native codec library, no Python/Node/model weights runtime; optional backend/platform distribution incomplete. |
-| C26-R1 | PARTIAL | capabilities JSON + v8 trace; complete per-model/device evidence registry not implemented. |
-| C26-R2 | PARTIAL | existing native tests and independent raw comparator witness; full real/hardware matrix missing. |
+| C26-R1 | PARTIAL | Native versioned support-matrix binds exact model/target/mode/operation and evidence; full operator/device/architecture matrix and automatic expansion not yet complete. |
+| C26-R2 | ACCEPTED | Native versioned support-matrix emits all seven explicit status tiers (installed, source/build, synthetic, compile-only, experimental/partial, unsupported, hardware-blocked), evidence and negative limits per record, unknown combinations unqualified; no current availability inference. Wider registry coverage in C26-R1. |
 | C26-R3 | PARTIAL | existing explicit actual vs synthetic distinction; release CI grid not complete. |
 | C26-R4 | PARTIAL | Actual Linux x64 and ARM64 GitHub Actions run green with 300 native tests and real CPU model/reference operations; physical GPU, Mac/Win install and broader model/agent qualification missing. |
 | C26-R5 | PARTIAL | existing pinned manifests and SHA; candidate release promotion/certification missing. |

@@ -1,0 +1,75 @@
+namespace altra.support_contract
+
+// Evidence is scoped to exact artifacts, entry points and targets.
+// This registry describes observed support, never device availability now.
+priv struct Cell {
+    id:str
+    model:str
+    architecture:str
+    tokenizer:str
+    template:str
+    target:str
+    backend:str
+    operation:str
+    mode:str
+    context:u64
+    status:str
+    evidence:str
+    limit:str
+}
+priv fn cells()->Vec<Cell> {
+    [
+        Cell{id:"tiny-linux-x64",model:"stories15m-q8",architecture:"llama",tokenizer:"sentencepiece-bpe",template:"none",target:"linux-x64",backend:"cpu",operation:"raw-generation, loopback-completion",mode:"scalar-reference",context:128,status:"verified-real-installed",evidence:"https://github.com/MitulPM/ALTRA/actions/runs/52921086638",limit:"pinned reference model; not general chat or concurrency"},
+        Cell{id:"tiny-linux-arm64",model:"stories15m-q8",architecture:"llama",tokenizer:"sentencepiece-bpe",template:"none",target:"linux-arm64",backend:"cpu",operation:"raw-generation",mode:"reference",context:128,status:"verified-real-installed",evidence:"https://github.com/MitulPM/ALTRA/actions/runs/52921086542",limit:"pinned package only; no physical laptop performance"},
+        Cell{id:"tiny-windows-x64",model:"stories15m-q8",architecture:"llama",tokenizer:"sentencepiece-bpe",template:"none",target:"windows-x64",backend:"cpu",operation:"raw-generation",mode:"reference",context:128,status:"verified-real-source-build",evidence:"https://github.com/MitulPM/ALTRA/actions/runs/52916488336",limit:"native build and actual admission/refusal/recovery; package and other model families not qualified"},
+        Cell{id:"tiny-macos-arm64",model:"stories15m-q8",architecture:"llama",tokenizer:"sentencepiece-bpe",template:"none",target:"macos-arm64",backend:"cpu",operation:"raw-generation, installed-session-proof",mode:"reference",context:128,status:"verified-real-source-build",evidence:"https://github.com/MitulPM/ALTRA/actions/runs/52921086623",limit:"eight exact generated IDs, three installed session checks and direct host tests; package and other model families not qualified"},
+        Cell{id:"tiny-q8-simd-resident",model:"stories15m-q8",architecture:"llama",tokenizer:"sentencepiece-bpe",template:"none",target:"linux-x64",backend:"cpu",operation:"raw-resident-generation",mode:"q8-activation",context:128,status:"verified-real-source-build",evidence:"docs/evidence/sprint-16-integrated-q8-triple.json",limit:"15 exact measured token comparisons; narrow cloud CPU benchmark; not a general winner"},
+        Cell{id:"lfm-dense-raw",model:"lfm25-dense-q8",architecture:"lfm2",tokenizer:"lfm2-byte-bpe",template:"sha256:ea663864491de7ade391839479860ca95541f892f72665c73251fbd4643b1bef",target:"linux-x64",backend:"cpu",operation:"raw-generation",mode:"compat-lanes",context:128,status:"verified-real-source-build",evidence:"docs/evidence/sprint-17-dense-five-pair.json",limit:"two frozen prompts, five exact measured comparisons each; no matched timing claim"},
+        Cell{id:"lfm-moe-raw",model:"lfm2-moe-q8",architecture:"lfm2moe",tokenizer:"lfm2-byte-bpe",template:"not-qualified",target:"linux-x64",backend:"cpu",operation:"raw-generation",mode:"explicit-compat",context:128,status:"verified-real-source-build",evidence:"https://github.com/MitulPM/ALTRA/actions/runs/52921086540",limit:"full 8.87 GB artifact, frozen two-case exact quality only; not all contexts or sampling"},
+        Cell{id:"smol-llama-raw",model:"smollm135m-q8",architecture:"llama",tokenizer:"smollm-byte-bpe",template:"sha256:153280e3ff55d19da1398bdb3914ee2a51b80429bfaedde11d7d216c39db80f3",target:"linux-x64",backend:"cpu",operation:"raw-generation, plain-chat",mode:"q8zen4",context:128,status:"verified-real-source-build",evidence:"docs/evidence/sprint-10-smollm-logits.json",limit:"pinned model only; no general Jinja, tools, reasoning or full context gate"},
+        Cell{id:"windows-abi-exports",model:"",architecture:"not-applicable",tokenizer:"not-applicable",template:"not-applicable",target:"windows-x64",backend:"cpu",operation:"shared-codec-C-ABI",mode:"v1",context:0,status:"experimental-partial",evidence:"https://github.com/MitulPM/ALTRA/actions/runs/52920297545",limit:"native DLL links; strict export set failed because toolchain exports five unprefixed runtime hooks"},
+        Cell{id:"q8-row-fixture",model:"",architecture:"not-applicable",tokenizer:"not-applicable",template:"not-applicable",target:"linux-x64",backend:"cpu",operation:"row-codec, integer-dot",mode:"synthetic-reference",context:0,status:"synthetic-parity",evidence:"src/tiny_quant.blood",limit:"exact arithmetic fixture does not establish full model or device performance"},
+        Cell{id:"macos-x64-ir",model:"",architecture:"not-applicable",tokenizer:"not-applicable",template:"not-applicable",target:"macos-x64",backend:"cpu",operation:"compile-ir-only",mode:"generic",context:0,status:"compile-only",evidence:"docs/expansion/PORTABILITY.md",limit:"no native link, installation or runtime proof"},
+        Cell{id:"windows-arm64-ir",model:"",architecture:"not-applicable",tokenizer:"not-applicable",template:"not-applicable",target:"windows-arm64",backend:"cpu",operation:"compile-ir-only",mode:"generic",context:0,status:"compile-only",evidence:"docs/expansion/PORTABILITY.md",limit:"no native link, installation or runtime proof"},
+        Cell{id:"opencl-physical-gpu",model:"",architecture:"not-applicable",tokenizer:"not-applicable",template:"not-applicable",target:"linux-x64",backend:"opencl",operation:"gpu-dispatch",mode:"explicit",context:0,status:"hardware-access-blocked",evidence:"docs/expansion/PORTABILITY.md",limit:"native device path exists but physical device unavailable for qualification; never report CPU as GPU"},
+        Cell{id:"other-gpu-backends",model:"",architecture:"not-applicable",tokenizer:"not-applicable",template:"not-applicable",target:"unqualified",backend:"cuda,metal,hip,vulkan,sycl",operation:"gpu-dispatch",mode:"none",context:0,status:"unsupported",evidence:"src/unified.blood",limit:"no qualified backend implementation for these APIs"}
+    ]
+}
+pub fn known_status(s:str)->bool {
+    for label in ["verified-real-installed","verified-real-source-build","synthetic-parity","compile-only","experimental-partial","unsupported","hardware-access-blocked"] {if label==s{return true}}
+    false
+}
+pub fn json()->str {
+    let out="{\"schema\":1,\"kind\":\"scoped-evidence-registry\",\"runtime_availability_checked\":false,\"unknown_combinations\":\"unqualified-refuse\",\"records\":["
+    let rows=cells()
+    let catalog=altra.model_catalog.official()
+    for i in 0..rows.len() {
+        let c=rows[i]
+        let sha:Option<str>=.None
+        for m in catalog{if m.id==c.model{sha=.Some(m.sha256.clone());break}}
+        let digest=if sha is .Some(s){std.json.encode(s)}else{"null"}
+        if i!=0{out.push(",")}
+        out.push("{\"id\":${std.json.encode(c.id)},\"model\":${if c.model==""{"null"}else{std.json.encode(c.model)}},\"artifact_sha256\":$digest,\"architecture\":${std.json.encode(c.architecture)},\"quant\":${if sha.is_some(){std.json.encode("Q8_0")}else{"null"}},\"tokenizer\":${std.json.encode(c.tokenizer)},\"template\":${std.json.encode(c.template)},\"target\":${std.json.encode(c.target)},\"backend\":${std.json.encode(c.backend)},\"operation\":${std.json.encode(c.operation)},\"mode\":${std.json.encode(c.mode)},\"configured_context_limit\":${c.context},\"status\":${std.json.encode(c.status)},\"evidence\":${std.json.encode(c.evidence)},\"limit\":${std.json.encode(c.limit)}}")
+    }
+    out.push("]}\n")
+    out
+}
+test "compatibility records have unique IDs, exact catalog identities, valid status and evidence limits" {
+    let ids=Vec.new<str>()
+    let status=Vec.new<str>()
+    let models=altra.model_catalog.official()
+    for c in cells(){
+        assert !ids.contains(c.id)&&known_status(c.status)&&c.evidence.len()>0&&c.limit.len()>0
+        ids.push(c.id.clone())
+        if !status.contains(c.status){status.push(c.status.clone())}
+        if c.model!=""{
+            let found=false
+            for m in models{if m.id==c.model{assert altra.local_artifact.valid_sha(m.sha256);found=true}}
+            assert found&&c.context>0
+        }
+    }
+    assert status.len()==7
+    let doc=std.json.Cursor.new(std.bytes.of_str(json()))
+    assert doc.field("schema")?.as_u64()?==1
+    assert doc.field("runtime_availability_checked")?.as_bool()?==false
+}
