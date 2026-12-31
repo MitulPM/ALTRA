@@ -1,0 +1,142 @@
+namespace altra.http_cli
+
+// Two independent Tiny reference sequence states, exactly one compute worker.
+// Dynamic admission at every real token quantum. Not a fused graph/kernel batch.
+priv struct DynamicLane{work:Work,state:altra.reference.State,logits:Vec<f32>,input_at:u64,out:Vec<u64>,deadline:u64,obs:JobObservation}
+priv fn dynamic_outstanding(s:JobState,owner:u64)->u64{
+    let total:u64=0
+    for row in s.rows{if row.owner==owner&&(row.state=="queued"||row.state=="publishing"||row.state=="active"||row.state=="cancel-requested"){total+=row.prompt_tokens+row.steps}}
+    total
+}
+priv fn dynamic_active(s:JobState,owner:u64)->u64{
+    let n:u64=0
+    for row in s.rows{if (owner==2||row.owner==owner)&&(row.state=="active"||row.state=="cancel-requested"){n+=1}};n
+}
+priv fn dynamic_status(s:JobState,p:Pinned,capacity:u64,wait:u64,owner:u64,now:u64)->altra.local_http.Reply{
+    let status=if s.faulted{"faulted"}else if s.stop||s.draining{"stopping"}else{"ready"}
+    let active=dynamic_active(s,owner)
+    let scope=if owner==2{"admin-aggregate"}else{"owner-only"}
+    let outstanding=if owner==2{dynamic_outstanding(s,0)+dynamic_outstanding(s,1)}else{dynamic_outstanding(s,owner)}
+    let turns=if owner==2{s.dynamic_quanta}else{s.dynamic_turns[owner]}
+    let overlap=if owner==2{"${s.dynamic_overlap}"}else{"null"}
+    let mixed=if owner==2{"${s.dynamic_mixed}"}else{"null"}
+    let queued:u64=0
+    let active_position:Option<u64>=.None
+    for r in s.rows{if owner==2||r.owner==owner{if r.state=="queued"||r.state=="publishing"{queued+=1};if owner!=2&&(r.state=="active"||r.state=="cancel-requested"){active_position=.Some(r.context_position)}}}
+    altra.local_http.Reply{status:if s.faulted{503}else{200},json:"{\"schema\":1,\"profile\":\"tiny-dynamic-token-scheduling-v1\",\"status\":${std.json.encode(status)},\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"scope\":${std.json.encode(scope)},\"resident_models\":1,\"mapped_model_bytes\":${s.mapped},\"workspace_reserved_bytes\":${s.workspace_bytes},\"max_active_lanes\":2,\"cpu_compute_workers\":1,\"fused_graph_batching\":false,\"dynamic_token_interleaving\":true,\"dynamic_admission_between_quanta\":true,\"physical_gpu_execution\":false,\"network_fallback\":false,\"serial_fallback\":true,\"admission_open\":${!s.faulted&&!s.stop&&!s.draining},\"active_lanes\":$active,\"active_context_position\":${elapsed_json(active_position)},\"queued\":$queued,\"queue_capacity\":$capacity,\"queue_wait_ms\":$wait,\"owner_outstanding_token_budget\":160,\"outstanding_tokens\":$outstanding,\"successful_native_quanta\":$turns,\"overlap_quanta\":$overlap,\"mixed_prefill_decode_quanta\":$mixed,\"record_limit\":64,\"per_key_requests_per_second\":64,\"uptime_ns\":${now-s.started_at}}"}
+}
+priv fn dynamic_choose(mut s:JobState,owner:u64,now:u64)->Option<Work>{
+    expire(mut s,now)
+    if dynamic_active(s,owner)>0{return .None}
+    for i in 0..s.rows.len(){
+        if s.rows[i].owner!=owner||s.rows[i].state!="queued"{continue}
+        let row=s.rows[i]
+        let w=Work{slot:row.slot,index:i,ids:row.ids.clone(),steps:row.steps}
+        s.dispatches+=1;s.rows[i].dispatch=s.dispatches;s.rows[i].state="active";s.rows[i].ids=[];s.rows[i].timing.started=.Some(now)
+        return .Some(w)
+    };.None
+}
+priv fn dynamic_admit(state:std.sync.Mutex<JobState>,owner:u64)->Option<DynamicLane> needs {std.sys.Clock,std.sys.Fs,altra.host.MemoryIo}{
+    if !(state.with {mut s=>let yes=false;for row in s.rows{if row.owner==owner&&row.state=="queued"{yes=true;break}};yes}){return .None}
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<288*1024*1024{return .None}
+    let now=std.perf.now_ns()
+    let .Some(w)=state.with {mut s=>dynamic_choose(mut s,owner,now)} else{return .None}
+    .Some(DynamicLane{work:w,state:altra.reference.state_new(),logits:[],input_at:0,out:[],deadline:now+INFER_NS,obs:JobObservation{prefill:.None,first:.None,reason:"inference-failed"}})
+}
+priv fn dynamic_boundary(r:Resident,p:Pinned,mut l:DynamicLane,ledger:std.sync.Mutex<JobState>,watch:std.sys.SignalWatcher)->bool needs {std.sys.Fs,std.sys.Clock,std.sys.Signals}{
+    if queue_signal(watch,ledger){l.obs.reason="drain-deadline";return false}
+    if state_cancelled(ledger,l.work.index){l.obs.reason="owner-cancelled";return false}
+    if std.perf.now_ns()>=l.deadline{l.obs.reason="inference-deadline";return false}
+    if !valid_resident(r,p){l.obs.reason="stale-model";ledger.with {mut s=>s.faulted=true};return false}
+    true
+}
+priv fn state_cancelled(ledger:std.sync.Mutex<JobState>,i:u64)->bool{ledger.with {mut s=>s.rows[i].state=="cancel-requested"}}
+priv fn dynamic_count(ledger:std.sync.Mutex<JobState>,owner:u64,overlap:bool,mixed:bool){
+    ledger.with {mut s=>s.dynamic_quanta+=1;s.dynamic_turns[owner]+=1;if overlap{s.dynamic_overlap+=1};if mixed{s.dynamic_mixed+=1}}
+}
+// True means another real graph/sample quantum is needed. False is terminal,
+// and no partially computed result is published unless the whole lane completed.
+priv fn dynamic_quantum(r:Resident,p:Pinned,mut l:DynamicLane,owner:u64,overlap:bool,mixed:bool,ledger:std.sync.Mutex<JobState>,watch:std.sys.SignalWatcher)->bool needs {std.sys.Fs,std.sys.Clock,std.sys.Signals}{
+    if !dynamic_boundary(r,p,mut l,ledger,watch){return false}
+    match r{
+        .Qwen{program:_}=>{return false},
+        .Tiny{model,header}=>{
+            let bytes=altra.session.view_of(model)
+            if l.input_at<l.work.ids.len(){
+                let .Some(x):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut l.state,l.work.ids[l.input_at],.F32Scalar) else{return false}
+                l.logits=move x;l.input_at+=1;context_advance(ledger,l.work)
+                if l.input_at==l.work.ids.len(){l.obs.prefill=.Some(std.perf.now_ns())}
+                dynamic_count(ledger,owner,overlap,mixed)
+                return dynamic_boundary(r,p,mut l,ledger,watch)
+            }
+            if l.out.len()>0{
+                let .Some(x):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut l.state,l.out[l.out.len()-1],.F32Scalar) else{return false}
+                l.logits=move x;context_advance(ledger,l.work)
+            }
+            let .Some(n):Option<u64>=try altra.reference.greedy(l.logits) else{return false}
+            if l.out.len()==0{l.obs.first=.Some(std.perf.now_ns())};l.out.push(n)
+            dynamic_count(ledger,owner,overlap,mixed)
+            if !dynamic_boundary(r,p,mut l,ledger,watch){return false}
+            if n==2||l.out.len()==l.work.steps{l.obs.reason=if n==2{"eos"}else{"length"};return false}
+            true
+        }
+    }
+}
+priv fn dynamic_finish(l:DynamicLane,ledger:std.sync.Mutex<JobState>) needs {std.sys.Clock}{
+    let now=std.perf.now_ns()
+    ledger.with {mut s=>
+        let i=l.work.index
+        s.rows[i].timing.prefill=l.obs.prefill;s.rows[i].timing.first=l.obs.first;s.rows[i].timing.computed=.Some(now);s.rows[i].timing.finished=.Some(now)
+        if s.rows[i].state=="cancel-requested"||l.obs.reason=="owner-cancelled"{s.rows[i].state="cancelled";s.rows[i].finish_reason=.Some("owner-cancelled");s.cancelled+=1}
+        else if l.obs.reason=="eos"||l.obs.reason=="length"{s.rows[i].state="complete";s.rows[i].result=l.out.clone();s.rows[i].finish_reason=.Some(l.obs.reason.clone())}
+        else{s.rows[i].state="failed";s.rows[i].finish_reason=.Some(l.obs.reason.clone())}
+    }
+}
+priv fn dynamic_phase(l:Option<DynamicLane>)->Option<bool>{if l is .Some(x){return .Some(x.input_at<x.work.ids.len())};.None}
+priv fn dynamic_run(r:Resident,p:Pinned,listener:std.os.Fd,port:u64,auth:JobAuth,models:[Pinned],sources:[std.sys.Stat],capacities:[u64],wait:u64,maximum:u64,ledger:std.sync.Mutex<JobState>,watch:std.sys.SignalWatcher)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Signals,std.sys.Net,std.sys.Poll,std.sys.Stdio,altra.host.MemoryIo}{
+    let lane_a:Option<DynamicLane>=.None;let lane_b:Option<DynamicLane>=.None
+    let turn:u64=0;let last=std.perf.now_ns()
+    let cancel=std.sync.WaitFlag.new();defer{std.sync.WaitFlag.close(move cancel)}
+    while true{
+        let drained=queue_signal(watch,ledger)
+        ledger.with {mut s=>expire(mut s,std.perf.now_ns())}
+        if !valid_resident(r,p)||(ledger.with {mut s=>s.faulted}){
+            ledger.with {mut s=>s.faulted=true}
+            let _=serve_job(listener,port,auth,models,sources,capacities,wait,maximum,ledger,cancel,std.perf.now_ns()+1000000000,true)
+            return 2
+        }
+        if (ledger.with {mut s=>s.stop||(s.draining&&(pending(s)==0&&!active(s)))||(s.connections>=maximum&&pending(s)==0&&!active(s))}){break}
+        // Bound intake to one request per token quantum. Work is never
+        // admitted from a submit whose reply failed transport publication.
+        let idle=lane_a.is_none()&&lane_b.is_none()
+        let got=serve_job(listener,port,auth,models,sources,capacities,wait,maximum,ledger,cancel,std.perf.now_ns()+if idle{25000000}else{1000000},false)
+        if (ledger.with {mut s=>s.faulted}){return 2}
+        if got{last=std.perf.now_ns()}
+        if !drained{
+            if lane_a.is_none(){lane_a=dynamic_admit(ledger,0)}
+            if lane_b.is_none(){lane_b=dynamic_admit(ledger,1)}
+        }
+        if lane_a.is_none()&&lane_b.is_none(){if drained||std.perf.now_ns()-last>=IDLE_NS{break};continue}
+        let overlap=lane_a.is_some()&&lane_b.is_some()
+        let mixed=overlap&&dynamic_phase(lane_a)!=dynamic_phase(lane_b)
+        if turn==0&&lane_a.is_some()||lane_b.is_none(){
+            lane_a=match move lane_a{.None=>.None,.Some(l)=>{if dynamic_quantum(r,p,mut l,0,overlap,mixed,ledger,watch){.Some(move l)}else{dynamic_finish(l,ledger);.None}}};turn=1
+        }else{
+            lane_b=match move lane_b{.None=>.None,.Some(l)=>{if dynamic_quantum(r,p,mut l,1,overlap,mixed,ledger,watch){.Some(move l)}else{dynamic_finish(l,ledger);.None}}};turn=0
+        }
+        last=std.perf.now_ns()
+    }
+    ledger.with {mut s=>s.signal_code}
+}
+
+test "dynamic queue admits one lane per owner, scoped outstanding reservation and FIFO"{
+    let s=JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[0u64,0,0],rate_used:[0u64,0,0],faulted:false,started_at:0,loaded_at:0,listener_at:0,mapped:0,workspace_bytes:0,slot_workspaces:[],journal:.None,draining:false,drain_due:0,signal_code:0,dynamic:true,dynamic_quanta:0,dynamic_overlap:0,dynamic_mixed:0,dynamic_turns:[0u64,0]}
+    for i in 0..3{s.rows.push(JobRecord{context_position:0,slot:0,owner:if i==1{1u64}else{0u64},id:"$i",ids:[1u64],steps:2,deadline:100,state:"queued",dispatch:0,result:[],prompt_tokens:1,timing:job_timing(0),finish_reason:.None})}
+    assert dynamic_outstanding(s,0)==6&&dynamic_outstanding(s,1)==3
+    let .Some(a)=dynamic_choose(mut s,0,1) else{assert false;return}
+    let .Some(b)=dynamic_choose(mut s,1,1) else{assert false;return}
+    assert a.index==0&&b.index==1&&dynamic_choose(mut s,0,2).is_none()&&dynamic_active(s,2)==2
+    s.rows[0].state="complete";let .Some(c)=dynamic_choose(mut s,0,3) else{assert false;return}
+    assert c.index==2&&dynamic_outstanding(s,0)==3&&dynamic_active(s,2)==2
+}

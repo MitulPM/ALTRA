@@ -41,6 +41,8 @@ pub fn command_help(help:str,verb:str)->Option<str>{
         out.push("Explicit opt-in Tiny scalar raw-token prefix KV cache, two independent owner tokens and admin env token (ALTRA_PREFIX_ADMIN_TOKEN, ALTRA_PREFIX_USER_A_TOKEN, ALTRA_PREFIX_USER_B_TOKEN). One bounded owner/session prefix slot each, exact token-prefix continuation, real KV/logits reuse and owner eviction. See docs/openapi-prefix-v1.json.\n")
     }else if verb=="llama-rope-run"||verb=="llama-rope-score"{
         out.push("Explicit caller-pinned derived Llama GGUF only: matching linear:2 or linear:4 metadata and original context, scalar F32 K/V, exact declared/engine capacity; no silent scaling or long-context semantic quality claim. Score positions are sorted 1-based comma-separated prompt positions.\n")
+    }else if verb=="serve-local-queue-tiny-batch"{
+        out.push("Exact pinned Tiny reference CPU only; two independent owner lanes, one worker, dynamic token-boundary admission; no fused graph batching. Three distinct ALTRA_QUEUE_* bearer keys. 1..8 pending job cap, 160 outstanding tokens per owner, 100..30000 ms queue wait. Existing serial queue remains available. See docs/openapi-tiny-batch-queue-v1.json.\n")
     }else if verb=="serve-local-queue"{
         out.push("Explicit pinned local CPU model, three distinct env bearer keys (ALTRA_QUEUE_ADMIN_TOKEN, ALTRA_QUEUE_USER_A_TOKEN, ALTRA_QUEUE_USER_B_TOKEN). 1..8 pending jobs, 100..30000 ms queue wait, 64 bounded records; two-owner round-robin, serial inference only, no continuous batching. See docs/openapi-queue-v1.json.\n")
     }else if verb=="serve-local-router-scoped"{
@@ -101,7 +103,7 @@ pub fn server_values_ok(args:[str])->bool{
         let .Some(cap):Option<u64>=try std.num.parse_u64(args[5]) else{return false}
         return port<=65535&&cap>=1&&cap<=1024
     }
-    if k=="serve-local-queue"{
+    if k=="serve-local-queue"||k=="serve-local-queue-tiny-batch"{
         if args.len()!=8||args[1].len()==0||args[1].starts_with("-")||!altra.model_catalog.valid_alias(args[2])||!altra.local_artifact.valid_sha(args[3]){return false}
         let .Some(port):Option<u64>=try std.num.parse_u64(args[4]) else{return false}
         let .Some(cap):Option<u64>=try std.num.parse_u64(args[5]) else{return false}

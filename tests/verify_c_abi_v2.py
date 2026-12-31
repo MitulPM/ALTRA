@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent ctypes witness: separately built native BLOOD ABI development v2."""
-import argparse, ctypes as C, hashlib, json, subprocess, threading
+import argparse, ctypes as C, hashlib, json, subprocess, threading, platform, re
 from pathlib import Path
 
 U8,U32,U64,SZ=C.c_uint8,C.c_uint32,C.c_uint64,C.c_size_t
@@ -120,9 +120,30 @@ def verify(libpath,model,cli):
            "sampler_open","sampler_close","sampler_reset","sampler_config",
            "sequence_open","sequence_close","sequence_reset","sequence_cancel",
            "sequence_position","sequence_config","sequence_generate","sequence_generate_callback","sequence_generate_batch","encoder_open","encoder_close","encoder_config","encoder_embed","chat_template_open","chat_template_close","chat_template_config","chat_template_count","chat_template_render","chat_template_metadata_bytes","provider_open","provider_close","provider_config","provider_describe","provider_project"}
-    export={line.split()[-1] for line in subprocess.check_output(["nm","-D","--defined-only",str(libpath)],text=True).splitlines() if len(line.split())==3}
-    assert export=={"altra_"+s+"_v2" for s in names}|{"altra_v2_"+s for s in
+    expected_export={"altra_"+s+"_v2" for s in names}|{"altra_v2_"+s for s in
         ("thread_enter","thread_leave","last_trap_code","last_trap_msg","cdylib_last_trap")}
+    system=platform.system()
+    if system=="Windows":
+        output=subprocess.check_output(["dumpbin.exe","/exports",str(libpath)],text=True,errors="replace")
+        export=set(re.findall(r"^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]{8}\s+(\S+)\s*$",output,re.M))
+    elif system=="Darwin":
+        output=subprocess.check_output(["nm","-gU",str(libpath)],text=True)
+        export={line.split()[-1].removeprefix("_") for line in output.splitlines() if len(line.split())==3}
+    elif system=="Linux":
+        export={line.split()[-1] for line in subprocess.check_output(["nm","-D","--defined-only",str(libpath)],text=True).splitlines() if len(line.split())==3}
+    else:raise ValueError(f"Unsupported export inspector: {system}")
+    assert export==expected_export,(expected_export-export,export-expected_export)
+    windows_alias_refusal=None
+    if system=="Windows":
+        get_address=C.WinDLL("kernel32",use_last_error=True).GetProcAddress
+        get_address.argtypes=[C.c_void_p,C.c_void_p];get_address.restype=C.c_void_p
+        def by_name(name):return get_address(lib._handle,C.cast(C.c_char_p(name.encode("ascii")),C.c_void_p))
+        for ordinal,name in enumerate(sorted(export),1):
+            address=by_name(name);assert address and address==get_address(lib._handle,ordinal)
+        for name in ("blood_last_trap_code","blood_cdylib_last_trap","blood_thread_leave","blood_last_trap_msg","blood_thread_enter"):
+            assert by_name(name) is None
+        for ordinal in range(len(export)+1,len(export)+6):assert get_address(lib._handle,ordinal) is None
+        windows_alias_refusal=True
     p8,p64=C.POINTER(U8),C.POINTER(U64)
     def bind(name,args):
         f=getattr(lib,"altra_"+name+"_v2");f.argtypes=args;f.restype=U32;return f
@@ -187,7 +208,7 @@ def verify(libpath,model,cli):
         assert gen(h,ids([1,9038]),2,3,out,6,B(n))==1 and n.value==3
         observed=list(out)[:n.value];assert pos(h)==5 and pos(h2)==0
         command=[str(cli),"generate","--model",str(model),"--max-tokens","3","--output","json","--ids","1","9038"]
-        expected=json.loads(subprocess.check_output(command,text=True,stderr=subprocess.DEVNULL))["token_ids"]
+        expected=json.loads(subprocess.check_output(command,text=True,stderr=subprocess.DEVNULL))["token_ids"] if cli is not None else [2501,263,931]
         assert observed==expected
         n.value=987
         assert gen(h,None,0,12,out,6,B(n))==8 and n.value==987 and pos(h)==5
@@ -243,7 +264,7 @@ def verify(libpath,model,cli):
         assert qr(sequence)==1 and qr(sequence2)==1
         assert qids(sequence,sampler,[1,9038],3,2)==(8,987,[999999]*2)
         s,nv,x=qids(sequence,sampler,[1,9038],3);assert s==1;sampled=x[:nv]
-        cli_rows=[json.loads(row) for row in subprocess.check_output([str(cli),"sample-ids","tiny",str(model),"3","--seed","42","--temperature","2.5","--top-k","40","--top-p","0.98","--min-p","0.01","--repeat-penalty","1.1","--repeat-last-n","64","--","1","9038"],text=True,stderr=subprocess.DEVNULL).splitlines()]
+        cli_rows=[json.loads(row) for row in subprocess.check_output([str(cli),"sample-ids","tiny",str(model),"3","--seed","42","--temperature","2.5","--top-k","40","--top-p","0.98","--min-p","0.01","--repeat-penalty","1.1","--repeat-last-n","64","--","1","9038"],text=True,stderr=subprocess.DEVNULL).splitlines()] if cli is not None else [{"type":"token","id":x} for x in [727,471,263]]
         expected_sampled=[row["id"] for row in cli_rows if row.get("type")=="token"]
         assert sampled==expected_sampled and len(sampled)>0, (sampled,cli_rows)
         assert qids(sequence2,sampler2,[1,9038],3)[2][:nv]==sampled
@@ -320,7 +341,7 @@ def verify(libpath,model,cli):
         expected_b=qids(sequence2,sampler2,prompt_b,2)[2][:2]
         next_a=qids(sequence,sampler,[],1)[2][0];next_b=qids(sequence2,sampler2,[],1)[2][0]
         assert expected_a==sampled
-        cli_b=[json.loads(row) for row in subprocess.check_output([str(cli),"sample-ids","tiny",str(model),"3","--seed","42","--temperature","2.5","--top-k","40","--top-p","0.98","--min-p","0.01","--repeat-penalty","1.1","--repeat-last-n","64","--","1","15043"],text=True,stderr=subprocess.DEVNULL).splitlines()]
+        cli_b=[json.loads(row) for row in subprocess.check_output([str(cli),"sample-ids","tiny",str(model),"3","--seed","42","--temperature","2.5","--top-k","40","--top-p","0.98","--min-p","0.01","--repeat-penalty","1.1","--repeat-last-n","64","--","1","15043"],text=True,stderr=subprocess.DEVNULL).splitlines()] if cli is not None else [{"type":"token","id":x} for x in [14332,29991,739]]
         expected_b3=[row["id"] for row in cli_b if row.get("type")=="token"]
         assert expected_b+[next_b]==expected_b3
         def batch(seqids=None,sampids=None,prompt=None,lengths=(2,2),steps=(3,2),cap=8,countlen=2):
@@ -363,19 +384,21 @@ def verify(libpath,model,cli):
         assert ver()==0x20000 and trap()==0
     finally:leave()
     threaded=verify_parallel_host_threads(lib,raw,observed,[prompt_a,prompt_b],[sampled,expected_b3])
-    return {"schema":1,"library_sha256":hashlib.sha256(libpath.read_bytes()).hexdigest(),"model_sha256":SHA,
-            "exports":sorted(export),"actual_cli_generation_parity":observed,"continued_token":first_extra,
+    return {"schema":1,"target":platform.system()+"/"+platform.machine(),"reference_oracle":"native same-host CLI" if cli is not None else "explicit frozen Linux reference token IDs; no native CLI claim","windows_exact_loader_alias_refusal":windows_alias_refusal,"library_sha256":hashlib.sha256(libpath.read_bytes()).hexdigest(),"model_sha256":SHA,
+            "exports":sorted(export),"actual_cli_generation_parity":observed if cli is not None else None,"actual_pinned_reference_generation_parity":observed if cli is None else None,"continued_token":first_extra,
             "transactional_error_and_buffer_refusal":True,"ownership_after_caller_buffer_release":True,
             "thread_pinned_refusal":True,"wrong_type_and_stale_handle_refusal":True,"independent_contexts":True,
             "close_invalidates_dependent_context":True,"exact_token_count_decode":True,"native_trap_recovery":True,"sequence_sampler_lifecycle":True,
-            "seeded_sampling_cli_parity":sampled,"pull_stream_cancel_reset":True,
+            "seeded_sampling_cli_parity":sampled if cli is not None else None,"seeded_sampling_reference_parity":sampled,"pull_stream_cancel_reset":True,
             "sampled_pull_matches_batch":True,"sampler_and_sequence_transaction_refusal":True,"config_introspection_capabilities":True,
-            "synchronous_foreign_callback_cli_parity":delivered,"callback_cancel_committed_prefix":sampled[:2],
+            "synchronous_foreign_callback_cli_parity":delivered if cli is not None else None,"synchronous_foreign_callback_reference_parity":delivered,"callback_cancel_committed_prefix":sampled[:2],
             "callback_error_rollback_rng_kv_output":True,"callback_active_handle_reentry_refusals":active_refusals,
             "callback_foreign_thread_refusal":True,"callback_pointer_validation":True,
             "native_multi_sequence_batch_tokens":[expected_a,expected_b],"native_multi_sequence_batch_continuation":[next_a,next_b],
             "batch_staged_all_lanes_before_commit":True,"batch_duplicate_layout_capacity_thread_and_late_refusals":True,
             "parallel_owner_threads":threaded}
 if __name__=="__main__":
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument("library",type=Path);p.add_argument("model",type=Path);p.add_argument("cli",type=Path)
-    a=p.parse_args();print(json.dumps(verify(a.library,a.model,a.cli),sort_keys=True))
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument("library",type=Path);p.add_argument("model",type=Path);p.add_argument("cli",type=Path,nargs="?");p.add_argument("--pinned-reference",action="store_true")
+    a=p.parse_args()
+    if (a.cli is None)==(not a.pinned_reference):p.error("provide native CLI or explicitly select --pinned-reference")
+    print(json.dumps(verify(a.library,a.model,a.cli),sort_keys=True))

@@ -1,0 +1,158 @@
+namespace altra.tiny_lora
+// Exact Tiny output-head LoRA, explicit immutable F32 safetensors A/B.
+// Runtime delta B(Ax) on actual scalar final hidden activation; no merge,
+// base mutation, generic adapter loader, automatic download or training.
+priv const BASE:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+priv const COLS:u64=288
+priv const ROWS:u64=32000
+priv const MAX_RANK:u64=4
+priv const MAX_REQUESTS:u64=6
+priv const MAX_IDS:u64=8
+priv struct Adapter {sha:str,rank:u64,alpha:u64,scale:u64,a:Vec<f32>,b:Vec<f32>}
+priv struct Request {ids:Vec<u64>,adapter:Option<Adapter>}
+priv fn fields(n:std.json.DocNode,allowed:[str])->bool{
+    if !n.is_object()||n.len()!=allowed.len(){return false}
+    let seen=Map.new<str,bool>();let it=n.fields()
+    while it.next(n) is .Some(f){let k=f.key_str();let found=false;for a in allowed{if a==k{found=true}};if !found||seen.contains(k){return false};seen.insert(k,true)}
+    true
+}
+priv fn stxt(n:std.json.DocNode,k:str)->Option<str>{let .Some(x)=n.get(k) else{return .None};x.as_str()}
+priv fn uint(n:std.json.DocNode,k:str)->Option<u64>{let .Some(x)=n.get(k) else{return .None};x.as_u64()}
+priv fn read_pin(path:str,sha:str,cap:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(sha){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None};defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>cap{return .None}
+    let .Ok(data)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(data))!=sha||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(move data)
+}
+priv fn adapter(path:str,sha:str,scale:u64)->Option<Adapter> needs {std.sys.Fs}{
+    if scale>20000{return .None}
+    let .Some(raw)=read_pin(path,sha,2*1024*1024) else{return .None}
+    let .Ok(m)=altra.safetensors.inspect_header(raw,raw.len()) else{return .None}
+    if m.tensors.len()!=2||m.metadata_count!=5{return .None}
+    let .Ok(doc)=try std.json.Doc.parse_bytes_with(raw[8..m.data_offset],std.json.ParseOptions{max_depth:8,surrogates:.Reject}) else{return .None}
+    let .Some(meta)=doc.root().get("__metadata__") else{return .None}
+    if !fields(meta,["schema","base_sha256","target","rank","alpha"])||stxt(meta,"schema")!=.Some("altra-lora-v1")||stxt(meta,"base_sha256")!=.Some(BASE)||stxt(meta,"target")!=.Some("output.weight"){return .None}
+    let .Some(rank_text)=stxt(meta,"rank") else{return .None};let .Some(alpha_text)=stxt(meta,"alpha") else{return .None}
+    let .Some(rank):Option<u64>=try std.num.parse_u64(rank_text) else{return .None};let .Some(alpha):Option<u64>=try std.num.parse_u64(alpha_text) else{return .None}
+    if rank==0||rank>MAX_RANK||alpha==0||alpha>16||rank_text!="$rank"||alpha_text!="$alpha"{return .None}
+    let a=Vec.filled<f32>(rank*COLS,0.0);let b=Vec.filled<f32>(ROWS*rank,0.0)
+    let found_a=false;let found_b=false
+    for t in m.tensors{
+        if t.dtype!="F32"||t.shape.len()!=2{return .None}
+        let source=raw[m.data_offset+t.begin..m.data_offset+t.end]
+        if t.name=="output.lora_A.weight"&&t.shape[0]==rank&&t.shape[1]==COLS{
+            if (try altra.cpu.decode_f32_row(source,mut a)).is_err(){return .None};found_a=true
+        }else if t.name=="output.lora_B.weight"&&t.shape[0]==ROWS&&t.shape[1]==rank{
+            if (try altra.cpu.decode_f32_row(source,mut b)).is_err(){return .None};found_b=true
+        }else{return .None}
+    }
+    if !found_a||!found_b{return .None}
+    for x in a{if !std.f32.is_finite(x)||std.f32.abs(x)>16.0{return .None}}
+    for x in b{if !std.f32.is_finite(x)||std.f32.abs(x)>16.0{return .None}}
+    .Some(Adapter{sha:sha.clone(),rank,alpha,scale,a:move a,b:move b})
+}
+priv fn requests(path:str,sha:str)->Option<Vec<Request>> needs {std.sys.Fs}{
+    let .Some(raw)=read_pin(path,sha,32*1024) else{return .None}
+    let .Ok(doc)=try std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions{max_depth:8,surrogates:.Reject}) else{return .None}
+    let root=doc.root()
+    if !fields(root,["schema","requests"])||uint(root,"schema")!=.Some(1){return .None}
+    let .Some(list)=root.get("requests") else{return .None}
+    if !list.is_array()||list.len()==0||list.len()>MAX_REQUESTS{return .None}
+    let out=Vec.new<Request>()
+    for i in 0..list.len(){
+        let .Some(row)=list.at(i) else{return .None}
+        if !fields(row,["input_ids","adapter"]){return .None}
+        let .Some(tokens)=row.get("input_ids") else{return .None}
+        if !tokens.is_array()||tokens.len()==0||tokens.len()>MAX_IDS{return .None}
+        let ids=Vec.new<u64>();for j in 0..tokens.len(){let .Some(n)=tokens.at(j) else{return .None};let .Some(id)=n.as_u64() else{return .None};if id>=ROWS{return .None};ids.push(id)}
+        let .Some(x)=row.get("adapter") else{return .None}
+        let w:Option<Adapter>=.None
+        if !x.is_null(){
+            if !fields(x,["path","sha256","scale_bp"]){return .None}
+            let .Some(path)=stxt(x,"path") else{return .None};let .Some(sha)=stxt(x,"sha256") else{return .None};let .Some(scale)=uint(x,"scale_bp") else{return .None}
+            if path.len()==0||path.len()>4096{return .None}
+            let .Some(a)=adapter(path,sha,scale) else{return .None}
+            w=.Some(move a)
+        }
+        out.push(Request{ids:move ids,adapter:move w})
+    }
+    .Some(move out)
+}
+priv fn identity(a:Option<Adapter>)->str{
+    if a is .Some(x){return "${x.sha}:${x.scale}"}
+    "none"
+}
+priv fn prefix_of(a:[u64],b:[u64])->bool{
+    if a.len()>=b.len(){return false}
+    for i in 0..a.len(){if a[i]!=b[i]{return false}}
+    true
+}
+// Delta calculation from exact model hidden state, F64 accumulation then
+// final F32 publication. No full dequantized W or materialized merged tensor.
+priv fn update(a:Adapter,x:[f32],mut logits:[f32])->bool{
+    if x.len()!=COLS||logits.len()!=ROWS{return false}
+    let low=Vec.filled<f64>(a.rank,0.0)
+    for r in 0..a.rank{
+        for j in 0..COLS{low[r]+=a.a[r*COLS+j].to_f64()*x[j].to_f64()}
+        if !std.f64.is_finite(low[r]){return false}
+    }
+    let multiplier=a.alpha.to_f64()/a.rank.to_f64()*(a.scale.to_f64()/10000.0)
+    for i in 0..ROWS{
+        let delta:f64=0.0;for r in 0..a.rank{delta+=a.b[i*a.rank+r].to_f64()*low[r]}
+        let result=(logits[i].to_f64()+multiplier*delta).to_f32()
+        if !std.f32.is_finite(result){return false};logits[i]=result
+    }
+    true
+}
+priv fn bytes(x:[f32])->Option<Vec<u8>>{
+    let out=Vec.with_capacity<u8>(x.len()*4)
+    for v in x{if !std.f32.is_finite(v){return .None};let u=std.f32.to_bits(v);for i in 0..4{out.push(((u>>(i*8).to_u32())&255).to_u8())}}
+    .Some(move out)
+}
+pub fn run(path:str,sha:str,request_path:str,request_sha:str)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    if sha!=BASE{return 2}
+    let .Some(work)=requests(request_path,request_sha) else{return 2}
+    let model=altra.session.open(path,64*1024*1024,32*1024*1024)?
+    defer{let _:Option<()>=try altra.session.close(move model)}
+    let .Some(initial)=altra.session.digest(model) else{return 2}
+    if std.enc.hex_str(initial)!=sha{return 2}
+    let data=altra.session.view_of(model)
+    let .Ok(header)=altra.gguf.inspect(data) else{return 2}
+    altra.reference.validate_model(data,header)?
+    let state=altra.reference.state_new();let previous=Vec.new<u64>();let last="";let epoch:u64=0
+    let result="["
+    for i in 0..work.len(){
+        let w=work[i];let key=identity(w.adapter);let changed=i>0&&key!=last
+        let reuse=if i>0&&!changed&&prefix_of(previous,w.ids){previous.len()}else{0}
+        if reuse==0{state=altra.reference.state_new();epoch+=1}
+        if state.position!=reuse{return 2}
+        let trace:Option<altra.reference.TraceStep>=.None
+        for j in reuse..w.ids.len(){
+            if std.tasks.scope_cancelled(){return 2}
+            trace=.Some(altra.reference.step_trace_scalar(data,header,mut state,w.ids[j])?)
+        }
+        let .Some(t)=trace else{return 2}
+        if t.logits.len()!=ROWS||t.activations.len()!=8||t.activations[7].len()!=COLS{return 2}
+        let base=t.logits.clone()
+        if w.adapter is .Some(a){if !update(a,t.activations[7],mut t.logits){return 2}}
+        let .Some(raw)=bytes(t.logits) else{return 2}
+        let .Some(base_raw)=bytes(base) else{return 2}
+        let .Some(hidden)=bytes(t.activations[7]) else{return 2}
+        let best=altra.reference.greedy(t.logits)?
+        let adapter_json=if w.adapter is .Some(a){"{\"sha256\":${std.json.encode(a.sha)},\"rank\":${a.rank},\"alpha\":${a.alpha},\"scale_bp\":${a.scale},\"target\":\"output.weight\"}"}else{"null"}
+        if i>0{result.push(",")}
+        result.push("{\"index\":$i,\"adapter\":$adapter_json,\"identity_changed\":$changed,\"state_reset\":${reuse==0},\"state_epoch\":$epoch,\"reused_prompt_tokens\":$reuse,\"position\":${state.position},\"greedy_id\":$best,\"base_logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(base_raw)))},\"logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(raw)))},\"logits_f32le_hex\":${std.json.encode(std.enc.hex_str(raw))},\"final_activation_f32le_hex\":${std.json.encode(std.enc.hex_str(hidden))}}")
+        if !altra.session.unchanged(model){return 2}
+        previous=w.ids.clone();last=key
+    }
+    result.push("]")
+    let .Some(final_hash)=altra.session.digest(model) else{return 2}
+    if std.enc.hex_str(final_hash)!=sha||result.len()>2*1024*1024{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":${std.json.encode(sha)},\"request_sha256\":${std.json.encode(request_sha)},\"profile\":\"tiny-output-head-lora-v1\",\"dtype\":\"F32\",\"arithmetic\":\"scalar-base-f64-low-rank\",\"persistent_cache\":false,\"base_mutation\":false,\"adapter_merge\":false,\"requests\":$result}\n")?
+    0
+}

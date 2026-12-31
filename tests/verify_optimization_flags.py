@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix='altra-draft-') as td:
  typed=cli('generate',*standard,'--strict','false','--kv-type-k','f16','--kv-type-v','bf16',*ids)
  ref=cli('generate','--model',m,'--sha256',sha,'--context',128,'--max-tokens',8,'--k-precision','f16','--v-precision','bf16',*ids)
  assert list(map(int,typed.stdout.split()))==list(map(int,ref.stdout.split()))
- for bad in [['--spec-type','mtp'],['--batch-size',2],['--kv-offload','true'],['--flash-attn','true'],['--context-shift','true'],['--power-profile','turbo'],['--draft-device','gpu'],['--no-cache','false'],['--strict','true','--kv-type-k','f16']]:
+ for bad in [['--spec-type','mtp'],['--batch-size',17],['--kv-offload','true'],['--flash-attn','true'],['--context-shift','true'],['--power-profile','turbo'],['--draft-device','gpu'],['--no-cache','false'],['--strict','true','--kv-type-k','f16']]:
   assert not cli('generate',*standard,*bad,*ids,code=2).stdout
  limited=cli('generate',*standard,'--spec-type','off','--deadline',1,'--ids',*([1]*100),code=124);assert not limited.stdout and b'reason=deadline' in limited.stderr
  # Actual profile alias maps exact current named revision.

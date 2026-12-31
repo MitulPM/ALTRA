@@ -1,0 +1,102 @@
+namespace altra.reference
+
+// True token-tiled Tiny reference prefill. Fixed scalar packed arithmetic;
+// same layer order and per-token causal attention as step_body, but six layer
+// traversals per tile instead of six per token. Staged KV is committed only
+// when every token and final vocabulary head have passed finite checks.
+pub fn batch_extra_workspace(count:u64)->u64 {
+    if count<=1{return 0}
+    6*128*288*8+count*64*1024
+}
+priv fn tiny_batch_norm(data:[u8],header:altra.gguf.ModelHeader,name:str,x:[f32],count:u64)->Vec<f32>
+ fails {ReferenceError,altra.cpu.CpuError}{
+    if x.len()!=count*288{fail .UnsupportedShape}
+    let result=Vec.with_capacity<f32>(x.len())
+    for i in 0..count{let z=norm(data,header,name,x[i*288..(i+1)*288])?;for v in z{result.push(v)}}
+    result
+}
+priv fn tiny_batch_mat(data:[u8],header:altra.gguf.ModelHeader,name:str,x:[f32],cols:u64,rows:u64,count:u64)->Vec<f32>
+ fails {ReferenceError,altra.cpu.CpuError}{
+    if x.len()!=cols*count||count<2||count>16{fail .UnsupportedShape}
+    let t=tensor(header,name,cols,rows)?
+    if t.type_code!=8&&t.type_code!=12{fail .BadTensor}
+    let out=Vec.filled<f32>(count*rows,0.0)
+    altra.cpu.matmul_gguf_batch(t.type_code,span(data,t)?,x,cols,rows,count,mut out,.Scalar)?
+    out
+}
+pub fn step_batch_scalar(data:[u8],header:altra.gguf.ModelHeader,mut state:State,tokens:[u64],reserved:u64)->Vec<f32>
+ fails {ReferenceError,altra.cpu.CpuError}{
+    let n=tokens.len();let start=state.position
+    if n<2||n>16||start>128||n>128-start||reserved<batch_extra_workspace(n){fail .ContextFull}
+    if state.keys.len()!=6*128*288||state.values.len()!=6*128*288{fail .UnsupportedShape}
+    for id in tokens{if id>=32000{fail .TokenOutOfRange}}
+    let staged=State{position:start,keys:state.keys.clone(),values:state.values.clone()}
+    let x=Vec.with_capacity<f32>(n*288)
+    for id in tokens{let row=embed(data,header,id)?;for v in row{x.push(v)}}
+    for layer in 0..6{
+        if std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
+        let prefix="blk.$layer"
+        let z=tiny_batch_norm(data,header,"${prefix}.attn_norm.weight",x,n)?
+        let q=tiny_batch_mat(data,header,"${prefix}.attn_q.weight",z,288,288,n)?
+        let k=tiny_batch_mat(data,header,"${prefix}.attn_k.weight",z,288,288,n)?
+        let v=tiny_batch_mat(data,header,"${prefix}.attn_v.weight",z,288,288,n)?
+        let att=Vec.with_capacity<f32>(n*288)
+        for i in 0..n{
+            let pos=start+i;let at=i*288
+            let qr=q[at..at+288].to_vec();let kr=k[at..at+288].to_vec()
+            rotate(mut qr,pos)?;rotate(mut kr,pos)?
+            let offset=layer*128*288+pos*288
+            for d in 0..288{staged.keys[offset+d]=kr[d];staged.values[offset+d]=v[at+d]}
+            let row=attention(qr,staged.keys,staged.values,layer,pos)?
+            for val in row{att.push(val)}
+        }
+        let ao=tiny_batch_mat(data,header,"${prefix}.attn_output.weight",att,288,288,n)?
+        for i in 0..x.len(){x[i]+=ao[i]}
+        let zz=tiny_batch_norm(data,header,"${prefix}.ffn_norm.weight",x,n)?
+        let gate=tiny_batch_mat(data,header,"${prefix}.ffn_gate.weight",zz,288,768,n)?
+        let up=tiny_batch_mat(data,header,"${prefix}.ffn_up.weight",zz,288,768,n)?
+        for i in 0..gate.len(){gate[i]=gate[i]/(1.0+std.f32.exp(-gate[i]))*up[i]}
+        let down=tiny_batch_mat(data,header,"${prefix}.ffn_down.weight",gate,768,288,n)?
+        for i in 0..x.len(){x[i]+=down[i]}
+    }
+    // Validate each final norm, materialize only the last head. On the
+    // pinned artifact all packed weights are still supplied unchanged.
+    let final_x=Vec.new<f32>()
+    for i in 0..n{let row=norm(data,header,"output_norm.weight",x[i*288..(i+1)*288])?;for y in row{if !std.f32.is_finite(y){fail .NonFinite}};if i+1==n{final_x=move row}}
+    let logits=multiply(data,header,"output.weight",final_x,32000,.F32Scalar)?
+    for val in logits{if !std.f32.is_finite(val){fail .NonFinite}}
+    staged.position=start+n
+    state=move staged
+    logits
+}
+// Bit-exact fingerprints include all initialized K/V entries, even unused
+// slots, and actual terminal F32 logits; no prompt IDs or tensors logged.
+pub fn batch_state_sha(s:State)->str{
+    let b=std.bytes.Bytes.with_capacity(6*128*288*8+64)
+    b.push_str("ALTRA-TINY-KV-F32-LE-V1");b.push_u64_le(s.position);b.push_u64_le(s.keys.len())
+    for v in s.keys{b.push_u32_le(std.f32.to_bits(v))}
+    b.push_u64_le(s.values.len());for v in s.values{b.push_u32_le(std.f32.to_bits(v))}
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+pub fn batch_logits_sha(logits:[f32])->str{
+    let b=std.bytes.Bytes.with_capacity(logits.len()*4+64)
+    b.push_str("ALTRA-TINY-LOGITS-F32-LE-V1");b.push_u64_le(logits.len())
+    for v in logits{b.push_u32_le(std.f32.to_bits(v))}
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+
+test "Tiny grouped prefill stages exact scalar slot writes and refuses failed tile atomically"{
+    let (bytes,h)=prefill_fixture()
+    let single=state_new();let grouped=state_new();let tokens:Vec<u64>=[1,9038,2501,306]
+    let expected=Vec.new<f32>()
+    for id in tokens{expected=step_mode(bytes,h,mut single,id,.F32Scalar)?}
+    let actual=step_batch_scalar(bytes,h,mut grouped,tokens,batch_extra_workspace(tokens.len()))?
+    assert grouped.position==4&&batch_state_sha(single)==batch_state_sha(grouped)&&batch_logits_sha(expected)==batch_logits_sha(actual)
+    let saved=batch_state_sha(grouped)
+    let refuse:Option<Vec<f32>>=try step_batch_scalar(bytes,h,mut grouped,[2u64,3],batch_extra_workspace(2)-1)
+    assert refuse.is_none()&&batch_state_sha(grouped)==saved
+    // Last-layer role failure occurs after earlier staged slot writes.
+    let bad=h.tensors.len()-1;let size=h.tensors[bad].byte_len;h.tensors[bad].byte_len=size-34
+    let bad_tile:Option<Vec<f32>>=try step_batch_scalar(bytes,h,mut grouped,[3u64,4],batch_extra_workspace(2))
+    assert bad_tile.is_none()&&batch_state_sha(grouped)==saved
+}

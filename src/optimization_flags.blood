@@ -22,17 +22,41 @@ priv fn lookup(history:[u64],depth:u64)->Vec<u64>{
         }}
     };[]
 }
-priv fn target_run(c:altra.unified.Config,spec:str,depth:u64,trace:bool,deadline:u64,thermal:u64,ram:u64)->u8
+priv fn target_run(c:altra.unified.Config,spec:str,depth:u64,trace:bool,deadline:u64,thermal:u64,ram:u64,batch:u64,ubatch:u64,batch_report:bool)->u8
  needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
  fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
-    let .Some(h)=altra.unified.read_header(c.model) else{return 2};if h.family!=.Tiny{return 2}
-    let .Some(f)=altra.unified.fit(.Tiny,h.size,c.context) else{return 2};if f.total_bytes>ram{return reject("memory-cap")}
-    let map=altra.session.open(c.model,h.size,f.state_bytes+f.workspace_bytes)?;defer{let _:Option<()>=try altra.session.close(move map)}
+    let .Ok(st)=try std.sys.Fs.lstat(c.model) else{return reject("model-stat")}
+    if st.kind!=.File||st.len!=26671328{return reject("exact-Tiny-size")}
+    let .Some(f)=altra.unified.fit(.Tiny,st.len,c.context) else{return 2}
+    let extra=altra.reference.batch_extra_workspace(ubatch)
+    let total=f.total_bytes+extra
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return reject("memory-cap-before-model-content-io")}
+    let .Some(h)=altra.unified.read_header(c.model) else{return 2};if h.family!=.Tiny||h.size!=st.len{return 2}
+    let map=altra.session.open(c.model,h.size,f.state_bytes+f.workspace_bytes+extra)?;defer{let _:Option<()>=try altra.session.close(move map)}
     let .Some(sha)=altra.session.digest(map) else{return 2};if std.enc.hex_str(sha)!=altra.openai_subset.official_sha(){return 2}
     let bytes=altra.session.view_of(map);let .Ok(header)=altra.gguf.inspect(bytes) else{return 2};altra.reference.validate_model(bytes,header)?
     let w=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move w)};let start=std.sys.Clock.now()
     let state=altra.reference.state_new();let logits=Vec.new<f32>();let history=c.ids.clone();let committed=Vec.new<u64>()
-    for id in c.ids{if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"optimization-prefill",0)};if !thermal_ok(thermal){return reject("thermal-limit-unobserved-or-exceeded")};logits=altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar)?}
+    let pos:u64=0;let groups=Vec.new<u64>();let tiles=Vec.new<u64>();let grouped:u64=0;let row_reuse:u64=0
+    while pos<c.ids.len(){
+        let logical=std.num.min(batch,c.ids.len()-pos);groups.push(logical)
+        let end=pos+logical
+        while pos<end{
+            if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"optimization-prefill",0)}
+            if !thermal_ok(thermal){return reject("thermal-limit-unobserved-or-exceeded")}
+            if !altra.session.unchanged(map){return reject("model-changed")}
+            let n=std.num.min(ubatch,end-pos);tiles.push(n)
+            if n==1{logits=altra.reference.step_mode(bytes,header,mut state,c.ids[pos],.F32Scalar)?}
+            else{logits=altra.reference.step_batch_scalar(bytes,header,mut state,c.ids[pos..pos+n],extra)?;grouped+=n;row_reuse+=n/4}
+            pos+=n
+            if state.position!=pos{return reject("prefill-state-position")}
+        }
+    }
+    if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"optimization-prefill",0)}
+    if !altra.session.unchanged(map){return reject("model-changed")}
+    let prefill_state=if batch_report{altra.reference.batch_state_sha(state)}else{""}
+    let prefill_logits=if batch_report{altra.reference.batch_logits_sha(logits)}else{""}
+
     let proposals:u64=0;let accepted:u64=0
     while committed.len()<c.steps{
         let p=if spec=="lookup"{lookup(history,std.num.min(depth,c.steps-committed.len()))}else{Vec.new<u64>()};proposals+=p.len()
@@ -51,6 +75,11 @@ priv fn target_run(c:altra.unified.Config,spec:str,depth:u64,trace:bool,deadline
     }
     if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"optimization-decode",committed.len())}
     if !altra.session.unchanged(map){return 2}
+    if batch_report{
+        let acc=altra.session.accounting(map)?
+        if acc.ledger.ready.host+f.headroom_bytes!=total{return reject("batch-lease-accounting")}
+        std.sys.Stdio.eprintln("ALTRA batch-state {\"schema\":1,\"model_sha256\":${std.json.encode(altra.openai_subset.official_sha())},\"logical_batches\":${ids_json(groups)},\"physical_microbatches\":${ids_json(tiles)},\"grouped_prefill_tokens\":$grouped,\"complete_four_token_tile_groups_per_projection\":$row_reuse,\"prompt_tokens\":${c.ids.len()},\"prefill_state_sha256\":${std.json.encode(prefill_state)},\"prefill_logits_sha256\":${std.json.encode(prefill_logits)},\"final_state_sha256\":${std.json.encode(altra.reference.batch_state_sha(state))},\"final_logits_sha256\":${std.json.encode(altra.reference.batch_logits_sha(logits))},\"final_position\":${state.position},\"batch_extra_workspace_bytes\":$extra,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"admitted_total_bytes\":$total,\"no_truncation\":true,\"no_fallback\":true,\"speed_claimed\":false}")
+    }
     if trace{std.sys.Stdio.write_out("{\"type\":\"optimization_finish\",\"spec_type\":${std.json.encode(spec)},\"proposed_tokens\":$proposals,\"accepted_tokens\":$accepted,\"committed_tokens\":${committed.len()},\"token_ids\":${ids_json(committed)},\"speed_claimed\":false}\n")?}
     else{let out="";for i in 0..committed.len(){if i>0{out.push(" ")};out.push("${committed[i]}")};out.push("\n");std.sys.Stdio.write_out(out)?}
     0
@@ -63,7 +92,7 @@ priv fn thermal_ok(limit:u64)->bool needs {std.sys.Fs,std.sys.Clock,altra.host.M
 pub fn run(raw:[str])->u8
  needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
  fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
-    let rest=Vec.new<str>();let seen=Vec.new<str>();let spec="off";let draft="";let dsha="";let depth:u64=0;let device="cpu";let kv="f32";let conf:u64=0;let seed:u64=0;let strict=true;let deadline:u64=120000;let thermal:u64=0;let trace=false;let ram=std.u64.MAX
+    let rest=Vec.new<str>();let seen=Vec.new<str>();let spec="off";let draft="";let dsha="";let depth:u64=0;let device="cpu";let kv="f32";let conf:u64=0;let seed:u64=0;let strict=true;let deadline:u64=120000;let thermal:u64=0;let trace=false;let ram=std.u64.MAX;let batch:u64=1;let ubatch:u64=1
     let i:u64=0
     if raw.len()>=4&&(raw[0]=="--profile"||raw[0]=="--named-profile"){rest.push("--named-profile");for k in 1..4{rest.push(raw[k].clone())};i=4}
     else if raw.len()>=2&&raw[0]=="--config"{rest.push(raw[0].clone());rest.push(raw[1].clone());i=2}
@@ -74,7 +103,7 @@ pub fn run(raw:[str])->u8
         if seen.contains(k){return reject("duplicate")};seen.push(k.clone())
         if k=="--ctx-size"||k=="--kv-type-k"||k=="--kv-type-v"||k=="--rope-scaling"{
             rest.push(match k{"--ctx-size"=>"--context","--kv-type-k"=>"--k-precision","--kv-type-v"=>"--v-precision",_=>"--rope"});rest.push(v.clone())
-        }else if k=="--batch-size"||k=="--ubatch-size"{if v!="1"{return reject("only-unit-batch-qualified")}}
+        }else if k=="--batch-size"||k=="--ubatch-size"{let n=std.num.parse_u64(v)??0;if n==0||n>16{return reject("batch-size-1-to-16")};if k=="--batch-size"{batch=n}else{ubatch=n}}
         else if k=="--activation-type"{if v!="f32"{return reject("only-f32-activation")}}
         else if k=="--kv-offload"||k=="--flash-attn"||k=="--context-shift"{if v!="false"{return reject("physical-or-context-optimization-unqualified")}}
         else if k=="--spec-type"{if v!="off"&&v!="lookup"&&v!="separate"{return reject("spec-type-unqualified")};spec=v.clone()}
@@ -94,6 +123,9 @@ pub fn run(raw:[str])->u8
         else if k=="--ram-limit"{ram=std.num.parse_u64(v)??0;if ram<=256*1024*1024{return reject("ram-limit")}}
         else{return reject("unknown-control")}
     }
+    if !seen.contains("--ubatch-size"){ubatch=batch}
+    if ubatch>batch{return reject("microbatch-exceeds-logical-batch")}
+    if batch>1&&spec!="off"{return reject("grouped-prefill-incompatible-with-speculation")}
     if device!="cpu"||kv!="f32"||(spec=="off"&&depth!=0)||(spec!="off"&&depth==0)||(spec!="separate"&&(draft!=""||dsha!=""||conf!=0))||(spec=="separate"&&(draft==""||!altra.local_artifact.valid_sha(dsha)||thermal!=0)){return reject("incompatible-draft-controls")}
     if !thermal_ok(thermal){return reject("thermal-limit-unobserved-or-exceeded")}
     if altra.generate_input.requested(rest)||!altra.cli_help.generate_shape(rest){return reject("raw-id-scope")}
@@ -101,16 +133,16 @@ pub fn run(raw:[str])->u8
     let .Some(c)=altra.unified.parse(expanded) else{return reject("invalid-generation")}
     if c.expected_sha!=.Some(altra.openai_subset.official_sha())||c.workers!=1||c.context>128||c.steps>32{return reject("exact-Tiny-single-worker-scope")}
     if altra.unified.alternate_policy(c)||c.mode!=.Scalar{
-        if strict||spec!="off"||seen.contains("--deadline")||trace||thermal!=0||ram!=std.u64.MAX{return reject("precision-policy-incompatible-with-controlled-speculation")}
+        if strict||batch!=1||ubatch!=1||spec!="off"||seen.contains("--deadline")||trace||thermal!=0||ram!=std.u64.MAX{return reject("precision-policy-incompatible-with-controlled-speculation")}
         std.sys.Stdio.eprintln("ALTRA optimization-state {\"spec_type\":\"off\",\"strict\":false,\"precision_override_explicit\":true,\"persistent_cache\":false,\"batch_size\":1,\"ubatch_size\":1,\"fallback\":false}")
         return altra.unified.generate(c)?
     }
     for id in c.ids{if id>=32000{return reject("token-id")}}
-    std.sys.Stdio.eprintln("ALTRA optimization-state {\"spec_type\":${std.json.encode(spec)},\"draft_depth\":$depth,\"strict\":$strict,\"seed\":$seed,\"seed_effect\":\"greedy-independent\",\"deadline_ms\":$deadline,\"deadline_scope\":\"native-inference-safe-boundary\",\"power_profile\":\"inherit\",\"thermal_limit_millideg_c\":$thermal,\"persistent_cache\":false,\"trace\":$trace,\"batch_size\":1,\"ubatch_size\":1,\"kv_offload\":false,\"flash_attention\":false,\"context_shift\":false,\"fallback\":false}")
+    std.sys.Stdio.eprintln("ALTRA optimization-state {\"spec_type\":${std.json.encode(spec)},\"draft_depth\":$depth,\"strict\":$strict,\"seed\":$seed,\"seed_effect\":\"greedy-independent\",\"deadline_ms\":$deadline,\"deadline_scope\":\"native-inference-safe-boundary\",\"power_profile\":\"inherit\",\"thermal_limit_millideg_c\":$thermal,\"persistent_cache\":false,\"trace\":$trace,\"batch_size\":$batch,\"ubatch_size\":$ubatch,\"kv_offload\":false,\"flash_attention\":false,\"context_shift\":false,\"fallback\":false}")
     if spec=="separate"{
         let args:Vec<str>=[c.model.clone(),altra.openai_subset.official_sha(),draft,dsha,"${c.context}","${c.steps}","$depth","$conf","cpu","1","f32","q8-tokenizer-exact","$ram","refuse"]
         for id in c.ids{args.push("$id")}
         return altra.separate_draft.run_controlled(args,trace,deadline*1000000)?
     }
-    target_run(c,spec,depth,trace,deadline*1000000,thermal,ram)?
+    target_run(c,spec,depth,trace,deadline*1000000,thermal,ram,batch,ubatch,seen.contains("--batch-size")||seen.contains("--ubatch-size"))?
 }

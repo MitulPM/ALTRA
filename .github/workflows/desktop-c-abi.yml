@@ -4,6 +4,23 @@ on:
     branches: [develop]
     paths:
       - .github/workflows/desktop-c-abi.yml
+      - scripts/build-c-abi-v2-linux.sh
+      - scripts/build-c-abi-v2-macos.sh
+      - scripts/build-c-abi-v2-windows.ps1
+      - scripts/stage-c-abi-v2.py
+      - scripts/abi_v2_contract.py
+      - scripts/verify-c-abi-v2-unix.sh
+      - tests/verify_c_abi_v2.py
+      - tests/c_abi_v2_consumer.c
+      - include/altra_abi_v2.h
+      - sdk/native-v2/c_abi_v2.blood
+      - src/reference.blood
+      - src/sampling.blood
+      - src/tokenizer.blood
+      - src/minilm_encoder.blood
+      - src/qwen3_reasoning.blood
+      - src/extension_adapter.blood
+      - package.blood
       - scripts/build-c-abi-windows.ps1
       - scripts/build-c-abi-macos.sh
       - scripts/verify-c-abi-macos.sh
@@ -49,6 +66,11 @@ jobs:
           for mode in shared static; do
             bash scripts/build-c-abi-macos.sh "$RUNNER_TEMP/altra-$mode" "$mode"
             bash scripts/verify-c-abi-macos.sh "$RUNNER_TEMP/altra-$mode" "$model"
+          done
+          blood build -o "$RUNNER_TEMP/altra-native"
+          for mode in shared static; do
+            bash scripts/build-c-abi-v2-macos.sh "$RUNNER_TEMP/altra-v2-$mode" "$mode"
+            bash scripts/verify-c-abi-v2-unix.sh "$RUNNER_TEMP/altra-v2-$mode" "$model" "$RUNNER_TEMP/altra-native"
           done
   windows-x64:
     runs-on: windows-2025
@@ -104,4 +126,32 @@ jobs:
           if ($receipt.before.Count -ne 17 -or $receipt.removed_names.Count -ne 5 -or $receipt.removed_ordinals.Count -ne 5) { throw "Pinned compiler alias witness changed" }
           python tests/verify_c_abi_shared.py (Join-Path $out "lib/altra.dll") $model
           if ($LASTEXITCODE -ne 0) { throw "Foreign DLL verification failed" }
+          $v2=Join-Path $env:RUNNER_TEMP "altra-v2-shared"
+          & ./scripts/build-c-abi-v2-windows.ps1 -OutputDirectory $v2 -Blood $blood
+          $dll=Join-Path $v2 "lib/altra_v2.dll"
+          $v2Receipt=Get-Content -LiteralPath (Join-Path $v2 "EXPORT-RECEIPT.json") -Raw | ConvertFrom-Json
+          if ($v2Receipt.after.Count -ne 45 -or $v2Receipt.library_sha256 -ne (Get-FileHash $dll -Algorithm SHA256).Hash.ToLowerInvariant()) { throw "v2 DLL receipt mismatch" }
+          if ($v2Receipt.before.Count -notin @(45,50) -or $v2Receipt.removed_names.Count -ne ($v2Receipt.before.Count-45) -or $v2Receipt.removed_ordinals.Count -ne ($v2Receipt.before.Count-45)) { throw "v2 alias contract mismatch" }
+          foreach ($line in (Get-Content -LiteralPath (Join-Path $v2 "SHA256SUMS"))) {
+            $pair=$line -split '  ',2
+            if ($pair.Count -ne 2 -or (Get-FileHash -LiteralPath (Join-Path $v2 $pair[1]) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pair[0]) { throw "v2 package hash mismatch" }
+          }
+          # Native Windows execution, comparison to frozen independently qualified
+          # Tiny Linux tokens. No full native Windows CLI claim is made here.
+          python tests/verify_c_abi_v2.py $dll $model --pinned-reference
+          if ($LASTEXITCODE -ne 0) { throw "Native v2 ctypes failed" }
+          # Consumer-only import library for the exact normalized DLL, not a
+          # BLOOD static engine archive, never packaged or published.
+          $work=(New-Item -Path (Join-Path $env:RUNNER_TEMP "altra-v2-c-consumer") -ItemType Directory).FullName
+          $def=Join-Path $work "altra_v2.def"
+          @("LIBRARY altra_v2.dll","EXPORTS") + @($v2Receipt.after | ForEach-Object { "  $($_.name)" }) | Set-Content -LiteralPath $def -Encoding ascii
+          $import=Join-Path $work "altra_v2.lib"
+          & lib.exe "/DEF:$def" /MACHINE:X64 "/OUT:$import"
+          if ($LASTEXITCODE -ne 0) { throw "Consumer import library failed" }
+          Copy-Item -LiteralPath $dll -Destination $work
+          $exe=Join-Path $work "consumer.exe"
+          & $clang.Source -std=c11 -Wall -Wextra -Werror -D_CRT_SECURE_NO_WARNINGS "-I$(Join-Path $v2 'include')" tests/c_abi_v2_consumer.c $import -o $exe
+          if ($LASTEXITCODE -ne 0) { throw "Native v2 C11 consumer build failed" }
+          & $exe $model
+          if ($LASTEXITCODE -ne 0) { throw "Native v2 C11 consumer failed" }
 # Windows staticlib is unsupported by pinned BLOOD; macOS x64 is not natively qualified.

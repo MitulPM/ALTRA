@@ -87,12 +87,13 @@ test "dense reference score rank ties are ordered by token ID and F32 bits are e
 pub fn run_zen4_long(args:[str])->u8
  needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
  fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError}{
-    if args.len()<5||args[1]!="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"||(args[3]!="ids"&&args[3]!="json"){return 2}
+    if args.len()<5||args[1]!="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"||(args[3]!="ids"&&args[3]!="json"&&args[3]!="benchmark"){return 2}
     let .Some(steps):Option<u64>=try std.num.parse_u64(args[2]) else{return 2}
     let count=args.len()-4
     if steps==0||steps>128||count==0||count>128||count+steps>129{return 2}
     let ids=Vec.new<u64>()
     for raw in args[4..args.len()]{let .Some(id):Option<u64>=try std.num.parse_u64(raw) else{return 2};if id>=128000{return 2};ids.push(id)}
+    let begin=std.perf.now_ns()
     let model=altra.session.open(args[0],3*1024*1024*1024,256*1024*1024)?
     let program=altra.lfm.program_compile(move model)?
     defer{let _:Option<()>=try altra.lfm.program_close(move program)}
@@ -100,17 +101,33 @@ pub fn run_zen4_long(args:[str])->u8
     if std.enc.hex_str(initial)!=args[1]{return 2}
     let state=altra.lfm.compat_zen4_long_state_new(128)?
     let logits=Vec.new<f32>()
+    let prefill_start=std.perf.now_ns()
     for i in 0..ids.len(){logits=altra.lfm.step_compat_zen4_long_compiled(program,mut state,ids[i],i+1==ids.len())?}
+    let prefill_end=std.perf.now_ns()
     let .Some(first)=bits(logits) else{return 2}
     let generated=Vec.new<u64>()
+    let intervals=Vec.new<u64>()
+    let decode_start=std.perf.now_ns()
     for i in 0..steps{
         let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
         generated.push(next)
         if next==124900||i+1==steps{break}
+        let token_begin=std.perf.now_ns()
         logits=altra.lfm.step_compat_zen4_long_compiled(program,mut state,next,true)?
+        intervals.push(std.perf.now_ns()-token_begin)
     }
+    let decode_end=std.perf.now_ns()
     let .Some(final)=altra.lfm.program_digest(program) else{return 2}
     if initial!=final||!altra.lfm.program_unchanged(program){return 2}
+    let verified=std.perf.now_ns()
+    if args[3]=="benchmark"{
+        let out="{\"schema\":1,\"scope\":\"fresh-process-setup-and-model-resident-serial-inference\",\"artifact_sha256\":${std.json.encode(args[1])},\"context\":128,\"workers\":1,\"prompt_tokens\":$count,\"requested_tokens\":$steps,\"setup_ns\":${prefill_start-begin},\"prefill_ns\":${prefill_end-prefill_start},\"first_logits_ready_ns\":${prefill_end-begin},\"first_logits_export_ns\":${decode_start-prefill_end},\"decode_loop_ns\":${decode_end-decode_start},\"final_identity_verify_ns\":${verified-decode_end},\"internal_total_ns\":${verified-begin},\"decode_step_ns\":["
+        for i in 0..intervals.len(){if i>0{out.push(",")};out.push("${intervals[i]}")}
+        out.push("],\"generated_ids\":[")
+        for i in 0..generated.len(){if i>0{out.push(",")};out.push("${generated[i]}")}
+        out.push("],\"first_logits_f32le_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(first)))},\"finish_reason\":${std.json.encode(if generated[generated.len()-1]==124900{"eos"}else{"length"})},\"process_reuse\":false,\"os_cache_controlled\":false,\"whole_model_quality_gate_passed\":false}\n")
+        std.sys.Stdio.write_out(out)?;return 0
+    }
     if args[3]=="ids"{
         for id in generated{std.sys.Stdio.write_out("$id\n")?}
         return 0

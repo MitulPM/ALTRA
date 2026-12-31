@@ -25,47 +25,50 @@ def main():
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--lld-link", default="lld-link")
     parser.add_argument("--objdump", default="objdump")
+    parser.add_argument("--abi", choices=("v1","v2"), default="v1")
     args = parser.parse_args()
+    api,expected,aliases,dll_name=(module.API,module.EXPECTED,module.ALIASES,"altra.dll") if args.abi=="v1" else (module.API_V2,module.EXPECTED_V2,module.ALIASES_V2,"altra_v2.dll")
+    public=len(expected);raw_count=public+len(aliases)
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         source = work / "export.c"
         obj = work / "export.obj"
-        dll = work / "altra.dll"
+        dll = work / dll_name
         output = work / "normalized.dll"
-        names = sorted(module.API | set(module.ALIASES))
+        names = sorted(api | set(aliases))
         source.write_text("\n".join(f"__declspec(dllexport) int {n}(void) {{ return {i}; }}" for i, n in enumerate(names)))
         subprocess.run([args.clang, "--target=x86_64-pc-windows-msvc", "-c", str(source), "-o", str(obj)], check=True)
         subprocess.run([args.lld_link, "/dll", "/noentry", "/nodefaultlib", f"/out:{dll}", str(obj),
-                        *[f"/export:{p}={a}" for a,p in sorted(module.ALIASES.items())]], check=True)
+                        *[f"/export:{p}={a}" for a,p in sorted(aliases.items())]], check=True)
         raw = dll.read_bytes()
-        assert read_names(dll, args.objdump) == module.EXPECTED | set(module.ALIASES)
-        normalized, receipt = module.normalize(raw)
+        assert read_names(dll, args.objdump) == expected | set(aliases)
+        normalized, receipt = module.normalize(raw,args.abi)
         output.write_bytes(normalized)
-        assert read_names(output, args.objdump) == module.EXPECTED
-        assert receipt["removed_ordinals"] == [13,14,15,16,17]
-        assert receipt["after"] == receipt["before"][:12]
-        assert module.normalize(normalized)[0] == normalized
-        parsed = module.ExportDirectory(raw)
+        assert read_names(output, args.objdump) == expected
+        assert receipt["removed_ordinals"] == list(range(public+1,raw_count+1))
+        assert receipt["after"] == receipt["before"][:public]
+        assert module.normalize(normalized,args.abi)[0] == normalized
+        parsed = module.ExportDirectory(raw,args.abi)
         pe, = struct.unpack_from("<I", raw, 0x3c)
         corruption = [
             (pe+24+64, 1),  # nonzero checksum
             (pe+24+112+4*8, 1),  # purported signed image
-            (parsed.offset+20, 18),  # unexpected export count
+            (parsed.offset+20, raw_count+1),  # unexpected export count
             (parsed.offset+16, 2),  # unexpected ordinal base
-            (parsed.names+12*4, 1),  # invalid name RVA
-            (parsed.ordinals+12*2, 0),  # non-identity ordinal
-            (parsed.addresses+12*4, parsed.entries[0][2]),  # alias points to wrong function
+            (parsed.names+public*4, 1),  # invalid name RVA
+            (parsed.ordinals+public*2, 0),  # non-identity ordinal
+            (parsed.addresses+public*4, parsed.entries[0][2]),  # alias points to wrong function
         ]
         for offset, value in corruption:
             changed = bytearray(raw)
-            struct.pack_into("<H" if offset == parsed.ordinals+12*2 else "<I", changed, offset, value)
+            struct.pack_into("<H" if offset == parsed.ordinals+public*2 else "<I", changed, offset, value)
             try:
-                module.normalize(bytes(changed))
+                module.normalize(bytes(changed),args.abi)
             except ValueError:
                 pass
             else:
                 raise AssertionError(f"Corruption accepted at {offset}")
-        print(f"Actual linked COFF: independent objdump 17→12; unchanged public mappings, {len(corruption)} corruptions refused; {receipt['modified_bytes']} metadata bytes changed")
+        print(f"Actual linked COFF: independent objdump {raw_count}→{public}; unchanged public mappings, {len(corruption)} corruptions refused; {receipt['modified_bytes']} metadata bytes changed")
 
 
 if __name__ == "__main__":

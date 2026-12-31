@@ -61,6 +61,7 @@ Usage:
   altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain Chat, Responses and Messages sync/SSE subsets)
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
   altra serve-local-prefix <catalog-dir> <alias> <tiny-sha> <port> <max-connections>
+  altra serve-local-queue-tiny-batch <catalog-dir> <alias> <sha> <port> <max-connections> <queue-capacity> <queue-wait-ms>
   altra serve-local-queue <catalog-dir> <alias> <sha> <port> <max-connections> <queue-capacity> <queue-wait-ms>
   altra serve-local-multi-queue <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <queue-capacity-a> <queue-capacity-b> <queue-wait-ms>
   altra serve-local-durable-queue <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <queue-capacity-a> <queue-capacity-b> <queue-wait-ms> <private-history-dir>
@@ -145,6 +146,7 @@ Usage:
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
   altra unigram-tokenize <tokenizer.json> <SHA> <plain|single> <text>
   altra serve-local-minilm <official-bundle-dir> <model-SHA> <port> <connections>
+  altra tiny-lora-run <exact Tiny model> <base-SHA> <owner-request.json> <request-SHA>
   altra mcp-diagnostics <model.gguf> <SHA> <max-bytes> <model|model-and-runtime>
   altra minilm-rerank <official-bundle-dir> <model-SHA> <query> <candidate-text...>
   altra minilm-embed-batch <official-bundle-dir> <model-SHA> <mean|mean-l2|tokens|tokens-l2> <text...>
@@ -198,7 +200,7 @@ Usage:
   altra constrain-json <TinyStories model> <bounded JSON Schema> -- <prompt IDs...>
   altra constrain-json-stream <TinyStories model> <sha256> <bounded JSON Schema> -- <prompt IDs...>
   altra logit-compare <reference logits> <candidate logits> <vocabulary-size>
-  altra lfm-run-ids-zen4 <exact dense model> <trusted SHA> <steps> <ids|json> <prompt IDs...>
+  altra lfm-run-ids-zen4 <exact dense model> <trusted SHA> <steps> <ids|json|benchmark> <prompt IDs...>
   altra lfm-reference-score <exact dense model> <trusted SHA> <fast|compat|q8-only|rms-only|compat-zen4-swiglu|compat-zen4-swiglu-conv|compat-zen4-attention> <top-k 1..32> <summary|full> <IDs 2..9>
   altra reference-score <exact Tiny model> <trusted SHA> <top-k 1..32> <summary|full> <IDs 2..9>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
@@ -929,6 +931,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local-prefix"&&args.len()==6{return altra.http_cli.run_prefix_server(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0)?}
         if args[0]=="serve-local-durable-queue"&&args.len()==12{return altra.http_cli.run_durable_queue(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,args[11])?}
         if args[0]=="serve-local-multi-queue"&&args.len()==11{return altra.http_cli.run_multi_queue(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0)?}
+        if args[0]=="serve-local-queue-tiny-batch"&&args.len()==8{return altra.http_cli.run_dynamic_queue(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0)?}
         if args[0]=="serve-local-queue"&&args.len()==8{return altra.http_cli.run_job_queue(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0)?}
         if args[0]=="serve-local-router-scoped"&&args.len()==12{return altra.http_cli.run_scoped_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,std.num.parse_u64(args[11])??0)?}
         if args[0]=="serve-local-router"&&args.len()==9{return altra.http_cli.run_local_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0)?}
@@ -1062,6 +1065,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
         if args[0]=="unigram-tokenize"&&args.len()==5{return altra.unigram.run(args[1],args[2],args[3],args[4])?}
         if args[0]=="serve-local-minilm"&&args.len()==5{return altra.http_cli.run_minilm_http(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
+        if args[0]=="tiny-lora-run"&&args.len()==5{return altra.tiny_lora.run(args[1],args[2],args[3],args[4])?}
         if args[0]=="mcp-diagnostics"&&args.len()==5{let .Some(n):Option<u64>=try std.num.parse_u64(args[3]) else{return 2};return altra.mcp_diagnostics.run(args[1],args[2],n,args[4])?}
         if args[0]=="minilm-rerank"&&args.len()>=4{return altra.minilm_encoder.rerank(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="minilm-embed-batch"&&args.len()>=4{return altra.minilm_encoder.batch(args[1],args[2],args[3],args[4..args.len()])?}
