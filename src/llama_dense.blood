@@ -1,0 +1,415 @@
+namespace altra.llama_dense
+
+// Metadata-driven reference subset of standard GGUF llama decoder-only models.
+// Independently follows the documented GGUF/GGML tensor layout and llama.cpp
+// b13368 llama graph equations. No implicit model-family, RoPE scaling, bias,
+// multimodal, sampler, quantized-KV or backend substitution.
+@derive(Copy,Eq)
+pub enum Error {
+    UnsupportedArchitecture
+    UnsupportedMetadata
+    Shape
+    MissingTensor
+    UnexpectedTensor
+    UnsupportedEncoding
+    BadTensor
+    TokenOutOfRange
+    ContextFull
+    Budget
+    StaleModel
+    StateIdentity
+    NonFinite
+}
+
+pub struct Dimensions {
+    pub embedding:u64
+    pub feed_forward:u64
+    pub layers:u64
+    pub heads:u64
+    pub kv_heads:u64
+    pub head_dim:u64
+    pub rotary_dim:u64
+    pub context:u64
+    pub vocab:u64
+    pub eos:u64
+    pub theta:f64
+    pub epsilon:f32
+}
+
+priv fn uint(data:[u8],h:altra.gguf.ModelHeader,key:str)->u64 fails {Error} {
+    let .Ok(n)=altra.gguf.metadata_uint(data,h,key) else {fail .Shape}
+    n
+}
+priv fn optional_uint(data:[u8],h:altra.gguf.ModelHeader,key:str,expected:u64) fails {Error} {
+    if altra.gguf.metadata_index(h,key).is_some() && uint(data,h,key)?!=expected {fail .UnsupportedMetadata}
+}
+priv fn optional_float(data:[u8],h:altra.gguf.ModelHeader,key:str,fallback:f64)->f64 fails {Error} {
+    if altra.gguf.metadata_index(h,key).is_none(){return fallback}
+    let .Ok(v)=altra.gguf.metadata_float(data,h,key) else{fail .UnsupportedMetadata}
+    if !std.f64.is_finite(v){fail .UnsupportedMetadata}
+    v
+}
+priv fn known_arch_key(k:str)->bool {
+    match k {
+        "llama.embedding_length"|"llama.feed_forward_length"|"llama.block_count"|
+        "llama.context_length"|"llama.attention.head_count"|"llama.attention.head_count_kv"|
+        "llama.rope.dimension_count"|"llama.rope.freq_base"|"llama.attention.layer_norm_rms_epsilon"|
+        "llama.vocab_size"|"llama.attention.key_length"|"llama.attention.value_length"|
+        "llama.rope.scaling.type"|"llama.rope.scaling.factor" => true
+        _=>false
+    }
+}
+pub fn dimensions(data:[u8],h:altra.gguf.ModelHeader)->Dimensions fails {Error} {
+    let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{fail .UnsupportedArchitecture}
+    if arch!="llama"{fail .UnsupportedArchitecture}
+    if altra.gguf.metadata_index(h,"general.type").is_some() &&
+        altra.gguf.metadata_string(data,h,"general.type")!=.Ok("model"){fail .UnsupportedArchitecture}
+    for entry in h.metadata {
+        // Refuse unknown architecture semantics rather than ignoring q/k
+        // normalization, sliding windows, recurrent layers or adapters.
+        if (entry.key.starts_with("llama.") && !known_arch_key(entry.key)) ||
+           entry.key.starts_with("adapter.") {fail .UnsupportedMetadata}
+    }
+    if altra.gguf.metadata_index(h,"llama.rope.scaling.type").is_some() &&
+        altra.gguf.metadata_string(data,h,"llama.rope.scaling.type")!=.Ok("none"){fail .UnsupportedMetadata}
+    if optional_float(data,h,"llama.rope.scaling.factor",1.0)?!=1.0{fail .UnsupportedMetadata}
+    let emb=uint(data,h,"llama.embedding_length")?
+    let ff=uint(data,h,"llama.feed_forward_length")?
+    let layers=uint(data,h,"llama.block_count")?
+    let heads=uint(data,h,"llama.attention.head_count")?
+    let kvh=if altra.gguf.metadata_index(h,"llama.attention.head_count_kv").is_some(){
+        uint(data,h,"llama.attention.head_count_kv")?
+    }else{heads}
+    let context=uint(data,h,"llama.context_length")?
+    let rotary=uint(data,h,"llama.rope.dimension_count")?
+    if emb==0 || emb>8192 || ff==0 || ff>32768 || layers==0 || layers>128 ||
+        heads==0 || heads>128 || kvh==0 || kvh>heads || heads%kvh!=0 || emb%heads!=0 ||
+        context==0 || context>1048576 {fail .Shape}
+    let head=emb/heads
+    if head<2 || head%2!=0 || rotary==0 || rotary>head || rotary%2!=0 {fail .Shape}
+    optional_uint(data,h,"llama.attention.key_length",head)?
+    optional_uint(data,h,"llama.attention.value_length",head)?
+    let .Ok(tokens)=altra.gguf.metadata_array(data,h,"tokenizer.ggml.tokens") else{fail .Shape}
+    let vocab=tokens.count
+    if tokens.element_type!=8 || vocab<2 || vocab>262144 {fail .Shape}
+    optional_uint(data,h,"llama.vocab_size",vocab)?
+    let eos=uint(data,h,"tokenizer.ggml.eos_token_id")?
+    if eos>=vocab{fail .Shape}
+    let theta=optional_float(data,h,"llama.rope.freq_base",10000.0)?
+    let .Ok(eps)=altra.gguf.metadata_float(data,h,"llama.attention.layer_norm_rms_epsilon") else{fail .Shape}
+    if theta<1.0 || theta>1.0e12 || !std.f64.is_finite(eps) || eps<1.0e-12 || eps>1.0 {fail .Shape}
+    Dimensions {embedding:emb,feed_forward:ff,layers:layers,heads:heads,kv_heads:kvh,
+        head_dim:head,rotary_dim:rotary,context:context,vocab:vocab,eos:eos,theta:theta,epsilon:eps.to_f32()}
+}
+
+@derive(Copy)
+priv struct Span { offset:u64, len:u64, cols:u64, rows:u64, code:u32, stride:u64 }
+priv struct Layer {
+    attn_norm:Span, q:Span, k:Span, v:Span, out:Span, ffn_norm:Span, gate:Span, up:Span, down:Span
+}
+priv struct Graph {
+    dims:Dimensions
+    embedding:Span
+    final_norm:Span
+    output:Span
+    tied:bool
+    q8_only:bool
+    layers:Vec<Layer>
+}
+priv fn allowed_matrix(code:u32)->bool {
+    // Explicit supported row decoder paths; other GGUF layout recognition
+    // is deliberately not treated as architecture-level execution support.
+    match code {0|1|2|3|6|7|8|10|11|12|13|14|30=>true,_=>false}
+}
+priv fn resolve(h:altra.gguf.ModelHeader,file_len:u64,name:str,cols:u64,rows:u64,vector:bool)->Span fails {Error} {
+    for t in h.tensors {
+        if t.name!=name {continue}
+        if vector {
+            if rows!=1 || t.dims.len()!=1 || t.dims[0]!=cols{fail .Shape}
+            if t.type_code!=0{fail .UnsupportedEncoding}
+        }else{
+            if t.dims.len()!=2 || t.dims[0]!=cols || t.dims[1]!=rows{fail .Shape}
+            if !allowed_matrix(t.type_code){fail .UnsupportedEncoding}
+        }
+        let .Some(stride)=altra.quant_formats.row_bytes(t.type_code,cols) else{fail .BadTensor}
+        if rows==0 || rows>std.u64.MAX/stride || t.byte_len!=rows*stride ||
+            t.offset>file_len || t.byte_len>file_len-t.offset {fail .BadTensor}
+        return Span {offset:t.offset,len:t.byte_len,cols:cols,rows:rows,code:t.type_code,stride:stride}
+    }
+    fail .MissingTensor
+}
+priv fn has(h:altra.gguf.ModelHeader,name:str)->bool {
+    for t in h.tensors{if t.name==name{return true}}
+    false
+}
+priv fn compile_graph(data:[u8],h:altra.gguf.ModelHeader,file_len:u64)->Graph fails {Error} {
+    let dims=dimensions(data,h)?
+    let emb=dims.embedding
+    let ff=dims.feed_forward
+    let kv=dims.kv_heads*dims.head_dim
+    let tied=!has(h,"output.weight")
+    // All required roles must exist; no additional tensors can be silently
+    // ignored (bias, rope factors, alternate norms, projectors, etc.).
+    if h.tensor_count!=dims.layers*9 + if tied{2}else{3}{fail .UnexpectedTensor}
+    let embedding=resolve(h,file_len,"token_embd.weight",emb,dims.vocab,false)?
+    let final_norm=resolve(h,file_len,"output_norm.weight",emb,1,true)?
+    let output=if tied{embedding}else{resolve(h,file_len,"output.weight",emb,dims.vocab,false)?}
+    let q8=embedding.code==8 && output.code==8
+    let layers=Vec.with_capacity<Layer>(dims.layers)
+    for i in 0..dims.layers {
+        let p="blk.$i"
+        let layer=Layer {
+            attn_norm:resolve(h,file_len,"$p.attn_norm.weight",emb,1,true)?,
+            q:resolve(h,file_len,"$p.attn_q.weight",emb,emb,false)?,
+            k:resolve(h,file_len,"$p.attn_k.weight",emb,kv,false)?,
+            v:resolve(h,file_len,"$p.attn_v.weight",emb,kv,false)?,
+            out:resolve(h,file_len,"$p.attn_output.weight",emb,emb,false)?,
+            ffn_norm:resolve(h,file_len,"$p.ffn_norm.weight",emb,1,true)?,
+            gate:resolve(h,file_len,"$p.ffn_gate.weight",emb,ff,false)?,
+            up:resolve(h,file_len,"$p.ffn_up.weight",emb,ff,false)?,
+            down:resolve(h,file_len,"$p.ffn_down.weight",ff,emb,false)?
+        }
+        q8=q8 && layer.q.code==8 && layer.k.code==8 && layer.v.code==8 && layer.out.code==8 &&
+            layer.gate.code==8 && layer.up.code==8 && layer.down.code==8
+        layers.push(move layer)
+    }
+    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,layers:move layers}
+}
+
+pub struct Fit { pub state_bytes:u64, pub scratch_bytes:u64, pub workspace_bytes:u64 }
+pub fn fit(d:Dimensions,capacity:u64)->Fit fails {Error} {
+    // Public callers may construct Dimensions; recheck arithmetic bounds
+    // instead of relying on a prior header decoder.
+    if d.embedding==0 || d.embedding>8192 || d.feed_forward==0 || d.feed_forward>32768 ||
+        d.layers==0 || d.layers>128 || d.heads==0 || d.heads>128 ||
+        d.kv_heads==0 || d.kv_heads>d.heads || d.heads%d.kv_heads!=0 ||
+        d.embedding%d.heads!=0 || d.head_dim!=d.embedding/d.heads ||
+        d.context==0 || d.context>1048576 || d.vocab<2 || d.vocab>262144 {fail .Shape}
+    if capacity==0 || capacity>d.context || capacity>altra.kv.MAX_CONTEXT {fail .ContextFull}
+    let .Some(temp):Option<altra.kv.Store>=try altra.kv.new(d.layers,d.kv_heads*d.head_dim,capacity) else{fail .Budget}
+    let state=altra.kv.reserved_bytes(temp)
+    // Workspace headroom covers vector outputs, per-head score/weight arrays,
+    // quantization row scratch and ordinary metadata. No claim of exact RSS.
+    let scratch:u64=16*1024*1024+(d.embedding*20+d.feed_forward*6+d.vocab*3+capacity*4)*8
+    if state>512*1024*1024 || scratch>128*1024*1024{fail .Budget}
+    Fit{state_bytes:state,scratch_bytes:scratch,workspace_bytes:state+scratch}
+}
+
+@derive(Copy,Eq)
+pub enum Mode { Scalar, Fast, Q8Activation, Q8Compat }
+
+pub linear struct Program {
+    priv model:altra.session.MappedModel
+    priv header:altra.gguf.ModelHeader
+    priv graph:Graph
+    priv identity:[u8;32]
+    priv capacity:u64
+    priv fit:Fit
+}
+pub fn compile(move model:altra.session.MappedModel,capacity:u64)->Program
+    needs {std.sys.Fs} fails {Error,altra.policy.AdmissionError} {
+    errdefer {let _:Option<()>=try altra.session.close(move model)}
+    if !altra.session.unchanged(model){fail .StaleModel}
+    let data=altra.session.view_of(model)
+    if data.len()==0 || data.len()>3*1024*1024*1024{fail Error.Budget}
+    let .Ok(h)=altra.gguf.inspect(data) else{fail .BadTensor}
+    let g=compile_graph(data,h,data.len())?
+    let f=fit(g.dims,capacity)?
+    let accounting=altra.session.accounting(model)?
+    if f.workspace_bytes>accounting.workspace_reserved{fail .Budget}
+    let hash=std.crypto.sha256(data)
+    if !altra.session.unchanged(model){fail .StaleModel}
+    Program{model:move model,header:move h,graph:move g,identity:hash,capacity:capacity,fit:move f}
+}
+pub fn close(move p:Program) needs {std.sys.Fs} fails {std.os.Errno,altra.policy.AdmissionError} {
+    let Program{model,header:_,graph:_,identity:_,capacity:_,fit:_}=move p
+    altra.session.close(move model)?
+}
+pub fn shape(p:Program)->view Dimensions from {p} {p.graph.dims}
+pub fn weight_tied(p:Program)->bool {p.graph.tied}
+pub fn q8_activation_eligible(p:Program)->bool {p.graph.q8_only}
+pub fn model_sha256(p:Program)->[u8;32] {p.identity}
+pub fn model_fit(p:Program)->view Fit from {p} {p.fit}
+pub fn header(p:Program)->view altra.gguf.ModelHeader from {p} {p.header}
+pub fn model_bytes(p:Program)->[u8] from {p}{altra.session.view_of(p.model)}
+
+priv struct State {
+    priv identity:[u8;32]
+    priv mode:Mode
+    priv kv:altra.kv.Store
+    priv position:u64
+    priv capacity:u64
+    priv valid:bool
+}
+priv fn state_for(g:Graph,identity:[u8;32],capacity:u64,mode:Mode)->State fails {Error,altra.kv.Error} {
+    let _=fit(g.dims,capacity)?
+    if (mode==.Q8Activation || mode==.Q8Compat) && !g.q8_only{fail Error.UnsupportedEncoding}
+    let store=altra.kv.new(g.dims.layers,g.dims.kv_heads*g.dims.head_dim,capacity)?
+    State{identity:identity,mode:mode,kv:move store,position:0,capacity:capacity,valid:true}
+}
+priv fn position(s:State)->u64 {s.position}
+priv fn resident_state_bytes(s:State)->u64 {altra.kv.resident_bytes(s.kv)}
+
+// A runtime consumes its admitted map. Exactly one state can be allocated per
+// program reservation. Independent sessions require independent admission.
+pub linear struct Runtime { priv program:Program, priv state:State }
+pub fn start(move p:Program,mode:Mode)->Runtime needs {std.sys.Fs} fails {Error,altra.kv.Error} {
+    errdefer {let _:Option<()>=try close(move p)}
+    let state=state_for(p.graph,p.identity,p.capacity,mode)?
+    Runtime{program:move p,state:move state}
+}
+pub fn runtime_position(r:Runtime)->u64 {position(r.state)}
+pub fn runtime_state_bytes(r:Runtime)->u64 {resident_state_bytes(r.state)}
+priv fn discard_state(move s:State) {let _=move s}
+pub fn runtime_close(move r:Runtime) needs {std.sys.Fs} fails {std.os.Errno,altra.policy.AdmissionError} {
+    let Runtime{program,state}=move r
+    discard_state(move state)
+    close(move program)?
+}
+
+priv fn span(data:[u8],t:Span)->[u8] fails {Error} {
+    if t.offset>data.len() || t.len>data.len()-t.offset{fail .BadTensor}
+    data[t.offset..t.offset+t.len]
+}
+priv fn multiply(data:[u8],t:Span,input:[f32],mode:Mode)->Vec<f32> fails {Error,altra.cpu.CpuError} {
+    if input.len()!=t.cols {fail Error.Shape}
+    let out=Vec.filled<f32>(t.rows,0.0)
+    let w=span(data,t)?
+    if mode==.Q8Activation || mode==.Q8Compat {
+        if t.code!=8{fail Error.UnsupportedEncoding}
+        if mode==.Q8Compat {altra.tiny_quant.matvec_q8_0_activations_lanes(w,input,mut out)?}
+        else{altra.tiny_quant.matvec_q8_0_activations(w,input,mut out)?}
+    } else if mode==.Fast && t.code==8 {
+        altra.cpu.matvec_q8_0_simd(w,input,mut out)?
+    }else if t.code==0 || t.code==8 || t.code==12 {
+        altra.cpu.matvec_gguf(t.code,w,input,mut out)?
+    }else{
+        altra.quant_formats.matvec(t.code,w,input,mut out)?
+    }
+    out
+}
+priv fn norm(data:[u8],t:Span,x:[f32],epsilon:f32,mode:Mode)->Vec<f32> fails {Error,altra.cpu.CpuError} {
+    if t.rows!=1 || t.cols!=x.len() || t.code!=0{fail Error.Shape}
+    let w=Vec.filled<f32>(t.cols,0.0)
+    altra.cpu.decode_f32_row(span(data,t)?,mut w)?
+    if mode==.Q8Compat {
+        // Same explicit arithmetic choice proven in the narrow LFM witness:
+        // F32 square and scale, wider sum, separate F32 multiplication.
+        let sum:f64=0.0
+        for a in x {if !std.f32.is_finite(a){fail Error.NonFinite};sum+=(a*a).to_f64()}
+        let mean=(sum/x.len().to_f64()).to_f32()
+        let scale=1.0/std.f32.sqrt(mean+epsilon)
+        if !std.f32.is_finite(scale) || scale<=0.0{fail Error.NonFinite}
+        let out=Vec.filled<f32>(x.len(),0.0)
+        for i in 0..x.len(){out[i]=(x[i]*scale)*w[i];if !std.f32.is_finite(out[i]){fail Error.NonFinite}}
+        return out
+    }
+    let .Ok(out)=altra.model.rms_norm(x,w,epsilon) else{fail Error.NonFinite}
+    out
+}
+priv fn embedding(data:[u8],t:Span,id:u64)->Vec<f32> fails {Error,altra.cpu.CpuError} {
+    if id>=t.rows{fail Error.TokenOutOfRange}
+    let row=span(data,t)?
+    let bytes=row[id*t.stride..(id+1)*t.stride]
+    let out=Vec.filled<f32>(t.cols,0.0)
+    if t.code==0 || t.code==8 || t.code==12 {
+        altra.cpu.decode_gguf_row(t.code,bytes,mut out)?
+    }else{
+        let .Some(l)=altra.quant_formats.layout(t.code) else{fail Error.UnsupportedEncoding}
+        for i in 0..t.cols/l.elements{
+            altra.quant_formats.decode_block(t.code,bytes[i*l.bytes..(i+1)*l.bytes],
+                mut out[i*l.elements..(i+1)*l.elements])?
+        }
+    }
+    out
+}
+priv fn rotate(mut q:[f32],head:u64,rot:u64,pos:u64,theta:f64) fails {Error} {
+    if head==0 || q.len()%head!=0{fail .Shape}
+    for h in 0..q.len()/head {
+        let .Ok(y)=altra.model.rope(q[h*head..(h+1)*head],rot,pos,theta,.Interleaved) else{fail .NonFinite}
+        for i in 0..head{q[h*head+i]=y[i]}
+    }
+}
+// Contiguous query groups map to a shared K/V head. F32 dot accumulation and
+// softmax/output order match the previous TinyStories reference exactly.
+priv fn attention(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions)->Vec<f32> fails {Error,altra.kv.Error} {
+    if q.len()!=d.embedding{fail Error.Shape}
+    let out=Vec.filled<f32>(d.embedding,0.0)
+    let group=d.heads/d.kv_heads
+    let scale=std.f32.sqrt(d.head_dim.to_f32())
+    for h in 0..d.heads{
+        let q0=h*d.head_dim
+        let k0=(h/group)*d.head_dim
+        let logits=Vec.filled<f32>(pos+1,0.0)
+        for at in 0..pos+1{
+            let key=altra.kv.key(store,layer,at)?
+            let dot:f32=0.0
+            for j in 0..d.head_dim{dot+=q[q0+j]*key[k0+j]}
+            logits[at]=dot/scale
+        }
+        let .Ok(w)=altra.model.softmax(logits) else{fail Error.NonFinite}
+        for at in 0..pos+1{
+            let val=altra.kv.value(store,layer,at)?
+            for j in 0..d.head_dim{out[q0+j]+=w[at]*val[k0+j]}
+        }
+    }
+    for x in out{if !std.f32.is_finite(x){fail Error.NonFinite}}
+    out
+}
+priv fn graph_step(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64)->Vec<f32>
+    fails {Error,altra.cpu.CpuError,altra.kv.Error} {
+    if !state.valid || state.identity!=identity{fail Error.StateIdentity}
+    let pos=state.position
+    if pos>=state.capacity{fail Error.ContextFull}
+    if token>=g.dims.vocab{fail Error.TokenOutOfRange}
+    let x=embedding(data,g.embedding,token)?
+    altra.kv.ensure(mut state.kv,pos)?
+    for i in 0..g.layers.len(){
+        let z=norm(data,g.layers[i].attn_norm,x,g.dims.epsilon,state.mode)?
+        let q=multiply(data,g.layers[i].q,z,state.mode)?
+        let k=multiply(data,g.layers[i].k,z,state.mode)?
+        let v=multiply(data,g.layers[i].v,z,state.mode)?
+        rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta)?
+        rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta)?
+        altra.kv.write(mut state.kv,i,pos,k,v)?
+        let a=attention(q,state.kv,i,pos,g.dims)?
+        let ao=multiply(data,g.layers[i].out,a,state.mode)?
+        for j in 0..x.len(){x[j]+=ao[j]}
+        let zz=norm(data,g.layers[i].ffn_norm,x,g.dims.epsilon,state.mode)?
+        let gate=multiply(data,g.layers[i].gate,zz,state.mode)?
+        let up=multiply(data,g.layers[i].up,zz,state.mode)?
+        // Match the original frozen scalar order for the historical witness.
+        for j in 0..gate.len(){gate[j]=gate[j]/(1.0+std.f32.exp(-gate[j]))*up[j]}
+        let down=multiply(data,g.layers[i].down,gate,state.mode)?
+        for j in 0..x.len(){x[j]+=down[j]}
+    }
+    let final=norm(data,g.final_norm,x,g.dims.epsilon,state.mode)?
+    let logits=multiply(data,g.output,final,state.mode)?
+    for x in logits{if !std.f32.is_finite(x){fail Error.NonFinite}}
+    // Only this position is tentative; retries overwrite every current
+    // layer slot and never read a future position. Prior committed slots stay.
+    state.position+=1
+    logits
+}
+pub fn step(mut r:Runtime,token:u64)->Vec<f32>
+    needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error} {
+    if !altra.session.unchanged(r.program.model){r.state.valid=false;fail Error.StaleModel}
+    let logits=graph_step(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,token)?
+    if !altra.session.unchanged(r.program.model){r.state.valid=false;fail Error.StaleModel}
+    logits
+}
+
+// Metadata-only preflight uses the authoritative ordinary single-file parser.
+// Mapping identity is established later with exact digest+snapshot and all
+// shape/role checks are repeated against that retained mapping.
+pub fn preflight(path:str,capacity:u64)->Fit needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File || st.len==0 || st.len>3*1024*1024*1024{fail Error.Budget}
+    let prefix=std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024))?
+    let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{fail Error.BadTensor}
+    let g=compile_graph(prefix,h,st.len)?
+    if std.sys.Fs.stat_fd(fd)?!=st || std.sys.Fs.lstat(path)?!=st{fail Error.StaleModel}
+    fit(g.dims,capacity)?
+}

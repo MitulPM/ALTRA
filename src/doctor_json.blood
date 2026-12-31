@@ -1,0 +1,100 @@
+namespace altra.doctor_json
+
+// Explicit, local diagnostic export. No path, prompt, token, device serial,
+// environment, raw proc/cgroup text, username, or filesystem write. Hardware
+// enumeration is not physical execution. Null means unavailable/not sampled.
+priv fn u(x:Option<u64>)->str {if x is .Some(v){"${v}"}else{"null"}}
+priv fn i(x:Option<i64>)->str {if x is .Some(v){"${v}"}else{"null"}}
+priv fn b(x:Option<bool>)->str {if x is .Some(v){"${v}"}else{"null"}}
+priv fn f(x:Option<f64>)->str {if x is .Some(v){if std.f64.is_finite(v){"${v}"}else{"null"}}else{"null"}}
+priv fn label(x:Option<str>)->str {
+    if x is .Some(v) {
+        if v.len()==0||v.len()>256{return "null"}
+        for c in std.bytes.of_str(v){if c<32||c==127{return "null"}}
+        // JSON quoting remains mandatory for untrusted driver/CPU labels.
+        return std.json.encode(v)
+    }
+    "null"
+}
+priv fn flag(x:Option<str>,needle:str)->str {
+    if x is .Some(v){
+        for word in v.split(" "){if word==needle{return "true"}}
+        return "false"
+    }
+    "null"
+}
+priv fn os_name()->str {
+    match std.os.target(){.Linux=>"linux",.MacOs=>"macos",.Windows=>"windows",.Wasm=>"wasm"}
+}
+priv fn arch_name()->str {
+    match std.os.host_cpu(){.X86_64=>"x86_64",.Aarch64=>"aarch64"}
+}
+priv fn hash_record(x:Option<altra.local_artifact.Fingerprint>)->str {
+    if x is .Some(v){return "{\"sha256\":${std.json.encode(v.sha256)},\"bytes\":${v.bytes}}"}
+    "null"
+}
+priv fn pressure(x:Option<altra.telemetry.PressureLine>)->str {
+    if x is .Some(v){return "{\"avg10\":${f(v.avg10)},\"avg60\":${f(v.avg60)},\"avg300\":${f(v.avg300)},\"total_us\":${u(v.total_us)}}"}
+    "null"
+}
+priv fn sensor_max(p:altra.host.HardwareProfile)->Option<i64> {
+    let peak:Option<i64>=.None
+    for z in p.thermal_zones {
+        if z.temperature_millideg_c is .Some(t){
+            if t>=-100000&&t<=200000 {
+                if peak.is_none()||t>(peak??0){peak=.Some(t)}
+            }
+        }
+    }
+    peak
+}
+priv fn gpu_status(p:altra.gpu.Probe)->str {
+    match p.state {
+        .LoaderMissing=>"loader-missing"
+        .SymbolMissing=>"symbol-missing"
+        .NoPlatform=>"no-platform"
+        .NoGpu=>"no-gpu"
+        .ApiError(_)=>"api-error"
+        .TooManyPlatforms=>"too-many-platforms"
+        .Available=>"driver-reports-gpu"
+    }
+}
+priv fn gpu_snapshot()->str needs {altra.gpu.Loader,altra.gpu.CL} {
+    if !std.os.linux(){return "{\"status\":\"unsupported-target\",\"platforms\":null,\"devices\":null,\"execution_tested\":false,\"first_device\":null}"}
+    let p=altra.gpu.probe()
+    let descriptor="null"
+    if p.state is .Available {
+        if (try altra.gpu.describe_first_gpu()) is .Ok(d) {
+            let units:Option<u64>=if d.compute_units is .Ok(value){.Some(value.to_u64())}else{.None}
+            descriptor="{\"name\":${label(d.name.ok())},\"vendor\":${label(d.vendor.ok())},\"driver_version\":${label(d.driver_version.ok())},\"global_memory_capacity_bytes\":${u(d.global_memory_bytes.ok())},\"max_allocation_bytes\":${u(d.max_allocation_bytes.ok())},\"compute_units\":${u(units)},\"raw_host_unified_memory_flag\":${b(d.host_unified_memory.ok())},\"compiler_available\":${b(d.compiler_available.ok())},\"device_available\":${b(d.device_available.ok())}}"
+        }
+    }
+    "{\"status\":${std.json.encode(gpu_status(p))},\"platforms\":${p.platforms},\"devices\":${p.devices},\"execution_tested\":false,\"first_device\":${descriptor}}"
+}
+pub fn run(model_path:Option<str>)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError} {
+    let self_hash:Option<altra.local_artifact.Fingerprint>=.None
+    if (try std.sys.Process.self_path()) is .Ok(path){self_hash=altra.local_artifact.fingerprint(path)}
+    let model_hash:Option<altra.local_artifact.Fingerprint>=.None
+    let model_status=if model_path.is_none(){"not-requested"}else{"unreadable-or-changed"}
+    if model_path is .Some(path) {
+        model_hash=altra.local_artifact.fingerprint(path)
+        if model_hash.is_some(){model_status="hashed-unqualified"}
+    }
+    let host=altra.host.discover()
+    let mem=altra.telemetry.memory()
+    let inventory=altra.telemetry.inventory()
+    let out="{\"schema\":1,\"kind\":\"local-read-only-doctor\",\"version\":${std.json.encode(altra.version_text())},\"build\":${hash_record(self_hash)},\"host\":{\"target_os\":${std.json.encode(os_name())},\"cpu_arch\":${std.json.encode(arch_name())},\"kernel\":${label(inventory.kernel)},\"cpu_model\":${label(host.cpu_model)},\"logical_cpus_observed\":${u(host.logical_cpus)},\"cpu_quota_us\":${u(host.cpu_quota_us)},\"cpu_period_us\":${u(host.cpu_period_us)},\"cpu_quota_unlimited\":${b(host.cpu_quota_unlimited)},\"cpu_isa\":{\"avx\":${flag(host.cpu_flags_first_processor,"avx")},\"avx2\":${flag(host.cpu_flags_first_processor,"avx2")},\"avx512f\":${flag(host.cpu_flags_first_processor,"avx512f")},\"fma\":${flag(host.cpu_flags_first_processor,"fma")},\"sse4_2\":${flag(host.cpu_flags_first_processor,"sse4_2")}},\"host_total_bytes\":${u(host.host_memory.total_bytes)},\"host_available_bytes\":${u(host.host_memory.available_bytes)},\"available_ram_upper_bound_bytes\":${u(host.available_ram_upper_bound_bytes)},\"gpu_node_count\":${if host.dev_listing_read{"${host.gpu_nodes.len()}"}else{"null"}},\"thermal_zone_count\":${if host.thermal_listing_read{"${host.thermal_zones.len()}"}else{"null"}},\"max_observed_thermal_zone_mC\":${i(sensor_max(host))},\"on_ac\":${b(host.on_ac)},\"energy_uj\":null},\"process_memory\":{\"rss_bytes\":${u(mem.rss_bytes)},\"peak_rss_bytes\":${u(mem.peak_rss_bytes)},\"pss_bytes\":${u(mem.pss_bytes)},\"swap_pss_bytes\":${u(mem.swap_pss_bytes)}},\"pressure\":{\"cpu_some\":${pressure(inventory.cpu_pressure.some)},\"memory_some\":${pressure(inventory.ram_pressure.some)},\"io_some\":${pressure(inventory.io_pressure.some)}},\"opencl\":${gpu_snapshot()},\"model\":{\"status\":${std.json.encode(model_status)},\"artifact\":${hash_record(model_hash)},\"runtime_validated\":false,\"loaded\":false},\"effective_configuration\":{\"operation\":\"doctor-only\",\"network_requests\":false,\"inference_backend\":null,\"active_context\":null,\"worker_count\":null},\"qualification\":{\"generation_run\":false,\"gpu_execution_tested\":false,\"performance_measured\":false},\"redaction\":{\"paths\":true,\"environment\":true,\"prompts_tokens\":true,\"raw_proc_cgroup\":true,\"serials\":true}}\n"
+    std.sys.Stdio.write_out(out)?
+    if model_path.is_some()&&model_hash.is_none(){2}else{0}
+}
+
+test "doctor JSON quoted labels are bounded and cannot inject fields" {
+    let quoted=label(.Some("name\"} malicious {"))
+    assert std.json.decode<str>(quoted)?=="name\"} malicious {"
+    assert label(.Some("line\nbreak"))=="null"
+    assert label(.None)=="null"
+    assert flag(.Some("avx2 avx512f"),"avx")=="false"
+    assert flag(.None,"avx")=="null"
+}

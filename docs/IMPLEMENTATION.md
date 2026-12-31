@@ -4,9 +4,9 @@ The frozen [v8 plan](PLAN.md) and [18 specifications](specs/) govern this develo
 
 ## Completeness expansion
 
-The separate approved [180-bundle expansion](expansion/REQUIREMENTS.md) extends, not replaces, the frozen v8 acceptance trace. [Expansion ledger](expansion/ACCEPTANCE.md) · [first sprint evidence](expansion/SPRINT-01.md). The engine remains native BLOOD. Only qualified paths are advertised; file header recognition, row codec correctness and full-model execution are distinct.
+The separate approved [180-bundle expansion](expansion/REQUIREMENTS.md) extends, not replaces, the frozen v8 acceptance trace. [Expansion ledger](expansion/ACCEPTANCE.md) · [first sprint evidence](expansion/SPRINT-01.md) · [second sprint evidence](expansion/SPRINT-02.md). The engine remains native BLOOD. Only qualified paths are advertised; file header recognition, row codec correctness and full-model execution are distinct.
 
-Run `altra capabilities`, `altra help`, `altra inspect-gguf`, `altra inspect-safetensors`, `altra quant-formats`, `altra generate`, `altra sample-ids-help` and `altra doctor` for current native entry points. The [experimental loopback HTTP service](expansion/HTTP-SLICE.md) is a custom fixed-model API, not OpenAI/Anthropic compatibility.
+Run `altra capabilities`, `altra help`, `altra inspect-gguf`, `altra inspect-safetensors`, `altra quant-formats`, `altra generate`, `altra sample-ids-help` and `altra doctor` for current native entry points. The experimental metadata-driven `llama-help` path has real TinyStories and SmolLM evidence with a retained SmolLM mismatch. New `split-gguf` and `merge-gguf` write verified packed container artifacts, not new model families. `doctor --json` produces a redacted snapshot. The [experimental loopback HTTP service](expansion/HTTP-SLICE.md) is a custom fixed-model API, not OpenAI/Anthropic compatibility.
 
 ## Runtime
 

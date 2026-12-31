@@ -1,0 +1,276 @@
+namespace altra.gguf_merge
+
+// Re-serialize validated little-endian split GGUF headers and stream original
+// packed tensor bytes into a single new GGUF. No dequantization, no model
+// execution, no source mutation. Publication uses atomic no-replace hard link.
+priv const MAX_HEADER:u64=64*1024*1024
+priv const COPY_CHUNK:u64=1024*1024
+
+@derive(Copy,Eq)
+pub enum MergeError {
+    BigEndian
+    OutputName
+    OutputExists
+    PrivateParent
+    Changed
+    HeaderBudget
+    Overflow
+    VerifyFailed
+}
+
+pub struct MergeResult {
+    pub path:str
+    pub bytes:u64
+    pub tensors:u64
+    pub sha256:str
+    pub durable:bool
+    pub temp_clean:bool
+}
+
+priv struct WritePlan {
+    header:Vec<u8>
+    payload:u64
+    metadata_count:u64
+}
+
+priv fn checked_add(a:u64,b:u64)->u64 fails {MergeError} {
+    if a>std.sys.MAX_FILE_LEN || b>std.sys.MAX_FILE_LEN-a {fail .Overflow}
+    a+b
+}
+priv fn align_up(n:u64,align:u64)->u64 fails {MergeError} {
+    if align==0 {fail .Overflow}
+    let rem=n%align
+    checked_add(n,if rem==0{0}else{align-rem})?
+}
+priv fn split_key(key:str)->bool {
+    key=="split.no" || key=="split.count" || key=="split.tensors.count"
+}
+priv fn write_string(mut b:std.bytes.Bytes,s:str) {
+    b.push_u64_le(s.len());b.push_str(s)
+}
+priv fn ensure_same(path:str,fd:std.os.Fd,st:std.sys.Stat)
+    needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    if std.sys.Fs.stat_fd(fd)?!=st || std.sys.Fs.lstat(path)?!=st {fail MergeError.Changed}
+}
+
+// Bound the new table size before allocation. Only split marker metadata
+// is removed. Every other metadata value is copied byte-for-byte.
+priv fn plan(report:altra.split_inspect.SplitReport)->WritePlan
+    needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    if report.shards.len()<2 {fail .VerifyFailed}
+    let first=report.shards[0]
+    if first.header.big_endian {fail .BigEndian}
+    let metadata_count:u64=0
+    let header_bytes:u64=24
+    for m in first.header.metadata {
+        if split_key(m.key) {continue}
+        metadata_count+=1
+        header_bytes=checked_add(header_bytes,checked_add(12+m.key.len(),m.value_len)?)?
+    }
+    let payload:u64=0
+    let alignment=first.header.alignment
+    for shard in report.shards {
+        if shard.header.big_endian {fail .BigEndian}
+        for t in shard.header.tensors {
+            header_bytes=checked_add(header_bytes,24+t.name.len()+t.dims.len()*8)?
+            payload=checked_add(align_up(payload,alignment)?,t.byte_len)?
+        }
+    }
+    header_bytes=align_up(header_bytes,alignment)?
+    payload=align_up(payload,alignment)?
+    if header_bytes>MAX_HEADER {fail .HeaderBudget}
+    let _=checked_add(header_bytes,payload)?
+    let fd=std.sys.Fs.open(first.path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    ensure_same(first.path,fd,first.observed)?
+    if first.header.data_offset>MAX_HEADER {fail .HeaderBudget}
+    let prefix=std.sys.Fs.read_exact_at(fd,0,first.header.data_offset)?
+    ensure_same(first.path,fd,first.observed)?
+    let b=std.bytes.Bytes.with_capacity(header_bytes)
+    b.push_str("GGUF")
+    b.push_u32_le(first.header.version)
+    b.push_u64_le(report.total_tensors)
+    b.push_u64_le(metadata_count)
+    for m in first.header.metadata {
+        if split_key(m.key) {continue}
+        write_string(mut b,m.key)
+        b.push_u32_le(m.type_code)
+        if m.value_offset>prefix.len() || m.value_len>prefix.len()-m.value_offset {fail .VerifyFailed}
+        b.push_bytes(prefix[m.value_offset..m.value_offset+m.value_len])
+    }
+    let relative:u64=0
+    for shard in report.shards {
+        for t in shard.header.tensors {
+            relative=align_up(relative,alignment)?
+            write_string(mut b,t.name)
+            b.push_u32_le(t.dims.len().to_u32())
+            for d in t.dims {b.push_u64_le(d)}
+            b.push_u32_le(t.type_code)
+            b.push_u64_le(relative)
+            relative=checked_add(relative,t.byte_len)?
+        }
+    }
+    while b.len()%alignment!=0 {b.push_byte(0)}
+    if b.len()!=header_bytes {fail .VerifyFailed}
+    WritePlan {header:std.bytes.Bytes.into_vec(move b),payload:payload,metadata_count:metadata_count}
+}
+
+priv fn write_digest(fd:std.os.Fd,mut hash:std.crypto.Sha256,bytes:[u8])
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.write_all(fd,bytes)?
+    hash.update(bytes)
+}
+priv fn pad(fd:std.os.Fd,mut hash:std.crypto.Sha256,count:u64)
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    let zero:[u8;4096]=[0;4096]
+    let remaining=count
+    while remaining>0 {
+        let n=std.num.min(remaining,4096)
+        write_digest(fd,mut hash,zero[0..n])?
+        remaining-=n
+    }
+}
+
+priv fn transfer(shard:altra.split_inspect.ShardReport,fd:std.os.Fd,mut hash:std.crypto.Sha256,
+    alignment:u64,start:u64)->u64 needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    let src=std.sys.Fs.open(shard.path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move src)}
+    ensure_same(shard.path,src,shard.observed)?
+    let relative=start
+    for t in shard.header.tensors {
+        let next=align_up(relative,alignment)?
+        pad(fd,mut hash,next-relative)?
+        relative=next
+        let pos:u64=0
+        while pos<t.byte_len {
+            let n=std.num.min(t.byte_len-pos,COPY_CHUNK)
+            let bytes=std.sys.Fs.read_exact_at(src,t.offset+pos,n)?
+            write_digest(fd,mut hash,bytes)?
+            pos+=n
+        }
+        relative=checked_add(relative,t.byte_len)?
+    }
+    ensure_same(shard.path,src,shard.observed)?
+    relative
+}
+
+priv fn verify_temp(temp:std.path.OsPath,p:WritePlan,report:altra.split_inspect.SplitReport,expected:str)
+    needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    let fd=std.sys.Fs.open_os(temp,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    let total=checked_add(p.header.len(),p.payload)?
+    if st.kind!=.File || st.len!=total {fail .VerifyFailed}
+    let prefix=std.sys.Fs.read_exact_at(fd,0,p.header.len())?
+    if prefix!=p.header {fail .VerifyFailed}
+    let .Ok(h)=altra.gguf.inspect_header(prefix,total) else {fail .VerifyFailed}
+    if h.tensor_count!=report.total_tensors || h.metadata_count!=p.metadata_count || h.data_offset!=p.header.len() {fail .VerifyFailed}
+    let index:u64=0
+    for shard in report.shards {
+        for t in shard.header.tensors {
+            let out=h.tensors[index]
+            if out.name!=t.name || out.type_code!=t.type_code || out.dims!=t.dims || out.byte_len!=t.byte_len {fail .VerifyFailed}
+            index+=1
+        }
+    }
+    let hash=std.crypto.Sha256.new()
+    let at:u64=0
+    while at<total {
+        let n=std.num.min(total-at,COPY_CHUNK)
+        let bytes=std.sys.Fs.read_exact_at(fd,at,n)?
+        hash.update(bytes)
+        at+=n
+    }
+    if std.enc.hex_str(hash.finish())!=expected || std.sys.Fs.stat_fd(fd)?!=st {fail .VerifyFailed}
+}
+
+priv fn output_parent(path:str)->str needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    if path.len()<6 || path.len()>4096 || !path.ends_with(".gguf") || altra.split_inspect.split_name(path).is_some() {fail .OutputName}
+    let present=try std.sys.Fs.lstat(path)
+    match present {
+        .Ok(_)=>fail .OutputExists
+        .Err(e)=>{if e.kind!=.NotFound {fail e}}
+    }
+    let parent=std.path.parent_view(path)??"."
+    let parent_path=if parent.is_empty(){"."}else{parent.to_owned()}
+    let st=std.sys.Fs.lstat(parent_path)?
+    // Operator-owned, non-shared parent required. Never write into a
+    // symlink or directory writable by group/others. Ancestors are trusted.
+    if st.kind!=.Dir || st.mode&18!=0 {fail .PrivateParent}
+    parent_path
+}
+
+// Uses a sibling temporary (mode 0600), fsync, independent whole-output
+// readback and final no-replace link. A process kill can leave the hidden
+// temporary; it cannot expose a partially generated final file.
+pub fn merge(input:str,output:str)->MergeResult
+    needs {std.sys.Fs} fails {std.sys.IoError,altra.split_inspect.SplitError,MergeError} {
+    let parent=output_parent(output)?
+    let identity=std.sys.Fs.lstat(parent)?
+    let r=altra.split_inspect.inspect_path(input,false)?
+    let p=plan(r)?
+    let temp=std.sys.AtomicFile.create(output,384)?
+    let (temp_path,fd)=std.sys.AtomicFile.into_parts(move temp)
+    errdefer {let _:Option<()>=try std.sys.Fs.remove_os(temp_path)}
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let hash=std.crypto.Sha256.new()
+    write_digest(fd,mut hash,p.header)?
+    let relative:u64=0
+    for shard in r.shards {relative=transfer(shard,fd,mut hash,r.shards[0].header.alignment,relative)?}
+    if relative>p.payload {fail .VerifyFailed}
+    pad(fd,mut hash,p.payload-relative)?
+    std.sys.Fs.sync(fd,.Stable)?
+    let expected=std.enc.hex_str(hash.finish())
+    verify_temp(temp_path,p,r,expected)?
+    for shard in r.shards {
+        if std.sys.Fs.lstat(shard.path)?!=shard.observed {fail MergeError.Changed}
+    }
+    let current=std.sys.Fs.lstat(parent)?
+    if current.kind!=.Dir || current.dev!=identity.dev || current.inode!=identity.inode ||
+       current.inode_hi!=identity.inode_hi || current.mode&18!=0 {fail MergeError.Changed}
+    // Writer still owns the original descriptor. Verify the named temp is
+    // the same regular object immediately before publishing.
+    let written=std.sys.Fs.stat_fd(fd)?
+    if written.kind!=.File || std.sys.Fs.stat_os(temp_path)?!=written {fail MergeError.Changed}
+    // The kernel rejects any existing destination, even a symlink or hard
+    // link. No check-then-rename replacement and no deletion of prior output.
+    std.sys.Fs.link_os(temp_path,std.path.OsPath.from_str(output))?
+    // Publication happened: cleanup or directory-sync failure must be
+    // reported as a published warning rather than an unpublished failure.
+    let cleaned:Option<()>=try std.sys.Fs.remove_os(temp_path)
+    let synced:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+    MergeResult {path:output.clone(),bytes:p.header.len()+p.payload,tensors:r.total_tensors,sha256:expected,durable:synced.is_some(),temp_clean:cleaned.is_some()}
+}
+
+priv fn refused(reason:str)->u8 needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"refused\",\"error\":${std.json.encode(reason)}}\n")?
+    2
+}
+
+pub fn run(input:str,output:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let r=try {merge(input,output)?} catch {
+        std.sys.IoError {kind,..}=>return refused("filesystem-$kind")?
+        MergeError.BigEndian=>return refused("big-endian-merge-not-supported")?
+        MergeError.OutputName=>return refused("invalid-output-name")?
+        MergeError.OutputExists=>return refused("output-exists")?
+        MergeError.PrivateParent=>return refused("output-parent-must-be-nonshared-directory")?
+        MergeError.Changed=>return refused("source-or-destination-changed")?
+        MergeError.HeaderBudget=>return refused("output-header-budget")?
+        MergeError.Overflow=>return refused("size-overflow")?
+        MergeError.VerifyFailed=>return refused("output-readback-verification-failed")?
+        altra.split_inspect.SplitError.Filename=>return refused("invalid-shard-filename")?
+        altra.split_inspect.SplitError.Header=>return refused("invalid-shard-header")?
+        altra.split_inspect.SplitError.Manifest=>return refused("invalid-shard-manifest")?
+        altra.split_inspect.SplitError.ConflictingMetadata=>return refused("conflicting-shard-metadata")?
+        altra.split_inspect.SplitError.DuplicateTensor=>return refused("duplicate-shard-tensor")?
+        altra.split_inspect.SplitError.DuplicateFile=>return refused("duplicate-shard-file")?
+        altra.split_inspect.SplitError.TotalTensors=>return refused("shard-tensor-count")?
+        altra.split_inspect.SplitError.Budget=>return refused("shard-inspection-budget")?
+        altra.split_inspect.SplitError.Overflow=>return refused("shard-size-overflow")?
+        altra.split_inspect.SplitError.Changed=>return refused("shard-changed")?
+        altra.split_inspect.SplitError.NotRegular=>return refused("shard-not-regular-file")?
+    }
+    let status=if r.durable && r.temp_clean {"published"}else{"published-with-warning"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":${std.json.encode(status)},\"path\":${std.json.encode(r.path)},\"bytes\":${r.bytes},\"tensor_count\":${r.tensors},\"sha256\":${std.json.encode(r.sha256)},\"directory_synced\":${r.durable},\"temp_clean\":${r.temp_clean},\"generation_admitted\":false}\n")?
+    if r.durable && r.temp_clean {0}else{3}
+}

@@ -1,0 +1,68 @@
+namespace altra.llama_dense_cli
+
+pub fn usage()->str {
+    "llama-run-ids <model.gguf> <context> <steps> <scalar|fast|q8a|q8compat> <raw token IDs...>\nllama-score-ids <model.gguf> <context> <scalar|fast|q8a|q8compat> <raw token IDs...>\nllama-model-probe <model.gguf> <context>"
+}
+priv fn mode(raw:str)->Option<altra.llama_dense.Mode>{
+    match raw {"scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"q8a"=>.Some(.Q8Activation),"q8compat"=>.Some(.Q8Compat),_=>.None}
+}
+priv fn report(p:altra.llama_dense.Program)->str {
+    let d=altra.llama_dense.shape(p)
+    let f=altra.llama_dense.model_fit(p)
+    "{\"schema\":1,\"architecture\":\"llama-dense-reference\",\"sha256\":\"${std.enc.hex_32(altra.llama_dense.model_sha256(p))}\",\"embedding\":${d.embedding},\"ffn\":${d.feed_forward},\"layers\":${d.layers},\"heads\":${d.heads},\"kv_heads\":${d.kv_heads},\"head_dim\":${d.head_dim},\"rotary_dim\":${d.rotary_dim},\"model_context\":${d.context},\"vocab\":${d.vocab},\"eos\":${d.eos},\"tied\":${if altra.llama_dense.weight_tied(p) {"true"}else{"false"}},\"q8_activation_eligible\":${if altra.llama_dense.q8_activation_eligible(p) {"true"}else{"false"}},\"state_reserved_bytes\":${f.state_bytes},\"workspace_reserved_bytes\":${f.workspace_bytes},\"graph_validated\":true,\"weights_all_read\":true,\"numeric_execution_verified\":false}"
+}
+priv fn admit(path:str,capacity:u64)->altra.llama_dense.Program
+    needs {std.sys.Fs,std.sys.Clock} fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError} {
+    let fit=altra.llama_dense.preflight(path,capacity)?
+    let map=altra.session.open(path,3*1024*1024*1024,fit.workspace_bytes)?
+    altra.llama_dense.compile(move map,capacity)?
+}
+pub fn probe(path:str,capacity:u64)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError} {
+    let p=admit(path,capacity)?
+    defer{let closed:Option<()>=try altra.llama_dense.close(move p);if closed.is_none(){std.sys.Stdio.eprintln("Llama mapping close failed.")}}
+    std.sys.Stdio.write_out("${report(p)}\n")?
+    0
+}
+pub fn run(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_only:bool)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals}
+    fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError} {
+    if raw.len()==0 || raw.len()>8192 || capacity==0 || capacity>8192 || steps>8192 ||
+        raw.len()>capacity || (!score_only && (steps==0 || steps-1>capacity-raw.len())){return 2}
+    let .Some(m)=mode(rawmode) else{return 2}
+    let tokens=Vec.with_capacity<u64>(raw.len())
+    for text in raw {
+        let parsed:Option<u64>=try std.num.parse_u64(text)
+        let .Some(id)=parsed else{return 2}
+        if id>=262144{return 2}
+        tokens.push(id)
+    }
+    let w=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move w)}
+    let start=std.sys.Clock.now()
+    let p=admit(path,capacity)?
+    let vocab=altra.llama_dense.shape(p).vocab
+    let eos=altra.llama_dense.shape(p).eos
+    for t in tokens{if t>=vocab{let _:Option<()>=try altra.llama_dense.close(move p);return 2}}
+    std.sys.Stdio.eprintln("Llama reference plan: ${report(p)}; mode=$rawmode")
+    let r=altra.llama_dense.start(move p,m)?
+    defer{let closed:Option<()>=try altra.llama_dense.runtime_close(move r);if closed.is_none(){std.sys.Stdio.eprintln("Llama runtime close failed.")}}
+    let logits=Vec.new<f32>()
+    for t in tokens {
+        if altra.cancel.inspect(w,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"prefill",0)}
+        logits=altra.llama_dense.step(mut r,t)?
+        if altra.cancel.inspect(w,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"prefill",0)}
+    }
+    if score_only {
+        for i in 0..logits.len(){std.sys.Stdio.write_out("$i ${logits[i]}\n")?}
+        return 0
+    }
+    for i in 0..steps {
+        if altra.cancel.inspect(w,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"decode",i)}
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{return 2}
+        std.sys.Stdio.write_out("$next\n")?
+        if next==eos || i+1==steps{break}
+        logits=altra.llama_dense.step(mut r,next)?
+    }
+    0
+}

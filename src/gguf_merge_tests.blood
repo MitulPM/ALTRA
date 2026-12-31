@@ -1,0 +1,131 @@
+namespace altra.gguf_merge
+
+priv fn fixture_field(mut b:std.bytes.Bytes,s:str) {
+    b.push_u64_le(s.len());b.push_str(s)
+}
+
+priv fn fixture_key(mut b:std.bytes.Bytes,s:str,kind:u32) {
+    fixture_field(mut b,s);b.push_u32_le(kind)
+}
+
+// Independent split fixture writer, with distinct packed Q8 rows and
+// metadata on first shard only. Each payload padded to shard-local alignment.
+priv fn sample(index:u16,name:str,fill:u8,count:u32,first:bool)->Vec<u8> {
+    let b=std.bytes.Bytes.new()
+    b.push_str("GGUF");b.push_u32_le(3)
+    b.push_u64_le(if name.is_empty(){0}else{1})
+    b.push_u64_le(if first{6}else{3})
+    fixture_key(mut b,"split.no",2);b.push_u16_le(index)
+    fixture_key(mut b,"split.count",2);b.push_u16_le(2)
+    fixture_key(mut b,"split.tensors.count",5);b.push_u32_le(count)
+    let alignment:u64=if first{64}else{32}
+    if first {
+        fixture_key(mut b,"general.architecture",8);fixture_field(mut b,"llama")
+        fixture_key(mut b,"general.alignment",4);b.push_u32_le(64)
+        fixture_key(mut b,"unrecognized.complete",9)
+        b.push_u32_le(8);b.push_u64_le(2);fixture_field(mut b,"alpha");fixture_field(mut b,"世界")
+    }
+    if !name.is_empty() {
+        fixture_field(mut b,name);b.push_u32_le(1);b.push_u64_le(32);b.push_u32_le(8);b.push_u64_le(0)
+    }
+    while b.len()%alignment!=0 {b.push_byte(0)}
+    if !name.is_empty() {
+        for i in 0..34 {b.push_byte(fill+i.to_u8())}
+        while b.len()%alignment!=0 {b.push_byte(0)}
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "merged file preserves unknown typed metadata, alignment and packed tensors exactly" {
+    provide {std.sys.Host} {
+        let d=std.test.TempDir.with_prefix("altra-merge-test")?
+        defer std.test.TempDir.close_quiet(move d)
+        let a=d.join("model-00001-of-00002.gguf")?
+        let b=d.join("model-00002-of-00002.gguf")?
+        let output=d.join("merged.gguf")?
+        let sa=sample(0,"a",1,2,true)
+        let sb=sample(1,"b",80,2,false)
+        std.sys.Fs.write_durable(a,sa,.Stable)?
+        std.sys.Fs.write_durable(b,sb,.Stable)?
+        let result=merge(b,output)?
+        assert result.durable && result.temp_clean && result.tensors==2
+        let bytes=std.sys.Fs.read(output)?
+        assert bytes.len()==result.bytes
+        assert result.sha256==std.enc.hex_str(std.crypto.sha256(bytes))
+        let .Ok(h)=altra.gguf.inspect(bytes) else {assert false;return}
+        assert h.alignment==64 && h.metadata_count==3
+        assert altra.gguf.metadata_index(h,"split.no").is_none()
+        let .Ok(extra)=altra.gguf.metadata_strings(bytes,h,"unrecognized.complete") else {assert false;return}
+        assert extra[0]=="alpha" && extra[1]=="世界"
+        assert h.tensors[0].name=="a" && h.tensors[1].name=="b"
+        assert h.tensors[0].relative_offset==0 && h.tensors[1].relative_offset==64
+        let .Ok(ha)=altra.gguf.inspect_shard_header(sa,sa.len()) else {assert false;return}
+        let .Ok(hb)=altra.gguf.inspect_shard_header(sb,sb.len()) else {assert false;return}
+        assert bytes[h.tensors[0].offset..h.tensors[0].offset+34]==sa[ha.tensors[0].offset..ha.tensors[0].offset+34]
+        assert bytes[h.tensors[1].offset..h.tensors[1].offset+34]==sb[hb.tensors[0].offset..hb.tensors[0].offset+34]
+        assert std.sys.Fs.read(a)?==sa && std.sys.Fs.read(b)?==sb
+        let entries=std.sys.Fs.list(d.path())?
+        assert entries.len()==3
+    }
+}
+
+priv fn merge_possible(path:str,output:str)->bool needs {std.sys.Fs} {
+    let r:Option<MergeResult>=try merge(path,output)
+    r.is_some()
+}
+
+test "existing, symlink and source destinations refuse without any source or output changes" {
+    provide {std.sys.Host} {
+        let d=std.test.TempDir.with_prefix("altra-merge-noreplace")?
+        defer std.test.TempDir.close_quiet(move d)
+        let a=d.join("model-00001-of-00002.gguf")?
+        let b=d.join("model-00002-of-00002.gguf")?
+        let output=d.join("merged.gguf")?
+        let symlink=d.join("link.gguf")?
+        let sa=sample(0,"a",1,2,true)
+        let sb=sample(1,"b",80,2,false)
+        std.sys.Fs.write_durable(a,sa,.Stable)?
+        std.sys.Fs.write_durable(b,sb,.Stable)?
+        std.sys.Fs.write_durable(output,[99],.Stable)?
+        std.sys.Fs.symlink(output,symlink)?
+        assert !merge_possible(a,output)
+        assert !merge_possible(a,symlink)
+        assert !merge_possible(a,a)
+        assert std.sys.Fs.read(output)?==[99u8]
+        assert std.sys.Fs.read(a)?==sa && std.sys.Fs.read(b)?==sb
+    }
+}
+
+test "missing or mismatched shards refuse and never publish a destination" {
+    provide {std.sys.Host} {
+        let d=std.test.TempDir.with_prefix("altra-merge-invalid")?
+        defer std.test.TempDir.close_quiet(move d)
+        let a=d.join("model-00001-of-00002.gguf")?
+        let b=d.join("model-00002-of-00002.gguf")?
+        let output=d.join("merged.gguf")?
+        std.sys.Fs.write_durable(a,sample(0,"a",1,2,true),.Stable)?
+        assert !merge_possible(a,output)
+        assert !std.sys.Fs.exists(output)?
+        std.sys.Fs.write_durable(b,sample(0,"b",80,2,false),.Stable)?
+        assert !merge_possible(a,output)
+        assert !std.sys.Fs.exists(output)?
+        std.sys.Fs.write_durable(b,sample(1,"a",80,2,false),.Stable)?
+        assert !merge_possible(a,output)
+        assert !std.sys.Fs.exists(output)?
+    }
+}
+
+test "metadata-only first shard merges successfully" {
+    provide {std.sys.Host} {
+        let d=std.test.TempDir.with_prefix("altra-merge-empty")?
+        defer std.test.TempDir.close_quiet(move d)
+        let a=d.join("model-00001-of-00002.gguf")?
+        let b=d.join("model-00002-of-00002.gguf")?
+        let output=d.join("merged.gguf")?
+        std.sys.Fs.write_durable(a,sample(0,"",1,1,true),.Stable)?
+        std.sys.Fs.write_durable(b,sample(1,"b",80,1,false),.Stable)?
+        let result=merge(a,output)?
+        assert result.tensors==1
+        assert altra.gguf.inspect(std.sys.Fs.read(output)?).is_ok()
+    }
+}

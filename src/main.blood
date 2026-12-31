@@ -21,7 +21,7 @@ Usage:
   altra quantize-row <type-code> <values...>
   altra quant-row <model.gguf> <tensor-name> <row-index>
   altra verify-model <local file> <trusted lowercase SHA-256>
-  altra doctor
+  altra doctor [--json [--model <path>]]
   altra plan <model.gguf> <context>
   altra tokenize-model <model.gguf> <prompt>
   altra detokenize <model.gguf> <token IDs...>
@@ -50,6 +50,12 @@ Usage:
   altra inspect-split <first shard.gguf>
   altra verify-split <first shard.gguf>
   altra inspect-safetensors <model.safetensors>
+  altra merge-gguf <any shard> <new output.gguf>
+  altra split-gguf <input.gguf> <new private dir> <max-tensors>
+  altra llama-help
+  altra llama-model-probe <model.gguf> <context>
+  altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
+  altra llama-score-ids <model.gguf> <context> <mode> <IDs...>
   altra moe-run-mode <verified-official-Q8_0-model> <steps> <grouped|grouped-auto|cache|hybrid|hybrid-strict|hybrid-auto> <IDs...>
   altra moe-run-ids <verified-official-Q8_0-model> <steps> <IDs...>
   altra moe-run <verified-official-Q8_0-model> <steps> <prompt>
@@ -575,7 +581,7 @@ priv fn select_vector(data: [u8], header: altra.gguf.ModelHeader, width: u64) ->
     false
 }
 
-pub fn main() -> u8 fails { altra.sampling.SamplingError, std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError, altra.context.ContextError, altra.transfer.TransferError,altra.replay.ReplayError,altra.moe.MoeError,altra.moerun.RunError,altra.expert_runtime.RuntimeError,altra.forecast.ForecastError,altra.gpu.KernelError } {
+pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampling.SamplingError, std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError, altra.lfm.LfmError, altra.context.ContextError, altra.transfer.TransferError,altra.replay.ReplayError,altra.moe.MoeError,altra.moerun.RunError,altra.expert_runtime.RuntimeError,altra.forecast.ForecastError,altra.gpu.KernelError } {
     provide { std.sys.Host, std.tasks.PoolTasks,std.Unsafe,altra.gpu.Loader,altra.gpu.CL } {
         let args = std.os.args()
         if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
@@ -593,6 +599,8 @@ pub fn main() -> u8 fails { altra.sampling.SamplingError, std.sys.IoError, altra
         }
         if (args[0]=="capabilities" || args[0]=="--capabilities") && args.len()==1 {std.sys.Stdio.write_out(altra.unified.capabilities())?;return 0}
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
+        if args[0]=="doctor"&&args.len()==2&&args[1]=="--json"{return altra.doctor_json.run(.None)?}
+        if args[0]=="doctor"&&args.len()==4&&args[1]=="--json"&&args[2]=="--model"{return altra.doctor_json.run(.Some(args[3].clone()))?}
         if args[0]=="doctor" && args.len()==1{std.sys.Stdio.write_out(altra.host.format_profile(altra.host.discover()))?;altra.gpu_probe.run_probe()?;return 0}
         if args[0]=="inspect-gguf" && args.len()==2{return altra.gguf_portable.run(args[1])?}
         if args[0]=="quant-estimate" && args.len()==4{return altra.quant_encode.estimate_cli(args[1],args[2],args[3])?}
@@ -729,6 +737,12 @@ pub fn main() -> u8 fails { altra.sampling.SamplingError, std.sys.IoError, altra
         if args[0]=="inspect-moe" && args.len()==2 {return altra.moe_cli.inspect(args[1],0)?}
         if args[0]=="inspect-moe-header" && args.len()==3 {let n=std.num.parse_u64(args[2]) ?? 0; if n==0{return 2}; return altra.moe_cli.inspect(args[1],n)?}
         if args[0]=="inspect-split" && args.len()==2{return altra.split_inspect.run(args[1],false)?}
+        if args[0]=="merge-gguf" && args.len()==3{return altra.gguf_merge.run(args[1],args[2])?}
+        if args[0]=="split-gguf" && args.len()==4{return altra.gguf_merge.run_split(args[1],args[2],std.num.parse_u64(args[3])??0)?}
+        if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}
+        if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
+        if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
+        if args[0]=="llama-model-probe" && args.len()==3{return altra.llama_dense_cli.probe(args[1],std.num.parse_u64(args[2])??0)?}
         if args[0]=="inspect-safetensors" && args.len()==2{return altra.safetensors.run(args[1])?}
         if args[0]=="verify-split" && args.len()==2{return altra.split_inspect.run(args[1],true)?}
         if args[0] == "inspect" && args.len() == 2 {

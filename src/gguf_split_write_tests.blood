@@ -1,0 +1,73 @@
+namespace altra.gguf_merge
+
+priv fn single_fixture()->Vec<u8> {
+    let b=std.bytes.Bytes.new()
+    b.push_str("GGUF");b.push_u32_le(3);b.push_u64_le(3);b.push_u64_le(3)
+    fixture_key(mut b,"general.alignment",4);b.push_u32_le(64)
+    fixture_key(mut b,"general.architecture",8);fixture_field(mut b,"llama")
+    fixture_key(mut b,"unknown.metadata",8);fixture_field(mut b,"保持")
+    for i in 0..3 {
+        fixture_field(mut b,if i==0{"f32"}else if i==1{"f16"}else{"q8"})
+        b.push_u32_le(1);b.push_u64_le(if i==2{32}else{4})
+        b.push_u32_le(if i==0{0}else if i==1{1}else{8})
+        b.push_u64_le(i*64)
+    }
+    while b.len()%64!=0{b.push_byte(0)}
+    for i in 0..3 {
+        let n:u64=if i==0{16}else if i==1{8}else{34}
+        for j in 0..n {b.push_byte((j+i*40).to_u8())}
+        for _ in n..64 {b.push_byte(0)}
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "native split and merge produce byte-exact mixed-precision round trip" {
+    provide {std.sys.Host} {
+        let d=std.test.TempDir.with_prefix("altra-split-writer")?
+        defer std.test.TempDir.close_quiet(move d)
+        let input=d.join("input.gguf")?
+        let folder=d.join("split")?
+        let merged=d.join("merged.gguf")?
+        let original=single_fixture()
+        std.sys.Fs.write_durable(input,original,.Stable)?
+        let r=split(input,folder,1)?
+        assert r.durable && r.hashes.len()==3 && r.tensors==3
+        assert !std.sys.Fs.exists(std.path.join(folder,".altra-incomplete"))?
+        assert std.sys.Fs.exists(std.path.join(folder,"ALTRA-SPLIT.json"))?
+        let v=altra.split_inspect.inspect_path(r.first_shard,true)?
+        assert v.shards.len()==3 && v.total_tensors==3
+        for i in 0..3 {assert v.shards[i].sha256==.Some(r.hashes[i].clone())}
+        assert v.shards[0].header.alignment==64 && v.shards[1].header.alignment==32
+        let m=merge(r.first_shard,merged)?
+        assert m.durable && m.temp_clean
+        assert std.sys.Fs.read(merged)?==original
+        assert std.sys.Fs.read(input)?==original
+    }
+}
+
+priv fn split_possible(input:str,folder:str,cap:u64)->bool needs {std.sys.Fs} {
+    let r:Option<SplitResult>=try split(input,folder,cap)
+    r.is_some()
+}
+test "invalid partition limits, corrupt input and existing destination fail before overwrite" {
+    provide {std.sys.Host} {
+        let d=std.test.TempDir.with_prefix("altra-split-no-overwrite")?
+        defer std.test.TempDir.close_quiet(move d)
+        let input=d.join("input.gguf")?
+        let bad=d.join("bad.gguf")?
+        let folder=d.join("split")?
+        let original=single_fixture()
+        std.sys.Fs.write_durable(input,original,.Stable)?
+        std.sys.Fs.write_durable(bad,[0,1,2],.Stable)?
+        assert !split_possible(input,folder,0)
+        assert !split_possible(input,folder,3)
+        assert !split_possible(bad,folder,1)
+        assert !std.sys.Fs.exists(folder)?
+        std.sys.Fs.create_dir_mode(folder,448)?
+        let marker=std.path.join(folder,"owned-user-data")
+        std.sys.Fs.write_durable(marker,[19],.Stable)?
+        assert !split_possible(input,folder,1)
+        assert std.sys.Fs.read(marker)?==[19u8]
+        assert std.sys.Fs.read(input)?==original
+    }
+}

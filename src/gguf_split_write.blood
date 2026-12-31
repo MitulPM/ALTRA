@@ -1,0 +1,225 @@
+namespace altra.gguf_merge
+
+// Complementary split writer; output is a brand-new, private directory.
+// Each shard is individually published atomically without replacement. The
+// set is not a single atomic directory transaction: an interrupted split
+// retains .altra-incomplete and any complete shards for explicit recovery.
+priv const SPLIT_MAX:u64=256
+
+pub struct SplitResult {
+    pub directory:str
+    pub first_shard:str
+    pub hashes:Vec<str>
+    pub tensors:u64
+    pub durable:bool
+}
+
+priv struct SourceHeader {
+    h:altra.gguf.ModelHeader
+    prefix:Vec<u8>
+}
+
+priv fn read_source(fd:std.os.Fd,len:u64)->SourceHeader needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    let cap=std.num.min(MAX_HEADER,len)
+    let n=std.num.min(65536,cap)
+    while true {
+        let bytes=std.sys.Fs.read_exact_at(fd,0,n)?
+        let r=altra.gguf.inspect_header(bytes,len)
+        if r is .Err(.Truncated) && n<cap {n=std.num.min(n*2,cap);continue}
+        let .Some(h)=std.Result.ok(move r) else {fail .VerifyFailed}
+        if h.data_offset>len || h.data_offset>MAX_HEADER {fail .HeaderBudget}
+        return SourceHeader {h:move h,prefix:bytes}
+    }
+    fail .VerifyFailed
+}
+
+priv fn marker_record(mut b:std.bytes.Bytes,key:str,code:u32,n:u64) {
+    write_string(mut b,key);b.push_u32_le(code)
+    if code==2 {b.push_u16_le(n.to_u16())}else{b.push_u32_le(n.to_u32())}
+}
+
+priv fn plan_part(source:SourceHeader,index:u64,count:u64,start:u64,end:u64)->WritePlan fails {MergeError} {
+    let h=source.h
+    let alignment=if index==0 {h.alignment}else{32}
+    let metadata_count=3+if index==0 {h.metadata_count}else{0}
+    let header_bytes:u64=24
+    if index==0 {
+        for m in h.metadata {header_bytes=checked_add(header_bytes,checked_add(12+m.key.len(),m.value_len)?)?}
+    }
+    header_bytes=checked_add(header_bytes,12+"split.no".len()+2+12+"split.count".len()+2+12+"split.tensors.count".len()+4)?
+    let relative:u64=0
+    for i in start..end {
+        let t=h.tensors[i]
+        header_bytes=checked_add(header_bytes,24+t.name.len()+t.dims.len()*8)?
+        relative=checked_add(align_up(relative,alignment)?,t.byte_len)?
+    }
+    header_bytes=align_up(header_bytes,alignment)?
+    let payload=align_up(relative,alignment)?
+    if header_bytes>MAX_HEADER {fail .HeaderBudget}
+    let _=checked_add(header_bytes,payload)?
+    let b=std.bytes.Bytes.with_capacity(header_bytes)
+    b.push_str("GGUF");b.push_u32_le(h.version);b.push_u64_le(end-start);b.push_u64_le(metadata_count)
+    if index==0 {
+        for m in h.metadata {
+            write_string(mut b,m.key);b.push_u32_le(m.type_code)
+            if m.value_offset>source.prefix.len() || m.value_len>source.prefix.len()-m.value_offset {fail .VerifyFailed}
+            b.push_bytes(source.prefix[m.value_offset..m.value_offset+m.value_len])
+        }
+    }
+    marker_record(mut b,"split.no",2,index)
+    marker_record(mut b,"split.count",2,count)
+    marker_record(mut b,"split.tensors.count",5,h.tensor_count)
+    relative=0
+    for i in start..end {
+        let t=h.tensors[i]
+        relative=align_up(relative,alignment)?
+        write_string(mut b,t.name);b.push_u32_le(t.dims.len().to_u32())
+        for d in t.dims {b.push_u64_le(d)}
+        b.push_u32_le(t.type_code);b.push_u64_le(relative)
+        relative=checked_add(relative,t.byte_len)?
+    }
+    while b.len()%alignment!=0 {b.push_byte(0)}
+    if b.len()!=header_bytes {fail .VerifyFailed}
+    WritePlan {header:std.bytes.Bytes.into_vec(move b),payload:payload,metadata_count:metadata_count}
+}
+
+priv fn write_part(source_fd:std.os.Fd,h:altra.gguf.ModelHeader,p:WritePlan,path:str,index:u64,count:u64,start:u64,end:u64)->str
+    needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    let temp=std.sys.AtomicFile.create(path,384)?
+    let (temp_path,fd)=std.sys.AtomicFile.into_parts(move temp)
+    errdefer {let _:Option<()>=try std.sys.Fs.remove_os(temp_path)}
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let digest=std.crypto.Sha256.new()
+    write_digest(fd,mut digest,p.header)?
+    let alignment=if index==0 {h.alignment}else{32}
+    let relative:u64=0
+    for i in start..end {
+        let t=h.tensors[i]
+        let next=align_up(relative,alignment)?
+        pad(fd,mut digest,next-relative)?
+        let pos:u64=0
+        while pos<t.byte_len {
+            let n=std.num.min(COPY_CHUNK,t.byte_len-pos)
+            let bytes=std.sys.Fs.read_exact_at(source_fd,t.offset+pos,n)?
+            write_digest(fd,mut digest,bytes)?
+            pos+=n
+        }
+        relative=checked_add(next,t.byte_len)?
+    }
+    if relative>p.payload {fail .VerifyFailed}
+    pad(fd,mut digest,p.payload-relative)?
+    std.sys.Fs.sync(fd,.Stable)?
+    let expected=std.enc.hex_str(digest.finish())
+    let check=std.sys.Fs.open_os(temp_path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move check)}
+    let st=std.sys.Fs.stat_fd(check)?
+    let size=checked_add(p.header.len(),p.payload)?
+    if st.kind!=.File || st.len!=size {fail .VerifyFailed}
+    let prefix=std.sys.Fs.read_exact_at(check,0,p.header.len())?
+    if prefix!=p.header {fail .VerifyFailed}
+    let .Ok(parsed)=altra.gguf.inspect_shard_header(prefix,size) else {fail .VerifyFailed}
+    let .Some(m)=altra.split_inspect.manifest(prefix,parsed) else {fail .VerifyFailed}
+    if m.index!=index || m.count!=count || m.tensors!=h.tensor_count || parsed.tensor_count!=end-start {fail .VerifyFailed}
+    for i in 0..parsed.tensors.len() {
+        let original=h.tensors[start+i]
+        let written=parsed.tensors[i]
+        if original.name!=written.name || original.dims!=written.dims || original.type_code!=written.type_code ||
+            original.byte_len!=written.byte_len {fail .VerifyFailed}
+    }
+    let verify=std.crypto.Sha256.new()
+    let at:u64=0
+    while at<size {
+        let n=std.num.min(COPY_CHUNK,size-at)
+        let bytes=std.sys.Fs.read_exact_at(check,at,n)?
+        verify.update(bytes)
+        at+=n
+    }
+    if std.enc.hex_str(verify.finish())!=expected || std.sys.Fs.stat_fd(check)?!=st || std.sys.Fs.stat_fd(fd)?!=st ||
+        std.sys.Fs.stat_os(temp_path)?!=st {fail .VerifyFailed}
+    std.sys.Fs.link_os(temp_path,std.path.OsPath.from_str(path))?
+    // If cleanup fails, final shard itself is complete; whole-set command
+    // still refuses success and retains incomplete marker for recovery.
+    std.sys.Fs.remove_os(temp_path)?
+    expected
+}
+
+priv fn new_directory(path:str)->str needs {std.sys.Fs} fails {std.sys.IoError,MergeError} {
+    if path.is_empty() || path.len()>4000 || path.ends_with("/") {fail .OutputName}
+    let present=try std.sys.Fs.lstat(path)
+    match present { .Ok(_)=>fail .OutputExists, .Err(e)=>{if e.kind!=.NotFound {fail e}} }
+    let parent=std.path.parent_view(path)??"."
+    let parent_path=if parent.is_empty(){"."}else{parent.to_owned()}
+    let st=std.sys.Fs.lstat(parent_path)?
+    if st.kind!=.Dir || st.mode&18!=0 {fail .PrivateParent}
+    std.sys.Fs.create_dir_mode(path,448)?
+    let created=std.sys.Fs.lstat(path)?
+    if created.kind!=.Dir || created.mode&63!=0 {fail .PrivateParent}
+    parent_path
+}
+
+priv fn durable_new(path:str,data:[u8]) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,384)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    std.sys.Fs.write_all(fd,data)?
+    std.sys.Fs.sync(fd,.Stable)?
+}
+
+pub fn split(input:str,output_dir:str,max_tensors:u64)->SplitResult
+    needs {std.sys.Fs} fails {std.sys.IoError,MergeError,altra.split_inspect.SplitError} {
+    if max_tensors==0 || max_tensors>262144 {fail .OutputName}
+    let fd=std.sys.Fs.open(input,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File {fail .VerifyFailed}
+    let source=read_source(fd,st.len)?
+    let n=source.h.tensor_count
+    let count=(n+max_tensors-1)/max_tensors
+    if count<2 || count>SPLIT_MAX {fail .OutputName}
+    // Complete preflight: all partition header sizes checked before creating
+    // output directory; no copies of weights are retained in the plans.
+    for i in 0..count {
+        let _=plan_part(source,i,count,i*max_tensors,std.num.min(n,(i+1)*max_tensors))?
+    }
+    let parent=new_directory(output_dir)?
+    let marker=std.path.join(output_dir,".altra-incomplete")
+    durable_new(marker,std.bytes.of_str("Interrupted builds are not accepted as complete; preserve the source and use a new directory.\n"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(output_dir))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    let named=altra.split_inspect.SplitName {prefix:std.path.join(output_dir,"model"),index:0,count:count}
+    let hashes:Vec<str>=[]
+    for i in 0..count {
+        ensure_same(input,fd,st)?
+        let start=i*max_tensors
+        let end=std.num.min(n,(i+1)*max_tensors)
+        let p=plan_part(source,i,count,start,end)?
+        let .Some(path)=altra.split_inspect.shard_path(named,i) else {fail .VerifyFailed}
+        hashes.push(write_part(fd,source.h,p,path,i,count,start,end)?)
+    }
+    ensure_same(input,fd,st)?
+    let .Some(first)=altra.split_inspect.shard_path(named,0) else {fail .VerifyFailed}
+    let verified=altra.split_inspect.inspect_path(first,true)?
+    if verified.total_tensors!=n || verified.shards.len()!=hashes.len() {fail .VerifyFailed}
+    for i in 0..count {if verified.shards[i].sha256!=.Some(hashes[i].clone()) {fail .VerifyFailed}}
+    let receipt="{\"schema\":1,\"status\":\"structurally-verified\",\"tensor_count\":${n},\"shards\":["
+    for i in 0..count {
+        if i!=0 {receipt.push(",")}
+        receipt.push("{\"path\":${std.json.encode(verified.shards[i].path)},\"sha256\":${std.json.encode(hashes[i])}}")
+    }
+    receipt.push("],\"generation_admitted\":false}\n")
+    durable_new(std.path.join(output_dir,"ALTRA-SPLIT.json"),std.bytes.of_str(receipt))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(output_dir))?
+    std.sys.Fs.remove(marker)?
+    let sync:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(output_dir))
+    SplitResult {directory:output_dir.clone(),first_shard:first,hashes:move hashes,tensors:n,durable:sync.is_some()}
+}
+
+pub fn run_split(input:str,output_dir:str,max_tensors:u64)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let result:Option<SplitResult>=try split(input,output_dir,max_tensors)
+    let .Some(r)=result else {
+        std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"refused-or-incomplete\",\"warning\":\"Destination is never overwritten. A newly created private directory may retain .altra-incomplete and verified individual shards. Preserve the input and use a new directory for retries.\"}\n")?
+        return 2
+    }
+    let status=if r.durable{"complete"}else{"complete-with-sync-warning"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":${std.json.encode(status)},\"directory\":${std.json.encode(r.directory)},\"first_shard\":${std.json.encode(r.first_shard)},\"shard_count\":${r.hashes.len()},\"tensor_count\":${r.tensors},\"durable\":${r.durable},\"generation_admitted\":false}\n")?
+    if r.durable {0}else{3}
+}

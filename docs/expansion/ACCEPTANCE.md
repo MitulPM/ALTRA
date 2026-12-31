@@ -1,13 +1,13 @@
 # Completeness expansion acceptance ledger
 
-Frozen approved scope: 180 bundles in REQUIREMENTS.md. This first integration-pass ledger counts only complete bundles once all their acceptance evidence is established. Partial includes capabilities inherited from v8 and newly implemented source; it is not an implementation percentage. OPEN means no sufficient evidence recorded, not necessarily no code. Hardware, model and OS qualification remain separate.
+Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass ledger counts only complete bundles once all their acceptance evidence is established. Partial includes capabilities inherited from v8 and newly implemented source; it is not an implementation percentage. OPEN means no sufficient evidence recorded, not necessarily no code. Hardware, model and OS qualification remain separate.
 
 | ID | Status | Current evidence and gap |
 |---|---|---|
 | C01-R1 | PARTIAL | gguf.blood + gguf_portable.blood: v2/v3 LE and v3 BE structural inspection; BE execution refused, v1 migration absent. |
 | C01-R2 | PARTIAL | gguf.blood: bounded metadata/64-bit; nested and full schema breadth remain. |
 | C01-R3 | PARTIAL | gguf.blood, unified.blood: retained metadata and family candidate checks; not generic runtime. |
-| C01-R4 | PARTIAL | split_inspect.blood: actual four-shard checkpoint validated and independently hashed, mixed-endian sets refuse; split inference/recovery remain open. |
+| C01-R4 | PARTIAL | Actual four-shard inspect plus native LE split/merge roundtrip identical TinyStories file; split inference/automatic recovery and >4GiB actual witness remain open. |
 | C01-R5 | PARTIAL | gguf.blood, gguf_tests.blood, split_inspect_tests.blood: defensive structure, spans and snapshot; BE and unknown format cells remain. |
 | C01-R6 | PARTIAL | inspect-gguf detailed JSON metadata/tensors/histogram; inspect-split/verify-split, model-info, quant-formats; unified runtime availability and warnings incomplete. |
 | C02-R1 | PARTIAL | quant_formats.blood row oracle: F32/F16/BF16; integer/F64 execution remains refused. |
@@ -16,12 +16,12 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This first integration-pa
 | C02-R4 | PARTIAL | TQ/Q1/Q2/MX/NVFP4/F8/PTQ row oracle from pinned b13368; fork namespace and actual models remain. |
 | C02-R5 | PARTIAL | Existing exact LFM tensor role checks and row codecs; no general mixed-model/GPU role matrix. |
 | C02-R6 | PARTIAL | Explicit q8a vs fp32, F32 KV default and experimental quant KV; broader compute/cache/backend types remain. |
-| C03-R1 | PARTIAL | unified.blood versioned candidate registry/actual existing model validation; declarative graph and broad architecture registry still open. |
-| C03-R2 | PARTIAL | Existing TinyStories, LFM dense and unqualified full MoE source; broad families not implemented. |
-| C03-R3 | PARTIAL | Existing GQA, RoPE, shortconv, MoE, causal attention; broader primitives not implemented. |
-| C03-R4 | PARTIAL | Existing exact selected LFM/Tiny architecture pathways; broader semantics open. |
+| C03-R1 | PARTIAL | unified candidate registry and metadata-driven Llama dense graph with checked roles/dims/GQA; broad registry and graph families incomplete. |
+| C03-R2 | PARTIAL | TinyStories, dense LFM, experimental real SmolLM/GQA with 4/6 exact comparator cases; full MoE and other families remain. |
+| C03-R3 | PARTIAL | Existing LFM MoE/shortconv/GQA and general dense Llama GQA/RoPE/SwiGLU; broader encoder, sparse/MLA/SSM family coverage incomplete. |
+| C03-R4 | PARTIAL | Exact selected dense/LFM roles plus native Llama tied/explicit output and GQA; broader numerical semantics incomplete. |
 | C03-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C03-R6 | PARTIAL | Exact model provenance and fail-closed supported shape checks; new family intake not complete. |
+| C03-R6 | PARTIAL | Official pinned actual SmolLM experimental intake with retained mismatch; generic source-linked family intake policy incomplete. |
 | C04-R1 | PARTIAL | model-info, verify-model, existing identity; no HF acquisition/catalog/cache. |
 | C04-R2 | PARTIAL | verify-model native trusted digest only; network acquisition/resume/unpack not implemented. |
 | C04-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
@@ -31,7 +31,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This first integration-pa
 | C05-R1 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C05-R2 | PARTIAL | quant_encode scalar row pack and overflow-safe quant-estimate; 9 supported codes, actual official golden byte parity; no whole-model recipes, K/IQ encoding, importance matrix or per-tensor override. |
 | C05-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C05-R4 | PARTIAL | Native split inspection and SHA only; external split tool used for witness, not ALTRA conversion. |
+| C05-R4 | PARTIAL | Native LE split/merge preserved actual TinyStories artifact byte-for-byte and external payload comparison; metadata edit, auxiliary conversions and broader formats remain. |
 | C05-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C05-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C06-R1 | PARTIAL | Existing bounded Tiny tokenizer and specific LFM BPE; general families absent. |
@@ -131,7 +131,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This first integration-pa
 | C21-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C21-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C22-R1 | PARTIAL | existing pinned benchmark matrix and local internal ablations; full competitive hardware tests open. |
-| C22-R2 | PARTIAL | scoring.blood teacher-forced scores/rank/perplexity; full logits export/quality baseline still open. |
+| C22-R2 | PARTIAL | Native score teacher-forced rank/probability/PPL and Llama score IDs; full logit export and per-layer oracle broader comparisons incomplete. |
 | C22-R3 | PARTIAL | Native perplexity over explicit IDs; KLD/representative tasks/model quality suite incomplete. |
 | C22-R4 | PARTIAL | Existing phase/telemetry/transfer and power unknown semantics; real hardware/concurrency not qualified. |
 | C22-R5 | PARTIAL | Frozen comparator manifest exact raw token IDs and reproducibility; representative dataset/version coverage incomplete. |
@@ -142,12 +142,12 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This first integration-pa
 | C23-R4 | PARTIAL | Existing strict refusal/cancellation/recovery and native hash; physical device loss/restart gates open. |
 | C23-R5 | PARTIAL | Read-only nofollow source, owner-scoped local checkpoints; no full platform sandboxing. |
 | C23-R6 | PARTIAL | existing local privacy and limits; full cross-platform/security qualification incomplete. |
-| C24-R1 | PARTIAL | existing telemetry, profile/doctor read-only, real model rows; full metrics API absent. |
+| C24-R1 | PARTIAL | Native doctor JSON redacts paths/prompts, actual build/model fingerprint, host/CPU/pressure/driver observations; full active execution config and backend identities not complete. |
 | C24-R2 | PARTIAL | existing phase timing and host counters; physical GPU sensors unavailable. |
 | C24-R3 | PARTIAL | Native health/ready and capability endpoints with serial request bounds; no IDs, queue latency/Prometheus or broad metrics. |
 | C24-R4 | PARTIAL | existing explicit unknown and driver enumeration; broad error codes/diagnostics incomplete. |
 | C24-R5 | PARTIAL | existing exact identity/qualification; full profiling/multi-OS validation incomplete. |
-| C24-R6 | PARTIAL | existing private local diagnostic boundaries; opt-in structured export and full integration incomplete. |
+| C24-R6 | PARTIAL | Native doctor JSON and CLI memory/phase/status, explicit no physical GPU; UI and complete decision explanations open. |
 | C25-R1 | PARTIAL | existing Linux reproducible package archive from same binary; other artifacts incomplete. |
 | C25-R2 | PARTIAL | existing Linux build toolchain pinned; Windows/macOS packages absent. |
 | C25-R3 | PARTIAL | Only Linux local package; no platform manager or OCI acceptance. |

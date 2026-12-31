@@ -1,0 +1,15 @@
+# Completeness sprint 02
+
+Baseline: sprint 01 develop `39308c8f10c195dbacff726aa0be73c9b9399c1f`.
+
+- New metadata-driven Llama/GQA dense CPU graph: checked dimensions, tensor roles, RoPE, RMS, SwiGLU, tied/explicit output, packed matvec codec dispatch, private paged KV state and bounded reservation. Original TinyStories and LFM reference paths remain unchanged. Commands: `llama-help`, `llama-model-probe`, `llama-run-ids`, `llama-score-ids`.
+- Official HuggingFaceTB SmolLM 135M Q8_0, revision `53066c72a815622e28d006aefbe32df6dd4b1835`, 144,811,552 bytes SHA256 `a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220`: actual 30-layer, 9-query-head/3-KV-head model runs. Independent b13368 frozen observation 4/6 exact each in fast, q8a and q8compat modes; two deterministic Hello mismatches retained. The generic path is **experimental**; no general Llama model compatibility or quality/speed gate claimed. [Strict witness](../evidence/sprint-07-smollm-strict.json) · [q8compat witness](../evidence/sprint-07-smollm-q8compat.json).
+- New native `merge-gguf` and `split-gguf` for supported little-endian containers, validate all shard structure, preserve packed tensor bytes and metadata except split markers; output is exclusive and immutable source is preserved, readback hashes independently verified. Split output is a new private directory; incomplete marker persists until all files verify, not an atomic whole-set publish.
+- Native `doctor --json [--model PATH]` returns redacted observed host identity, current process/runtime build digest, optional model digest, memory/pressure and driver enumeration. Missing sensors and absent device explicit; no model execution or GPU certification.
+- Linux development CI candidate installs hash-pinned BLOOD, compiles and tests native source, downloads digest-pinned small official public fixture for actual CPU raw token, local server, cancellation and installed archive checks. No OS/GPU/model breadth claim; other platforms and physical qualification remain open. CI activation must be verified after pushing the workflow.
+
+No model weights are committed or shipped. Expanded scope remains tracked at the original requirement-bundle granularity; no blanket completion.
+
+## Integrated verification
+
+Native Linux x86_64 candidate binary SHA-256 `1fd8d3b48db0820f678fcfbce7a262b425e890caa8bb3466f1d17e0ad9d93876`. BLOOD check/build and **288/288 native tests** passed. Native doctor JSON verified redacted official-model SHA. Actual TinyStories split → verify → merge matched original bytes exactly; repeated merge destination refused exit 2, unchanged original. Independent pinned llama.cpp also merged ALTRA shards; all packed payloads matched its output, with trailing-one rank normalization difference in external headers. Integrated Llama path ran TinyStories exact held-out output and the real SmolLM code prompt [260,3673,18,731]; retained Hello [11265,30,824,4253] versus comparator [11265,30,824,31], and actual logits score printed. No speed or full-matrix acceptance asserted.
