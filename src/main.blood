@@ -198,6 +198,7 @@ Usage:
   altra qwen-tool-batch-retry-result <model> <sha> <request> <receipt> <receipt-sha> <results> <context> <mode> <retry:call_id> <steps> <retry-receipt> <retry-sha> <retry-results>
   altra qwen3-template <official Qwen3 Q8_0.gguf> <sha256> <request.json>
   altra qwen3-reasoning <official Qwen3 Q8_0.gguf> <sha256> <request.json> <context> <max-tokens>
+  altra qwen3-reasoning-avx2 <exact Qwen3 Q8_0.gguf> <sha256> <request.json> 512 <max-tokens>  # explicit comparator arithmetic candidate
   altra qwen-tool-constrained <model.gguf> <sha256> <finite-request.json> <context> <scalar|fast|q8a|q8zen4>
   altra qwen-tool-result <model.gguf> <sha256> <finite-request.json> <call-receipt.json> <receipt-sha256> <client-result.json> <context> <scalar|fast|q8a|q8zen4> <steps>
   altra smol-chat-tokenize <model.gguf> <generate|complete> <role> <text>...
@@ -319,6 +320,7 @@ Usage:
   altra requantize-gguf <absolute input> <new absolute output> <expected SHA> <type-code> allow-lossy <all-linear|exact tensors...>
   altra llama-help
   altra lfm-role-audit <official-model.gguf> <trusted SHA>
+  altra moe-role-audit <official-model.gguf> <trusted SHA>
   altra llama-role-audit <model.gguf> <trusted SHA> <context>
   altra numerical-generate <exact-Tiny> <sha> <context> <steps> <strict|bounded> <scalar|fast|q8a> <K:f32|f16|bf16> <V:f32|f16|bf16> <off|manual|auto> <logit-error-micro> <KV-error-micro> <IDs...>
   altra generate --spec-type off|lookup|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32 --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
@@ -388,6 +390,7 @@ Usage:
   altra lfm-speculate <model> <steps> <off|fixed|adaptive> <depth (0..8)> <prompt IDs...>
   altra lfm-batched <LFM model> <steps> <chunk (0=auto,1..128)> <scalar|fast> <prompt IDs...>
   altra lfm-context <LFM model> <steps> <prompt token IDs...>
+  altra lfm-context-range <exact dense model> <SHA> <RAM-cap-bytes> <deadline-ms> <IDs 1..128>
   altra lfm-tokenize <LFM2.5-2.6B Q8_0.gguf> <Unicode prompt>
   altra lfm-run-fast <LFM2.5-2.6B Q8_0.gguf> <steps> <Unicode prompt>
   altra lfm-run-auto <LFM2.5-2.6B Q8_0.gguf> <steps> <Unicode prompt>
@@ -1066,6 +1069,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="qwen-tool-batch-result"&&args.len()==11{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,"","","")?}
         if args[0]=="qwen-tool-batch-retry-result"&&args.len()==14{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,args[11],args[12],args[13])?}
         if args[0]=="qwen3-template"&&args.len()==4{return altra.lfmtokenizer.qwen3_template_command(args[1],args[2],args[3])?}
+        if args[0]=="qwen3-reasoning-avx2"&&args.len()==6{return altra.lfmtokenizer.qwen3_reasoning_avx2_command(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0)?}
         if args[0]=="qwen3-reasoning"&&args.len()==6{return altra.lfmtokenizer.qwen3_reasoning_command(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0)?}
         if args[0]=="qwen-tool-constrained"&&args.len()==6{return altra.lfmtokenizer.qwen_tool_constrained(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5])?}
         if args[0]=="qwen-tool-result"&&args.len()==10{return altra.lfmtokenizer.qwen_tool_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],std.num.parse_u64(args[9])??0)?}
@@ -1351,6 +1355,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="split-gguf" && args.len()==4{return altra.gguf_merge.run_split(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}
         if args[0]=="lfm-role-audit"&&args.len()==3{return altra.lfm.role_audit(args[1],args[2])?}
+        if args[0]=="moe-role-audit"&&args.len()==3{return altra.moerun.role_audit(args[1],args[2])?}
         if args[0]=="llama-role-audit"&&args.len()==4{return altra.llama_dense_cli.role_audit(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="numerical-generate"{return altra.llama_dense.numerical_policy(args[1..args.len()])?}
         if args[0]=="tiny-draft-convert"&&args.len()==4{return altra.separate_draft.convert_run(args[1],args[2],args[3])?}
@@ -1394,6 +1399,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0] == "lfm-trace" && args.len() >= 4 {return lfm_trace(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])?}
         if args[0]=="checkpoint-list"||args[0]=="checkpoint-erase"||args[0]=="checkpoint-retain"{return altra.context.retention_command(args[0],args[1..args.len()])?}
         if args[0]=="lfm-checkpoint-save"||args[0]=="lfm-checkpoint-rollback" || args[0]=="lfm-checkpoint-resume" || args[0]=="lfm-checkpoint-resume-batched" {return altra.context_cli.run(args[0],args[1..args.len()])?}
+        if args[0]=="lfm-context-range"&&args.len()>=6{return altra.lfm.dense_context_range_run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()])?}
         if args[0] == "lfm-context" && args.len() >= 4 { return lfm_context(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])? }
         if altra.cli_help.command_help(help_text(),args[0]).is_some(){std.sys.Stdio.eprintln("Invalid arguments. Run altra COMMAND --help for usage and defaults.")}
         else{std.sys.Stdio.eprintln("Unknown command. Run altra --help for valid commands.")}

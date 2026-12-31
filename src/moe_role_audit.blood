@@ -1,0 +1,113 @@
+namespace altra.moerun
+
+// Exact admitted full official MoE CPU descriptor audit. Expert offsets are
+// taken from the SAME selected_spans used by actual routed execution. Neither
+// a filename nor sparse header can satisfy the full retained FD digest gate.
+priv fn audit_role(name:str)->str{
+    if name=="token_embd.weight"{return "tied-embedding-output"}
+    if name=="token_embd_norm.weight"{return "output-normalization"}
+    if name.ends_with(".attn_q_norm.weight")||name.ends_with(".attn_k_norm.weight"){return "attention-head-normalization"}
+    if name.ends_with(".attn_norm.weight")||name.ends_with(".ffn_norm.weight"){return "layer-normalization"}
+    if name.ends_with(".shortconv.conv.weight"){return "recurrent-convolution-taps"}
+    if name.ends_with(".shortconv.in_proj.weight"){return "recurrent-input-projection"}
+    if name.ends_with(".shortconv.out_proj.weight"){return "recurrent-output-projection"}
+    if name.ends_with(".attn_q.weight")||name.ends_with(".attn_k.weight")||name.ends_with(".attn_v.weight")||name.ends_with(".attn_output.weight"){return "attention-projection"}
+    if name.ends_with(".ffn_gate.weight")||name.ends_with(".ffn_up.weight")||name.ends_with(".ffn_down.weight"){return "dense-leading-feedforward-projection"}
+    if name.ends_with(".ffn_gate_inp.weight"){return "expert-router-matrix"}
+    if name.ends_with(".exp_probs_b.bias"){return "expert-routing-score-bias"}
+    if name.ends_with(".ffn_gate_exps.weight"){return "expert-gate-projection"}
+    if name.ends_with(".ffn_down_exps.weight"){return "expert-down-projection"}
+    if name.ends_with(".ffn_up_exps.weight"){return "expert-up-projection"}
+    ""
+}
+priv fn expert_index(role:str)->Option<u64>{
+    if role=="expert-gate-projection"{return .Some(0)}
+    if role=="expert-down-projection"{return .Some(1)}
+    if role=="expert-up-projection"{return .Some(2)}
+    .None
+}
+priv fn decoded_sha(values:[f32])->Option<str>{
+    let wire=std.bytes.Bytes.with_capacity(values.len()*4)
+    for x in values{if !std.f32.is_finite(x){return .None};wire.push_u32_le(if x==0.0{0}else{std.f32.to_bits(x)})}
+    .Some(std.enc.hex_str(std.crypto.sha256(wire.view_of())))
+}
+priv fn cpu_row_proof(code:u32,packed:[u8],cols:u64)->Option<str> fails {altra.cpu.CpuError}{
+    let .Some(layout)=altra.quant_formats.layout(code) else{return .None}
+    let .Some(stride)=altra.quant_formats.row_bytes(code,cols) else{return .None}
+    if packed.len()!=stride||cols==0||cols>32768||(code!=0&&code!=8){return .None}
+    let values=Vec.filled<f32>(cols,0.0);altra.cpu.decode_gguf_row(code,packed,mut values)?
+    let blocks=Vec.filled<f32>(cols,0.0)
+    for b in 0..cols/layout.elements{let at=b*layout.bytes;altra.quant_formats.decode_block(code,packed[at..at+layout.bytes],mut blocks[b*layout.elements..(b+1)*layout.elements])?}
+    let .Some(v)=decoded_sha(values) else{return .None}
+    if decoded_sha(blocks)!=.Some(v.clone()){return .None}
+    if code==8{
+        let scales=Vec.new<u8>();let payload=Vec.new<u8>();let repacked=Vec.new<u8>()
+        for b in 0..cols/32{let at=b*34;scales.push(packed[at]);scales.push(packed[at+1]);for x in packed[at+2..at+34]{payload.push(x)}}
+        for b in 0..cols/32{repacked.push(scales[b*2]);repacked.push(scales[b*2+1]);for x in payload[b*32..(b+1)*32]{repacked.push(x)}}
+        if repacked!=packed{return .None}
+    }
+    .Some(move v)
+}
+pub fn role_audit(path:str,sha:str)->u8 needs {std.sys.Fs,std.sys.Stdio}
+ fails {std.sys.IoError,RunError,altra.moe.MoeError,altra.cpu.CpuError}{
+    if sha!=official_sha(){return 2}
+    let verified:Option<Program>=try open_verified(path,16*1024*1024)
+    let .Some(p)=move verified else{return 2};defer{close(move p)}
+    if !program_unchanged(p,path)||p.header.tensor_count!=256||p.graph.output.offset!=p.graph.embed.offset||p.graph.profile.moe.experts!=32{return 2}
+    let out="{\"schema\":1,\"kind\":\"native-official-moe-role-audit\",\"model_sha256\":\"$sha\",\"tensor_count\":256,\"tied_embedding_output\":true,\"routed_layers\":22,\"dense_leading_layers\":2,\"attention_layers\":6,\"recurrent_layers\":18,\"experts_per_layer\":32,\"backend\":\"cpu\",\"physical_backend_equivalence\":false,\"tensor_rows\":["
+    let sampled:u64=0;let expert_planes:u64=0
+    for i in 0..p.header.tensors.len(){
+        let t=p.header.tensors[i];let role=audit_role(t.name)
+        if role==""||t.dims.len()==0||t.dims.len()>3||t.type_code!=0&&t.type_code!=8{return 2}
+        let cols=t.dims[0];let rows=if t.dims.len()>=2{t.dims[1]}else{1u64}
+        let experts=if t.dims.len()==3{t.dims[2]}else{1u64}
+        let expert_role=expert_index(role)
+        if (experts>1)!=expert_role.is_some()||experts>1&&(experts!=32||t.type_code!=8){return 2}
+        let .Some(layout)=altra.quant_formats.layout(t.type_code) else{return 2}
+        let .Some(stride)=altra.quant_formats.row_bytes(t.type_code,cols) else{return 2}
+        if cols==0||rows==0||cols>32768||rows>65536||experts==0||t.byte_len!=stride*rows*experts||t.offset>p.observed.len||t.byte_len>p.observed.len-t.offset{return 2}
+        let plane=stride*rows
+        if i>0{out.push(",")}
+        out.push("{\"name\":${std.json.encode(t.name)},\"role\":${std.json.encode(role)},\"type_code\":${t.type_code},\"raw_rank\":${t.dims.len()},\"logical_cols\":$cols,\"rows_per_expert\":$rows,\"expert_count\":$experts,\"block_elements\":${layout.elements},\"block_bytes\":${layout.bytes},\"packed_row_bytes\":$stride,\"tensor_payload_bytes\":${t.byte_len},\"rows\":[")
+        for e in 0..experts{
+            let offset=t.offset+e*plane
+            if expert_role is .Some(index){
+                let parts=t.name.split(".")
+                if parts.len()!=3||parts[0]!="blk"{return 2}
+                let layer=std.num.parse_u64(parts[1])??99
+                if layer>=p.graph.layers.len(){return 2}
+                let .M(m)=p.graph.layers[layer].ffn else{return 2}
+                let s=altra.moe.selected_spans(m,e)?[index]
+                if s.offset!=offset||s.bytes!=plane||s.ggml_type!=t.type_code||s.cols!=cols||s.rows!=rows{return 2}
+                expert_planes+=1
+            }
+            for j in 0..(if rows==1{1u64}else{2u64}){
+                let row=if j==0{0u64}else{rows-1}
+                let at=offset+row*stride
+                let packed=std.sys.Fs.read_exact_at(p.fd,at,stride)?
+                let .Some(decoded)=cpu_row_proof(t.type_code,packed,cols)? else{return 2}
+                if e>0||j>0{out.push(",")}
+                out.push("{\"expert\":$e,\"selected_plane_offset\":$offset,\"plane_bytes\":$plane,\"row\":$row,\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(packed)))},\"dual_native_decoded_f32_sha256\":\"$decoded\",\"scale_payload_roundtrip_exact\":true}")
+                sampled+=1
+            }
+        }
+        out.push("]}")
+    }
+    if expert_planes!=22*3*32||!program_unchanged(p,path){return 2}
+    out.push("],\"actual_expert_plane_spans_validated\":$expert_planes,\"actual_rows_decoded\":$sampled,\"all_required_roles_validated\":true,\"source_unchanged\":true,\"inference_run\":false,\"projector_claimed\":false}\n")
+    std.sys.Stdio.write_out(out)?;0
+}
+test "MoE role identities cannot confuse router bias and packed expert projections"{
+    assert audit_role("blk.9.exp_probs_b.bias")=="expert-routing-score-bias"
+    assert expert_index(audit_role("blk.9.ffn_gate_exps.weight"))==.Some(0)
+    assert expert_index(audit_role("blk.9.ffn_down_exps.weight"))==.Some(1)
+    assert expert_index(audit_role("blk.9.ffn_up_exps.weight"))==.Some(2)
+    assert expert_index(audit_role("blk.9.ffn_gate_inp.weight")).is_none()
+    assert audit_role("blk.9.projector.weight")==""
+}
+test "MoE role audit Q8 row scale and signed payload reconstruct exactly"{
+    let bytes=Vec.filled<u8>(34,0);bytes[1]=56;bytes[2]=254;bytes[33]=6
+    let expected=Vec.filled<f32>(32,0.0);expected[0]=-1.0;expected[31]=3.0
+    assert cpu_row_proof(8,bytes,32)?==decoded_sha(expected)
+    assert cpu_row_proof(8,bytes[0..33],32)?.is_none()
+}

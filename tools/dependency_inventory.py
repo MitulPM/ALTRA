@@ -32,6 +32,7 @@ ARTIFACTS = {
     "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip": ("096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b","MIT + upstream third-party notices","compiler"),
     "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz": ("20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83","MIT; comparator distribution notices","reference test only"),
     "https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf": ("2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6","Original tinyllamas MIT; conversion fixture; mutable revision, exact file digest","qualification weight"),
+    "https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf": ("2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6","Original tinyllamas MIT; exact pinned conversion fixture; no bundled weights","qualification weight"),
     "https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF/resolve/e7caca5d835a3901a8e0d63e94009429bafafdfc/LFM2.5-2.6B-Q8_0.gguf": ("1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9","LFM Open License 1.0; no bundled weights","qualification weight"),
     "https://huggingface.co/LiquidAI/LFM2-8B-A1B-GGUF/resolve/145e98524a2ed11d35a45e0080febcee063749b6/LFM2-8B-A1B-Q8_0.gguf": ("3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20","Model redistribution license not qualified; no bundled weights","qualification weight"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf": ("ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e","Apache-2.0","qualification weight"),
@@ -129,6 +130,19 @@ def inventory(root):
     if jinja_lines!=[f"{x['requirement']} --hash=sha256:{x['sha256']}" for x in jinja_pins]:raise ValueError("Review changed Jinja oracle pins")
     jinja_wheels=json.loads((root/"docs/jinja-oracle-wheel-lock.json").read_text())
     if [(x["project"]+"=="+x["version"],x["sha256"]) for x in jinja_wheels]!=[(x["requirement"],x["sha256"]) for x in jinja_pins]:raise ValueError("Jinja wheel metadata mismatch")
+    llamaindex_witness_files={
+        "tests/llamaindex-sdk-requirements.lock":"252a54137ffb1a5d3fe3e9931aa72b132423f5f2580cb1f9f81906230119bd3c",
+        "docs/llamaindex-sdk-wheel-lock.json":"ac7e9ce8412362b2f99a138be053469ef86b2dcba4c895d4dbbfd892c4b279b3",
+        "docs/llamaindex-sdk-host-dependency-versions.json":"ee1ceb8aad6dadf22878464f09007ff524676c7c447e92853d2b4300b582f136",
+    }
+    for path,digest in llamaindex_witness_files.items():
+        if hashlib.sha256((root/path).read_bytes()).hexdigest()!=digest:raise ValueError("Review changed optional LlamaIndex witness lock: "+path)
+    llamaindex_wheels=json.loads((root/"docs/llamaindex-sdk-wheel-lock.json").read_text())
+    llamaindex_pins=[]
+    for wheel in llamaindex_wheels:
+        if not SHA256.fullmatch(wheel["sha256"]) or not wheel["url"].startswith("https://files.pythonhosted.org/") or wheel["metadata_url"]!=f"https://pypi.org/pypi/{wheel['project']}/{wheel['version']}/json":raise ValueError("LlamaIndex wheel identity")
+        llamaindex_pins.append({"requirement":wheel["project"]+"=="+wheel["version"],"sha256":wheel["sha256"],"license":"optional upstream wheel; no redistribution, release license review pending","scope":"isolated optional actual consumer witness only"})
+    if (root/"tests/llamaindex-sdk-requirements.lock").read_text().splitlines()!=[f"{x['requirement']} --hash=sha256:{x['sha256']}" for x in llamaindex_pins]:raise ValueError("LlamaIndex wheel lock mismatch")
     return {"schema":1,"scope":"repository-declared dependencies, source attribution and direct CI qualification inputs",
             "runtime":{"engine":"BLOOD 0.0.28","native_external_packages":[],
                        "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
@@ -137,6 +151,7 @@ def inventory(root):
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
             "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],"unigram_reference_test_only":[unigram_pin],"jsonschema_test_only":schema_pins,"upstream_sdk_optional_test_only":upstream_sdk_pins,
                      "jinja_oracle_optional_test_only":jinja_pins,"langchain_optional_wheel_pins":langchain_pins,
+                     "llamaindex_optional_wheel_pins":llamaindex_pins,"llamaindex_optional_witness":{"files":llamaindex_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "langchain_optional_witness":{"files":langchain_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "optional_local_signing":"system OpenSSL Ed25519 signature creation only when explicitly provided a private local key; native BLOOD verifies detached signature; no key bundled, no release publishing",
                      "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},

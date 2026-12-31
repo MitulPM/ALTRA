@@ -361,6 +361,8 @@ priv struct State {
     priv identity:[u8;32]
     priv mode:Mode
     priv comparator_swiglu:bool
+    priv comparator_avx2:bool
+    priv avx2_fault_stage:u64
     priv rope_factor:u64
     priv kv:altra.kv.Store
     priv position:u64
@@ -376,7 +378,7 @@ priv fn state_for_precision(g:Graph,identity:[u8;32],capacity:u64,mode:Mode,kt:a
     if (mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4) && !g.q8_only{fail Error.UnsupportedEncoding}
     if mode==.Q8Zen4 && g.dims.head_dim!=64 && !g.qwen3{fail Error.UnsupportedMetadata}
     let store=altra.kv.new_typed(g.dims.layers,g.dims.kv_heads*g.dims.head_dim,capacity,kt,vt)?
-    State{identity:identity,mode:mode,comparator_swiglu:false,rope_factor:g.rope_factor,kv:move store,position:0,capacity:capacity,valid:true}
+    State{identity:identity,mode:mode,comparator_swiglu:false,comparator_avx2:false,avx2_fault_stage:0,rope_factor:g.rope_factor,kv:move store,position:0,capacity:capacity,valid:true}
 }
 priv fn position(s:State)->u64 {s.position}
 priv fn resident_state_bytes(s:State)->u64 {altra.kv.resident_bytes(s.kv)}
@@ -396,6 +398,15 @@ pub fn start_qwen_serial_swiglu(move p:Program)->Runtime needs {std.sys.Fs} fail
     if !p.graph.qwen2||std.enc.hex_32(p.identity)!=qwen_official_sha()||p.capacity>384||p.graph.rope_factor!=1{fail .UnsupportedMetadata}
     let state=state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?
     state.comparator_swiglu=true
+    Runtime{program:move p,state:move state}
+}
+// Explicit AVX2 arithmetic diagnostic, exact pinned Qwen3 CPU only.
+// No mode auto-selection, persisted state or serving integration.
+pub fn start_qwen3_avx2(move p:Program)->Runtime needs {std.sys.Fs} fails {Error,altra.kv.Error}{
+    errdefer {let _:Option<()>=try close(move p)}
+    if !p.graph.qwen3||std.enc.hex_32(p.identity)!=qwen3_official_sha()||p.capacity>512||p.graph.rope_factor!=1{fail .UnsupportedMetadata}
+    let state=state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?
+    state.comparator_avx2=true
     Runtime{program:move p,state:move state}
 }
 // Complete role inventory from an already admitted generic decoder graph;
@@ -439,11 +450,17 @@ pub fn role_audit(p:Program,expected:str)->str needs {std.sys.Fs} fails {Error,a
     out
 }
 pub fn runtime_precision_receipt(r:Runtime,mode:str)->Option<str> needs {std.sys.Fs}{
-    if r.state.comparator_swiglu||!altra.session.unchanged(r.program.model){return .None}
+    if r.state.comparator_swiglu||r.state.comparator_avx2||!altra.session.unchanged(r.program.model){return .None}
     let graph=if r.program.graph.qwen2{"qwen2-decoder"}else if r.program.graph.qwen3{"qwen3-decoder"}else{"llama-decoder"}
     let actual=match r.state.mode{.Scalar=>"scalar",.Fast=>"fast",.Q8Activation=>"q8a",.Q8Compat=>"q8compat",.Q8Zen4=>"q8zen4"}
     if mode!=actual{return .None}
     altra.precision_contract.report(std.enc.hex_32(r.program.identity),r.program.header,graph,actual,altra.kv.key_precision(r.state.kv),altra.kv.value_precision(r.state.kv),1,r.state.rope_factor)
+}
+pub fn avx2_failure_receipt(r:Runtime)->str{
+    let n=r.state.avx2_fault_stage
+    let code=n%100
+    let stage=match code{1=>"pre-attention",2=>"attention-shape",3=>"qk-dot",4=>"attention-softmax",5=>"attention-value-dot",6=>"swiglu-or-down",7=>"final-output",_=>"unlocalized"}
+    "AVX2 explicit candidate failure position=${r.state.position} layer=${n/100} stage=$stage; buffered output withheld."
 }
 pub fn runtime_position(r:Runtime)->u64 {position(r.state)}
 pub fn runtime_state_bytes(r:Runtime)->u64 {resident_state_bytes(r.state)}
@@ -684,6 +701,40 @@ priv fn attention_zen4(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensio
     out
 }
 
+// Exact admitted Qwen3 head width, explicit AVX2/FMA operation order.
+// Native cache remains F32 and all visible positions are preserved.
+priv fn attention_avx2(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions,mut fault:u64)->Vec<f32> fails {Error,altra.kv.Error}{
+    fault=layer*100+2
+    if !qwen3_dimensions(d)||q.len()!=d.heads*d.head_dim||pos>=512||altra.kv.key_precision(store)!=.F32||altra.kv.value_precision(store)!=.F32{fail Error.Shape}
+    let out=Vec.filled<f32>(q.len(),0.0)
+    let scale=1.0/std.f32.sqrt(d.head_dim.to_f32())
+    for h in 0..d.heads{
+        let q0=h*d.head_dim;let k0=(h/(d.heads/d.kv_heads))*d.head_dim
+        let scores=Vec.filled<f32>(pos+1,0.0)
+        for at in 0..pos+1{
+            let key=altra.kv.key(store,layer,at)?
+            if key.len()!=d.kv_heads*d.head_dim{fail Error.Shape}
+            fault=layer*100+3
+            let .Some(dot)=altra.avx2_ref_math.dot(q[q0..q0+d.head_dim],key[k0..k0+d.head_dim]) else{fail Error.NonFinite}
+            scores[at]=dot*scale
+        }
+        fault=layer*100+4
+        let .Some(prob)=altra.avx2_ref_math.softmax_contract(scores) else{fail Error.NonFinite}
+        let row=Vec.filled<f32>(pos+1,0.0)
+        for j in 0..d.head_dim{
+            for at in 0..pos+1{
+                let val=altra.kv.value(store,layer,at)?
+                if val.len()!=d.kv_heads*d.head_dim{fail Error.Shape}
+                row[at]=val[k0+j]
+            }
+            fault=layer*100+5
+            let .Some(v)=altra.avx2_ref_math.padded_dot(prob,row) else{fail Error.NonFinite}
+            out[q0+j]=v
+        }
+    }
+    out
+}
+
 // Actual pinned official Zen4 DSO independently evaluated these fixed
 // 64/256-element dot and five-visible (251 masked) softmax fixtures.
 test "pinned Zen4 FP32 reduction and padded softmax witness" {
@@ -731,6 +782,7 @@ priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token
     let x=embedding(data,g.embedding,token)?
     altra.kv.ensure(mut state.kv,pos)?
     for i in 0..g.layers.len(){
+        if state.comparator_avx2{state.avx2_fault_stage=i*100+1}
         let z=norm(data,g.layers[i].attn_norm,x,g.dims.epsilon,state.mode)?
         let q=multiply(data,g.layers[i].q,z,state.mode)?
         let k=multiply(data,g.layers[i].k,z,state.mode)?
@@ -747,7 +799,7 @@ priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token
         if g.rope_factor!=1{rotate_linear(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if state.mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
         if g.rope_factor!=1{rotate_linear(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if state.mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
         altra.kv.write(mut state.kv,i,pos,k,v)?
-        let a=if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention(q,state.kv,i,pos,g.dims)?}
+        let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention(q,state.kv,i,pos,g.dims)?}
         let ao=multiply(data,g.layers[i].out,a,state.mode)?
         for j in 0..x.len(){x[j]+=ao[j]}
         let zz=norm(data,g.layers[i].ffn_norm,x,g.dims.epsilon,state.mode)?
@@ -755,7 +807,11 @@ priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token
         let up=multiply(data,g.layers[i].up,zz,state.mode)?
         // Match the original frozen scalar order for the historical witness.
         for j in 0..gate.len(){
-            if state.comparator_swiglu{
+            if state.comparator_avx2{
+                state.avx2_fault_stage=i*100+6
+                let .Some(v)=altra.avx2_ref_math.swiglu_contract(gate[j],up[j]) else{fail Error.NonFinite}
+                gate[j]=v
+            }else if state.comparator_swiglu{
                 let .Some(v)=altra.compat_zen4_math.swiglu(gate[j],up[j]) else{fail Error.NonFinite}
                 gate[j]=v
             }else{gate[j]=gate[j]/(1.0+std.f32.exp(-gate[j]))*up[j]}
@@ -777,12 +833,14 @@ priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token
         state.position+=1
         return Vec.new<f32>()
     }
+    if state.comparator_avx2{state.avx2_fault_stage=g.layers.len()*100+7}
     let final=norm(data,g.final_norm,x,g.dims.epsilon,state.mode)?
     let logits=multiply(data,g.output,final,state.mode)?
     for x in logits{if !std.f32.is_finite(x){fail Error.NonFinite}}
     // Only this position is tentative; retries overwrite every current
     // layer slot and never read a future position. Prior committed slots stay.
     state.position+=1
+    if state.comparator_avx2{state.avx2_fault_stage=0}
     logits
 }
 priv fn graph_step_collect(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64])->Vec<f32>
@@ -826,14 +884,14 @@ pub fn step(mut r:Runtime,token:u64)->Vec<f32>
 // prefill policy; no sampling/score path may use this for final logits.
 pub fn step_qwen_prefill(mut r:Runtime,token:u64)
     needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
-    if !qwen_program_unchanged(r.program)||(r.state.mode!=.Q8Zen4&&r.state.mode!=.Q8Compat)||r.state.comparator_swiglu{fail Error.StaleModel}
+    if !qwen_program_unchanged(r.program)||(r.state.mode!=.Q8Zen4&&r.state.mode!=.Q8Compat)||r.state.comparator_swiglu||r.state.comparator_avx2{fail Error.StaleModel}
     let empty=Vec.new<f64>()
     let skipped=graph_step_impl(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,token,mut empty,false)?
     assert skipped.len()==0
     if !altra.session.unchanged(r.program.model){r.state.valid=false;fail Error.StaleModel}
 }
 pub fn qwen_prefill_state_digest(r:Runtime)->Option<str> needs {std.sys.Fs}{
-    if !qwen_program_unchanged(r.program)||r.state.capacity>384||(r.state.mode!=.Q8Zen4&&r.state.mode!=.Q8Compat)||r.state.comparator_swiglu{return .None}
+    if !qwen_program_unchanged(r.program)||r.state.capacity>384||(r.state.mode!=.Q8Zen4&&r.state.mode!=.Q8Compat)||r.state.comparator_swiglu||r.state.comparator_avx2{return .None}
     .Some(altra.kv.raw_payload_digest(r.state.kv))
 }
 // Metadata-only preflight uses the authoritative ordinary single-file parser.
@@ -1127,7 +1185,7 @@ pub fn kv_precision_compare(p:Program,kt:altra.kv.Precision,vt:altra.kv.Precisio
         if n==p.graph.dims.eos||i+1==steps{break}
         if i==0{
             let copy=altra.kv.copy_prefix_as(typed.kv,typed.position,p.capacity,kt,vt)?
-            let cached=State{identity:typed.identity,mode:typed.mode,comparator_swiglu:typed.comparator_swiglu,rope_factor:typed.rope_factor,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
+            let cached=State{identity:typed.identity,mode:typed.mode,comparator_swiglu:typed.comparator_swiglu,comparator_avx2:typed.comparator_avx2,avx2_fault_stage:typed.avx2_fault_stage,rope_factor:typed.rope_factor,kv:copy,position:typed.position,capacity:typed.capacity,valid:true}
             let bad=typed.identity
             bad[0]=bad[0]^1
             let denied:Option<Vec<f32>>=try graph_step(altra.session.view_of(p.model),p.graph,bad,mut cached,n)

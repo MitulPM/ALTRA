@@ -1,0 +1,7 @@
+# Exact official MoE CPU role and expert-plane audit
+
+`altra moe-role-audit MODEL.gguf 3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20` independently admits the complete 8,868,428,480-byte official LFM2-8B-A1B Q8_0 checkpoint via the existing streamed graph compiler and retained-FD full SHA. All 256 roles include two dense-leading layers, 22 routed layers, router matrices and score bias, attention/recurrent projections and normalization, and tied embedding/output.
+
+Every rank-3 expert weight plane (22 × 3 × 32) is checked against the exact selected-spans implementation used by routed native execution, including actual offset, packed bytes, row and column geometry. First/last rows of every plane, plus each ordinary tensor, are read by bounded FD range and compared via two native CPU decoders. Actual Q8 FP16 scale and signed-byte planes are separated and reconstructed losslessly. The independent Python hosted test parses the raw GGUF table and compares every selected packed row and independently decoded F32 digest, all expert offset geometry, two sparse structurally valid but role-incompatible negative controls, and exact source identity. It never stores a full model clone and never runs inference or claims accelerator equivalence.
+
+This is host-qualified only after the full-model hosted workflow passes. Local tests without that 8.9 GB official artifact are refusal-only. Positive projector/auxiliary role and physical accelerator layout equivalence remain unqualified; C02-R5 is partial.

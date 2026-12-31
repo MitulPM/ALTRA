@@ -1,0 +1,249 @@
+namespace altra.avx2_ref_math
+// Explicit Haswell AVX2/FMA b13368 arithmetic diagnostic. Independently
+// expressed using scalar lane groups to keep the numerical order distinct
+// from host ISA. Source: ggml-cpu/simd-mappings.h, vec.cpp, vec.h at b13368
+// (MIT, exponential approximation adapted from Arm Optimized Routines).
+priv fn fused(a:f32,b:f32,c:f32)->f32{(a.to_f64()*b.to_f64()+c.to_f64()).to_f32()}
+pub fn dot(a:[f32],b:[f32])->Option<f32>{
+    if a.len()==0||a.len()!=b.len()||a.len()>1024{return .None}
+    let acc=Vec.filled<f32>(32,0.0)
+    let full=(a.len()/32)*32
+    for i in 0..full{
+        let j=i%32
+        acc[j]=fused(a[i],b[i],acc[j])
+    }
+    let lane=Vec.filled<f32>(8,0.0)
+    for i in 0..8{lane[i]=(acc[i]+acc[i+16])+(acc[i+8]+acc[i+24])}
+    let t=Vec.filled<f32>(4,0.0)
+    for i in 0..4{t[i]=lane[i]+lane[i+4]}
+    let sum=((t[0]+t[1])+(t[2]+t[3])).to_f64()
+    for i in full..a.len(){sum+=(a[i]*b[i]).to_f64()}
+    let result=sum.to_f32()
+    if !std.f32.is_finite(result){return .None}
+    .Some(result)
+}
+// AVX2's polynomial applies the final fused scale and addition differently
+// from AVX512. Only the bounded normal range is admitted; masks are exact zero.
+pub fn exp_bounded(x:f32)->Option<f32>{
+    if !std.f32.is_finite(x)||std.f32.abs(x)>80.0{return .None}
+    let bias=std.f32.from_bits(0x4b400000)
+    let n=fused(x,std.f32.from_bits(0x3fb8aa3b),bias)-bias
+    let b=fused(-n,std.f32.from_bits(0x35bfbe8e),fused(-n,std.f32.from_bits(0x3f317200),x))
+    let square=b*b
+    let hi=fused(std.f32.from_bits(0x3c072010),b,std.f32.from_bits(0x3d2b9f17))
+    let lo=fused(std.f32.from_bits(0x3e2aaf33),b,std.f32.from_bits(0x3efffedb))
+    let j=fused(fused(hi,square,lo),square,std.f32.from_bits(0x3f7ffff6)*b)
+    let k=std.f32.from_bits(((n.to_i32()+127).to_u32())<<23)
+    let out=fused(j,k,k)
+    if !std.f32.is_finite(out)||out<=0.0{return .None}
+    .Some(out)
+}
+// Explicit independently measured extended Haswell kernel contract. Unlike
+// the original bounded diagnostic, this implements the source scaling
+// branch including genuine positive infinity/subnormal/underflow. The
+// new finite-domain cap is +/-512, covered by actual exported-kernel vectors.
+pub fn exp_contract(x:f32)->Option<f32>{
+    if !std.f32.is_finite(x)||std.f32.abs(x)>512.0{return .None}
+    let bias=std.f32.from_bits(0x4b400000)
+    let z=fused(x,std.f32.from_bits(0x3fb8aa3b),bias)
+    let n=z-bias
+    let b=fused(-n,std.f32.from_bits(0x35bfbe8e),fused(-n,std.f32.from_bits(0x3f317200),x))
+    let square=b*b
+    let hi=fused(std.f32.from_bits(0x3c072010),b,std.f32.from_bits(0x3d2b9f17))
+    let lo=fused(std.f32.from_bits(0x3e2aaf33),b,std.f32.from_bits(0x3efffedb))
+    let j=fused(fused(hi,square,lo),square,std.f32.from_bits(0x3f7ffff6)*b)
+    let e=std.f32.to_bits(z)<<23
+    let k=std.f32.from_bits(((e.to_u64()+0x3f800000)&0xffffffff).to_u32())
+    let out=if std.f32.abs(n)<=126.0{fused(j,k,k)}else{
+        let g:u64=if n<=0.0{0x82000000}else{0}
+        let s1=std.f32.from_bits(((g+0x7f000000)&0xffffffff).to_u32())
+        let s2=std.f32.from_bits(((e.to_u64()+0x100000000-g)&0xffffffff).to_u32())
+        if std.f32.abs(n)>192.0{s1*s1}else{fused(s2,j,s2)*s1}
+    }
+    if (!std.f32.is_finite(out)&&std.f32.to_bits(out)!=0x7f800000)||out<0.0{return .None}
+    .Some(out)
+}
+pub fn swiglu_contract(gate:f32,up:f32)->Option<f32>{
+    if !std.f32.is_finite(up){return .None}
+    let .Some(e)=exp_contract(-gate) else{return .None}
+    let v=(gate/(1.0+e))*up
+    if !std.f32.is_finite(v){return .None}
+    .Some(v)
+}
+pub fn swiglu(gate:f32,up:f32)->Option<f32>{
+    if !std.f32.is_finite(up){return .None}
+    let .Some(e)=exp_bounded(-gate) else{return .None}
+    let v=(gate/(1.0+e))*up
+    if !std.f32.is_finite(v){return .None}
+    .Some(v)
+}
+priv fn reduce8_soft(a:[f32])->f32{
+    let p0=a[0]+a[4];let p1=a[1]+a[5];let p2=a[2]+a[6];let p3=a[3]+a[7]
+    (p0+p2)+(p1+p3)
+}
+// Visible scores, all remaining comparator padded lanes masked to zero.
+// Complete 8-lane groups sum in F32; aggregate in F64. Dot and softmax
+// reductions deliberately differ, as independently audited source says.
+pub fn softmax(scores:[f32])->Option<Vec<f32>>{softmax_policy(scores,false)}
+pub fn softmax_contract(scores:[f32])->Option<Vec<f32>>{softmax_policy(scores,true)}
+priv fn softmax_policy(scores:[f32],extended:bool)->Option<Vec<f32>>{
+    if scores.len()==0||scores.len()>512{return .None}
+    let high=scores[0]
+    for x in scores{if !std.f32.is_finite(x){return .None};high=std.num.max(high,x)}
+    let out=Vec.filled<f32>(scores.len(),0.0);let total:f64=0.0
+    let lanes=Vec.filled<f32>(8,0.0)
+    for block in 0..((scores.len()+7)/8){
+        for j in 0..8{
+            let i=block*8+j
+            if i<scores.len(){let .Some(v)=if extended{exp_contract(scores[i]-high)}else{exp_bounded(scores[i]-high)} else{return .None};out[i]=v;lanes[j]=v}
+            else{lanes[j]=0.0}
+        }
+        total+=reduce8_soft(lanes).to_f64()
+    }
+    if total<=0.0||!std.f64.is_finite(total){return .None}
+    let scale=(1.0/total).to_f32()
+    for i in 0..out.len(){out[i]*=scale}
+    .Some(move out)
+}
+// Attention value dot operates on padded sequences, not an unpadded scalar
+// tail; actual Qwen3 comparator key cache uses zero weights for masked slots.
+pub fn padded_dot(a:[f32],b:[f32])->Option<f32>{
+    if a.len()==0||a.len()!=b.len()||a.len()>512{return .None}
+    let n=((a.len()+31)/32)*32
+    let x=Vec.filled<f32>(n,0.0);let y=Vec.filled<f32>(n,0.0)
+    for i in 0..a.len(){x[i]=a[i];y[i]=b[i]}
+    dot(x,y)
+}
+priv fn logits_sha512(x:[f32])->str{
+    let b=std.bytes.Bytes.with_capacity(512*4)
+    for v in x{b.push_u32_le(std.f32.to_bits(v))}
+    for _ in x.len()..512{b.push_u32_le(0)}
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+
+test "Haswell actual comparator dot and padded masked softmax exact boundary vectors"{
+    let a32=Vec.filled<f32>(32,0.0);let b32=Vec.filled<f32>(32,0.0)
+    for i in 0..32{a32[i]=(((i*31)%257).to_f32()-128.0)/17.0;b32[i]=(((i*13)%193).to_f32()-96.0)/31.0}
+    assert dot(a32,b32)==.Some(std.f32.from_bits(0x408c72a0))
+    let a64=Vec.filled<f32>(64,0.0);let b64=Vec.filled<f32>(64,0.0)
+    for i in 0..64{a64[i]=(((i*31)%257).to_f32()-128.0)/17.0;b64[i]=(((i*13)%193).to_f32()-96.0)/31.0}
+    assert dot(a64,b64)==.Some(std.f32.from_bits(0x40ad99fc))
+    let a128=Vec.filled<f32>(128,0.0);let b128=Vec.filled<f32>(128,0.0)
+    for i in 0..128{a128[i]=(((i*31)%257).to_f32()-128.0)/17.0;b128[i]=(((i*13)%193).to_f32()-96.0)/31.0}
+    assert dot(a128,b128)==.Some(std.f32.from_bits(0x41512f20))
+    let a256=Vec.filled<f32>(256,0.0);let b256=Vec.filled<f32>(256,0.0)
+    for i in 0..256{a256[i]=(((i*31)%257).to_f32()-128.0)/17.0;b256[i]=(((i*13)%193).to_f32()-96.0)/31.0}
+    assert dot(a256,b256)==.Some(std.f32.from_bits(0x426a758d))
+    let a512=Vec.filled<f32>(512,0.0);let b512=Vec.filled<f32>(512,0.0)
+    for i in 0..512{a512[i]=(((i*31)%257).to_f32()-128.0)/17.0;b512[i]=(((i*13)%193).to_f32()-96.0)/31.0}
+    assert dot(a512,b512)==.Some(std.f32.from_bits(0x42437dca))
+    let a513=Vec.filled<f32>(513,0.0);let b513=Vec.filled<f32>(513,0.0)
+    for i in 0..513{a513[i]=(((i*31)%257).to_f32()-128.0)/17.0;b513[i]=(((i*13)%193).to_f32()-96.0)/31.0}
+    assert dot(a513,b513)==.Some(std.f32.from_bits(0x4242796b))
+    let s1=Vec.filled<f32>(1,0.0)
+    for i in 0..1{s1[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p1)=softmax(s1) else{assert false;return}
+    assert logits_sha512(p1)=="c71873f6f3105b15ca6cd4b1db85011b4339558a0e0d912527da8a7011988b40"
+    let s7=Vec.filled<f32>(7,0.0)
+    for i in 0..7{s7[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p7)=softmax(s7) else{assert false;return}
+    assert logits_sha512(p7)=="3adea45709a6222062bd3f2d4db627f77c99826cceaca7b7a665e8904d04025d"
+    let s8=Vec.filled<f32>(8,0.0)
+    for i in 0..8{s8[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p8)=softmax(s8) else{assert false;return}
+    assert logits_sha512(p8)=="317b23b31a123c66245f4909a1d1d87d47e9ff2d0330e9097b71411a9372750b"
+    let s9=Vec.filled<f32>(9,0.0)
+    for i in 0..9{s9[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p9)=softmax(s9) else{assert false;return}
+    assert logits_sha512(p9)=="bdc5f527651cb7aa39b44713768ee524c793dbb5ed7520e36076e190f1f6dbc0"
+    let s16=Vec.filled<f32>(16,0.0)
+    for i in 0..16{s16[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p16)=softmax(s16) else{assert false;return}
+    assert logits_sha512(p16)=="aaa9905c7b11d6af8a8b64728c384d1ec6a1b33911bc9d37e481b8ca44f5be06"
+    let s17=Vec.filled<f32>(17,0.0)
+    for i in 0..17{s17[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p17)=softmax(s17) else{assert false;return}
+    assert logits_sha512(p17)=="c55f5eba865788053759b78f2be09a8804a80971497ede99af672ac52a5b1896"
+    let s31=Vec.filled<f32>(31,0.0)
+    for i in 0..31{s31[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p31)=softmax(s31) else{assert false;return}
+    assert logits_sha512(p31)=="1343a17cfa2d0ff1063b332e4ca472476510124d062a3dbac838219cf68e4913"
+    let s32=Vec.filled<f32>(32,0.0)
+    for i in 0..32{s32[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p32)=softmax(s32) else{assert false;return}
+    assert logits_sha512(p32)=="76a7843bb7d9e56eefe7df3c046a629644c0bae3366051d75d14a72fa30caa07"
+    let s33=Vec.filled<f32>(33,0.0)
+    for i in 0..33{s33[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p33)=softmax(s33) else{assert false;return}
+    assert logits_sha512(p33)=="d251d0e1e273b1d7cdc184d658df4a4a6d37dba5982bea64dcf682cbec7704eb"
+    let s53=Vec.filled<f32>(53,0.0)
+    for i in 0..53{s53[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p53)=softmax(s53) else{assert false;return}
+    assert logits_sha512(p53)=="82eed890afc48e24f55fa5f6e6e23bc3d0522bbe10383b23b9a950fd0f7f239a"
+    let s64=Vec.filled<f32>(64,0.0)
+    for i in 0..64{s64[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p64)=softmax(s64) else{assert false;return}
+    assert logits_sha512(p64)=="45700a17fae2ac13b0a35cf60fa22f82cb9c377b5f039305f247d7904c4b4421"
+    let s65=Vec.filled<f32>(65,0.0)
+    for i in 0..65{s65[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p65)=softmax(s65) else{assert false;return}
+    assert logits_sha512(p65)=="d1ad25902bc44073c9c43fa0f0ac5ebf970987de64dbf4a6153be8a71b78f23f"
+    let s128=Vec.filled<f32>(128,0.0)
+    for i in 0..128{s128[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p128)=softmax(s128) else{assert false;return}
+    assert logits_sha512(p128)=="b96e0391c7330fd66e71c1520cf78335d8ac877edfe8a1948e6029d1c08c5220"
+    let s256=Vec.filled<f32>(256,0.0)
+    for i in 0..256{s256[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p256)=softmax(s256) else{assert false;return}
+    assert logits_sha512(p256)=="780d49422f2690fd4b9b47f914c693b122766a6c754f4fe9dbb6a09abd9a4f8f"
+    let s257=Vec.filled<f32>(257,0.0)
+    for i in 0..257{s257[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p257)=softmax(s257) else{assert false;return}
+    assert logits_sha512(p257)=="615e98f6f7c17882c0dc1884ceaa48efadb6dae691af9a6fb5cdbb78f6e95ab9"
+    let s383=Vec.filled<f32>(383,0.0)
+    for i in 0..383{s383[i]=(((i*73)%213).to_f32()-106.0)/11.0}
+    let .Some(p383)=softmax(s383) else{assert false;return}
+    assert logits_sha512(p383)=="bd805735834e3e998922352457d59d5a020f1ff9906431c6fbc1bfcf4cc9c4a2"
+    assert softmax([0.0f32,-81.0]).is_none()&&dot([],[]).is_none()&&exp_bounded(81.0).is_none()
+}
+test "Haswell actual SiLU exported kernel 3072 values exact"{
+    let bytes=std.bytes.Bytes.with_capacity(3072*4)
+    for i in 0..3072{
+        let x=(((i*71)%677).to_f32()-338.0)/11.0
+        let .Some(y)=swiglu(x,1.0) else{assert false;return}
+        bytes.push_u32_le(std.f32.to_bits(y))
+    }
+    assert std.enc.hex_str(std.crypto.sha256(bytes.view_of()))=="afff2bbc2d0b3cac01ee55d4c2acfa7d0e3b9a30472a65e393cd9ffb87d7283a"
+}
+
+test "Haswell actual extreme exponent and SiLU scaling contract"{
+    assert exp_contract(-512.0f32)==.Some(std.f32.from_bits(0x0))
+    assert exp_contract(-300.0f32)==.Some(std.f32.from_bits(0x0))
+    assert exp_contract(-192.0f32)==.Some(std.f32.from_bits(0x0))
+    assert exp_contract(-145.0f32)==.Some(std.f32.from_bits(0x0))
+    assert exp_contract(-134.0f32)==.Some(std.f32.from_bits(0x0))
+    assert exp_contract(-120.0f32)==.Some(std.f32.from_bits(0x0))
+    assert exp_contract(-112.0f32)==.Some(std.f32.from_bits(0x0))
+    assert exp_contract(-104.0f32)==.Some(std.f32.from_bits(0x0))
+    assert exp_contract(-103.0f32)==.Some(std.f32.from_bits(0x1))
+    assert exp_contract(-102.0f32)==.Some(std.f32.from_bits(0x4))
+    assert exp_contract(-100.0f32)==.Some(std.f32.from_bits(0x1b))
+    assert exp_contract(-96.0f32)==.Some(std.f32.from_bits(0x5a9))
+    assert exp_contract(-90.0f32)==.Some(std.f32.from_bits(0x8ec28))
+    assert exp_contract(-89.0f32)==.Some(std.f32.from_bits(0x1840fc))
+    assert exp_contract(-88.0f32)==.Some(std.f32.from_bits(0x41edc4))
+    assert exp_contract(-87.0f32)==.Some(std.f32.from_bits(0xb33686))
+    assert exp_contract(-85.0f32)==.Some(std.f32.from_bits(0x22586e1))
+    assert exp_contract(-83.0f32)==.Some(std.f32.from_bits(0x398e2ca))
+    assert exp_contract(-81.0f32)==.Some(std.f32.from_bits(0x50d35d6))
+    assert exp_contract(-80.0f32)==.Some(std.f32.from_bits(0x5bfecbc))
+    assert exp_contract(-79.0f32)==.Some(std.f32.from_bits(0x6826d26))
+    assert exp_contract(-37.0f32)==.Some(std.f32.from_bits(0x24c4c239))
+    assert exp_contract(-1.0f32)==.Some(std.f32.from_bits(0x3ebc5ab2))
+    assert exp_contract(0.0f32)==.Some(std.f32.from_bits(0x3f800000))
+    let values=[-512.0f32, -300.0f32, -192.0f32, -145.0f32, -134.0f32, -120.0f32, -112.0f32, -104.0f32, -103.0f32, -102.0f32, -100.0f32, -96.0f32, -90.0f32, -89.0f32, -88.0f32, -87.0f32, -85.0f32, -83.0f32, -81.0f32, -80.0f32, -79.0f32, -37.0f32, -1.0f32, 0.0f32, 1.0f32, 37.0f32, 79.0f32, 80.0f32, 81.0f32, 83.0f32, 85.0f32, 87.0f32, 88.0f32, 89.0f32, 90.0f32, 96.0f32, 100.0f32, 102.0f32, 103.0f32, 104.0f32, 112.0f32, 120.0f32, 134.0f32, 145.0f32, 192.0f32, 300.0f32, 512.0f32]
+    let bytes=std.bytes.Bytes.with_capacity(376*4)
+    for _ in 0..8{for v in values{let .Some(y)=swiglu_contract(v,1.0) else{assert false;return};bytes.push_u32_le(std.f32.to_bits(y))}}
+    assert std.enc.hex_str(std.crypto.sha256(bytes.view_of()))=="5ab17aab77f70485887e82291f645429047f3b0e86b826b68a82072f7be7e34e"
+    assert exp_contract(513.0).is_none()&&exp_bounded(81.0).is_none()
+}

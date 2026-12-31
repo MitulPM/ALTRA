@@ -1,0 +1,143 @@
+namespace altra.lfm
+
+// Diagnostic scope binds the separate frozen serial compat state to exact
+// model and arithmetic. No ordinary checkpoint can resume this wrapper.
+// Authoritative recurrence is conv; conv_scratch is transient workspace,
+// accounted physically but never treated as retained history.
+priv const DENSE_RANGE_SHA:str="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"
+priv const RANGE_MODE:str="compat-zen4-long"
+priv struct DenseRangeState{identity:[u8;32],inner:CompatZen4LongState}
+priv fn dense_range_clone(s:DenseRangeState,identity:[u8;32],mode:str,k:altra.kv.Precision,v:altra.kv.Precision)->DenseRangeState
+ fails {LfmError}{
+    if identity!=s.identity||mode!=RANGE_MODE||k!=.F32||v!=.F32||!s.inner.inner.valid{fail .BadTensor}
+    let c=s.inner.inner.context
+    DenseRangeState{identity:identity,inner:CompatZen4LongState{inner:state_migrate(s.inner.inner,c)?}}
+}
+priv fn dense_range_step(p:CompiledProgram,identity:[u8;32],mut s:DenseRangeState,id:u64,logits:bool)->Vec<f32>
+ needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError}{
+    if identity!=s.identity{fail .BadTensor}
+    step_compat_zen4_long_compiled(p,mut s.inner,id,logits)?
+}
+priv fn dense_range_f32(values:[f32])->str{
+    let h=std.crypto.Sha256.new();let at:u64=0
+    while at<values.len(){
+        let n=std.num.min(values.len()-at,4096);let b=std.bytes.Bytes.with_capacity(n*4)
+        for x in values[at..at+n]{b.push_u32_le(std.f32.to_bits(x))}
+        h.update(b.view_of());at+=n
+    }
+    std.enc.hex_str(h.finish())
+}
+priv fn dense_range_values(s:DenseRangeState)->str{
+    // Includes actual raw allocated K/V pages, position and committed
+    // shortconv slots; arithmetic and model-bound envelope.
+    let b=std.bytes.Bytes.with_capacity(256);b.push_str("ALTRA-LFM-BOUND-RANGE-V1")
+    b.push_str(std.enc.hex_str(s.identity))
+    b.push_str(RANGE_MODE);b.push_u64_le(s.inner.inner.position)
+    b.push_str(altra.kv.raw_payload_digest(s.inner.inner.kv));b.push_str(dense_range_f32(s.inner.inner.conv))
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+priv fn dense_range_selected(pos:u64,cap:u64)->bool{
+    pos==1||pos==15||pos==16||pos==17||pos==31||pos==32||pos==33||pos==63||pos==64||pos==65||pos==cap-1||pos==cap
+}
+priv fn dense_range_num(n:Option<u64>)->str{if n is .Some(v){"$v"}else{"null"}}
+priv fn dense_range_memory(m:altra.telemetry.MemorySample)->str{
+    "{\"monotonic_ns\":${m.monotonic_ns},\"rss_bytes\":${dense_range_num(m.rss_bytes)},\"peak_rss_bytes\":${dense_range_num(m.peak_rss_bytes)},\"pss_bytes\":${dense_range_num(m.pss_bytes)},\"swap_pss_bytes\":${dense_range_num(m.swap_pss_bytes)}}"
+}
+priv fn dense_range_refuse(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Dense context range refused: $reason; no fallback.");2}
+pub fn dense_context_range_run(path:str,sha:str,ram:u64,limit_ms:u64,raw:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+ fails {std.sys.IoError,LfmError,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    let cap=raw.len()
+    if sha!=DENSE_RANGE_SHA||cap==0||cap>128||limit_ms==0||limit_ms>600000{return dense_range_refuse("exact-pinned-dense-serial-context-1-to-128")}
+    let ids=Vec.new<u64>()
+    for t in raw{let .Some(id):Option<u64>=try std.num.parse_u64(t) else{return 2};if id>=128000{return dense_range_refuse("token-id")};ids.push(id)}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return dense_range_refuse("source-stat")}
+    if st.kind!=.File||st.len!=2874779648{return dense_range_refuse("exact-model-size")}
+    let kv_reserve=((cap+15)/16)*8*512*16*8
+    let conv_bytes:u64=30*2*2048*4;let scratch_bytes:u64=30*2048*4
+    let state_bytes=state_payload_bytes(cap)?
+    if state_bytes!=kv_reserve+conv_bytes+scratch_bytes{return dense_range_refuse("state-geometry")}
+    let workspace=256*1024*1024+2*state_bytes+16*1024*1024
+    let total=st.len+workspace+256*1024*1024
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return dense_range_refuse("RAM-cap-before-model-content-io")}
+    let map=altra.session.open(path,st.len,workspace)?
+    let program=program_compile(move map)?;defer{let _:Option<()>=try program_close(move program)}
+    let .Some(identity)=program_digest(program) else{return 2}
+    if std.enc.hex_str(identity)!=sha{return dense_range_refuse("model-identity")}
+    let acc=program_accounting(program)?
+    if acc.mapped_bytes!=st.len||acc.workspace_reserved!=workspace||acc.ledger.ready.host+256*1024*1024!=total{return dense_range_refuse("lease-accounting")}
+    let w=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move w)}
+    let start=std.sys.Clock.now();let deadline=limit_ms*1000000
+    let before=altra.telemetry.memory();let live=before;let live_pair:u64=0
+    let state=DenseRangeState{identity:identity,inner:compat_zen4_long_state_new(cap)?}
+    let last=Vec.new<f32>();let boundaries=Vec.new<u64>();let rows="[";let checks:u64=0;let populated:u64=0
+    for i in 0..ids.len(){
+        if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"dense-context-range",0)}
+        if dense_range_selected(i+1,cap){
+            let prior=dense_range_values(state)
+            let prefix_kv=altra.kv.raw_payload_digest(state.inner.inner.kv)
+            let prefix_rec=dense_range_f32(state.inner.inner.conv)
+            let clone=dense_range_clone(state,identity,RANGE_MODE,.F32,.F32)?
+            if dense_range_values(clone)!=prior{return dense_range_refuse("cloned-authoritative-state")}
+            let bad=identity;bad[0]=bad[0]^1
+            let denied:Option<Vec<f32>>=try dense_range_step(program,bad,mut clone,ids[i],true)
+            let mismatch=(try dense_range_clone(clone,identity,"compat",.F32,.F32)).is_err()&&
+                (try dense_range_clone(clone,identity,RANGE_MODE,.F16,.F32)).is_err()&&
+                (try dense_range_clone(clone,identity,RANGE_MODE,.F32,.BF16)).is_err()&&
+                (try dense_range_clone(clone,bad,RANGE_MODE,.F32,.F32)).is_err()
+            if denied.is_some()||!mismatch||dense_range_values(clone)!=prior||dense_range_values(state)!=prior{return dense_range_refuse("bound-invalidation-mutated")}
+            if i>0{populated+=1}
+            let copied_logits=dense_range_step(program,identity,mut clone,ids[i],true)?
+            if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"dense-context-range-clone",0)}
+            last=dense_range_step(program,identity,mut state,ids[i],true)?
+            let normal_hash=dense_range_values(state);let cached_hash=dense_range_values(clone)
+            let normal_logits=dense_range_f32(last);let cached_logits=dense_range_f32(copied_logits)
+            if normal_hash!=cached_hash||normal_logits!=cached_logits||state.inner.inner.position!=i+1||clone.inner.inner.position!=i+1||
+                altra.kv.raw_payload_digest(state.inner.inner.kv)!=altra.kv.raw_payload_digest(clone.inner.inner.kv)||
+                dense_range_f32(state.inner.inner.conv)!=dense_range_f32(clone.inner.inner.conv){return dense_range_refuse("exact-cached-continuation")}
+            if i+1==cap{
+                live=altra.telemetry.memory()
+                live_pair=state_resident_bytes(state.inner.inner)+state_resident_bytes(clone.inner.inner)
+                if live_pair!=2*state_bytes{return dense_range_refuse("live-state-payload")}
+            }
+            let .Ok(argmax)=altra.model.greedy_argmax(last) else{return dense_range_refuse("logits")}
+            if checks>0{rows.push(",")};checks+=1
+            rows.push("{\"position\":${i+1},\"prefix_position\":$i,\"prefix_authoritative_sha256\":${std.json.encode(prior)},\"prefix_raw_KV_sha256\":${std.json.encode(prefix_kv)},\"prefix_recurrent_sha256\":${std.json.encode(prefix_rec)},\"uninterrupted_authoritative_sha256\":${std.json.encode(normal_hash)},\"cached_authoritative_sha256\":${std.json.encode(cached_hash)},\"uninterrupted_logits_sha256\":${std.json.encode(normal_logits)},\"cached_logits_sha256\":${std.json.encode(cached_logits)},\"uninterrupted_raw_KV_sha256\":${std.json.encode(altra.kv.raw_payload_digest(state.inner.inner.kv))},\"uninterrupted_recurrent_sha256\":${std.json.encode(dense_range_f32(state.inner.inner.conv))},\"cached_raw_KV_sha256\":${std.json.encode(altra.kv.raw_payload_digest(clone.inner.inner.kv))},\"cached_recurrent_sha256\":${std.json.encode(dense_range_f32(clone.inner.inner.conv))},\"argmax\":$argmax,\"wrong_model_dtype_arithmetic_refused_without_mutation\":true,\"populated_prefix\":${i>0}}")
+        }else{let _=dense_range_step(program,identity,mut state,ids[i],false)?}
+        let allocated=altra.kv.allocated_payload_bytes(state.inner.inner.kv)
+        let expected=((i+16)/16)*8*512*16*8
+        if allocated!=expected||altra.kv.resident_bytes(state.inner.inner.kv)!=allocated||
+            state_resident_bytes(state.inner.inner)!=allocated+conv_bytes+scratch_bytes||
+            state.inner.inner.position!=i+1||!program_unchanged(program){return dense_range_refuse("actual-page-state-geometry")}
+        boundaries.push(allocated)
+    }
+    rows.push("]")
+    let final_state=dense_range_values(state);let final_KV=altra.kv.raw_payload_digest(state.inner.inner.kv);let final_conv=dense_range_f32(state.inner.inner.conv)
+    let denied:Option<Vec<f32>>=try dense_range_step(program,identity,mut state,ids[0],true)
+    let shrink=(try state_migrate(state.inner.inner,cap-1)).is_err()
+    if denied.is_some()||!shrink||state.inner.inner.position!=cap||dense_range_values(state)!=final_state||
+        program_digest(program)!=.Some(identity)||!program_unchanged(program){return dense_range_refuse("over-context-or-source-mutation")}
+    if altra.cancel.inspect(w,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"dense-context-range-finish",0)}
+    let after=altra.telemetry.memory()
+    let .Ok(argmax)=altra.model.greedy_argmax(last) else{return 2}
+    let payload="[";for i in 0..boundaries.len(){if i>0{payload.push(",")};payload.push("${boundaries[i]}")};payload.push("]")
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"pinned-dense-recurrent-context-range\",\"artifact_sha256\":${std.json.encode(sha)},\"arithmetic\":${std.json.encode(RANGE_MODE)},\"capacity\":$cap,\"actual_graph_positions\":${state.inner.inner.position},\"actual_KV_page_payload_by_position\":$payload,\"reserved_KV_payload_bytes\":$kv_reserve,\"actual_recurrent_payload_bytes\":$conv_bytes,\"actual_transient_conv_scratch_bytes\":$scratch_bytes,\"actual_state_payload_bytes\":${state_resident_bytes(state.inner.inner)},\"actual_two_live_state_payload_bytes\":$live_pair,\"cache_checks\":$rows,\"cache_boundary_count\":$checks,\"populated_invalidations\":$populated,\"last_raw_KV_sha256\":${std.json.encode(final_KV)},\"last_recurrent_sha256\":${std.json.encode(final_conv)},\"last_authoritative_sha256\":${std.json.encode(final_state)},\"last_logits_sha256\":${std.json.encode(dense_range_f32(last))},\"last_argmax\":$argmax,\"over_capacity_and_shrink_refused_without_mutation\":true,\"state_hash_excludes_transient_conv_scratch\":true,\"workspace_reserved_bytes\":$workspace,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"admitted_total_bytes\":$total,\"observed_process_memory\":{\"scope\":\"whole-process-not-KV-attribution\",\"before_state\":${dense_range_memory(before)},\"both_final_states\":${dense_range_memory(live)},\"after_clone_release\":${dense_range_memory(after)}},\"full_bounded_serial_context_executed\":${cap==128},\"broader_LFM_or_ordinary_default_quality_claimed\":false,\"fallback\":false}\n")?
+    0
+}
+
+test "dense bound range copies raw KV and recurrent authority, never transient scratch or wrong policy"{
+    let s=DenseRangeState{identity:[1u8;32],inner:compat_zen4_long_state_new(17)?}
+    altra.kv.ensure(mut s.inner.inner.kv,0)?
+    let k=Vec.filled<f32>(512,0.25);let v=Vec.filled<f32>(512,0.5)
+    for layer in 0..8{altra.kv.write(mut s.inner.inner.kv,layer,0,k,v)?}
+    s.inner.inner.position=1;s.inner.inner.conv[0]=3.0;s.inner.inner.conv_scratch[0]=9.0
+    let before=dense_range_values(s)
+    let copy=dense_range_clone(s,[1u8;32],RANGE_MODE,.F32,.F32)?
+    assert dense_range_values(copy)==before&&copy.inner.inner.conv_scratch[0]==0.0
+    copy.inner.inner.conv_scratch[0]=7.0;assert dense_range_values(copy)==before
+    copy.inner.inner.conv[0]=4.0;assert dense_range_values(copy)!=before&&dense_range_values(s)==before
+    assert (try dense_range_clone(s,[2u8;32],RANGE_MODE,.F32,.F32)).is_err()
+    assert (try dense_range_clone(s,[1u8;32],"compat",.F32,.F32)).is_err()
+    assert (try dense_range_clone(s,[1u8;32],RANGE_MODE,.F16,.F32)).is_err()
+    assert dense_range_values(s)==before
+}

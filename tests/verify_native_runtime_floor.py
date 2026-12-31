@@ -6,10 +6,12 @@ if arch=="x86_64":
     base="lm fpu cx8 cmov mmx fxsr sse sse2 syscall".split()
     extra="cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2 avx avx2 bmi1 bmi2 f16c fma abm movbe xsave".split()
     opt="aes pclmulqdq sha_ni avx512f avx512dq avx512cd avx512bw avx512vl avx512pf avx512er".split()
+    extended="avx_vnni avx512_vnni avx512_bf16 avx512_fp16 avx512ifma avx512vbmi avx512_vbmi2 avx512_bitalg avx512_vpopcntdq amx_tile amx_int8 amx_bf16 amx_fp16".split()
     gen_policy="x86-64-baseline-visible";opt_policy="x86-64-v3-visible";field="flags"
 else:
     base="fp asimd".split();extra="crc32 atomics asimddp asimdrdm".split()
     opt="aes pmull sha1 sha2 sha3 sve sve2 fphp asimdhp cpuid".split()
+    extended="i8mm bf16 svei8mm svebf16 svef32mm svef64mm sme sme2".split()
     gen_policy="aarch64-default-visible-fp-asimd";opt_policy="armv8.2-a-dotprod-lse-visible-subset";field="Features"
 def independent(ids):
     expected={}
@@ -24,13 +26,13 @@ def independent(ids):
         expected[cpu]=flags
     assert set(expected)==set(ids)
     shared=set.intersection(*expected.values())
-    return [x for x in base+extra+opt if x in shared], [x for x in base if x not in shared], [x for x in base+extra if x not in shared]
+    return [x for x in base+extra+opt if x in shared], [x for x in base if x not in shared], [x for x in base+extra if x not in shared], [x for x in extended if x in shared]
 def check(ids,prefix):
     values=subprocess.check_output([*prefix,str(binary),"doctor","--json"],timeout=30)
     response=json.loads(values)
     assert response["build"]["sha256"]==digest
-    floor=response["runtime_floor"];have,gen,opt=independent(ids)
-    expected={"schema":1,"scope":"linux-allowed-CPU-feature-intersection","available":True,"allowed_cpu_count":len(ids),"observed_features":have,"generic_policy":gen_policy,"optimized_policy":opt_policy,"generic_missing":gen,"optimized_missing":opt,"compiled_profile":None,"binary_execution_qualified":False,"gpu_execution_qualified":False}
+    floor=response["runtime_floor"];have,gen,opt,ext=independent(ids)
+    expected={"schema":1,"scope":"linux-allowed-CPU-feature-intersection","available":True,"allowed_cpu_count":len(ids),"observed_features":have,"kernel_reported_extended_features":ext,"extended_execution_qualified":False,"generic_policy":gen_policy,"optimized_policy":opt_policy,"generic_missing":gen,"optimized_missing":opt,"compiled_profile":None,"binary_execution_qualified":False,"gpu_execution_qualified":False}
     assert floor==expected,(floor,expected)
     assert response["qualification"]["gpu_execution_tested"] is False
     return floor

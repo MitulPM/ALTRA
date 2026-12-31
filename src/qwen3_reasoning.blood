@@ -147,6 +147,17 @@ pub fn qwen3_template_command(path:str,sha:str,request:str)->u8 needs {std.sys.F
 pub fn qwen3_reasoning_command(path:str,sha:str,request:str,context:u64,steps:u64)->u8
  needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}
  fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    qwen3_reasoning_policy(path,sha,request,context,steps,false)?
+}
+pub fn qwen3_reasoning_avx2_command(path:str,sha:str,request:str,context:u64,steps:u64)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if context!=512{return 2}
+    qwen3_reasoning_policy(path,sha,request,context,steps,true)?
+}
+priv fn qwen3_reasoning_policy(path:str,sha:str,request:str,context:u64,steps:u64,avx2:bool)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
     if sha!=altra.llama_dense.qwen3_official_sha()||context==0||context>1024||steps==0||steps>256||steps>=context{return 2}
     let .Some(raw)=finite_file(request,8192) else{return 2};let .Some(r)=qwen3_request(raw) else{return 2}
     if !r.generation{return 2}
@@ -162,11 +173,17 @@ pub fn qwen3_reasoning_command(path:str,sha:str,request:str,context:u64,steps:u6
     if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha||qwen3_render(t2,r)!=.Some(render.clone()){let _:Option<()>=try altra.llama_dense.close(move p);return 2}
     let .Some(ids2):Option<Vec<u64>>=try qwen3_render_ids(t2,render) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
     if ids2!=ids{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
-    let runtime=altra.llama_dense.start(move p,.Q8Zen4)?;defer{let _:Option<()>=try altra.llama_dense.runtime_close(move runtime)}
+    let runtime=if avx2{altra.llama_dense.start_qwen3_avx2(move p)?}else{altra.llama_dense.start(move p,.Q8Zen4)?};defer{let _:Option<()>=try altra.llama_dense.runtime_close(move runtime)}
+    if avx2{std.sys.Stdio.eprintln("Qwen3 explicit q8avx2-ref arithmetic diagnostic; no default promotion or hosted parity claim.")}
     let logits=Vec.new<f32>()
     for id in ids{
         if altra.cancel.inspect(watch,start,180000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"reasoning-prefill",0)}
-        logits=altra.llama_dense.step(mut runtime,id)?
+        if avx2{
+            let .Some(next):Option<Vec<f32>>=try altra.llama_dense.step(mut runtime,id) else{
+                std.sys.Stdio.eprintln(altra.llama_dense.avx2_failure_receipt(runtime));return 2
+            }
+            logits=move next
+        }else{logits=altra.llama_dense.step(mut runtime,id)?}
     }
     let out=Vec.new<u64>()
     for i in 0..steps{
@@ -174,7 +191,12 @@ pub fn qwen3_reasoning_command(path:str,sha:str,request:str,context:u64,steps:u6
         let .Ok(id)=altra.model.greedy_argmax(logits) else{return 2}
         out.push(id)
         if altra.llama_dense.qwen_end(id)||i+1==steps{break}
-        logits=altra.llama_dense.step(mut runtime,id)?
+        if avx2{
+            let .Some(next):Option<Vec<f32>>=try altra.llama_dense.step(mut runtime,id) else{
+                std.sys.Stdio.eprintln(altra.llama_dense.avx2_failure_receipt(runtime));return 2
+            }
+            logits=move next
+        }else{logits=altra.llama_dense.step(mut runtime,id)?}
     }
     if altra.cancel.inspect(watch,start,180000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"reasoning-decode",0)}
     let .Some(channels)=qwen3_channels(t2,out,r.thinking) else{return 2}

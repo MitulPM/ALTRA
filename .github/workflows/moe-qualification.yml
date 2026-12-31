@@ -76,6 +76,12 @@ jobs:
           # Require the full frozen five-pair exact-token gate, not a timing verdict.
           # A missing/failed/mismatched comparison remains a failed qualification.
           python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d.get("status")=="observed" and d["summary"].get("quality_gate_passed") else 2)' "$RUNNER_TEMP/moe-comparator.json"
+      - name: Actual official MoE CPU expert plane and role audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_moe_role_audit.py --binary "$RUNNER_TEMP/altra" \
+            --model "$RUNNER_TEMP/LFM2-8B-A1B-Q8_0.gguf" --output "$RUNNER_TEMP/moe-role-audit.json"
       - name: Actual explicit CPU expert controls with full official model
         shell: bash
         run: |
@@ -91,6 +97,7 @@ jobs:
             ${{ runner.temp }}/moe-tokens.txt
             ${{ runner.temp }}/moe-comparator.json
             ${{ runner.temp }}/moe-expert-controls.json
+            ${{ runner.temp }}/moe-role-audit.json
           if-no-files-found: warn
           retention-days: 7
 # No upload or publication of model weights, no release, no physical GPU claim.

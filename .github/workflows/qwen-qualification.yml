@@ -199,6 +199,7 @@ jobs:
           curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/HuggingFaceTB/smollm-135M-instruct-v0.2-Q8_0-GGUF/resolve/53066c72a815622e28d006aefbe32df6dd4b1835/smollm-135m-instruct-add-basics-q8_0.gguf' -o "$smol"
           echo "a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220  $smol" | sha256sum -c -
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_native_jinja_subset.py "$bin" "$model" "$smol" "$tiny"
+          "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_jinja_fuzz.py "$bin" "$smol"
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_assistant_prefix.py "$bin" "$model" "$smol"
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_template_replay.py "$bin" "$server" "$model" --jinja-oracle
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_qwen_http_tools.py "$bin" "$model"
@@ -250,6 +251,11 @@ jobs:
           test "$(stat -c %s "$qwen3")" = 639446688
           echo "$qwen3sha  $qwen3" | sha256sum -c -
           "$bin" verify-model "$qwen3" "$qwen3sha"
+          # Separate explicit matched numerical policy; preserve the historical
+          # automatic-backend comparator gate immediately afterward.
+          python3 tests/verify_qwen3_avx2_candidate.py --binary "$bin" --binary-sha "$(sha256sum "$bin" | cut -d ' ' -f1)" --model "$qwen3" --hosted-negative docs/evidence/sprint-50-hosted-qwen3-reasoning-negative.json --controlled-full docs/evidence/sprint-57-qwen3-backend-full.json --output "$RUNNER_TEMP/qwen3-avx2-matched.json"
+          cat "$RUNNER_TEMP/qwen3-avx2-matched.json"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["qualified_matched_avx2"]' "$RUNNER_TEMP/qwen3-avx2-matched.json"
           python3 tests/verify_qwen3_reasoning.py "$bin" "$server" "$qwen3"
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_qwen3_reasoning_http.py "$bin" "$qwen3"
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_qwen3_multiturn.py --altra "$bin" --model "$qwen3" --output "$RUNNER_TEMP/qwen3-multiturn.json"
