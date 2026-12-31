@@ -64,11 +64,40 @@ jobs:
           printf '%s\n' 263 931 29892 727 471 263 2217 7826 > "$RUNNER_TEMP/expected"
           cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"
           "$bin" host-memory-probe
-      - name: Session and host regression after genuine generation
+      - name: Installed session regression and direct native host tests
         shell: bash
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/altra" host-memory-probe
-          blood test 'altra.session' --engine native
-          blood test 'altra.host' --engine native
-# Model admission/CPU reference only, not full platform coverage or GPU qualification.
+          # The native test compiler retains memory while executing the tests.
+          # On this 7 GiB runner those three tests failed admission even after
+          # real generation passed. Exercise their identical shared proof
+          # functions in the installed executable after compilation has exited;
+          # there is no lowered headroom, injected profile, retry or skip.
+          "$RUNNER_TEMP/altra" host-session-proof | tee "$RUNNER_TEMP/session-proof.json"
+          python3 - "$RUNNER_TEMP/session-proof.json" <<'PYTHON'
+          import json,sys
+          assert json.load(open(sys.argv[1])) == {
+              "schema":1,"mapped_replacement":True,"capacity_refusal_recovery":True,
+              "mapped_dense_ownership":True,"real_native_profile":True
+          }
+          PYTHON
+          # Selecting the whole altra.host namespace also re-runs the three
+          # transitive session proofs inside the compiler process. Select every
+          # direct host test explicitly plus the installed session proof above.
+          export BLOOD_JOBS=1
+          host_tests=(
+            'altra.host.Windows MEMORYSTATUSEX exact DWORD and DWORDLONG gates, commit bound'
+            'altra.host.bounded calibration rejects excessive allocations and zero repeats'
+            'altra.host.cgroup remaining memory bounds and uncertainty'
+            'altra.host.cpu affinity lists reject overlap and malformed ranges'
+            'altra.host.cpu quota distinguishes missing unknown from unlimited'
+            'altra.host.device names match numbered nodes, not control or helper names'
+            'altra.host.energy counter wrap requires qualified continuity and one-wrap evidence'
+            'altra.host.macOS exact page count and byte widths, zero free valid, contradictions rejected'
+            'altra.host.meminfo parsing distinguishes zero missing and malformed'
+            'altra.host.nonmatching native platform APIs are never invoked'
+            'altra.host.unsupported host observer has no fabricated resource capacity or GPU evidence'
+          )
+          blood test "${host_tests[@]}" --engine native | tee "$RUNNER_TEMP/host-tests.txt"
+          grep -E 'picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0' "$RUNNER_TEMP/host-tests.txt"
+# Model admission/CPU reference and specific session/host proofs only; not full platform or GPU qualification.

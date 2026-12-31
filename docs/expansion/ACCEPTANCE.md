@@ -37,9 +37,9 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C06-R1 | PARTIAL | Native Tiny and two exact GPT2/BPE variants (LFM and SmolLM), real reference ID parity; general WordPiece/unigram and arbitrary variants absent. |
 | C06-R2 | PARTIAL | Pinned BOS/EOS/PAD and model/force/omit Smol policy, explicit control token constraints; broader FIM/chat and special token policy incomplete. |
 | C06-R3 | PARTIAL | 116/116 admitted Smol multilingual/whitespace raw ID vectors and 47 byte roundtrips exact, four lossy upstream inputs deliberately refused; prior LFM 127/127, broader variants incomplete. |
-| C06-R4 | PARTIAL | detokenize and byte-safe sampled chunks; general UTF8 streaming not fully qualified. |
-| C06-R5 | PARTIAL | Unified tokenize-model/detokenize; Smol batch/count/explicit policy, LFM chat tokenize; SDK/general templates missing. |
-| C06-R6 | PARTIAL | unified.read_header + header-only tokenization; generic provenance/cache contract incomplete. |
+| C06-R4 | ACCEPTED | Native incremental JSONL detokenize-stream with per-token reversible bytes and complete UTF-8 text, explicit malformed/incomplete terminal error, ordinary raw detokenize and token-count; verified actual pinned Tiny, LFM2.5, SmolLM across split scalars, whitespace/newlines and 12 refusal/count cases each. Other tokenizer families tracked by C06-R1/R3. |
+| C06-R5 | PARTIAL | Unified tokenize-model/detokenize plus native token-count, metadata fingerprint and JSONL stream; Smol explicit policy, LFM chat tokenize; SDK/HTTP/general templates incomplete. |
+| C06-R6 | ACCEPTED | Native tokenizer-info header-only inspection binds exact metadata revision and template SHA; independent actual Tiny/LFM/Smol metadata parsing verifies hashes, mutation tests reject revision reuse; retained context cache full verified model SHA binds tokenizer/template bytes. No model payload-loaded claim. Unsupported tokenizer schemes separately tracked in C06-R1. |
 | C07-R1 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C07-R2 | PARTIAL | Native exact LFM and SmolLM plain system/user/assistant template contracts; tools and broader roles absent. |
 | C07-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
@@ -107,7 +107,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C17-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C17-R6 | PARTIAL | Bounded serial HTTP limits and startup readiness, existing memory admission/recovery; no multi-model graceful drain/restart state. |
 | C18-R1 | PARTIAL | Native seven-export row codec/version/GGUF preflight C ABI v1, caller ownership and transactional outputs; model/context/sampler handles and lifecycle absent. |
-| C18-R2 | PARTIAL | Linux x64/ARM64 native shared and static artifacts, generated C header and foreign consumer; exact Linux shared export allowlist and 80 threaded ctypes codec roundtrips; actual desktop shared/static qualification pending. Model ABI remains separately open. |
+| C18-R2 | PARTIAL | Linux x64/ARM64 native shared and static artifacts, generated C header and foreign consumer; exact Linux shared export allowlist and 80 threaded ctypes codec roundtrips; Mac ARM64 shared/static C and ctypes passed (52920297545); Windows DLL links, but five extra unprefixed runtime aliases violate strict export gate. Model ABI separately open. |
 | C18-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C18-R4 | PARTIAL | ABI row codecs/preflight and capability flags only; no batch inference/tokenizer/embedding/callback API. |
 | C18-R5 | PARTIAL | Version negotiation and small native row library; formal deprecation lifecycle and full SDK absent. |
@@ -130,7 +130,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C21-R4 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C21-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C21-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C22-R1 | PARTIAL | existing pinned benchmark matrix and local internal ablations; full competitive hardware tests open. |
+| C22-R1 | PARTIAL | Pinned benchmark matrix plus actual matched resident HTTP Tiny CPU benchmark and 3-way signed SIMD optimization (15/15 exact); broader model/device/concurrent/sustained phase evidence incomplete. |
 | C22-R2 | PARTIAL | Native score teacher-forced rank/probability/PPL and Llama score IDs; full logit export and per-layer oracle broader comparisons incomplete. |
 | C22-R3 | PARTIAL | Native teacher-forced perplexity and aligned logit KL/MSE/cosine; actual SmolLM full 49152-logit q8zen4 witness max absolute 9e-7, KL 4.065e-14; broader contexts/model and task quality incomplete. |
 | C22-R4 | PARTIAL | Existing phase/telemetry/transfer and power unknown semantics; real hardware/concurrency not qualified. |

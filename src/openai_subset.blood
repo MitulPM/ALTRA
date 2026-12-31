@@ -1,7 +1,7 @@
 namespace altra.openai_subset
 
 // OpenAI wire-format subset only: one pinned local TinyStories model,
-// one raw token-ID prompt, greedy single completion, bounded optional live streaming.
+// one raw token-ID or admitted text prompt, greedy single completion, bounded optional live streaming.
 pub fn model_id()->str {"tinystories-llama-reference"}
 pub fn official_sha()->str {"2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"}
 @derive(Copy,Eq)
@@ -12,6 +12,7 @@ pub enum RequestError {
     ModelRequired
     ModelNotFound
     RawPromptRequired
+    InvalidTextPrompt
     InvalidMaxTokens
     InvalidStream
     GreedyOnly
@@ -19,7 +20,23 @@ pub enum RequestError {
     EchoUnsupported
 }
 pub struct CompletionRequest {pub prompt:Vec<u64>,pub steps:u64,pub stream:bool}
+priv struct ParsedPrompt { ids:Option<Vec<u64>>, text:Option<str>, steps:u64, stream:bool }
 pub fn parse(bytes:[u8])->CompletionRequest fails {RequestError} {
+    let p=parse_policy(bytes,false)?
+    let .Some(prompt)=p.ids else{fail .RawPromptRequired}
+    CompletionRequest{prompt:move prompt,steps:p.steps,stream:p.stream}
+}
+pub fn parse_with_vocab(bytes:[u8],v:altra.tokenizer.Vocabulary)->CompletionRequest fails {RequestError} {
+    let p=parse_policy(bytes,true)?
+    let prompt=if p.ids is .Some(ids){move ids}else{
+        let .Some(text)=p.text else{fail .RawPromptRequired}
+        let .Ok(ids)=try altra.tokenizer.encode(v,text) else{fail .InvalidTextPrompt}
+        if ids.len()==0||ids.len()>altra.local_http.PROMPT_LIMIT{fail .InvalidTextPrompt}
+        move ids
+    }
+    CompletionRequest{prompt:move prompt,steps:p.steps,stream:p.stream}
+}
+priv fn parse_policy(bytes:[u8],allow_text:bool)->ParsedPrompt fails {RequestError} {
     if bytes.len()==0||bytes.len()>altra.local_http.BODY_LIMIT{fail .Malformed}
     let stream=std.json.Cursor.new(bytes)
     let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{fail .Malformed}
@@ -29,6 +46,7 @@ pub fn parse(bytes:[u8])->CompletionRequest fails {RequestError} {
     let seen=Vec.new<str>()
     let model=false
     let ids:Option<Vec<u64>>=.None
+    let text_prompt:Option<str>=.None
     let steps:u64=altra.local_http.GENERATION_LIMIT
     let streaming=false
     while true{
@@ -45,6 +63,13 @@ pub fn parse(bytes:[u8])->CompletionRequest fails {RequestError} {
         } else if key=="prompt" {
             let value=field.value
             let .Ok(array_kind)=try std.json.Cursor.kind(value) else{fail .RawPromptRequired}
+            if array_kind is .Str {
+                if !allow_text{fail .RawPromptRequired}
+                let .Ok(text)=try std.json.Cursor.as_str(value) else{fail .InvalidTextPrompt}
+                if text.len()>1024{fail .InvalidTextPrompt}
+                text_prompt=.Some(move text)
+                continue
+            }
             if !(array_kind is .Array){fail .RawPromptRequired}
             let prompt=Vec.new<u64>()
             while true {
@@ -74,8 +99,8 @@ pub fn parse(bytes:[u8])->CompletionRequest fails {RequestError} {
         } else {fail .UnknownParameter}
     }
     if !model{fail .ModelRequired}
-    let .Some(prompt)=ids else{fail .RawPromptRequired}
-    CompletionRequest{prompt:move prompt,steps,stream:streaming}
+    if ids.is_none()&&text_prompt.is_none(){fail .RawPromptRequired}
+    ParsedPrompt{ids:move ids,text:move text_prompt,steps,stream:streaming}
 }
 pub fn error(status:u64,code:str,message:str,param:Option<str>)->altra.local_http.Reply {
     let typ=if status==401{"authentication_error"}else if status>=500{"server_error"}else{"invalid_request_error"}
@@ -106,6 +131,7 @@ pub fn request_error(e:RequestError)->altra.local_http.Reply {
         .ModelRequired=>error(400,"model_required","Supply the listed model ID.",.Some("model"))
         .ModelNotFound=>error(404,"model_not_found","Requested model is not served by this instance.",.Some("model"))
         .RawPromptRequired=>error(400,"raw_token_prompt_required","prompt must be one nonempty array of 0..31999 integer token IDs (maximum 64).",.Some("prompt"))
+        .InvalidTextPrompt=>error(400,"invalid_text_prompt","Text prompt must tokenize to 1 through 64 tokens and contain at most 1024 UTF-8 bytes.",.Some("prompt"))
         .InvalidMaxTokens=>error(400,"max_tokens_out_of_range","max_tokens must be an integer from 1 through 16.",.Some("max_tokens"))
         .InvalidStream=>error(400,"invalid_stream_parameter","stream must be a Boolean.",.Some("stream"))
         .GreedyOnly=>error(400,"greedy_only","Supported controls: temperature=0, top_p=1, and zero penalties.",.None)

@@ -56,7 +56,8 @@ def event(f):
     return "[DONE]" if text=="[DONE]" else json.loads(text)
 
 def oracle(prompt,steps):
-    ids=list(map(int,subprocess.check_output([binary,"run-ids",model,str(steps),*map(str,prompt)],timeout=30).split()))
+    prompt_ids=list(map(int,subprocess.check_output([binary,"tokenize",model,prompt],timeout=30).split())) if isinstance(prompt,str) else prompt
+    ids=list(map(int,subprocess.check_output([binary,"run-ids",model,str(steps),*map(str,prompt_ids)],timeout=30).split()))
     text=subprocess.check_output([binary,"detokenize",model,*map(str,ids)],timeout=30).decode("utf-8")
     return ids,text
 
@@ -108,7 +109,7 @@ def records(stderr):
     return result
 
 prompt=[1,9038,2501]
-p,port=start(model,3)
+p,port=start(model,4)
 try:
     generated,events,finish,gap=normal(port,prompt,16)
     assert events>=2 and generated==16
@@ -119,10 +120,13 @@ try:
     finally:
         f.close();sock.close()
     health(port)
+    text_result=normal(port,"Once upon",8)
+    assert text_result[0]==8
     out,err=p.communicate(timeout=15)
     assert p.returncode==0 and out==b"" and env["ALTRA_HTTP_TOKEN"].encode() not in err
-    result=records(err);assert len(result)==2,result
-    a,b=result
+    result=records(err);assert len(result)==3,result
+    a,b,c=result
+    assert c["complete"]=="true" and int(c["generated"])==8
     assert a["complete"]=="true" and a["result"]==finish
     assert int(a["generated"])==generated and int(a["text_events"])==events
     assert 0<int(a["first_data_written_ns"])<int(a["last_generated_ns"]),a

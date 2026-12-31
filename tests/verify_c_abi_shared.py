@@ -21,7 +21,7 @@ def bind(lib, name, result, args):
     fn.restype, fn.argtypes = result, args
     return fn
 
-def check_exports(path):
+def check_exports(path,observe_windows_aliases=False):
     expected = {"altra_abi_version_v1","altra_engine_version_v1","altra_codec_flags_v1",
                 "altra_row_bytes_v1","altra_decode_row_v1","altra_encode_row_v1",
                 "altra_gguf_preflight_v1","altra_v1_thread_enter","altra_v1_thread_leave",
@@ -38,12 +38,15 @@ def check_exports(path):
         symbols={line.split()[-1] for line in output.splitlines() if len(line.split())==3}
     else:
         raise ValueError(f"Unqualified export inspector for {system}")
-    if symbols != expected:
-        raise AssertionError(f"ABI exports differ: missing={expected-symbols}, unexpected={symbols-expected}")
-    return sorted(symbols)
+    unexpected=symbols-expected
+    known_windows_aliases={"blood_last_trap_code","blood_cdylib_last_trap","blood_thread_leave","blood_last_trap_msg","blood_thread_enter"}
+    exact=symbols==expected
+    if not exact and not (observe_windows_aliases and system=="Windows" and not expected-symbols and unexpected==known_windows_aliases):
+        raise AssertionError(f"ABI exports differ: missing={expected-symbols}, unexpected={unexpected}")
+    return sorted(symbols),exact
 
-def verify(path, model):
-    exports=check_exports(path.resolve(strict=True))
+def verify(path, model, observe_windows_aliases=False):
+    exports,exact=check_exports(path.resolve(strict=True),observe_windows_aliases)
     with model.open("rb") as source:
         if hashlib.file_digest(source,"sha256").hexdigest()!=SHA:
             raise ValueError("Pinned official model required")
@@ -115,10 +118,14 @@ def verify(path, model):
         leave()
     return {"schema":1,"library_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),
             "model_sha256":SHA,"version":"1.0","threaded_codec_roundtrips":80,
-            "exact_gguf_preflight":True,"transactional_refusal":True,"pointer_traps":True,"exports":exports}
+            "exact_gguf_preflight":True,"transactional_refusal":True,"pointer_traps":True,"exports":exports,"export_gate_passed":exact}
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("library",type=Path);p.add_argument("model",type=Path)
+    p.add_argument("--observe-windows-runtime-aliases",action="store_true",
+                   help="Allow the five observed compiler aliases only long enough to test function behavior; still fails the strict export gate")
     a=p.parse_args()
-    print(json.dumps(verify(a.library,a.model),sort_keys=True))
+    report=verify(a.library,a.model,a.observe_windows_runtime_aliases)
+    print(json.dumps(report,sort_keys=True))
+    raise SystemExit(0 if report["export_gate_passed"] else 2)

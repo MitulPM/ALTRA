@@ -1,0 +1,168 @@
+namespace altra.token_api
+
+// Native, header-only tokenizer contract for the exact admitted families.
+// No model mapping, payload hash or generation admission is implied.
+priv enum Decoder {
+    Tiny(altra.tokenizer.Vocabulary)
+    Lfm(altra.lfmtokenizer.LfmTokenizer)
+    Smol(altra.lfmtokenizer.SmolTokenizer)
+}
+priv fn load(h:altra.unified.Header)->Option<Decoder> {
+    if h.family==.Tiny {
+        let .Ok(t)=try altra.tokenizer.load(h.bytes,h.model) else{return .None}
+        return .Some(.Tiny(move t))
+    }
+    if h.family==.Dense||h.family==.Moe {
+        let .Ok(t)=altra.lfmtokenizer.load(h.bytes,h.model) else{return .None}
+        return .Some(.Lfm(move t))
+    }
+    if h.family==.LlamaExperimental {
+        let .Ok(t)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return .None}
+        return .Some(.Smol(move t))
+    }
+    .None
+}
+priv fn encode(d:Decoder,text:str)->Option<Vec<u64>> {
+    match d {
+        .Tiny(t)=>{let .Ok(ids)=try altra.tokenizer.encode(t,text) else{return .None};.Some(move ids)}
+        .Lfm(t)=>{let .Ok(ids)=altra.lfmtokenizer.encode_unicode(t,text,true) else{return .None};.Some(move ids)}
+        .Smol(t)=>{let .Ok(ids)=altra.lfmtokenizer.encode_smol(t,text,.Model) else{return .None};.Some(move ids)}
+    }
+}
+priv fn piece(d:Decoder,id:u64)->Option<Vec<u8>> {
+    match d {
+        .Tiny(t)=>{let .Ok(bytes)=try altra.tokenizer.decode(t,[id]) else{return .None};.Some(std.bytes.Bytes.into_vec(move bytes))}
+        .Lfm(t)=>{let .Ok(bytes)=altra.lfmtokenizer.decode_bytes(t,[id],false) else{return .None};.Some(move bytes)}
+        .Smol(t)=>{let .Ok(bytes)=altra.lfmtokenizer.decode_smol(t,[id],false) else{return .None};.Some(move bytes)}
+    }
+}
+pub fn count(path:str,text:str)->u8 needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let .Some(h)=altra.unified.read_header(path) else{std.sys.Stdio.eprintln("Tokenizer header refused.");return 2}
+    let .Some(d)=load(h) else{std.sys.Stdio.eprintln("Tokenizer metadata unsupported.");return 2}
+    let .Some(ids)=encode(d,text) else{std.sys.Stdio.eprintln("Tokenizer input refused.");return 2}
+    std.sys.Stdio.write_out("${ids.len()}\n")?
+    0
+}
+
+// Bounded, incremental decoder with explicit per-token raw bytes and
+// complete UTF-8 text prefix. These are separate representations: output
+// raw bytes may span token boundaries; do not decode each hex event as UTF8.
+// Existing detokenize exposes the unchanged concatenated byte stream.
+pub fn event(id:u64,index:u64,bytes:[u8],text:str)->str {
+    "{\"schema\":1,\"event\":\"token\",\"index\":${index},\"id\":${id},\"bytes_hex\":${std.json.encode(std.enc.hex_str(bytes))},\"text\":${std.json.encode(text)}}\n"
+}
+pub fn error_event(index:u64,code:str)->str {
+    "{\"schema\":1,\"event\":\"error\",\"index\":${index},\"code\":${std.json.encode(code)}}\n"
+}
+pub fn stream(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    if raw.len()==0||raw.len()>8192{return 2}
+    let ids=Vec.with_capacity<u64>(raw.len())
+    for r in raw {
+        let .Some(id):Option<u64>=try std.num.parse_u64(r) else{return 2}
+        if id>=128000{return 2}
+        ids.push(id)
+    }
+    let .Some(h)=altra.unified.read_header(path) else{std.sys.Stdio.eprintln("Tokenizer header refused.");return 2}
+    let .Some(d)=load(h) else{std.sys.Stdio.eprintln("Tokenizer metadata unsupported.");return 2}
+    let pending=altra.openai_sse.new()
+    for i in 0..ids.len() {
+        let .Some(b)=piece(d,ids[i]) else{std.sys.Stdio.write_out(error_event(i,"invalid-token"))?;return 2}
+        let result=try altra.openai_sse.feed(mut pending,b)
+        if result is .Err(e) {
+            let reason=if e==.TokenTooLarge{"token-byte-limit"}else{"invalid-utf8"}
+            std.sys.Stdio.write_out(error_event(i,reason))?
+            return 2
+        }
+        let .Ok(text)=result else{return 2}
+        std.sys.Stdio.write_out(event(ids[i],i,b,text))?
+    }
+    if !altra.openai_sse.empty(pending){std.sys.Stdio.write_out(error_event(ids.len(),"incomplete-utf8"))?;return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"event\":\"done\",\"token_count\":${ids.len()}}\n")?
+    0
+}
+
+// Exact raw encoded tokenizer metadata records (including added tokens,
+// merges, scores, policies and chat template). Domain-separated framed
+// hash: no ambiguity between metadata keys/type/value; record order is
+// intentionally significant as part of the exact revision. Does not claim
+// equivalence between differently serialized metadata.
+pub fn revision(data:[u8],h:altra.gguf.ModelHeader)->Option<str> {
+    let sha=std.crypto.Sha256.new()
+    sha.update(std.bytes.of_str("ALTRA tokenizer metadata revision v1\u{0000}"))
+    let framing=std.bytes.Bytes.new()
+    framing.push_u32_le(h.version)
+    framing.push_byte(if h.big_endian{1}else{0})
+    sha.update(framing.view_of())
+    let n:u64=0
+    for m in h.metadata {
+        if !m.key.starts_with("tokenizer.") {continue}
+        if m.value_offset>data.len()||m.value_len>data.len()-m.value_offset{return .None}
+        let frame=std.bytes.Bytes.new()
+        frame.push_u64_le(m.key.len())
+        frame.push_str(m.key)
+        frame.push_u32_le(m.type_code)
+        frame.push_u64_le(m.value_len)
+        sha.update(frame.view_of())
+        sha.update(data[m.value_offset..m.value_offset+m.value_len])
+        n+=1
+    }
+    if n==0{return .None}
+    .Some(std.enc.hex_str(sha.finish()))
+}
+pub fn describe(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let .Some(h)=altra.unified.read_header(path) else{std.sys.Stdio.eprintln("Tokenizer header refused.");return 2}
+    let .Some(rev)=revision(h.bytes,h.model) else{std.sys.Stdio.eprintln("Tokenizer metadata missing or invalid.");return 2}
+    let .Ok(model)=altra.gguf.metadata_string(h.bytes,h.model,"tokenizer.ggml.model") else{return 2}
+    let pre=if altra.gguf.metadata_string(h.bytes,h.model,"tokenizer.ggml.pre") is .Ok(s){std.json.encode(s)}else{"null"}
+    let template=if altra.gguf.metadata_string(h.bytes,h.model,"tokenizer.chat_template") is .Ok(s){std.json.encode(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s))))}else{"null"}
+    let vocab=if altra.gguf.metadata_strings(h.bytes,h.model,"tokenizer.ggml.tokens") is .Ok(v){v.len()}else{0}
+    if vocab==0{return 2}
+    let bos=if altra.gguf.metadata_uint(h.bytes,h.model,"tokenizer.ggml.bos_token_id") is .Ok(id){"${id}"}else{"null"}
+    let eos=if altra.gguf.metadata_uint(h.bytes,h.model,"tokenizer.ggml.eos_token_id") is .Ok(id){"${id}"}else{"null"}
+    let admitted=load(h).is_some()
+    std.sys.Stdio.write_out("{\"schema\":1,\"format\":\"gguf\",\"tokenizer_model\":${std.json.encode(model)},\"pretokenizer\":${pre},\"vocab_size\":${vocab},\"bos_token_id\":${bos},\"eos_token_id\":${eos},\"tokenizer_revision_sha256\":${std.json.encode(rev)},\"template_sha256\":${template},\"tokenizer_metadata_admitted\":${admitted},\"model_loaded\":false,\"model_payload_verified\":false,\"runtime_cache_key\":\"verified-full-model-sha256-includes-tokenizer-and-template\"}\n")?
+    if admitted{0}else{2}
+}
+
+test "token API stream event retains raw bytes and valid complete UTF8 text" {
+    let raw=event(259,0,[240u8,159],"")
+    let doc=std.json.Cursor.new(std.bytes.of_str(raw))
+    assert doc.field("bytes_hex")?.as_str()?=="f09f"
+    assert doc.field("text")?.as_str()?==""
+    let raw2=event(260,1,[153u8,130,10,9,32],"🙂\n\t ")
+    let d=std.json.Cursor.new(std.bytes.of_str(raw2))
+    assert d.field("bytes_hex")?.as_str()?=="99820a0920"
+    assert d.field("text")?.as_str()?=="🙂\n\t "
+    assert d.field("index")?.as_u64()?==1
+    let err=error_event(2,"incomplete-utf8")
+    assert std.json.Cursor.new(std.bytes.of_str(err)).field("event")?.as_str()?=="error"
+}
+
+priv fn fixture(revision_marker:str,template:str,ordinary:str)->Vec<u8> {
+    let b=std.bytes.Bytes.new()
+    b.push_str("GGUF");b.push_u32_le(3);b.push_u64_le(0);b.push_u64_le(3)
+    for pair in [("tokenizer.ggml.model",revision_marker.clone()),("tokenizer.chat_template",template.clone()),("general.name",ordinary.clone())] {
+        b.push_u64_le(pair.0.len());b.push_str(pair.0);b.push_u32_le(8)
+        b.push_u64_le(pair.1.len());b.push_str(pair.1)
+    }
+    while b.len()%32!=0{b.push_byte(0)}
+    std.bytes.Bytes.into_vec(move b)
+}
+test "tokenizer revision binds exact tokenizer and template changes independently of unrelated metadata" {
+    let a=fixture("abc","template","model")
+    let b=fixture("def","template","model")
+    let c=fixture("abc","Template","model")
+    let d=fixture("abc","template","other")
+    let .Ok(ha)=altra.gguf.inspect(a) else{assert false;return}
+    let .Ok(hb)=altra.gguf.inspect(b) else{assert false;return}
+    let .Ok(hc)=altra.gguf.inspect(c) else{assert false;return}
+    let .Ok(hd)=altra.gguf.inspect(d) else{assert false;return}
+    let x=revision(a,ha)
+    assert x.is_some()
+    assert x!=revision(b,hb) && x!=revision(c,hc)
+    assert x==revision(d,hd)
+    assert revision(a[0..24],ha).is_none()
+}

@@ -1,0 +1,95 @@
+namespace altra.llama_dense
+
+priv fn fixture_string(mut b:std.bytes.Bytes,text:str) {
+    b.push_u64_le(text.len());b.push_str(text)
+}
+priv fn fixture_uint(mut b:std.bytes.Bytes,key:str,n:u32) {
+    fixture_string(mut b,key);b.push_u32_le(4);b.push_u32_le(n)
+}
+priv fn fixture_float(mut b:std.bytes.Bytes,key:str,n:f32) {
+    fixture_string(mut b,key);b.push_u32_le(6);b.push_u32_le(std.f32.to_bits(n))
+}
+priv fn fixture_str(mut b:std.bytes.Bytes,key:str,n:str) {
+    fixture_string(mut b,key);b.push_u32_le(8);fixture_string(mut b,n)
+}
+priv fn fixture_tensor(mut table:std.bytes.Bytes,mut payload:std.bytes.Bytes,name:str,dims:[u64],values:[f32]) {
+    while payload.len()%32!=0{payload.push_byte(0)}
+    fixture_string(mut table,name);table.push_u32_le(dims.len().to_u32())
+    for d in dims{table.push_u64_le(d)}
+    table.push_u32_le(0)
+    table.push_u64_le(payload.len())
+    for v in values{payload.push_u32_le(std.f32.to_bits(v))}
+}
+priv fn diag(scale:f32)->Vec<f32> {
+    let out=Vec.filled<f32>(16,0.0)
+    for i in 0..4{out[i*4+i]=scale}
+    out
+}
+// Independently derived exact miniature one-layer llama GQA graph. Head 0
+// and head 1 share one two-value K/V head; output tied or explicit fixture.
+priv fn gqa_fixture(tied:bool,kv_heads:u32,unknown_meta:bool,bad_role:bool)->Vec<u8>{
+    let b=std.bytes.Bytes.new()
+    b.push_str("GGUF");b.push_u32_le(3)
+    b.push_u64_le(if tied{11}else{12})
+    b.push_u64_le(if unknown_meta{13}else{12})
+    fixture_str(mut b,"general.architecture","llama")
+    fixture_uint(mut b,"llama.embedding_length",4)
+    fixture_uint(mut b,"llama.feed_forward_length",4)
+    fixture_uint(mut b,"llama.block_count",1)
+    fixture_uint(mut b,"llama.attention.head_count",2)
+    fixture_uint(mut b,"llama.attention.head_count_kv",kv_heads)
+    fixture_uint(mut b,"llama.rope.dimension_count",2)
+    fixture_uint(mut b,"llama.context_length",32)
+    fixture_float(mut b,"llama.attention.layer_norm_rms_epsilon",0.00001)
+    fixture_float(mut b,"llama.rope.freq_base",10000.0)
+    fixture_uint(mut b,"tokenizer.ggml.eos_token_id",2)
+    fixture_string(mut b,"tokenizer.ggml.tokens");b.push_u32_le(9);b.push_u32_le(8);b.push_u64_le(3)
+    for name in ["a","b","c"]{fixture_string(mut b,name)}
+    if unknown_meta{fixture_uint(mut b,"llama.attention.sliding_window",16)}
+    let table=std.bytes.Bytes.new()
+    let payload=std.bytes.Bytes.new()
+    let emb:Vec<f32>=[1.0,2.0,3.0,4.0,2.0,-1.0,1.0,0.5,-1.0,0.5,2.0,-2.0]
+    fixture_tensor(mut table,mut payload,"token_embd.weight",[4,3],emb)
+    fixture_tensor(mut table,mut payload,"output_norm.weight",[4],[1.0,1.0,1.0,1.0])
+    if !tied{fixture_tensor(mut table,mut payload,"output.weight",[4,3],emb)}
+    fixture_tensor(mut table,mut payload,"blk.0.attn_norm.weight",[4],[1.0,1.0,1.0,1.0])
+    fixture_tensor(mut table,mut payload,"blk.0.attn_q.weight",[4,4],diag(1.0))
+    fixture_tensor(mut table,mut payload,"blk.0.attn_k.weight",[4,2],[1.0,0.0,0.5,0.0,0.0,1.0,0.0,0.25])
+    fixture_tensor(mut table,mut payload,"blk.0.attn_v.weight",[4,2],[0.5,0.0,1.0,0.0,0.0,0.5,0.0,1.0])
+    fixture_tensor(mut table,mut payload,"blk.0.attn_output.weight",[4,4],diag(1.0))
+    fixture_tensor(mut table,mut payload,"blk.0.ffn_norm.weight",[4],[1.0,1.0,1.0,1.0])
+    fixture_tensor(mut table,mut payload,"blk.0.ffn_gate.weight",[4,4],diag(0.5))
+    fixture_tensor(mut table,mut payload,"blk.0.ffn_up.weight",[4,4],diag(0.25))
+    fixture_tensor(mut table,mut payload,if bad_role{"blk.0.ffn_down.bias"}else{"blk.0.ffn_down.weight"},[4,4],diag(0.75))
+    for byte in table.view_of(){b.push_byte(byte)}
+    while b.len()%32!=0{b.push_byte(0)}
+    for byte in payload.view_of(){b.push_byte(byte)}
+    b.into_vec()
+}
+
+pub fn mapped_ownership_proof()->bool
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Env,altra.host.MemoryIo}
+    fails {std.sys.IoError,std.os.Errno,altra.policy.AdmissionError,Error,altra.kv.Error,altra.cpu.CpuError} {
+    let d=std.test.TempDir.new()?
+    defer{std.test.TempDir.close_quiet(move d)}
+    let path=d.join("gqa.gguf")?
+    let f=gqa_fixture(true,1,false,false)
+    std.sys.Fs.write_durable(path,f,.Stable)?
+    let fit=preflight(path,2)?
+    let low=altra.session.open(path,1024*1024,0)?
+    let bad:Option<Program>=try compile(move low,2)
+    match move bad {.Some(unexpected)=>{close(move unexpected)?;return false},.None=>{}}
+    let model=altra.session.open(path,1024*1024,fit.workspace_bytes)?
+    let p=compile(move model,2)?
+    if model_sha256(p)!=std.crypto.sha256(f){close(move p)?;return false}
+    let r=start(move p,.Scalar)?
+    defer{let _:Option<()>=try runtime_close(move r)}
+    let _=step(mut r,0)?
+    if runtime_position(r)!=1{return false}
+    let replace=d.join("new.gguf")?
+    std.sys.Fs.write_durable(replace,f,.Stable)?
+    std.sys.Fs.rename(replace,path)?
+    let changed:Option<Vec<f32>>=try step(mut r,1)
+    changed.is_none() && runtime_position(r)==1
+}
+

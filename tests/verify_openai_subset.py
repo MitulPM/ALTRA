@@ -79,15 +79,16 @@ def completion_req(port,prompt,steps,extra=None):
     assert len(res["choices"])==1
     choice=res["choices"][0]
     assert choice["index"]==0 and choice["logprobs"] is None
-    ids=list(map(int,subprocess.check_output([binary,"run-ids",model,str(steps),*map(str,prompt)],timeout=30).split()))
+    prompt_ids=list(map(int,subprocess.check_output([binary,"tokenize",model,prompt],timeout=30).split())) if isinstance(prompt,str) else prompt
+    ids=list(map(int,subprocess.check_output([binary,"run-ids",model,str(steps),*map(str,prompt_ids)],timeout=30).split()))
     text=subprocess.check_output([binary,"detokenize",model,*map(str,ids)],timeout=30).decode("utf-8")
     assert choice["text"]==text,(choice["text"],text)
     assert choice["finish_reason"]==("stop" if ids[-1]==2 else "length")
-    assert res["usage"]=={"prompt_tokens":len(prompt),"completion_tokens":len(ids),"total_tokens":len(prompt)+len(ids)}
+    assert res["usage"]=={"prompt_tokens":len(prompt_ids),"completion_tokens":len(ids),"total_tokens":len(prompt_ids)+len(ids)}
     return res
 
 # exact connection count ensures normal service shutdown is part of the test.
-p,port=server_start(model,18)
+p,port=server_start(model,20)
 try:
     status,models,_=request(port,"GET","/v1/models")
     assert status==200 and models["object"]=="list"
@@ -105,7 +106,7 @@ try:
     expect_error(port,"POST","/v1/completions",401,"invalid_api_key",good,auth=False)
     expect_error(port,"POST","/v1/completions",404,"model_not_found",dict(good,model="other"))
     expect_error(port,"POST","/v1/completions",400,"invalid_stream_parameter",dict(good,stream=1))
-    expect_error(port,"POST","/v1/completions",400,"raw_token_prompt_required",dict(good,prompt="text"))
+    expect_error(port,"POST","/v1/completions",400,"invalid_text_prompt",dict(good,prompt="a"*1025))
     expect_error(port,"POST","/v1/completions",400,"raw_token_prompt_required",dict(good,prompt=[[1],[2]]))
     expect_error(port,"POST","/v1/completions",400,"max_tokens_out_of_range",dict(good,max_tokens=17))
     expect_error(port,"POST","/v1/completions",400,"greedy_only",dict(good,temperature=0.01))
@@ -114,11 +115,14 @@ try:
         b'{"model":"tinystories-llama-reference","prompt":[1],"max_tokens":1,"max_tokens":2}')
     first=completion_req(port,good["prompt"],8,{"stream":False,"top_p":1,"n":1,"frequency_penalty":0,"presence_penalty":0,"echo":False})
     second=completion_req(port,good["prompt"],8)
+    text=completion_req(port,"Once upon",8)
+    empty=completion_req(port,"",2)
+    assert empty["usage"]["prompt_tokens"]==1
     assert first["id"]!=second["id"]
     assert first["choices"]==second["choices"] and first["usage"]==second["usage"]
     out,err=p.communicate(timeout=20)
     assert p.returncode==0 and out==b"" and env["ALTRA_HTTP_TOKEN"].encode() not in err
-    print("18 actual authenticated connection checks; pinned model list, raw-token completion schema, direct native token/text parity, unique IDs, usage, strict bad input, invalid stream type/chat/Responses/Anthropic refusals; clean exit")
+    print("20 actual authenticated connection checks; pinned model list, raw-token and text completion schema, direct native token/text parity, unique IDs, usage, strict bad input, invalid stream type/chat/Responses/Anthropic refusals; clean exit")
 finally:
     if p.poll() is None:p.kill();p.wait()
 

@@ -13,6 +13,7 @@ Usage:
   altra version
   altra status
   altra serve-local <TinyStories model> <port; 0=ephemeral> <max-connections 1..1024>
+  altra serve-local-q8a <TinyStories model> <port> <max-connections> (explicit raw comparator arithmetic)
   altra capabilities
   altra catalog-official
   altra catalog-init <new absolute private dir>
@@ -29,7 +30,11 @@ Usage:
   altra verify-model <local file> <trusted lowercase SHA-256>
   altra doctor [--json [--model <path>]]
   altra host-memory-probe
+  altra host-session-proof
   altra plan <model.gguf> <context>
+  altra tokenizer-info <model.gguf>
+  altra token-count-model <model.gguf> <prompt>
+  altra detokenize-stream <model.gguf> <token IDs...>  # JSONL UTF-8 & exact bytes
   altra tokenize-model <model.gguf> <prompt>
   altra smol-tokenize <model.gguf> <model|bos|no-bos> <text>
   altra smol-token-count <model.gguf> <model|bos|no-bos> <text>
@@ -616,6 +621,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return 0
         }
         if args[0]=="serve-local" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
+        if args[0]=="serve-local-q8a" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_mode(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,.X86Q8Activation)?}}
         if args[0] == "status" {
             std.sys.Stdio.write_out(readiness_text())?
             return 0
@@ -632,6 +638,11 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="catalog-official"||args[0]=="catalog-init"||args[0]=="catalog-add-reference"||args[0]=="catalog-list"||args[0]=="catalog-show"{return altra.model_catalog.run(args[0],args[1..args.len()])?}
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
         if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
+        if args[0]=="host-session-proof" && args.len()==1{
+            let r:Option<u8>=try altra.session_proof.run()
+            if r.is_none(){std.sys.Stdio.eprintln("FAIL real native session proof; no admission fallback")}
+            return r??2
+        }
         if args[0]=="doctor"&&args.len()==2&&args[1]=="--json"{return altra.doctor_json.run(.None)?}
         if args[0]=="doctor"&&args.len()==4&&args[1]=="--json"&&args[2]=="--model"{return altra.doctor_json.run(.Some(args[3].clone()))?}
         if args[0]=="doctor" && args.len()==1{std.sys.Stdio.write_out(altra.host.format_profile(altra.host.discover()))?;altra.gpu_probe.run_probe()?;return 0}
@@ -647,6 +658,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if (args[0]=="smol-chat" || args[0]=="smol-chat-ids") && args.len()>=7{return altra.smolchat_cli.generate(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],args[0]=="smol-chat-ids")?}
         if (args[0]=="smol-tokenize" || args[0]=="smol-token-count" || args[0]=="smol-tokenize-batch") && args.len()>=4 {return altra.smoltokenizer_cli.encode(args[1],args[2],args[3..args.len()],args[0]=="smol-token-count",args[0]=="smol-tokenize-batch")?}
         if args[0]=="smol-detokenize" && args.len()>=3{return altra.smoltokenizer_cli.decode(args[1],args[2],args[3..args.len()])?}
+        if args[0]=="tokenizer-info" && args.len()==2{return altra.token_api.describe(args[1])?}
+        if args[0]=="token-count-model" && args.len()==3{return altra.token_api.count(args[1],args[2])?}
+        if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
         if args[0]=="tokenize-model" && args.len()==3{return altra.unified.tokenize(args[1],args[2])?}
         if args[0]=="detokenize" && args.len()>=3{return altra.unified.detokenize(args[1],args[2..args.len()])?}
         if args[0]=="sample-ids-help" && args.len()==1{std.sys.Stdio.write_out(altra.sampling_cli.usage())?;return 0}

@@ -68,24 +68,31 @@ pub fn close(move model: MappedModel)
     altra.policy.retire(mut ledger, lease)?
 }
 
+// Shared real-filesystem proof: native test and standalone proof executable
+// exercise exactly these assertions through production session APIs.
+pub fn mapped_replacement_proof()->bool
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Env,altra.host.MemoryIo}
+    fails {std.sys.IoError,std.os.Errno,altra.policy.AdmissionError} {
+    let d=std.test.TempDir.new()?
+    defer {std.test.TempDir.close_quiet(move d)}
+    let a=d.join("model.bin")?
+    let b=d.join("replacement.bin")?
+    std.sys.Fs.write_durable(a,[1u8,2,3,4],.Stable)?
+    std.sys.Fs.write_durable(b,[5u8,6,7,8],.Stable)?
+    let m=open(a,16,0)?
+    defer {let _:Option<()>=try close(move m)}
+    if !unchanged(m){return false}
+    let .Some(hash)=digest(m) else{return false}
+    if std.enc.hex_str(hash)!="9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a"{return false}
+    std.sys.Fs.rename(b,a)?
+    if unchanged(m)||digest(m).is_some(){return false}
+    // Mapping stays attached to old inode, but now inadmissible.
+    view_of(m)==[1u8,2,3,4]
+}
+
 test "mapped source replacement is invalidated without touching the original mapped bytes" {
     provide {std.sys.Host,altra.host.MemoryIo,std.Unsafe} {
-        let d=std.test.TempDir.new()?
-        defer {std.test.TempDir.close_quiet(move d)}
-        let a=d.join("model.bin")?
-        let b=d.join("replacement.bin")?
-        std.sys.Fs.write_durable(a,[1u8,2,3,4],.Stable)?
-        std.sys.Fs.write_durable(b,[5u8,6,7,8],.Stable)?
-        let m=open(a,16,0)?
-        defer {let _:Option<()>=try close(move m)}
-        assert unchanged(m)
-        let .Some(hash)=digest(m) else{assert false;return}
-        assert std.enc.hex_str(hash)=="9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a"
-        std.sys.Fs.rename(b,a)?
-        assert !unchanged(m)
-        assert digest(m).is_none()
-        // Mapping stays attached to old inode, but now inadmissible.
-        assert view_of(m)==[1u8,2,3,4]
+        assert mapped_replacement_proof()?
     }
 }
 
@@ -110,27 +117,35 @@ pub fn accounting(model:MappedModel)->ModelAccounting fails {altra.policy.Admiss
 // Same ordinary session admission path: prove that a valid mapped file can
 // be opened but a workspace bigger than all observed physical RAM refuses
 // before mmap. The host observation is required, not an estimated fallback.
+pub fn capacity_refusal_recovery_proof()->bool
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Env,altra.host.MemoryIo}
+    fails {std.sys.IoError,std.os.Errno,altra.policy.AdmissionError} {
+    let profile=altra.host.discover()
+    let .Some(total)=profile.host_memory.total_bytes else{return false}
+    if total==0||total>=std.u64.MAX-256*1024*1024-4{return false}
+    let dir=std.test.TempDir.new()?
+    defer{std.test.TempDir.close_quiet(move dir)}
+    let path=dir.join("capacity.bin")?
+    std.sys.Fs.write_durable(path,[1u8,2,3,4],.Stable)?
+    let accepted=open(path,16,0)?
+    let accepted_bytes=view_of(accepted)==[1u8,2,3,4]
+    close(move accepted)?
+    if !accepted_bytes{return false}
+    let refused:Option<MappedModel>=try open(path,16,total+1)
+    match move refused {
+        .Some(unexpected)=>{close(move unexpected)?;return false}
+        .None=>{}
+    }
+    let recovered=open(path,16,0)?
+    let recovered_bytes=view_of(recovered)==[1u8,2,3,4]
+    close(move recovered)?
+    recovered_bytes
+}
+
 test "ordinary session refuses workspace beyond physical RAM and recovers" {
     provide {std.sys.Host,std.Unsafe,altra.host.MemoryIo} {
         if std.os.target() is .Linux || std.os.target() is .MacOs || std.os.target() is .Windows {
-            let profile=altra.host.discover()
-            let .Some(total)=profile.host_memory.total_bytes else{assert false;return}
-            assert total>0 && total<std.u64.MAX-256*1024*1024-4
-            let dir=std.test.TempDir.new()?
-            defer{std.test.TempDir.close_quiet(move dir)}
-            let path=dir.join("capacity.bin")?
-            std.sys.Fs.write_durable(path,[1u8,2,3,4],.Stable)?
-            let accepted=open(path,16,0)?
-            assert view_of(accepted)==[1u8,2,3,4]
-            close(move accepted)?
-            let refused:Option<MappedModel>=try open(path,16,total+1)
-            match move refused {
-                .Some(unexpected)=>{close(move unexpected)?;assert false}
-                .None=>{}
-            }
-            let recovered=open(path,16,0)?
-            assert view_of(recovered)==[1u8,2,3,4]
-            close(move recovered)?
+            assert capacity_refusal_recovery_proof()?
         }
     }
 }

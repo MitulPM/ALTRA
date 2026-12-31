@@ -1,0 +1,29 @@
+namespace altra.session_proof
+
+// Standalone real-filesystem regression entry. The ordinary blood test
+// runner retains compiler memory; on a low-headroom machine that can refuse
+// correctly even when the installed binary admits the same tiny mapping.
+// Build this entry separately, let the compiler exit, and run exactly the
+// same proof functions the native tests invoke. No simulated memory profile,
+// lowered admission headroom, retries or successful skip.
+priv fn observe(label:str) -> bool needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} {
+    let p=altra.host.discover()
+    let value=p.available_ram_upper_bound_bytes
+    let x=if value is .Some(n){"$n"}else{"null"}
+    std.sys.Stdio.eprintln("$label live admission bound=$x")
+    value.is_some()
+}
+
+pub fn run()->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env,altra.host.MemoryIo} fails {std.sys.IoError,std.os.Errno,altra.policy.AdmissionError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError} {
+        if !observe("mapped replacement") {return 2}
+        if !altra.session.mapped_replacement_proof()?{return 2}
+        std.sys.Stdio.eprintln("PASS mapped replacement")
+        if !observe("capacity refusal/recovery"){return 2}
+        if !altra.session.capacity_refusal_recovery_proof()?{return 2}
+        std.sys.Stdio.eprintln("PASS capacity refusal/recovery")
+        if !observe("mapped dense ownership"){return 2}
+        if !altra.llama_dense.mapped_ownership_proof()?{return 2}
+        std.sys.Stdio.eprintln("PASS mapped dense ownership")
+        std.sys.Stdio.write_out("{\"schema\":1,\"mapped_replacement\":true,\"capacity_refusal_recovery\":true,\"mapped_dense_ownership\":true,\"real_native_profile\":true}\n")?
+        0
+}

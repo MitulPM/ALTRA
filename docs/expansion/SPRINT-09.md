@@ -20,3 +20,12 @@ ABI qualification will verify these new paths independently of the Mac
 session test. Windows staticlib is unsupported by the pinned compiler;
 macOS x64 and other architectures remain unqualified. No model handles
 or general SDK acceptance inferred.
+
+Actual [desktop ABI run 52920297545](https://github.com/MitulPM/ALTRA/actions/runs/52920297545):
+macOS ARM64 shared and static C ABI both passed. Windows x64 successfully
+linked the DLL and exported every expected symbol but additionally exported
+five unprefixed BLOOD runtime aliases (`blood_thread_enter/leave`,
+`blood_last_trap_code/msg`, `blood_cdylib_last_trap`). The strict exact
+export gate failed. This is not permission to widen the ALTRA API. The next
+attempt gathers function-level evidence despite exactly these known compiler
+aliases, while retaining a failed export gate and refusing any other drift.

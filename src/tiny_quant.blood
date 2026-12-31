@@ -33,22 +33,22 @@ priv fn quantized_signed(x: f32) -> i32 {
 }
 
 pub fn matvec_q8_0_activations(weights: [u8], input: [f32], mut output: [f32]) fails { altra.cpu.CpuError } {
-    matvec_policy(weights,input,mut output,false)?
+    matvec_policy(weights,input,mut output,false,true)?
 }
 
 // Comparator-oriented x86-style four-product groups accumulated in eight
 // floating lanes. This is a distinct arithmetic contract; preserve the
 // pre-existing scalar activation-quantized result and F32-activation paths.
 pub fn matvec_q8_0_activations_lanes(weights: [u8], input: [f32], mut output: [f32]) fails { altra.cpu.CpuError } {
-    matvec_policy(weights,input,mut output,true)?
+    matvec_policy(weights,input,mut output,true,true)?
 }
-priv fn matvec_policy(weights: [u8], input: [f32], mut output: [f32], lanes:bool) fails { altra.cpu.CpuError } {
+priv fn matvec_policy(weights: [u8], input: [f32], mut output: [f32], lanes:bool, vectorized:bool) fails { altra.cpu.CpuError } {
     if input.len() == 0 || input.len() % 32 != 0 || output.len() == 0 { fail .Shape }
     let blocks = input.len()/32
     if blocks > std.u64.MAX/34 { fail .Shape }
     let row_bytes = blocks*34
     if output.len() > std.u64.MAX/row_bytes || weights.len() != output.len()*row_bytes { fail .Shape }
-    let encoded = Vec.filled<i32>(input.len(),0)
+    let encoded = Vec.filled<i8>(input.len(),0)
     let scales = Vec.filled<f32>(blocks,0.0)
     for b in 0..blocks {
         let off = b*32
@@ -61,17 +61,41 @@ priv fn matvec_policy(weights: [u8], input: [f32], mut output: [f32], lanes:bool
         scales[b] = scale
         if scale != 0.0 {
             let inv = 127.0/largest
-            for i in 0..32 { encoded[off+i] = quantized_signed(input[off+i]*inv) }
+            for i in 0..32 { encoded[off+i] = quantized_signed(input[off+i]*inv).to_i8() }
         }
     }
     for r in 0..output.len() {
         let start = r*row_bytes
         let acc: f32 = 0.0
-        let partial=Vec.filled<f32>(if lanes {8}else{0},0.0)
+        let partial:[f32;8]=[0.0;8]
         for b in 0..blocks {
             let w = start+b*34
             let scale = altra.cpu.decode_f16(weights[w].to_u16() | (weights[w+1].to_u16()<<8))?
-            if lanes {
+            let offset=b*32
+            // Integer products and complete block sum cannot overflow i32:
+            // activation magnitude <=127, weight magnitude <=128, 32 terms.
+            // Widened signed dot yields the exact four-product groups; no
+            // saturating VNNI intermediate or changed float reduction order.
+            if vectorized {
+                let zero=std.simd.i32x4.splat(0)
+                let lo=std.simd.i8x16.sdot(zero,std.simd.i8x16.load(weights,w+2),
+                    std.simd.i8x16.load_slice(encoded,offset))
+                let hi=std.simd.i8x16.sdot(zero,std.simd.i8x16.load(weights,w+18),
+                    std.simd.i8x16.load_slice(encoded,offset+16))
+                if lanes {
+                    let factor=scale*scales[b]
+                    let groups_lo=std.simd.i32x4.to_array(lo)
+                    let groups_hi=std.simd.i32x4.to_array(hi)
+                    for g in 0..4 {
+                        partial[g]=(groups_lo[g].to_f64()*factor.to_f64()+partial[g].to_f64()).to_f32()
+                        partial[g+4]=(groups_hi[g].to_f64()*factor.to_f64()+partial[g+4].to_f64()).to_f32()
+                    }
+                } else {
+                    let local=std.simd.i32x4.reduce_add(lo)+std.simd.i32x4.reduce_add(hi)
+                    acc += local.to_f32()*(scale*scales[b])
+                }
+            } else if lanes {
+                // Retained scalar implementation for byte/float parity regressions.
                 let factor=scale*scales[b]
                 for g in 0..8 {
                     let local:i32=0
@@ -79,16 +103,16 @@ priv fn matvec_policy(weights: [u8], input: [f32], mut output: [f32], lanes:bool
                         let idx=g*4+j
                         let raw=weights[w+2+idx].to_i32()
                         let q=if raw<128 {raw}else{raw-256}
-                        local+=q*encoded[b*32+idx]
+                        local+=q*encoded[offset+idx].to_i32()
                     }
                     partial[g]=(local.to_f64()*factor.to_f64()+partial[g].to_f64()).to_f32()
                 }
             } else {
-                let local: i32 = 0
+                let local:i32=0
                 for j in 0..32 {
-                    let raw = weights[w+2+j].to_i32()
-                    let q = if raw < 128 { raw } else { raw-256 }
-                    local += q*encoded[b*32+j]
+                    let raw=weights[w+2+j].to_i32()
+                    let q=if raw<128 {raw}else{raw-256}
+                    local+=q*encoded[offset+j].to_i32()
                 }
                 acc += local.to_f32()*(scale*scales[b])
             }
@@ -147,4 +171,39 @@ test "x86 Q8 activation lane accumulation matches pinned 512 element dot" {
     let out=Vec.filled<f32>(1,0.0)
     matvec_q8_0_activations_lanes(weights,x,mut out)?
     assert std.f32.to_bits(out[0])==3267102230
+}
+
+
+test "signed SIMD activation block and lane policies exactly preserve scalar bits" {
+    for blocks in [1u64,2,3,9,16,33] {
+        let rows:u64=7
+        let w=Vec.filled<u8>(rows*blocks*34,0)
+        for r in 0..rows {
+            for b in 0..blocks {
+                let at=(r*blocks+b)*34
+                // Include negative, positive and subnormal scales; all finite.
+                let h=if (b+r)%8==0 {1u64} else {0x2000+((r*593+b*107)%0x2200)}
+                let bits=h+(if (b+r)%3==0 {0x8000u64}else{0u64})
+                w[at]=(bits&255).to_u8()
+                w[at+1]=(bits>>8).to_u8()
+                for j in 0..32{
+                    w[at+2+j]=((j*19+b*43+r*73)%256).to_u8()
+                }
+                // -128 and +127 may occur in real Q8 or adversarial input.
+                w[at+2]=128
+                w[at+33]=127
+            }
+        }
+        let x=Vec.filled<f32>(blocks*32,0.0)
+        for i in 0..x.len() {
+            x[i]=if i/32%5==0{0.0}else{(((i*37)%509).to_i32()-254).to_f32()/113.0}
+        }
+        let expected=Vec.filled<f32>(rows,0.0)
+        let actual=Vec.filled<f32>(rows,0.0)
+        for lanes in [false,true] {
+            matvec_policy(w,x,mut expected,lanes,false)?
+            matvec_policy(w,x,mut actual,lanes,true)?
+            for r in 0..rows {assert std.f32.to_bits(actual[r])==std.f32.to_bits(expected[r])}
+        }
+    }
 }
