@@ -1,0 +1,143 @@
+// Exact official Qwen2.5-0.5B-Instruct-GPTQ-Int4 bounded projection.
+// Source c1da1a1c02295e216f275064b3df494628284359; legacy symmetric 4b.
+namespace altra.hf_import
+priv const GPTQ_SHA:str="44a35e86a46fe9735e3d8bc85a3c015a6d5d51dbf9917f907b18593dbe8bac3a"
+priv const GPTQ_HEAD_SHA:str="f7729dde2e9bb2b938984085d34e971981dd59e01362931a11e6da833fd90c50"
+priv const GPTQ_PREFIX_SHA:str="95fd18968ab5a15dcf5a25c8dc50fab4c8590a4d1cb7dfe89c049b3fa99c499d"
+priv const GPTQ_CONFIG_SHA:str="91e75496c27fe4281b892ef56467a7153b1e7c285651081466ff1e3c8fa431a5"
+priv const GPTQ_PACK_SHA:str="1d6d48b480e85f8b4e1d8928599426bc6224d74d51c10749368ad897722b423b"
+priv const GPTQ_SCALE_SHA:str="f432eba4caa0a322b2a8a80000a9ecee1410a133b33de892dbbdd2f4eded7cc4"
+priv fn gptq_tensor(h:altra.safetensors.ModelInfo,name:str,typ:str,dims:[u64])->altra.safetensors.Tensor fails {Error}{
+    for t in h.tensors{if t.name==name{if t.dtype!=typ||t.shape!=dims{fail .Shard};return t.clone()}}
+    fail .Shard
+}
+priv fn gptq_header(raw:[u8])->altra.safetensors.ModelInfo fails {Error}{
+    if raw.len()<86056||std.enc.hex_str(std.crypto.sha256(raw[0..86056]))!=GPTQ_HEAD_SHA{fail .Identity}
+    let .Ok(h)=altra.safetensors.inspect_header(raw[0..86056],459383592) else{fail .Shard}
+    if h.tensors.len()!=794||h.data_offset!=86056{fail .Architecture}
+    let _=gptq_tensor(h,"model.embed_tokens.weight","F16",[151936u64,896])?
+    let _=gptq_tensor(h,"model.norm.weight","F16",[896u64])?
+    for i in 0..24{
+        for n in ["input_layernorm.weight","post_attention_layernorm.weight","self_attn.q_proj.bias"]{let _=gptq_tensor(h,"model.layers.$i.$n","F16",[896u64])?}
+        for n in ["self_attn.k_proj.bias","self_attn.v_proj.bias"]{let _=gptq_tensor(h,"model.layers.$i.$n","F16",[128u64])?}
+        for role in ["self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj","mlp.gate_proj","mlp.up_proj","mlp.down_proj"]{
+            let name="model.layers.$i.$role"
+            let cols:u64=if role=="mlp.down_proj"{4864}else{896}
+            let rows:u64=if role=="self_attn.k_proj"||role=="self_attn.v_proj"{128}else if role=="mlp.gate_proj"||role=="mlp.up_proj"{4864}else{896}
+            let _=gptq_tensor(h,"$name.g_idx","I32",[cols])?
+            let _=gptq_tensor(h,"$name.qweight","I32",[cols/8,rows])?
+            let _=gptq_tensor(h,"$name.qzeros","I32",[cols/128,rows/8])?
+            let _=gptq_tensor(h,"$name.scales","F16",[cols/128,rows])?
+        }
+    }
+    h
+}
+priv fn gptq_read(path:str,sha:str,n:u64)->Option<Vec<u8>> needs {std.sys.Fs}{let .Ok(st)=try std.sys.Fs.lstat(path) else{return .None};raw_verified(path,st,sha,n)}
+priv fn gptq_config(path:str)->bool needs {std.sys.Fs}{
+    let .Some(raw)=gptq_read(path,GPTQ_CONFIG_SHA,1258) else{return false}
+    let .Some(doc)=json_doc(raw) else{return false};let n=doc.root();let .Some(q)=n.get("quantization_config") else{return false}
+    field(q,"quant_method")==.Some("gptq")&&number(q,"bits")==.Some(4)&&number(q,"group_size")==.Some(128)&&(q.get("sym")??q).as_bool()==.Some(true)&&(q.get("desc_act")??q).as_bool()==.Some(false)
+}
+priv fn gptq_u32(raw:[u8],at:u64)->u32{raw[at].to_u32()|(raw[at+1].to_u32()<<8)|(raw[at+2].to_u32()<<16)|(raw[at+3].to_u32()<<24)}
+priv fn gptq_dequant(cols:u64,rows:u64,ids:[u8],q:[u8],zeros:[u8],scales:[u8])->Vec<u8> fails {Error}{
+    let groups=cols/128
+    if cols==0||rows==0||cols>4864||rows>4864||cols%128!=0||rows%8!=0||ids.len()!=cols*4||q.len()!=cols/8*rows*4||zeros.len()!=groups*rows/8*4||scales.len()!=groups*rows*2{fail .Shard}
+    for i in 0..cols{if gptq_u32(ids,4*i).to_u64()!=i/128{fail .Quantization}}
+    for i in 0..zeros.len()/4{if gptq_u32(zeros,4*i)!=0x77777777{fail .Quantization}}
+    let s=Vec.filled<f32>(groups*rows,0.0)
+    for i in 0..s.len(){
+        let bits=scales[2*i].to_u16()|(scales[2*i+1].to_u16()<<8)
+        let .Some(v):Option<f32>=try altra.cpu.decode_f16(bits) else{fail .Quantization}
+        if !std.f32.is_finite(v)||v<=0.0{fail .Quantization};s[i]=v
+    }
+    let out=std.bytes.Bytes.with_capacity(cols*rows*4)
+    for row in 0..rows{for col in 0..cols{
+        let packed=gptq_u32(q,4*((col/8)*rows+row))
+        let v=((packed>>((col%8)*4).to_u32())&15).to_i32()-8
+        let f=v.to_f32()*s[(col/128)*rows+row]
+        if !std.f32.is_finite(f){fail .Quantization};out.push_u32_le(std.f32.to_bits(f))
+    }}
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn gptq_partial(target:str,cols:u64,rows:u64,raw:[u8],scope:str)->Vec<u8> fails {Error}{
+    let head=std.bytes.Bytes.new();head.push_str("GGUF");head.push_u32_le(3);head.push_u64_le(1);head.push_u64_le(6)
+    lineage(mut head,"general.architecture","qwen2");lineage(mut head,"general.name","Qwen GPTQ verified projection only; not a model")
+    uint_wire(mut head,"general.alignment",32);lineage(mut head,"altra.import.scope",scope);lineage(mut head,"altra.import.hf_source_sha256",GPTQ_SHA)
+    lineage(mut head,"altra.import.source_revision","c1da1a1c02295e216f275064b3df494628284359")
+    string_wire(mut head,target);head.push_u32_le(2);head.push_u64_le(cols);head.push_u64_le(rows);head.push_u32_le(0);head.push_u64_le(0)
+    while head.len()%32!=0{head.push_byte(0)}
+    head.push_bytes(raw)
+    let complete=std.bytes.Bytes.into_vec(move head);let .Ok(h)=altra.gguf.inspect(complete) else{fail .Architecture}
+    if h.tensor_count!=1||h.tensors[0].type_code!=0||h.tensors[0].dims!=[cols,rows]||h.tensors[0].byte_len!=raw.len(){fail .Architecture}
+    complete
+}
+priv fn gptq_publish(output:str,bytes:[u8])->str needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    if !altra.model_catalog.plain_ancestors(output)||!output.ends_with(".gguf")||altra.split_inspect.split_name(output).is_some(){fail Error.Path}
+    match (try std.sys.Fs.lstat(output)){.Ok(_)=>fail Error.Path,.Err(e)=>{if e.kind!=.NotFound{fail e}}}
+    let .Some(parent)=std.path.parent_view(output) else{fail Error.Path};let pst=std.sys.Fs.lstat(parent)?
+    if pst.kind!=.Dir||pst.mode&18!=0{fail Error.Path}
+    let tmp=std.sys.AtomicFile.create(output,384)?;let (tp,fd)=std.sys.AtomicFile.into_parts(move tmp)
+    errdefer{let _:Option<()>=try std.sys.Fs.remove_os(tp)};defer{std.sys.Fs.close_quiet(move fd)}
+    let h=std.crypto.Sha256.new();write_bytes(fd,mut h,bytes)?;std.sys.Fs.sync(fd,.Stable)?;let digest=std.enc.hex_str(h.finish())
+    let st=std.sys.Fs.stat_fd(fd)?;let now=std.sys.Fs.lstat(parent)?
+    if st.len!=bytes.len()||st.mode&63!=0||std.sys.Fs.stat_os(tp)?!=st||now.dev!=pst.dev||now.inode!=pst.inode||now.inode_hi!=pst.inode_hi||now.mode&18!=0||!altra.model_catalog.plain_ancestors(output){fail Error.Changed}
+    // AtomicFile owns a write-only FD; independently reopen the exact
+    // private inode read-only and compare the complete persisted digest.
+    let read_fd=std.sys.Fs.open_os(tp,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move read_fd)}
+    if std.sys.Fs.stat_fd(read_fd)?!=st{fail Error.Changed}
+    let .Some(check)=altra.local_artifact.digest_fd(read_fd,st) else{fail Error.Changed}
+    if std.enc.hex_str(check)!=digest||std.sys.Fs.stat_fd(fd)?!=st||std.sys.Fs.stat_os(tp)?!=st{fail Error.Changed}
+    std.sys.Fs.link_os(tp,std.path.OsPath.from_str(output))?
+    std.sys.Fs.remove_os(tp)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    digest
+}
+pub fn gptq_inspect(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=2||!gptq_config(args[1]){return 2}
+    let .Some(raw)=gptq_read(args[0],GPTQ_PREFIX_SHA,131072) else{return 2}
+    let .Ok(h)=try gptq_header(raw) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"exact-publisher-header-only\",\"publisher_source_sha256\":\"$GPTQ_SHA\",\"header_sha256\":\"$GPTQ_HEAD_SHA\",\"model_bytes\":459383592,\"tensor_roles\":${h.tensors.len()},\"quantized_projection_roles\":168,\"unquantized_f16_roles\":122,\"packed_group_size\":128,\"bits\":4,\"desc_act\":false,\"full_source_verified\":false,\"generation_qualified\":false}\n")?;0
+}
+pub fn gptq_sample(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=5||!gptq_config(args[1]){return 2}
+    let .Some(head)=gptq_read(args[0],GPTQ_PREFIX_SHA,131072) else{return 2}
+    let .Ok(h)=try gptq_header(head) else{return 2}
+    let .Some(p)=gptq_read(args[2],GPTQ_PACK_SHA,61376) else{return 2};let .Some(s)=gptq_read(args[3],GPTQ_SCALE_SHA,1792) else{return 2}
+    let r="model.layers.0.self_attn.k_proj"
+    let .Ok(g)=try gptq_tensor(h,"$r.g_idx","I32",[896u64]) else{return 2}
+    let .Ok(q)=try gptq_tensor(h,"$r.qweight","I32",[112u64,128]) else{return 2}
+    let .Ok(z)=try gptq_tensor(h,"$r.qzeros","I32",[7u64,16]) else{return 2}
+    let .Ok(sc)=try gptq_tensor(h,"$r.scales","F16",[7u64,128]) else{return 2}
+    if h.data_offset+g.begin!=6700968||g.end!=q.begin||q.end!=z.begin||h.data_offset+z.end!=6762344||h.data_offset+sc.begin!=453857576||h.data_offset+sc.end!=453859368{return 2}
+    let .Ok(raw)=try gptq_dequant(896,128,p[0..3584],p[3584..60928],p[60928..61376],s) else{return 2}
+    let .Ok(out)=try gptq_partial("blk.0.attn_k.weight",896,128,raw,"publisher-range-projection-only") else{return 2}
+    let sha=try {gptq_publish(args[4],out)?} catch{
+        std.sys.IoError{..}=>{std.sys.Stdio.eprintln("GPTQ projection publication refused: filesystem");return 2}
+        e=>{std.sys.Stdio.eprintln("GPTQ projection publication refused: ${reason(e)}");return 2}
+    }
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"publisher-range-projection-only\",\"output_sha256\":\"$sha\",\"float32_sha256\":\"${std.enc.hex_str(std.crypto.sha256(raw))}\",\"tensor\":\"blk.0.attn_k.weight\",\"values\":114688,\"full_source_verified\":false,\"generation_qualified\":false}\n")?;0
+}
+priv fn gptq_slice(fd:std.os.Fd,h:altra.safetensors.ModelInfo,t:altra.safetensors.Tensor)->Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError}{std.sys.Fs.read_exact_at(fd,h.data_offset+t.begin,t.end-t.begin)?}
+priv fn gptq_full_projection(path:str,role:str,config_path:str,output:str)->str needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    if !gptq_config(config_path)||!altra.model_catalog.plain_ancestors(path)||path==output{fail Error.Path}
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?;if st.kind!=.File||st.len!=459383592||!same_path(path,st){fail Error.Identity}
+    let header=std.sys.Fs.read_exact_at(fd,0,86056)?;let h=gptq_header(header)?
+    let name="";let cols:u64=0;let rows:u64=0
+    for i in 0..24{for r in ["self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj","mlp.gate_proj","mlp.up_proj","mlp.down_proj"]{
+        let target=match r{"self_attn.q_proj"=>"attn_q","self_attn.k_proj"=>"attn_k","self_attn.v_proj"=>"attn_v","self_attn.o_proj"=>"attn_output","mlp.gate_proj"=>"ffn_gate","mlp.up_proj"=>"ffn_up",_=>"ffn_down"}
+        if role=="blk.$i.$target.weight"{name="model.layers.$i.$r";cols=if r=="mlp.down_proj"{4864}else{896};rows=if r=="self_attn.k_proj"||r=="self_attn.v_proj"{128}else if r=="mlp.gate_proj"||r=="mlp.up_proj"{4864}else{896}}
+    }}
+    if name==""{fail Error.Architecture}
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{fail Error.Identity};if std.enc.hex_str(hash)!=GPTQ_SHA{fail Error.Identity}
+    let g=gptq_tensor(h,"$name.g_idx","I32",[cols])?;let q=gptq_tensor(h,"$name.qweight","I32",[cols/8,rows])?;let z=gptq_tensor(h,"$name.qzeros","I32",[cols/128,rows/8])?;let s=gptq_tensor(h,"$name.scales","F16",[cols/128,rows])?
+    let raw=gptq_dequant(cols,rows,gptq_slice(fd,h,g)?,gptq_slice(fd,h,q)?,gptq_slice(fd,h,z)?,gptq_slice(fd,h,s)?)?
+    let out=gptq_partial(role,cols,rows,raw,"full-source-verified-projection-only")?
+    let .Some(after)=altra.local_artifact.digest_fd(fd,st) else{fail Error.Changed};if std.enc.hex_str(after)!=GPTQ_SHA||!same_path(path,st){fail Error.Changed}
+    gptq_publish(output,out)?
+}
+pub fn gptq_project(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=5||args[1]!=GPTQ_SHA{return 2}
+    let got:Option<str>=try gptq_full_projection(args[0],args[3],args[2],args[4]);let .Some(sha)=got else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"full-source-verified-projection-only\",\"sha256\":\"$sha\",\"full_source_verified\":true,\"generation_qualified\":false}\n")?;0
+}

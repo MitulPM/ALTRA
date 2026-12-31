@@ -923,10 +923,22 @@ priv fn execute_runtime(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:Sta
                 if b.used>=b.max_total {fail RunError.BudgetRefused}
                 let allowance=std.num.min(b.max_total-b.used,256*1024*1024)
                 if predict && b.max_range>=4*1024*1024 && b.max_total-b.used>=b.max_range+64*1024*1024 {
+                    // Explicit window 1 preserves the historical current
+                    // consumer-layer behavior. Window 2 additionally predicts
+                    // the adjacent physical consumer using only observed
+                    // history; actual future router IDs are not yet available.
+                    let depth=altra.expert_runtime.prediction_window(runtime)
                     let now=std.sys.Clock.now()
-                    let window=altra.expert_runtime.PredictionWindow{token:pos,layer:i,phase:phase,
-                        now_ns:now,deadline_ns:now+50000000,margin_ns:1000000,expert_limit:1}
-                    let _scheduled=altra.expert_runtime.schedule_predictions(mut runtime,source,window)?
+                    for layer in i..std.num.min(g.layers.len(),i+depth){
+                        if g.layers[layer].ffn is .M(_){
+                            let window=altra.expert_runtime.PredictionWindow{token:pos,layer,phase:phase,
+                                now_ns:now,deadline_ns:now+50000000,margin_ns:1000000,expert_limit:1}
+                            let _scheduled=altra.expert_runtime.schedule_predictions(mut runtime,source,window)?
+                        }
+                    }
+                    // Keep one actual synchronous transfer per layer in both
+                    // strategies; depth varies only forecast horizon, never
+                    // staging/worker count or extra unbounded data movement.
                     if altra.expert_runtime.queue_count(runtime)>0 {
                         let pumped=altra.expert_runtime.pump(mut runtime,source,phase,false)?
                         if pumped.outcome is .Finished {report:report,..} {
@@ -1204,6 +1216,105 @@ pub fn run_priority_probe(path:str)->u8
        resident!=moved||altra.transfer.payload_bytes_owned(e)?!=resident||resident>cache||!program_unchanged(p,path){return 2}
     let ids="[";for i in 0..routed.route.ids.len(){if i>0{ids.push(",")};ids.push("${routed.route.ids[i]}")};ids.push("]")
     std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":${std.json.encode(official_sha())},\"actual_routed_layer\":2,\"actual_router_experts\":$ids,\"queue_slots\":8,\"queue_bytes\":25165824,\"reserved_mandatory_slots\":2,\"reserved_mandatory_bytes\":4194304,\"speculative_saturation_pending\":5,\"speculative_saturation_bytes\":$backlog_bytes,\"extra_speculation_refused\":1,\"mandatory_jobs_before_backlog\":6,\"mandatory_exact_bytes\":$mandatory_bytes,\"already_pending_upgrade_dispatched_first\":true,\"pending_cancelled_unpublished\":1,\"dispatch_cancelled_zero_bytes\":1,\"speculation_resumed_after_mandatory\":1,\"expired_unpublished\":1,\"queue_completed\":${stats.completed},\"actual_moved_bytes\":$moved,\"wasted_bytes\":${stats.wasted_bytes},\"resident_bytes\":$resident,\"remaining_queue\":0,\"exact_consumer_digest_and_stale_checkout_refusals\":8,\"controlled_logical_costs_and_deadlines\":true,\"physical_gpu_executed\":false,\"speed_claimed\":false}\n")?
+    0
+}
+
+// Actual range-delivery strategy on exact routed official Q8_0 MoE planes.
+// Direct uses one reusable packed read buffer; read-ahead uses two live
+// payload buffers plus the existing accounted one-worker reservation.
+// Identical actual bytes and CPU foreground output, no synthetic timer.
+// Both range digests are prepared before timing; OS page cache uncontrolled.
+priv fn movement_foreground(weights:[u8],x:[f32],rows:u64)->Vec<f32> fails {altra.cpu.CpuError}{
+    let out=Vec.filled<f32>(rows,0.0)
+    altra.cpu.matvec_q8_0(weights,x,mut out)?
+    out
+}
+priv fn movement_pair(source:altra.transfer.Source,foreground:altra.transfer.RangeSpec,demand:altra.transfer.RangeSpec,
+    x:[f32],expected:[f32],pair:u64,worker:bool)->bool
+    needs {std.sys.Fs,std.os.Libc,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks}
+    fails {altra.policy.AdmissionError,altra.transfer.TransferError,altra.cpu.CpuError,std.sys.IoError}{
+    let size=foreground.length
+    if size!=demand.length||size==0||size>4*1024*1024{return false}
+    let limits=altra.transfer.ReadLimits{max_range_bytes:size,chunk_bytes:256*1024}
+    let start=std.sys.Clock.now()
+    let buffer=Vec.filled<u8>(size,0)
+    let first=altra.transfer.read_exact_verified(source,foreground,limits,mut buffer,false)
+    if first.status!=.Exact||first.actual_bytes!=size{return false}
+    let overlap:u64=0
+    let claim:u64=0
+    let observed_worker=false
+    if !worker{
+        let value=movement_foreground(buffer,x,expected.len())?
+        if value!=expected{return false}
+        // Reuse the same owned packed buffer; no prefetch or cached duplicate.
+        let second=altra.transfer.read_exact_verified(source,demand,limits,mut buffer,false)
+        if second.status!=.Exact||second.actual_bytes!=size||std.crypto.sha256(buffer)!=demand.digest{return false}
+    }else{
+        // Foreground buffer remains live while the exact second range moves.
+        let budget=altra.policy.Budget{topology:.Discrete,capacity:altra.policy.Bytes{host:size*2+altra.transfer.overlap_worker_bytes(),device:0,pinned:0},
+            headroom:altra.policy.zero_bytes(),mandatory_min:altra.policy.Bytes{host:size,device:0,pinned:0}}
+        let e=altra.transfer.executor_new(demand.key.scope,move budget,4,8,size,size,2,size*2,1,size,limits)?
+        let now=std.sys.Clock.now()
+        // Known exact required weight; fixed positive logical admission hints
+        // merely exercise the existing legal read-ahead path, not a forecast.
+        let hint=altra.transfer.TransferHint{priority:.Mandatory,deadline_ns:now+10000000000,finish_upper_ns:now+5000000000,probability_ppm:1000000,avoided_wait_ns:10000000,movement_ns:100,contention_ns:0}
+        let cost=altra.transfer.CostHint{reuses:2,uncached_ns:1000,resident_ns:100,movement_ns:10,disruption_ns:0,hysteresis_ns:0}
+        let key=demand.key;let digest=demand.digest
+        let demand_copy=altra.transfer.RangeSpec{key:demand.key,offset:demand.offset,length:demand.length,digest:demand.digest}
+        if !(altra.transfer.enqueue(mut e,source,move demand_copy,hint,cost,now,0,true)? is .Queued(_)){return false}
+        let result=altra.transfer.execute_next_overlapped(mut e,source,now,altra.transfer.DispatchOptions{allow_speculation:false,cancelled_before_io:false},true){=>
+            try movement_foreground(buffer,x,expected.len())
+        }?
+        let .Ok(value)=result.work else{return false}
+        if value!=expected{return false}
+        let .Finished{report,cached,..}=result.outcome else{return false}
+        if report.status!=.Exact||report.actual_bytes!=size||!cached{return false}
+        let .Ready(b)=altra.transfer.checkout(mut e,key)? else{return false}
+        let got=altra.transfer.checkout_bytes(e,b)?
+        let exact=got.len()==size&&std.crypto.sha256(got)==digest
+        altra.transfer.release_checkout(mut e,b,.Decode,exact)?
+        if !exact||altra.transfer.queue_count(e)!=0||altra.transfer.payload_bytes_owned(e)?!=size{return false}
+        overlap=result.sample.interval_overlap_ns;claim=result.sample.worker_claim_bytes
+        observed_worker=result.sample.mode is .WorkerJoined
+    }
+    let end=std.sys.Clock.now()
+    if end<=start||!altra.transfer.source_unchanged(source){return false}
+    std.sys.Stdio.write_out("{\"pair\":$pair,\"requested_read_ahead\":$worker,\"actual_worker_joined\":$observed_worker,\"packed_buffer_count\":${if worker{2u64}else{1u64}},\"packed_buffer_bytes\":${if worker{2*size}else{size}},\"worker_claim_bytes\":$claim,\"actual_read_bytes\":${2*size},\"wasted_read_bytes\":0,\"elapsed_ns\":${end-start},\"actual_interval_overlap_ns\":$overlap,\"exact_foreground_and_demand\":true}\n")?
+    true
+}
+pub fn run_movement_strategy(path:str)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.os.Libc,std.tasks.Tasks,altra.host.MemoryIo}
+    fails {RunError,std.sys.IoError,altra.moe.MoeError,altra.cpu.CpuError,altra.transfer.TransferError,altra.policy.AdmissionError}{
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<768*1024*1024{return 2}
+    let p=open_verified(path,16*1024*1024)?
+    defer close(move p)
+    let .M(ml)=p.graph.layers[2].ffn else{return 2}
+    let src=open_runtime_source(p,path)?
+    defer altra.transfer.close_source(move src)
+    let route_input=Vec.filled<f32>(p.graph.profile.hidden,0.0)
+    for i in 0..route_input.len(){route_input[i]=((i%17).to_f32()-8.0)/8.0}
+    let route=altra.moe.forward_layer_fd(p.fd,ml,route_input,16*1024*1024,256*1024*1024)?
+    if route.route.ids.len()!=4{return 2}
+    let a=altra.moe.selected_spans(ml,route.route.ids[0])?[0]
+    let b=altra.moe.selected_spans(ml,route.route.ids[1])?[0]
+    if a.ggml_type!=8||b.ggml_type!=8||a.bytes!=b.bytes||a.cols!=b.cols||a.rows!=b.rows{return 2}
+    let x=Vec.filled<f32>(a.cols,0.0)
+    for i in 0..x.len(){x[i]=((i%17).to_f32()-8.0)/8.0}
+    let raw=std.sys.Fs.read_exact_at(p.fd,a.offset,a.bytes)?
+    let expected=movement_foreground(raw,x,a.rows)?
+    // Raw reference allocation must not stay live inside the timed cases.
+    let _=move raw
+    let shape_a=priority_range(p,ml,route.route.ids[0],0)?
+    let shape_b=priority_range(p,ml,route.route.ids[1],0)?
+    for i in 0..5{
+        for j in 0..2{
+            let worker=(i+j)%2==1
+            let first=altra.transfer.RangeSpec{key:shape_a.key,offset:shape_a.offset,length:shape_a.length,digest:shape_a.digest}
+            let second=altra.transfer.RangeSpec{key:shape_b.key,offset:shape_b.offset,length:shape_b.length,digest:shape_b.digest}
+            if !(movement_pair(src,first,second,x,expected,i,worker)?){return 2}
+        }
+    }
+    if !program_unchanged(p,path){return 2}
     0
 }
 

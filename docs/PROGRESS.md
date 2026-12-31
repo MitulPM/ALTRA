@@ -1,4 +1,11 @@
-# Frozen v8 scope reconciliation
+# Current development acceptance (S68)
+
+- Expansion: **126/180 accepted (70.0%)**, 38 partial, 16 open. Of the original 83-partial cohort, 35 remain. Newly implemented catalog UI is partial rather than open.
+- Frozen v8: **55/112 scoped criteria**; 24 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
+- S68 native actual checks: 546/546 native and 59 independent tests; genuine GPTQ layer projection, isolated backend recovery and browser-facing native HTTP lifecycle. Actual pinned MoE backlog precedence verified on S67, along with software CPU OpenCL (not physical GPU).
+- Physical target laptop GPU/driver/thermal qualification, wider model/media and platform coverage, named agent compatibility, and comparative performance remain unfinished. No release or universal speed claim.
+
+# Historical frozen v8 source-scope reconciliation
 
 The earlier 75% figure was a rough implementation estimate. This sprint replaces that estimate with a **requirement-by-requirement trace against the unchanged v8 plan and all 18 original specifications**: [112-entry requirement mapping](REQUIREMENT-TRACE.md).
 

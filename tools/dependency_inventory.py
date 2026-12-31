@@ -13,6 +13,8 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/config.json": ("91e75496c27fe4281b892ef56467a7153b1e7c285651081466ff1e3c8fa431a5","Apache-2.0 publisher model card","qualification metadata only"),
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/model.safetensors": ("44a35e86a46fe9735e3d8bc85a3c015a6d5d51dbf9917f907b18593dbe8bac3a","Apache-2.0; no bundled weights","optional hosted exact GPTQ projection dequant qualification"),
     "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/233b3855f89029f46416b3e8fe5970c79b2ad25d/Qwen3-0.6B-UD-Q4_K_XL.gguf": ("b9c5cabd4572a8baa0025d40692f92c6bc16f1898f425438be292fb625b246f0","Apache-2.0 publisher model card; no bundled weights","optional hosted exact publisher UD artifact import and native raw inference; not official recipe generation"),
     "https://github.com/NixOS/patchelf/releases/download/0.19.2/patchelf-0.19.2-x86_64.tar.gz": ("2abdc34fbe949c995a1baa4ec310896a085588a45a99cd0d726851bdfac2a4bb","GPL-3.0-or-later; upstream static artifact, no redistribution by ALTRA","optional hosted Nix ELF relocation test only"),
     "https://snapshot.ubuntu.com/ubuntu/20260710T000000Z/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1.18_amd64.deb": ("5bb397f66063efa349f6fd5cb3b68cd96f29edd0994e4ba5115cf0859a716bf0","QEMU GPL-2.0 upstream; bundled distro components separately licensed, not redistributed","optional hosted rootless emulated ISA qualification only"),
@@ -128,6 +130,7 @@ FEDORA_OCI = {
     "scope":"optional hosted disposable RPM build/sign/install qualification only; no ALTRA bundled image, tools or release",
     "archive_sha256":None,"advisory_coordinate":None,"advisory_coverage_guaranteed":False,
     "script":"tests/verify_rpm_local.py","workflows":[".github/workflows/rpm-local-qualification.yml"],
+    "cpu_artifact_script":"tests/verify_oci_cpu.py","cpu_artifact_workflow":".github/workflows/oci-cpu-qualification.yml",
     "provisioned_direct_nevras":["rpm-build-6.0.2-1.fc44.x86_64","rpm-sign-6.0.2-1.fc44.x86_64","gnupg2-2.4.9-16.fc44.x86_64","gnupg2-gpg-agent-2.4.9-16.fc44.x86_64","gnupg2-gpgconf-2.4.9-16.fc44.x86_64","gnupg2-keyboxd-2.4.9-16.fc44.x86_64"],
     "provisioning":"official Fedora 44 fedora/updates GPG-checked packages in isolated builder; exact direct NEVRA and observed resolved package inventory, transitive package hashes not pre-pinned",
     "package_metadata_sources":["https://packages.fedoraproject.org/pkgs/rpm/rpm-build/","https://packages.fedoraproject.org/pkgs/rpm/rpm-sign/","https://packages.fedoraproject.org/pkgs/gnupg2/gnupg2/"],
@@ -147,6 +150,12 @@ def reviewed_fedora_oci(root):
     for workflow in FEDORA_OCI["workflows"]:
         if not re.search(r"(?m)^\s*python3\s+tests/verify_rpm_local\.py\s+--source\s",(root/workflow).read_text()):
             raise ValueError("Review changed hosted Fedora RPM qualification invocation")
+    cpu=ast.parse((root/FEDORA_OCI["cpu_artifact_script"]).read_text())
+    imports=[node for node in cpu.body if isinstance(node,ast.ImportFrom) and node.module=="verify_rpm_local"]
+    if len(imports)!=1 or [(v.name,v.asname) for v in imports[0].names][:2]!=[("FEDORA_IMAGE","BASE"),("FEDORA_IMAGE_ID","BASE_ID")]:
+        raise ValueError("Review CPU artifact base pin inheritance")
+    if not re.search(r"(?m)^\s*python3\s+tests/verify_oci_cpu\.py\s+--source\s",(root/FEDORA_OCI["cpu_artifact_workflow"]).read_text()):
+        raise ValueError("Review CPU artifact invocation")
     return FEDORA_OCI.copy()
 # Same exact official image bytes, independently verified harness invocation.
 CODEX_OCI = {**OPENCODE_OCI,
@@ -323,6 +332,10 @@ def inventory(root):
         if not SHA256.fullmatch(wheel["sha256"]) or not wheel["url"].startswith("https://files.pythonhosted.org/") or wheel["metadata_url"]!=f"https://pypi.org/pypi/{wheel['project']}/{wheel['version']}/json":raise ValueError("LlamaIndex wheel identity")
         llamaindex_pins.append({"requirement":wheel["project"]+"=="+wheel["version"],"sha256":wheel["sha256"],"license":"optional upstream wheel; no redistribution, release license review pending","scope":"isolated optional actual consumer witness only"})
     if (root/"tests/llamaindex-sdk-requirements.lock").read_text().splitlines()!=[f"{x['requirement']} --hash=sha256:{x['sha256']}" for x in llamaindex_pins]:raise ValueError("LlamaIndex wheel lock mismatch")
+    browser_ui_pins=[{'requirement': 'playwright==1.62.0', 'sha256': 'ba33bae6a13b3d9d354c751cb618af357d20fe1d57767cbcce52079bbef17ad3', 'license': 'Apache-2.0; bundled Node/driver notices not independently qualified', 'scope': 'optional hosted native catalog browser witness only; exact CPython 3.12 Linux x86-64 wheel; runner Chrome observed, not bundled'}, {'requirement': 'pyee==13.0.1', 'sha256': 'af2f8fede4171ef667dfded53f96e2ed0d6e6bd7ee3bb46437f77e3b57689228', 'license': 'MIT', 'scope': 'optional hosted native catalog browser witness only; exact CPython 3.12 Linux x86-64 wheel; runner Chrome observed, not bundled'}, {'requirement': 'greenlet==3.5.5', 'sha256': '147b25a42e5ca5be3d42356e8f608b37af715a1c196e9bf9d1627f3341adfe1d', 'license': 'MIT AND PSF-2.0', 'scope': 'optional hosted native catalog browser witness only; exact CPython 3.12 Linux x86-64 wheel; runner Chrome observed, not bundled'}, {'requirement': 'typing-extensions==4.16.0', 'sha256': '481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8', 'license': 'PSF-2.0', 'scope': 'optional hosted native catalog browser witness only; exact CPython 3.12 Linux x86-64 wheel; runner Chrome observed, not bundled'}]
+    browser_ui_wheels=json.loads((root/"docs/catalog-ui-browser-wheel-lock.json").read_text())
+    if len(browser_ui_wheels)!=len(browser_ui_pins) or any(y["project"]+"=="+y["version"]!=x["requirement"] or y["sha256"]!=x["sha256"] or y["license"]!=x["license"] or not y["url"].startswith("https://files.pythonhosted.org/") or y["metadata_url"]!=f"https://pypi.org/pypi/{y['project']}/{y['version']}/json" for x,y in zip(browser_ui_pins,browser_ui_wheels)):raise ValueError("Catalog UI browser wheel metadata mismatch")
+    if (root/"tests/catalog-ui-browser-requirements.lock").read_text().splitlines()!=[f"{x['requirement']} --hash=sha256:{x['sha256']}" for x in browser_ui_pins]:raise ValueError("Catalog UI browser wheel lock mismatch")
     return {"schema":1,"scope":"repository-declared dependencies, source attribution and direct CI qualification inputs",
             "runtime":{"engine":"BLOOD 0.0.28","native_external_packages":[],
                        "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
@@ -331,7 +344,7 @@ def inventory(root):
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
             "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],"unigram_reference_test_only":[unigram_pin],"jsonschema_test_only":schema_pins,"upstream_sdk_optional_test_only":upstream_sdk_pins,
-                     "jinja_oracle_optional_test_only":jinja_pins,"langchain_optional_wheel_pins":langchain_pins,
+                     "catalog_ui_browser_optional_test_only":browser_ui_pins,"jinja_oracle_optional_test_only":jinja_pins,"langchain_optional_wheel_pins":langchain_pins,
                      "llamaindex_optional_wheel_pins":llamaindex_pins,"llamaindex_optional_witness":{"files":llamaindex_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "langchain_optional_witness":{"files":langchain_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "optional_local_signing":"system OpenSSL Ed25519 signature creation only when explicitly provided a private local key; native BLOOD verifies detached signature; no key bundled, no release publishing",

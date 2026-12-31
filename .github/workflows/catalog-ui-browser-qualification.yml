@@ -1,0 +1,65 @@
+name: Optional native catalog UI browser qualification
+on:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/catalog-ui-browser-qualification.yml
+      - src/http_lifecycle.blood
+      - src/local_http.blood
+      - tests/verify_catalog_ui.py
+      - tests/verify_catalog_ui_hosted.py
+      - tests/catalog-ui-browser-requirements.lock
+      - docs/catalog-ui-browser-wheel-lock.json
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sandboxed-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exact native build and reference model
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          td="$RUNNER_TEMP/altra-catalog-ui"
+          mkdir -p "$td/toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' -o "$td/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $td/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
+          "$td/toolchain/blood" build -o "$td/altra"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$td/tiny.gguf"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $td/tiny.gguf" | sha256sum -c -
+      - name: Exact independent browser consumer wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-catalog-ui"
+          python3.12 -m venv "$td/venv"
+          "$td/venv/bin/python" -m pip install --disable-pip-version-check --no-deps --only-binary=:all: --require-hashes --index-url https://pypi.org/simple -r tests/catalog-ui-browser-requirements.lock
+          "$td/venv/bin/python" -m pip check
+      - name: Native HTTP and sandbox-required browser actual witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-catalog-ui"
+          mkdir -p "$td/browser-home"
+          # Runner-provisioned official Chrome, actual binary version and SHA in receipt.
+          # No browser download, sandbox bypass, credential or real workspace use.
+          env -i HOME="$td/browser-home" PATH=/usr/bin:/bin LC_ALL=C.UTF-8             "$td/venv/bin/python" tests/verify_catalog_ui_hosted.py "$td/altra" "$td/tiny.gguf" /opt/google/chrome/chrome | tee "$td/receipt.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: catalog-ui-browser-receipt
+          path: ${{ runner.temp }}/altra-catalog-ui/receipt.json
+          retention-days: 7

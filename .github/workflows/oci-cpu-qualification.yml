@@ -1,0 +1,64 @@
+name: Disposable ALTRA CPU OCI image qualification
+on:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/oci-cpu-qualification.yml
+      - tests/verify_oci_cpu.py
+      - tests/verify_rpm_local.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oci-cpu-qualification-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  oci-cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build exact native candidate with reviewed compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          test -x "$BLOOD_CC"
+          "$BLOOD_CC" --version
+          root="$RUNNER_TEMP/altra-blood-oci"
+          mkdir "$root"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz \
+            -o "$RUNNER_TEMP/blood-oci.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood-oci.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood-oci.tar.gz" -C "$root"
+          export PATH="$root:$PATH"
+          blood --version
+          blood check
+          blood build -o "$RUNNER_TEMP/altra-oci-candidate"
+      - name: Actual model-free OCI image and offline native inference
+        shell: bash
+        run: |
+          set -euo pipefail
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | sha256sum -c -
+          python3 tests/verify_oci_cpu.py --source . --binary "$RUNNER_TEMP/altra-oci-candidate" \
+            --tiny "$model" --output "$RUNNER_TEMP/oci-cpu.json"
+      - name: Retain qualification receipt only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fedora-oci-cpu-qualification
+          path: ${{ runner.temp }}/oci-cpu.json
+          if-no-files-found: warn
+          retention-days: 7

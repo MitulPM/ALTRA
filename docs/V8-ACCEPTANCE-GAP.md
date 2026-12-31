@@ -1,17 +1,17 @@
 # Frozen v8 independent acceptance gap audit
 
-Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. S47-final independent matched-serial raw reference evidence advances S04-AC03 and S14-AC01 within the frozen selected CPU architecture scope; the distinct batch32 quality gate remains held. Actual S64 full official MoE prediction on/off matched every committed route and raw F32 state/logit, with verified ready cache consumption, advancing S12-AC01 in admitted native CPU scope. This is not a fresh target-laptop or all-criteria rerun.
+Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. S47-final independent matched-serial raw reference evidence advances S04-AC03 and S14-AC01 within the frozen selected CPU architecture scope; the distinct batch32 quality gate remains held. Actual S64 full official MoE prediction on/off matched every committed route and raw F32 state/logit, with verified ready cache consumption, advancing S12-AC01 in admitted native CPU scope. Actual S67 pinned MoE saturation and precedence with mandatory reserve, cancelled and expired speculative work, exact consumer identity and eventual speculative service advances S12-AC03. This is not a fresh target-laptop or all-criteria rerun.
 
 A = documentary evidence supports the criterion as written within the frozen selected-model scope; P = partial or missing complete proof; X = actual hardware/target witness required (may also involve unfinished source); Q = explicit failed/held quality gate. A is a provisional audit determination, not a rerun on this commit, target laptop certification, or addition to the separate 180 ledger.
 
 | Status | Count |
 |---|---:|
-| A: Documentary qualified scoped criterion | 54 |
-| P: Partial / combined evidence missing | 25 |
+| A: Documentary qualified scoped criterion | 55 |
+| P: Partial / combined evidence missing | 24 |
 | X: External target-hardware qualification required | 30 |
 | Q: Numerical/quality gate held | 3 |
 
-**54/112 documentary scoped criteria, 58 held; no claim that the v8 product is 100% accepted.**
+**55/112 documentary scoped criteria, 57 held; no claim that the v8 product is 100% accepted.**
 
 | Spec | A | P | X | Q |
 |---|---:|---:|---:|---:|
@@ -26,7 +26,7 @@ A = documentary evidence supports the criterion as written within the frozen sel
 | 09 | 1 | 1 | 3 | 0 |
 | 10 | 1 | 1 | 3 | 0 |
 | 11 | 2 | 3 | 1 | 0 |
-| 12 | 1 | 3 | 2 | 0 |
+| 12 | 2 | 2 | 2 | 0 |
 | 13 | 4 | 1 | 1 | 0 |
 | 14 | 4 | 1 | 1 | 1 |
 | 15 | 3 | 2 | 1 | 0 |
@@ -106,7 +106,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S11-AC06 | P | MOE-RESIDENT-WITNESS; CHECKPOINTS | Explicit policy/off and CPU failure tests; real failed migration with fence/rollover remains separate. |
 | S12-AC01 | A | evidence/moe-prediction-role-s64-hosted.json | Actual full official pinned MoE CPU graph prediction off/on, 16 per-position records and88 routed IDs each identical, exact raw F32 hidden/observed logits digests and8 emitted IDs, 467 ready cache reads and1,821,016,064 bytes hash-verified before consumer return,149 completed/142 cancelled transfers, source verified. Scoped admitted native CPU graph, no physical GPU, speed or broader workload claim. |
 | S12-AC02 | P | CPU-RESOURCE-REFUSAL; IMMUTABLE-SEALED-MAPPING | Range/digest and CPU bounds; actual in-flight accelerator generation/fence/duplicate proof outstanding. |
-| S12-AC03 | P | evidence/sprint-05.md; src/transfer.blood | Source precedence and native fixtures; retained runtime saturation/starvation/cancel receipt under real speculative backlog needed. |
+| S12-AC03 | A | docs/evidence/moe-priority-s67-hosted.json; src/transfer.blood | Actual pinned MoE route saturation and mandatory reserve: five speculative pending, extra refusal, six mandatory complete before backlog, exact 23,396,352 B mandatory; pending upgrade first, cancelled/expired unpublished, speculation resumes, nine complete and eight exact consumer digests, zero pending/waste; hosted run 53045450446. Controlled CPU logical estimates, no GPU/speed claim. |
 | S12-AC04 | X | DESKTOP-OPENCL; CPU-RESOURCE-REFUSAL | CPU safe failures; real device loss path unqualified. |
 | S12-AC05 | X | evidence/sprint-06-overlap-dense.txt; QUALIFICATION-MATRIX | Warm host cache+foreground overlap actual; cannot infer cold SSD/GPU laptop benefit. |
 | S12-AC06 | P | NEGATIVE-RESULTS; evidence/sprint-06-overlap-dense.txt | Demand-only and host overlap witness; predictor depth/buffer read-ahead physical cold/warm selection not established; leave disabled. |

@@ -85,6 +85,13 @@ pub fn wants_anthropic(bytes:[u8])->bool {
     false
 }
 pub fn parse_head_wire(bytes:[u8],port:u64,token:str,qwen_chat:bool,extended:bool)->Parse {
+    parse_head_scoped(bytes,port,token,qwen_chat,extended,false,false)
+}
+// Only the explicit catalog owner UI may request same-origin browser framing.
+pub fn parse_head_ui(bytes:[u8],port:u64,token:str,public_shell:bool)->Parse{
+    parse_head_scoped(bytes,port,token,false,false,true,public_shell)
+}
+priv fn parse_head_scoped(bytes:[u8],port:u64,token:str,qwen_chat:bool,extended:bool,browser_ui:bool,public_shell:bool)->Parse{
     if bytes.len()>REQUEST_LIMIT{return .Reject{status:413}}
     let .Some(at)=header_at(bytes) else {
         return if bytes.len()>=HEAD_LIMIT{.Reject{status:431}}else{.Incomplete}
@@ -112,6 +119,8 @@ pub fn parse_head_wire(bytes:[u8],port:u64,token:str,qwen_chat:bool,extended:boo
     let anthropic=route==.Some(.AnthropicMessages)||route==.Some(.AnthropicCount)
     let version_seen=false
     let host_seen=false
+    let host_value=""
+    let origin:Option<str>=.None
     let auth_seen=false
     let authenticated=false
     let length:Option<u64>=.None
@@ -126,7 +135,7 @@ pub fn parse_head_wire(bytes:[u8],port:u64,token:str,qwen_chat:bool,extended:boo
         let value=line[colon+1..line.len()].trim()
         if name=="host" {
             if host_seen || (value!="127.0.0.1:${port}" && value!="localhost:${port}"){return .Reject{status:400}}
-            host_seen=true
+            host_seen=true;host_value=value.clone()
         }else if name=="authorization"{
             if auth_seen{return .Reject{status:400}}
             auth_seen=true
@@ -150,12 +159,17 @@ pub fn parse_head_wire(bytes:[u8],port:u64,token:str,qwen_chat:bool,extended:boo
             json_seen=true
         }else if name=="transfer-encoding" || name=="expect" || name=="upgrade" || name=="content-encoding" || name=="proxy-connection"{
             return .Reject{status:400}
-        }else if name=="origin" || name=="access-control-request-method" || name=="access-control-request-headers"{
+        }else if name=="origin"{
+            if !browser_ui||origin.is_some(){return .Reject{status:403}}
+            origin=.Some(value.clone())
+        }else if name=="access-control-request-method" || name=="access-control-request-headers"{
             return .Reject{status:403}
         }
     }
     if !host_seen{return .Reject{status:400}}
-    if !auth_seen || !authenticated || !valid_token(token){return .Reject{status:401}}
+    if origin.is_some()&&origin!=.Some("http://${host_value}"){return .Reject{status:403}}
+    if !valid_token(token)||(!public_shell&&(!auth_seen||!authenticated)){return .Reject{status:401}}
+    if public_shell&&route!=.Some(.Health){return .Reject{status:403}}
     let .Some(r)=route else{return .Reject{status:404}}
     if r==.Generate || r==.OpenAICompletions || r==.OpenAIChatCompletions || r==.OpenAIResponses || r==.AnthropicMessages || r==.AnthropicCount || r==.Tokenize || r==.TokenCount || r==.Detokenize || r==.ApplyTemplate {
         if length.is_none(){return .Reject{status:411}}

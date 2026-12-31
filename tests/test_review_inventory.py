@@ -20,7 +20,7 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(src["advisory_coverage_guaranteed"])
         with tempfile.TemporaryDirectory() as td:
             root=pathlib.Path(td)
-            for name in [src["script"],*src["workflows"]]:
+            for name in [src["script"],*src["workflows"],*([src["cpu_artifact_script"],src["cpu_artifact_workflow"]] if "cpu_artifact_script" in src else [])]:
                 p=root/name;p.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,p)
             self.assertEqual(dep.reviewed_git_sources(root),[src])
             p=root/src["script"];original=p.read_text()
@@ -39,7 +39,7 @@ class InventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=pathlib.Path(td)
             for src in images:
-                for name in [src["script"],*src["workflows"]]:
+                for name in [src["script"],*src["workflows"],*([src["cpu_artifact_script"],src["cpu_artifact_workflow"]] if "cpu_artifact_script" in src else [])]:
                     dst=root/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
             self.assertEqual(dep.reviewed_oci_images(root),images)
             for src in images:
@@ -51,7 +51,7 @@ class InventoryTests(unittest.TestCase):
         src=dep.reviewed_fedora_oci(ROOT)
         with tempfile.TemporaryDirectory() as td:
             root=pathlib.Path(td)
-            for name in [src["script"],*src["workflows"]]:
+            for name in [src["script"],*src["workflows"],*([src["cpu_artifact_script"],src["cpu_artifact_workflow"]] if "cpu_artifact_script" in src else [])]:
                 dst=root/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
             self.assertEqual(dep.reviewed_fedora_oci(root),src)
             p=root/src["script"];p.write_text(p.read_text().replace(src["provisioned_direct_nevras"][0],"rpm-build-latest"))
@@ -62,7 +62,7 @@ class InventoryTests(unittest.TestCase):
             for file in [*dep.LICENSES,"package.blood","sdk/python/pyproject.toml","sdk/python/build-requirements.lock","tests/reference-oracle-requirements.lock","tests/unigram-reference-requirements.lock","tests/jsonschema-requirements.lock","tests/upstream-sdk-requirements.lock","docs/upstream-sdk-wheel-lock.json"]:
                 f=p/file;f.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/file,f)
             shutil.copytree(ROOT/".github/workflows",p/".github/workflows")
-            for name in [dep.SCOOP_GIT["script"],dep.ARCH_OCI["script"],dep.OPENCODE_OCI["script"],dep.FEDORA_OCI["script"],dep.CODEX_OCI["script"],dep.NIX_OCI["script"]]:
+            for name in [dep.SCOOP_GIT["script"],dep.ARCH_OCI["script"],dep.OPENCODE_OCI["script"],dep.FEDORA_OCI["script"],dep.CODEX_OCI["script"],dep.NIX_OCI["script"],dep.FEDORA_OCI["cpu_artifact_script"]]:
                 dst=p/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
             f=p/".github/workflows/native-ci.yml"
             old=f.read_text()

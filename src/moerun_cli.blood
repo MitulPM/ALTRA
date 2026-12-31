@@ -84,16 +84,17 @@ pub fn run_text(path:str,steps:u64,prompt:str) -> u8
 
 // An explicit CPU-only expert cache control surface. Legacy modes retain
 // historical defaults; flags cannot silently enable hybrid/GPU execution.
-priv struct CpuControls {cache:u64,prefetch:bool,ram:u64,refuse:bool,start:u64,audit:bool}
+priv struct CpuControls {cache:u64,prefetch:bool,ram:u64,refuse:bool,start:u64,audit:bool,window:u64}
 priv fn parse_cpu_controls(mode:str,args:[str])->Option<CpuControls>{
     let cache:u64=32*1024*1024
     let prefetch=true
     let ram:u64=0
     let refuse=false
     let audit=false
+    let window:u64=1
     let at:u64=0
     if args.len()==0{return .None}
-    if !args[0].starts_with("--"){return .Some(CpuControls{cache,prefetch,ram,refuse,start:0,audit:false})}
+    if !args[0].starts_with("--"){return .Some(CpuControls{cache,prefetch,ram,refuse,start:0,audit:false,window:1})}
     if mode!="cache"{return .None}
     let seen=Vec.new<str>()
     while at<args.len() && args[at]!="--ids" {
@@ -112,14 +113,15 @@ priv fn parse_cpu_controls(mode:str,args:[str])->Option<CpuControls>{
             "--load-mode"=>{if v!="read"{return .None}},
             "--placement"=>{if v!="fixed"{return .None}},
             "--overlap"=>{if v!="false"{return .None}},
+            "--prediction-window-layers"=>{window=std.num.parse_u64(v)??0;if window<1||window>2{return .None}},
             "--audit-equivalence"=>{if v!="1"{return .None};audit=true},
             "--fallback"=>{if v!="refuse"&&v!="cpu"{return .None};refuse=v=="refuse"},
             _=>{return .None}
         }
         at+=2
     }
-    if at+1>=args.len() || args[at]!="--ids" || (cache==0 && prefetch){return .None}
-    .Some(CpuControls{cache,prefetch,ram,refuse,start:at+1,audit})
+    if at+1>=args.len() || args[at]!="--ids" || (cache==0 && prefetch)||(!prefetch&&seen.contains("--prediction-window-layers")){return .None}
+    .Some(CpuControls{cache,prefetch,ram,refuse,start:at+1,audit,window})
 }
 test "MoE CPU controls explicitly reject incompatible and duplicate flags" {
     assert parse_cpu_controls("cache",["1"]).is_some()
@@ -131,6 +133,9 @@ test "MoE CPU controls explicitly reject incompatible and duplicate flags" {
     assert parse_cpu_controls("hybrid",["--prefetch","0","--ids","1"]).is_none()
     assert parse_cpu_controls("cache",["--audit-equivalence","0","--ids","1"]).is_none()
     assert parse_cpu_controls("cache",["--audit-equivalence","1","--ids","1"]).is_some()
+    assert parse_cpu_controls("cache",["--prediction-window-layers","2","--ids","1"]).is_some()
+    assert parse_cpu_controls("cache",["--prediction-window-layers","3","--ids","1"]).is_none()
+    assert parse_cpu_controls("cache",["--prefetch","0","--prediction-window-layers","2","--ids","1"]).is_none()
 }
 
 // Explicit modes. grouped = layer-major 4-token CPU prefill. cache = measured
@@ -177,6 +182,7 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     let source=altra.moerun.open_runtime_source(p,path)?
     defer {altra.transfer.close_source(move source)}
     let rt=altra.moerun.runtime_new(p,source,control.cache,available,control.prefetch)?
+    if !altra.expert_runtime.set_prediction_window(mut rt,control.window){return 2}
     if control.audit{altra.expert_runtime.set_consumer_audit(mut rt,true)}
     let auto=mode=="hybrid-auto"
     let qualified=false
@@ -204,8 +210,14 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     defer {let cleanup=try altra.gpu.close_q8_graph_runtime(move gpu)
         if cleanup.is_err(){std.sys.Stdio.eprintln("Warning: GPU cleanup failure.")}
     }
+    let generation_start=std.sys.Clock.now()
     let r=altra.moerun.generate_runtime_planned(p,prompt,steps,16*1024*1024,2*1024*1024*1024,0,
        128*1024*1024,source,mut rt,mut gpu,mut placement,control.prefetch,control.audit)?
+    let generation_end=std.sys.Clock.now()
+    if control.start!=0 {
+        if generation_end<=generation_start{return 2}
+        std.sys.Stdio.eprintln("ALTRA expert-depth-timing window_layers=${if control.prefetch{control.window}else{0}}; graph_elapsed_ns=${generation_end-generation_start}; actual_bytes=${r.actual_bytes}; logical_bytes=${r.logical_bytes}")
+    }
     let ps=altra.moe_placement.stats(placement)
     if auto {
        std.sys.Stdio.eprintln("Adaptive receipts: trials=${ps.trials}; physical trials=${ps.physical_trials}; rejected=${ps.rejected}; GPU commits=${ps.gpu_commits}; CPU commits=${ps.cpu_commits}; explicit fallback commits=${ps.fallback_commits}")

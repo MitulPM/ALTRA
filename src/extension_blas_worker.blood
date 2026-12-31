@@ -1,0 +1,65 @@
+namespace altra.extension_adapter
+// Explicit versioned backend declaration. Fixed kernel-resolved worker of
+// this exact executable runs the existing native graph and pinned optional
+// system CBLAS; no arbitrary executable, library path, shell or discovery.
+priv const BACKEND_MAGIC:str="ALTRA_BACKEND_ADAPTER_V1:tiny-cblas-output"
+priv const BACKEND_BLAS_SHA:str="2b3fdbf8e9daa85ce62e449b9738cad4c8b50ba220342f51501c9ade19670895"
+priv const BACKEND_CAPTURE:u64=524288
+priv struct BackendManifest {id:str,build:str}
+priv fn backend_parse(text:str)->Option<BackendManifest>{
+    let lines=text.split("\n")
+    if lines.len()!=8||lines[0]!=BACKEND_MAGIC||!lines[1].starts_with("id=")||!lines[2].starts_with("build_sha256=")||lines[3]!="model_sha256=${altra.openai_subset.official_sha()}"||lines[4]!="library_sha256=$BACKEND_BLAS_SHA"||lines[5]!="input=raw-u64-ids-v1"||lines[6]!="output=full-vocabulary-audit-v1"||lines[7]!=""{return .None}
+    let id=lines[1][3..lines[1].len()].clone();let build=lines[2][13..lines[2].len()].clone()
+    if !label(id,32)||!altra.local_artifact.valid_sha(build){return .None};.Some(BackendManifest{id:id,build:build})
+}
+priv fn backend_manifest(path:str,sha:str)->Option<BackendManifest> needs {std.sys.Fs}{
+    let .Some(raw)=api_file(path,sha,4096) else{return .None}
+    let .Ok(s)=try std.bytes.to_str(raw) else{return .None};backend_parse(s)
+}
+priv fn backend_hex(s:str,n:u64)->bool{if s.len()!=n{return false};for b in std.bytes.of_str(s){if !((b>=48&&b<=57)||(b>=97&&b<=102)){return false}};true}
+priv fn backend_uint(j:std.json.Value,k:str)->Option<u64>{let .Ok(v)=try j.get(k) else{return .None};v.as_u64()}
+priv fn backend_bool(j:std.json.Value,k:str)->Option<bool>{let .Ok(v)=try j.get(k) else{return .None};v.as_bool()}
+priv fn backend_float(j:std.json.Value,k:str)->Option<f64>{let .Ok(v)=try j.get(k) else{return .None};v.as_f64()}
+priv fn backend_response(raw:[u8],prompt:u64,steps:u64,cap:u64)->bool{
+    let .Ok(j)=try std.json.Value.parse_bytes(raw) else{return false}
+    if !j.is_object()||j.len()!=16||backend_uint(j,"schema")!=.Some(1)||strfield(j,"model_sha256")!=.Some(altra.openai_subset.official_sha())||strfield(j,"system_library_sha256")!=.Some(BACKEND_BLAS_SHA)||backend_uint(j,"actual_f32_output_matrix_bytes")!=.Some(36864000)||backend_uint(j,"extra_workspace_reserved_bytes")!=.Some(37369696)||backend_float(j,"max_logit_tolerance")!=.Some(0.002)||backend_bool(j,"quality_gate")!=.Some(true)||backend_bool(j,"actual_audit_native_output_comparison")!=.Some(true)||backend_bool(j,"fallback")!=.Some(false)||backend_bool(j,"speed_claimed")!=.Some(false){return false}
+    let .Some(total)=backend_uint(j,"joint_admitted_bytes") else{return false};let .Some(ready)=backend_uint(j,"actual_ready_lease_bytes") else{return false};let .Some(work)=backend_uint(j,"workspace_reserved_bytes") else{return false}
+    if total>cap||total<ready||total-ready!=268435456||work<37369696||work>ready{return false}
+    let .Ok(ids)=try j.get("token_ids") else{return false};let .Ok(trace)=try j.get("trace") else{return false}
+    if !ids.is_array()||ids.len()==0||ids.len()>steps||!trace.is_array()||trace.len()!=prompt+ids.len()-1||backend_uint(j,"actual_blas_calls")!=.Some(trace.len()){return false}
+    for i in 0..ids.len(){let .Ok(v)=try ids.at(i) else{return false};let .Some(id)=v.as_u64() else{return false};if id>=32000||(id==2&&i+1!=ids.len())||(i+1==ids.len()&&ids.len()<steps&&id!=2){return false}}
+    for i in 0..trace.len(){let .Ok(row)=try trace.at(i) else{return false};if !row.is_object()||row.len()!=7||backend_uint(row,"position")!=.Some(i+1)||backend_bool(row,"same_greedy")!=.Some(true)||backend_bool(row,"quality_gate")!=.Some(true){return false}
+        let .Some(err)=backend_float(row,"max_abs_logit_error") else{return false};if !std.f64.is_finite(err)||err<0.0||err>0.002{return false}
+        let .Some(a)=strfield(row,"activation_f32le_hex") else{return false};let .Some(b)=strfield(row,"blas_logits_sha256") else{return false};let .Some(c)=strfield(row,"scalar_logits_sha256") else{return false}
+        if !backend_hex(a,2304)||!backend_hex(b,64)||!backend_hex(c,64){return false}}
+    true
+}
+priv fn backend_refuse(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Explicit backend worker refused: $reason; no fallback.");2}
+pub fn backend_run(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Env} fails {std.sys.IoError}{
+    if !std.os.linux()||std.os.host_cpu()!=.X86_64||args.len()<7{return backend_refuse("platform-or-shape")}
+    for key in ["LD_PRELOAD","LD_LIBRARY_PATH","LD_AUDIT"]{if (std.sys.Env.var(key)??"")!=""{return backend_refuse("ambient-library-overrides")}}
+    let .Some(m)=backend_manifest(args[0],args[1]) else{return backend_refuse("manifest")}
+    if altra.calibration_certificate.self_digest()!=.Some(m.build.clone()){return backend_refuse("build-pin")}
+    if !altra.model_catalog.plain_ancestors(args[2]){return backend_refuse("model-path")}
+    let cap=std.num.parse_u64(args[3])??0;let steps=std.num.parse_u64(args[4])??0;let ms=std.num.parse_u64(args[5])??0;let prompt=args.len()-6
+    if cap==0||steps==0||steps>8||ms==0||ms>120000||prompt+steps>128{return backend_refuse("bounded-request")}
+    for t in args[6..args.len()]{if (std.num.parse_u64(t)??32000)>=32000{return backend_refuse("token-id")}}
+    let cmd=std.sys.command("/proc/self/exe");cmd.env=.Some(["LC_ALL=C","PATH="])
+    for t in ["tiny-blas-output",args[2].clone(),altra.openai_subset.official_sha(),BACKEND_BLAS_SHA,args[3].clone(),args[4].clone(),"audit"]{std.sys.arg(mut cmd,t)}
+    for t in args[6..args.len()]{std.sys.arg(mut cmd,t)};std.sys.timeout(mut cmd,ms*1000000)
+    let result=try std.sys.run_bytes(cmd,BACKEND_CAPTURE)
+    if result is .Err(e){return backend_refuse(if e.kind==.TimedOut{"timeout"}else{"worker-io"})}
+    let .Ok(r)=result else{return backend_refuse("worker-io")}
+    if r.timed_out{return backend_refuse("timeout")}
+    if r.truncated||r.spawn.is_some()||r.status!=(.Code{code:0}){return backend_refuse("worker-exit-or-truncation")}
+    if !backend_response(r.stdout,prompt,steps,cap){return backend_refuse("worker-abi")}
+    if backend_manifest(args[0],args[1]).is_none()||altra.calibration_certificate.self_digest()!=.Some(m.build.clone()){return backend_refuse("authority-changed")}
+    let .Ok(s)=try std.text.from_utf8_slice(r.stdout) else{return backend_refuse("worker-abi")}
+    let response="{\"schema\":1,\"backend_abi\":1,\"backend_id\":${std.json.encode(m.id)},\"manifest_sha256\":${std.json.encode(args[1])},\"build_sha256\":${std.json.encode(m.build)},\"fixed_worker\":true,\"process_isolated\":true,\"parent_loaded_backend\":false,\"worker_stdout_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(r.stdout)))},\"worker\":${s.trim()},\"fallback\":false,\"persistent_request_state\":false}\n"
+    std.sys.Stdio.write_out(response)?;0
+}
+test "backend extension exact fixed typed declaration refuses arbitrary code and malformed worker receipt"{
+    let sha="0000000000000000000000000000000000000000000000000000000000000000"
+    let m="$BACKEND_MAGIC\nid=netlib\nbuild_sha256=$sha\nmodel_sha256=${altra.openai_subset.official_sha()}\nlibrary_sha256=$BACKEND_BLAS_SHA\ninput=raw-u64-ids-v1\noutput=full-vocabulary-audit-v1\n"
+    assert backend_parse(m).is_some();assert backend_parse("${m}command=/bin/sh\n").is_none();assert !backend_response(std.bytes.of_str("{\"schema\":99}"),1,1,1024)
+}

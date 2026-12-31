@@ -82,6 +82,7 @@ pub struct Runtime {
     priv registry:Vec<Registered>
     priv mandatory_bytes:u64
     priv predictions_enabled:bool
+    priv prediction_window_layers:u64
     priv pressure_refused:bool
     priv audit_consumer:bool
     priv counters:Counters
@@ -128,7 +129,7 @@ pub fn new(config:altra.forecast.Config,move options:Options,move budget:altra.p
         options.mandatory_slots,options.mandatory_bytes,options.read_limits)?
     let predictor=altra.forecast.new(config)?
     Runtime {options:move options,forecast_config:config,forecast:move predictor,executor:move exec,
-        registry:[],mandatory_bytes:claim,predictions_enabled:true,pressure_refused:false,audit_consumer:false,
+        registry:[],mandatory_bytes:claim,predictions_enabled:true,prediction_window_layers:1,pressure_refused:false,audit_consumer:false,
         counters:Counters {direct_reads:0,cache_reads:0,direct_actual_bytes:0,logical_cache_bytes:0,verified_consumer_reads:0,verified_consumer_bytes:0,
                            prefetch_queued:0,prefetch_refused:0,forecast_windows:0,forecast_experts:0,forecast_eligible_parts:0,forecast_unprofiled:0,forecast_nonpositive_read_savings:0,forecast_policy_denied:0,forecast_already_ready:0},
         forecast_outcome:ForecastOutcome {matched_parts:0,cancelled_wrong_parts:0,loaded_not_needed_bytes:0},
@@ -445,6 +446,13 @@ pub fn apply_pressure(mut r:Runtime,move budget:altra.policy.Budget)->bool
     r.pressure_refused=!relieved
     relieved
 }
+// Optional explicit experiment: physical consumer-layer window, not expert
+// count or fabricated future routes. Default existing one-layer window.
+pub fn set_prediction_window(mut r:Runtime,layers:u64)->bool{
+    if layers<1||layers>2||r.predictions.len()!=0||altra.transfer.queue_count(r.executor)!=0{return false}
+    r.prediction_window_layers=layers;true
+}
+pub fn prediction_window(r:Runtime)->u64{r.prediction_window_layers}
 pub fn predictions_enabled(r:Runtime)->bool {r.predictions_enabled && !r.pressure_refused}
 pub fn cache_bytes(r:Runtime)->u64 fails {altra.policy.AdmissionError}{altra.transfer.cache_bytes(r.executor)?}
 pub fn queue_count(r:Runtime)->u64{altra.transfer.queue_count(r.executor)}

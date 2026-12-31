@@ -72,6 +72,7 @@ Usage:
   altra serve-local-durable-queue <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <queue-capacity-a> <queue-capacity-b> <queue-wait-ms> <private-history-dir>
   altra serve-local-router-scoped <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms> <rate-window-ms> <admin-limit> <inference-limit>
   altra serve-local-router <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms>
+  altra serve-local-catalog-ui <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
@@ -80,6 +81,7 @@ Usage:
   altra extension-catalog-list <catalog>
   altra extension-catalog-run <catalog> <id> <trusted module SHA> <model> <trusted model SHA> <timeout-ms>
   altra extension-api-run <manifest> <SHA> <request> <SHA> <timeout-ms>
+  altra extension-backend-run <manifest> <SHA> <pinned Tiny model> <ram-cap> <steps> <timeout-ms> <IDs...>
   altra extension-api-worker <manifest> <SHA> <request> <SHA> # internal worker
   altra extension-adapter-register <absolute manifest> <trusted SHA>
   altra extension-adapter-run <manifest> <trusted SHA> <model> <trusted model SHA> <timeout-ms>
@@ -318,6 +320,9 @@ Usage:
   altra verify-split <first shard.gguf>
   altra inspect-safetensors <model.safetensors>
   altra inspect-hf-import <absolute local bundle directory> <absolute manifest JSON> <expected manifest SHA> <max total bytes>
+  altra gptq-inspect <publisher header prefix> <publisher config>
+  altra gptq-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
+  altra gptq-sample <header prefix> <config> <packed range> <scale range> <new partial.gguf>
   altra convert-qwen-hf-full <official bundle> <manifest> <manifest SHA> <new.gguf> <input byte cap> <output byte cap>
   altra qwen-hf-run-ids <official bundle> <manifest> <manifest SHA> <converted.gguf> <converted SHA> <context> <steps> <IDs...>
   altra convert-qwen-hf-metadata <bundle-dir> <manifest> <manifest-sha> <new gguf> <input-byte-budget> <output-byte-budget>
@@ -342,6 +347,7 @@ Usage:
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
   altra llama-score-ids <model.gguf> <context> <mode> <IDs...>
+  altra moe-movement-strategy <verified-official-Q8_0-model>  # direct/read-ahead measured range pairs
   altra moe-priority-probe <verified-official-Q8_0-model>  # controlled native CPU queue stress
   altra moe-cache-probe <verified-official-Q8_0-model> <layer 2..23> <repeats 4..32> <cache-bytes> <ram-cap-bytes>
   altra moe-run-mode <verified-official-Q8_0-model> <steps> <grouped|grouped-auto|cache|hybrid|hybrid-strict|hybrid-auto> <IDs...>
@@ -1027,7 +1033,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local-queue"&&args.len()==8{return altra.http_cli.run_job_queue(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0)?}
         if args[0]=="serve-local-router-scoped"&&args.len()==12{return altra.http_cli.run_scoped_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,std.num.parse_u64(args[11])??0)?}
         if args[0]=="serve-local-router"&&args.len()==9{return altra.http_cli.run_local_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0)?}
-        if args[0]=="serve-local-catalog"&&(args.len()==7||args.len()==8){return altra.http_cli.run_catalog_lifecycle(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,args[6],if args.len()==8{.Some(args[7].clone())}else{.None})?}
+        if (args[0]=="serve-local-catalog"||args[0]=="serve-local-catalog-ui")&&(args.len()==7||args.len()==8){return altra.http_cli.run_catalog_lifecycle(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,args[6],if args.len()==8{.Some(args[7].clone())}else{.None},args[0]=="serve-local-catalog-ui")?}
         if args[0]=="serve-local-qwen" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-qwen-chat" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_profile(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true)?}}
         if args[0]=="transport-backpressure-probe"&&args.len()==1{return provide {std.os.Libc}{altra.http_cli.transport_probe()?}}
@@ -1046,6 +1052,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="extension-catalog-list"{return altra.extension_adapter.catalog_list(args[1..args.len()])?}
         if args[0]=="extension-catalog-run"{return altra.extension_adapter.catalog_run(args[1..args.len()])?}
         if args[0]=="extension-api-run"{return altra.extension_adapter.api_run(args[1..args.len()])?}
+        if args[0]=="extension-backend-run"{return altra.extension_adapter.backend_run(args[1..args.len()])?}
         if args[0]=="extension-api-worker"{return altra.extension_adapter.api_worker(args[1..args.len()])?}
         if args[0]=="extension-adapter-register"{return altra.extension_adapter.register(args[1..args.len()])?}
         if args[0]=="extension-adapter-run"{return altra.extension_adapter.run(args[1..args.len()])?}
@@ -1282,6 +1289,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             if args[3]!="scalar" && args[3]!="fast" {return 2}
             return altra.phase.run_tiny(args[1],std.num.parse_u64(args[2]) ?? 0,args[4..args.len()],args[3]=="fast")?
         }
+        if args[0]=="moe-movement-strategy"&&args.len()==2{return provide {std.os.Libc}{altra.moerun.run_movement_strategy(args[1])?}}
         if args[0]=="moe-priority-probe"&&args.len()==2{return provide {std.os.Libc}{altra.moerun.run_priority_probe(args[1])?}}
         if args[0]=="moe-cache-probe"&&args.len()==6{
             provide {std.os.Libc}{return altra.moerun.run_cache_probe(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0)?}
@@ -1449,6 +1457,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
         if args[0]=="llama-model-probe" && args.len()==3{return altra.llama_dense_cli.probe(args[1],std.num.parse_u64(args[2])??0)?}
+        if args[0]=="gptq-inspect"{return altra.hf_import.gptq_inspect(args[1..args.len()])?}
+        if args[0]=="gptq-project"{return altra.hf_import.gptq_project(args[1..args.len()])?}
+        if args[0]=="gptq-sample"{return altra.hf_import.gptq_sample(args[1..args.len()])?}
         if args[0]=="convert-qwen-hf-full"{return altra.hf_import.convert_qwen_full(args[1..args.len()])?}
         if args[0]=="qwen-hf-run-ids"{return altra.hf_import.run_qwen_full(args[1..args.len()])?}
         if args[0]=="convert-qwen-hf-metadata"{return altra.hf_import.convert_qwen_metadata(args[1..args.len()])?}

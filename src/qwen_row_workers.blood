@@ -8,6 +8,7 @@ pub struct QwenRows{
     pub matvecs:u64
     pub rows:u64
     pub joined:u64
+    priv workers:u64
     priv large_only:bool
     priv serial_matvecs:u64
     priv serial_rows:u64
@@ -15,26 +16,28 @@ pub struct QwenRows{
     priv sampled:u64
     priv unknown:u64
 }
-pub fn qwen_rows_new()->QwenRows{QwenRows{positions:0,matvecs:0,rows:0,joined:0,large_only:false,serial_matvecs:0,serial_rows:0,tids:[],sampled:0,unknown:0}}
+pub fn qwen_rows_new()->QwenRows{QwenRows{positions:0,matvecs:0,rows:0,joined:0,workers:2,large_only:false,serial_matvecs:0,serial_rows:0,tids:[],sampled:0,unknown:0}}
 pub fn qwen_rows_large_new()->QwenRows{
     let d=qwen_rows_new();d.large_only=true;d
 }
-pub fn qwen_row_workers_allowed()->bool needs {std.tasks.Tasks,std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
-    std.os.linux()&&std.tasks.Tasks.width()>=2&&altra.cpu_topology.validate_policy("inherit",2,"inherit","inherit","cpu","cpu",2)&&altra.unified.effective_workers(2,altra.host.discover())==2
+pub fn qwen_rows_large4_new()->QwenRows{let d=qwen_rows_large_new();d.workers=4;d}
+pub fn qwen_row_workers_allowed(workers:u64)->bool needs {std.tasks.Tasks,std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    (workers==2||workers==4)&&std.os.linux()&&std.tasks.Tasks.width()>=workers&&altra.cpu_topology.validate_policy("inherit",workers,"inherit","inherit","cpu","cpu",workers)&&altra.unified.effective_workers(workers,altra.host.discover())==workers
 }
-pub fn qwen_row_extra()->u64{2*1024*1024}
+pub fn qwen_row_extra(workers:u64)->u64{if workers==4{4*1024*1024}else{2*1024*1024}}
 pub fn qwen_rows_valid(d:QwenRows,prompt:u64)->bool{
     let geometry=if d.large_only{d.matvecs==72*prompt+1&&d.rows==254976*prompt+151936&&d.serial_matvecs==96*prompt&&d.serial_rows==49152*prompt}else{d.matvecs==168*prompt+1&&d.rows==304128*prompt+151936&&d.serial_matvecs==0&&d.serial_rows==0}
-    prompt>0&&d.positions==prompt&&geometry&&d.joined==2*d.matvecs&&d.tids.len()>=2&&d.unknown==0&&d.sampled==2*(prompt+1)
+    prompt>0&&d.positions==prompt&&geometry&&d.joined==d.workers*d.matvecs&&d.tids.len()>=d.workers&&d.unknown==0&&d.sampled==d.workers*(prompt+1)
 }
 pub fn qwen_rows_json(d:QwenRows)->str needs {std.tasks.Tasks}{
     let extra=if d.large_only{",\"parallel_projection_min_elements\":4194304,\"serial_matvecs\":${d.serial_matvecs},\"serial_rows\":${d.serial_rows}"}else{""}
-    "{\"prefill_workers\":2,\"decode_workers\":1,\"task_pool_width\":${std.tasks.Tasks.width()},\"positions\":${d.positions},\"matvecs\":${d.matvecs},\"rows\":${d.rows},\"joined_partitions\":${d.joined},\"sampled_threads\":${d.sampled},\"unknown_threads\":${d.unknown},\"distinct_os_threads\":${d.tids.len()},\"extra_workspace_reserved_bytes\":${qwen_row_extra()},\"physical_simultaneity_measured\":false,\"host_settings_changed\":false,\"fallback\":false$extra}"
+    "{\"prefill_workers\":${d.workers},\"decode_workers\":1,\"task_pool_width\":${std.tasks.Tasks.width()},\"positions\":${d.positions},\"matvecs\":${d.matvecs},\"rows\":${d.rows},\"joined_partitions\":${d.joined},\"sampled_threads\":${d.sampled},\"unknown_threads\":${d.unknown},\"distinct_os_threads\":${d.tids.len()},\"extra_workspace_reserved_bytes\":${qwen_row_extra(d.workers)},\"physical_simultaneity_measured\":false,\"host_settings_changed\":false,\"fallback\":false$extra}"
 }
 priv struct QwenRowChunk{values:Vec<f32>,tid:Option<u64>}
 priv fn qwen_row_projection(data:[u8],t:Span,input:[f32],mut d:QwenRows)->Vec<f32>
  needs {std.tasks.Tasks,std.sys.Fs} fails {Error,altra.cpu.CpuError}{
-    if t.code!=8||t.rows<2||input.len()!=t.cols||t.stride==0||std.tasks.Tasks.width()<2{fail Error.Shape}
+    let workers=d.workers
+    if (workers!=2&&workers!=4)||t.code!=8||t.rows<workers||input.len()!=t.cols||t.stride==0||std.tasks.Tasks.width()<workers{fail Error.Shape}
     let weights=span(data,t)?
     if weights.len()!=t.rows*t.stride||std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
     // Frozen threshold on actual matrix elements, not row count: all
@@ -48,9 +51,9 @@ priv fn qwen_row_projection(data:[u8],t:Span,input:[f32],mut d:QwenRows)->Vec<f3
     }
     let sample=d.matvecs%(if d.large_only{72}else{168})==0||t.rows==151936
     let rows=t.rows;let row_bytes=t.stride
-    let chunks=std.tasks.all_n<QwenRowChunk,altra.cpu.CpuError>(2,2){worker=>
+    let chunks=std.tasks.all_n<QwenRowChunk,altra.cpu.CpuError>(workers,workers){worker=>
         try{
-            let base=rows/2;let extra=rows%2
+            let base=rows/workers;let extra=rows%workers
             let first=worker*base+std.num.min(worker,extra)
             let count=base+if worker<extra{1}else{0}
             let values=Vec.filled<f32>(count,0.0)
@@ -66,7 +69,7 @@ priv fn qwen_row_projection(data:[u8],t:Span,input:[f32],mut d:QwenRows)->Vec<f3
         }
     }
     let parts=match move chunks{.Ok(xs)=>xs,.Err(e)=>fail e}
-    if parts.len()!=2||std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
+    if parts.len()!=workers||std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
     let output=Vec.with_capacity<f32>(rows)
     for chunk in parts{
         for x in chunk.values{output.push(x)}
@@ -77,7 +80,7 @@ priv fn qwen_row_projection(data:[u8],t:Span,input:[f32],mut d:QwenRows)->Vec<f3
         }
     }
     if output.len()!=rows{fail Error.Shape}
-    d.matvecs+=1;d.rows+=rows;d.joined+=2
+    d.matvecs+=1;d.rows+=rows;d.joined+=workers
     output
 }
 // Separate scoped graph to avoid changing task capabilities/default ordinary
@@ -85,7 +88,7 @@ priv fn qwen_row_projection(data:[u8],t:Span,input:[f32],mut d:QwenRows)->Vec<f3
 // and KV write order. Verified against the unchanged graph with full hashes.
 pub fn qwen_row_prefill_step(mut r:Runtime,id:u64,need_logits:bool,mut d:QwenRows)->Vec<f32>
  needs {std.tasks.Tasks,std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error,altra.policy.AdmissionError}{
-    if !qwen_program_unchanged(r.program)||r.program.capacity>2048||r.state.mode!=.Q8Compat||r.state.comparator_swiglu||r.state.comparator_avx2||r.state.grouped_attention||r.state.rope_factor!=1||!r.state.valid||r.state.position!=d.positions||altra.kv.key_precision(r.state.kv)!=.F32||altra.kv.value_precision(r.state.kv)!=.F32||altra.session.accounting(r.program.model)?.workspace_reserved<r.program.fit.workspace_bytes+qwen_row_extra(){fail Error.StateIdentity}
+    if !qwen_program_unchanged(r.program)||r.program.capacity>2048||r.state.mode!=.Q8Compat||r.state.comparator_swiglu||r.state.comparator_avx2||r.state.grouped_attention||r.state.rope_factor!=1||!r.state.valid||r.state.position!=d.positions||altra.kv.key_precision(r.state.kv)!=.F32||altra.kv.value_precision(r.state.kv)!=.F32||altra.session.accounting(r.program.model)?.workspace_reserved<r.program.fit.workspace_bytes+qwen_row_extra(d.workers){fail Error.StateIdentity}
     let g=r.program.graph;let pos=r.state.position
     if pos>=r.state.capacity||id>=g.dims.vocab{fail Error.ContextFull}
     let data=altra.session.view_of(r.program.model)

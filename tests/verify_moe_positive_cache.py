@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Genuine full official MoE predictive-cache and separate known-demand experiment.
 Both positive gates require physical bytes and hits; no timing/threshold override."""
-import argparse, hashlib, json, pathlib, re, subprocess
+import argparse, hashlib, json, pathlib, re, subprocess, statistics
 SHA="3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20"
 SIZE=8868428480
 def digest(p):
@@ -59,7 +59,49 @@ def main():
                 assert result==ids
                 assert int(obs["forecast_windows"])>0 and int(obs["forecast_experts"])>0 and int(obs["forecast_eligible_parts"])>0
                 receipt["positive_predictive_cache"]=all(int(obs[k])>0 for k in ("prefetch_queued","prefetch_bytes","cache_reads","queue_completed","queue_moved_bytes"))
-            receipt["actual_full_model_cases"].append({"prompt_ids":[1,10,1,10,1,10,1,10],"output_ids":result,"requested":req,"observed":obs,"step_proof":trace,"consumer_proof":consumer})
+            timing=extract(r.stderr,"ALTRA expert-depth-timing")
+            assert int(timing["window_layers"])==prefetch and int(timing["graph_elapsed_ns"])>0
+            receipt["actual_full_model_cases"].append({"prompt_ids":[1,10,1,10,1,10,1,10],"output_ids":result,"requested":req,"observed":obs,"step_proof":trace,"consumer_proof":consumer,"depth_timing":timing})
+        # Same full official model/graph/prompts, held-out depth experiment.
+        # First two existing strict AC01 cases remain unchanged, now timed.
+        # Add depth2 and then reverse-order repeated 2/1/0. Audit overhead
+        # applies to every case; these are not production speed claims.
+        samples={0:[receipt["actual_full_model_cases"][0]],1:[receipt["actual_full_model_cases"][1]],2:[]}
+        for depth in (2,2,1,0):
+            cap=0 if depth==0 else 256*1024**2
+            opts=[] if depth==0 else ["--prediction-window-layers",depth]
+            r=run("moe-run-mode",m,8,"cache","--expert-cache",cap,"--prefetch",int(depth>0),
+                  "--expert-cpu-share",100,"--ram-limit",1024**3,"--vram-limit",0,"--fit","true","--load-mode","read",
+                  "--placement","fixed","--overlap","false","--fallback","refuse","--audit-equivalence",1,*opts,"--ids",1,10,1,10,1,10,1,10)
+            assert r.returncode==0,(depth,r.returncode,r.stderr[-3000:])
+            result=[int(x) for x in r.stdout.splitlines()]
+            trace=[json.loads(line.removeprefix("ALTRA expert-step-proof ")) for line in r.stderr.splitlines() if line.startswith("ALTRA expert-step-proof ")]
+            assert result==ids and trace==exact_trace
+            timing=extract(r.stderr,"ALTRA expert-depth-timing");obs=extract(r.stderr,"ALTRA expert-observed")
+            consumer=extract(r.stderr,"ALTRA expert-consumer-proof")
+            assert int(timing["window_layers"])==depth and int(timing["graph_elapsed_ns"])>0 and int(timing["actual_bytes"])>0
+            assert int(consumer["verified_reads"])==int(obs["cache_reads"]) and int(obs["resident_cache_bytes"])<=cap and int(obs["gpu_pairs"])==0
+            if depth==0:assert all(int(obs[k])==0 for k in ("cache_reads","prefetch_bytes","prefetch_queued","forecast_windows","forecast_experts","forecast_eligible_parts"))
+            samples[depth].append({"prompt_ids":[1,10,1,10,1,10,1,10],"output_ids":result,"observed":obs,"step_proof":trace,"consumer_proof":consumer,"depth_timing":timing})
+        assert all(len(v)==2 for v in samples.values())
+        assert all(int(x["observed"]["forecast_windows"])>int(samples[1][i]["observed"]["forecast_windows"]) for i,x in enumerate(samples[2]))
+        # Conservative predeclared decision: both runs must reduce actual
+        # graph elapsed by >=5%, no increase in observed bytes, real
+        # predictive cache consumption, and <=10% wrong loaded bytes.
+        # Otherwise retain demand-only (zero is always a measured candidate).
+        def valid(depth):
+            for baseline,candidate in zip(samples[0],samples[depth]):
+                t=candidate["depth_timing"];bt=baseline["depth_timing"];o=candidate["observed"]
+                if int(t["graph_elapsed_ns"])*100>int(bt["graph_elapsed_ns"])*95 or int(t["actual_bytes"])>int(bt["actual_bytes"]):return False
+                if not all(int(o[k])>0 for k in ("cache_reads","prefetch_queued","queue_moved_bytes")):return False
+                if int(o["wrong_loaded_bytes"])*10>int(o["queue_moved_bytes"]):return False
+            return True
+        eligible=[d for d in (1,2) if valid(d)]
+        medians={d:statistics.median(int(x["depth_timing"]["graph_elapsed_ns"]) for x in v) for d,v in samples.items()}
+        selected=min(eligible,key=lambda d:(medians[d],d)) if eligible else 0
+        receipt["actual_prediction_window_calibration"]={"samples":samples,"graph_median_ns":medians,"eligible":eligible,"selected_window_layers":selected,
+            "rule":"both measured trials >=5% faster than demand-only, no more actual bytes, positive ready consumption, wrong loaded <=10% transferred bytes",
+            "paired_rounds":2,"prediction_window_scope":"current adjacent physical consumer layer count; not expert width","OS_cache":"uncontrolled", "audit_mode":True,"default_enabled":False,"physical_laptop_speed_claimed":False}
         # Separately: warm a real range chosen by the actual native router for
         # a deterministic repeated layer input. Every planned repeat is executed.
         p=run("moe-cache-probe",m,2,16,256*1024*1024,1024**3)
@@ -92,6 +134,36 @@ def main():
         assert priority["exact_consumer_digest_and_stale_checkout_refusals"]==8
         assert priority["controlled_logical_costs_and_deadlines"] is True and priority["physical_gpu_executed"] is priority["speed_claimed"] is False
         receipt["actual_official_priority_backlog"]=priority
+        # Measured real range strategy only: one reused packed buffer vs two
+        # live payloads plus one actual joined read-ahead worker. No default
+        # change, no cold SSD or full graph speed claim.
+        mv=run("moe-movement-strategy",m)
+        assert mv.returncode==0,(mv.returncode,mv.stderr[-3000:])
+        movement=[json.loads(x) for x in mv.stdout.splitlines()]
+        assert len(movement)==10
+        direct=[];ahead=[]
+        for i in range(5):
+            records=movement[i*2:i*2+2]
+            assert [x["pair"] for x in records]==[i,i]
+            assert [x["requested_read_ahead"] for x in records]==[bool(i%2),not bool(i%2)]
+            a=next(x for x in records if not x["requested_read_ahead"]);b=next(x for x in records if x["requested_read_ahead"])
+            assert a["actual_read_bytes"]==b["actual_read_bytes"]>0
+            assert a["wasted_read_bytes"]==b["wasted_read_bytes"]==0
+            assert a["exact_foreground_and_demand"] is b["exact_foreground_and_demand"] is True
+            assert a["packed_buffer_count"]==1 and b["packed_buffer_count"]==2
+            assert a["packed_buffer_bytes"]*2==b["packed_buffer_bytes"]==a["actual_read_bytes"]
+            assert not a["actual_worker_joined"] and a["worker_claim_bytes"]==a["actual_interval_overlap_ns"]==0
+            assert a["elapsed_ns"]>0 and b["elapsed_ns"]>0
+            if b["actual_worker_joined"]:assert b["worker_claim_bytes"]==9*1024**2
+            direct.append(a);ahead.append(b)
+        dm=statistics.median(x["elapsed_ns"] for x in direct);am=statistics.median(x["elapsed_ns"] for x in ahead)
+        wins=sum(b["elapsed_ns"]<a["elapsed_ns"] for a,b in zip(direct,ahead))
+        # Conservative declared rule: at least 5% median reduction, >=4/5
+        # paired wins, every actual worker joined and overlap observed.
+        choose=all(x["actual_worker_joined"] and x["actual_interval_overlap_ns"]>0 for x in ahead) and am*100<=dm*95 and wins>=4
+        receipt["actual_range_movement_calibration"]={"pairs":movement,"direct_median_ns":dm,"read_ahead_median_ns":am,"read_ahead_paired_wins":wins,
+            "selected_range_strategy":"two-buffer-one-worker-read-ahead" if choose else "one-buffer-direct","criterion":"at least 5% median reduction and >=4/5 wins, every actual worker joined/overlapped, exact bytes and zero waste",
+            "source":"actual official MoE routed Q8 planes","cache_state":"OS page cache uncontrolled; digest preparation warms ranges","prediction_depth_calibrated":False,"default_enabled":False,"physical_laptop_speed_claimed":False}
         assert m.stat().st_ino==start.st_ino and m.stat().st_size==start.st_size and m.stat().st_mtime_ns==start.st_mtime_ns and digest(m)==SHA
         receipt["source_unchanged"]=True
         receipt["route_and_raw_f32_prediction_parity"]=True
