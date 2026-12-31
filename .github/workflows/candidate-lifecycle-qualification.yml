@@ -11,6 +11,9 @@ on:
       - tests/verify_signed_portable.py
       - scripts/signed-portable.py
       - src/candidate_signature.blood
+      - scripts/package-arch.py
+      - tests/verify_arch_pacman.py
+      - tests/arch_pacman_container.sh
   workflow_dispatch:
 permissions:
   contents: read
@@ -63,3 +66,17 @@ jobs:
           python3 tests/verify_signed_portable.py \
             --old-source candidate-baseline --new-source . --old-binary "$RUNNER_TEMP/previous" \
             --new-binary "$RUNNER_TEMP/candidate" --tiny "$model"
+      - name: Actual isolated Arch pacman package lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_arch_pacman.py --packager scripts/package-arch.py --source . \
+            --binary "$RUNNER_TEMP/candidate" --tiny "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/arch-pacman.json"
+      - name: Retain Arch package qualification receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arch-pacman-qualification
+          path: ${{ runner.temp }}/arch-pacman.json
+          if-no-files-found: warn
+          retention-days: 7

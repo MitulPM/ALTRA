@@ -27,13 +27,14 @@ priv fn full_range_selected(pos:u64,cap:u64,full:bool)->bool{
         pos==4095||pos==4096||pos==4097||
         pos==6143||pos==6144||pos==6145))
 }
-pub fn context_long_compat_run(path:str,sha:str,ram:u64,limit_ms:u64,ids:[u64],full:bool)->u8
+pub fn context_long_compat_run(path:str,sha:str,ram:u64,limit_ms:u64,ids:[u64],full:bool,extended:bool)->u8
  needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
  fails {std.sys.IoError,Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
     let cap=ids.len()
     if sha!=qwen_official_sha()||limit_ms==0{return long_compat_refuse("exact-Qwen-q8compat-F32")}
+    if extended&&!full{return long_compat_refuse("extended-requires-full")}
     if full{
-        if cap!=altra.kv.MAX_CONTEXT||limit_ms>1800000{return long_compat_refuse("full-exact-8192-and-deadline-at-most-30min")}
+        if cap!=altra.kv.MAX_CONTEXT||(extended&&limit_ms>2700000)||(!extended&&limit_ms>1800000){return long_compat_refuse(if extended{"full-exact-8192-and-deadline-at-most-45min"}else{"full-exact-8192-and-deadline-at-most-30min"})}
     }else if cap==0||cap>1024||limit_ms>600000{return long_compat_refuse("exact-Qwen-q8compat-F32-1-to-1024")}
     for id in ids{if id>=151936{return long_compat_refuse("token-id")}}
     let .Ok(st)=try std.sys.Fs.lstat(path) else{return long_compat_refuse("source-stat")}

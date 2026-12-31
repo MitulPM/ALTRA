@@ -13,6 +13,8 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    # Upstream pinned tag license: https://github.com/anomalyco/opencode/blob/v2.7.0/LICENSE
+    "https://github.com/anomalyco/opencode/releases/download/v2.7.0/opencode-linux-x64.tar.gz": ("da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60","MIT upstream source; bundled third-party notices not independently qualified","optional isolated named-host reference test only"),
     "https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/model.safetensors": ("cf1e4e2d420c664973037c3c73125d7a8fc69952495093ef8f50596f8943a433","Apache-2.0; no bundled weights","qualification weight"),
     "https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/config.json": ("fc00f0ca1c3380f17937a4050908dd2cf743c36bebe437cf448b8aa4e7ddfe4d","Apache-2.0; no bundled weights","qualification metadata only"),
     "https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/vocab.txt": ("07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3","Apache-2.0; no bundled weights","qualification metadata only"),
@@ -79,6 +81,39 @@ def reviewed_git_sources(root):
         if not re.search(r"(?m)^\s*python\s+tests/verify_scoop_local\.py\s+--packager\s", (root/workflow).read_text()):
             raise ValueError("Review changed hosted Scoop qualification invocation")
     return [SCOOP_GIT.copy()]
+
+# OCI qualification image identity is the platform manifest and image-config
+# digest, not an archive SHA or an advisory package coordinate.
+ARCH_OCI = {
+    "name":"Docker Official Image Arch Linux (linux/amd64)",
+    "image":"docker.io/library/archlinux@sha256:9ccca94ec58f71476b79d64470ced56034830c287dc83008586feb05140bc2ba",
+    "manifest_sha256":"9ccca94ec58f71476b79d64470ced56034830c287dc83008586feb05140bc2ba",
+    "config_sha256":"d8db7b866b804eeb8f9ea00497403aee74b0492a35faa6ec8c873d03586716f5",
+    "platform":"linux/amd64", "version_label":"20261227.0.654923",
+    "license":"GPL-3.0-or-later image recipe label; base OS packages have individual licenses, no redistribution by ALTRA",
+    "identity_source":"https://github.com/docker-library/repo-info/blob/master/repos/archlinux/remote/base.md",
+    "upstream":"https://gitlab.archlinux.org/archlinux/archlinux-docker",
+    "scope":"optional hosted disposable Arch pacman qualification only; not a bundled ALTRA runtime/container or public release",
+    "archive_sha256":None,"advisory_coordinate":None,"advisory_coverage_guaranteed":False,
+    "script":"tests/verify_arch_pacman.py","workflows":[".github/workflows/candidate-lifecycle-qualification.yml"],
+}
+def reviewed_oci_images(root):
+    path=root/ARCH_OCI["script"]
+    source=ast.parse(path.read_text(encoding="utf-8"),filename=str(path))
+    constants={}
+    for node in source.body:
+        if isinstance(node,ast.Assign):
+            for target in node.targets:
+                if isinstance(target,ast.Name) and target.id in ("IMAGE","IMAGE_ID"):
+                    if target.id in constants or not isinstance(node.value,ast.Constant) or not isinstance(node.value.value,str):
+                        raise ValueError("Review changed official Arch OCI pin")
+                    constants[target.id]=node.value.value
+    if constants!={"IMAGE":ARCH_OCI["image"],"IMAGE_ID":"sha256:"+ARCH_OCI["config_sha256"]} or not SHA256.fullmatch(ARCH_OCI["manifest_sha256"]):
+        raise ValueError("Review changed official Arch OCI pin")
+    for workflow in ARCH_OCI["workflows"]:
+        if not re.search(r"(?m)^\s*python3\s+tests/verify_arch_pacman\.py\s+--packager\s",(root/workflow).read_text()):
+            raise ValueError("Review changed hosted Arch qualification invocation")
+    return [ARCH_OCI.copy()]
 
 def inventory(root):
     root = pathlib.Path(root)
@@ -190,6 +225,7 @@ def inventory(root):
             "licenses":licenses,
             "actions":[{"pin":a,"license":ACTIONS[a],"workflows":sorted(set(w))} for a,w in sorted(actions.items())],
             "git_sources":reviewed_git_sources(root),
+            "oci_images":reviewed_oci_images(root),
             "artifacts":[{"url":u,"sha256":ARTIFACTS[u][0],"license":ARTIFACTS[u][1],"scope":ARTIFACTS[u][2],"workflows":w} for u,w in sorted(artifacts.items())],
             "review":{"upstream_changes":"explicit developer review before any lock change; no auto-upgrades",
                       "model_weights_bundled":False,"comparator_runtime_required":False,"release_sbom_or_signing":False}}

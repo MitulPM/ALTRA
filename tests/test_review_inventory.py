@@ -29,13 +29,25 @@ class InventoryTests(unittest.TestCase):
             p.write_text(original)
             p=root/src["workflows"][0];p.write_text(p.read_text().replace("python tests/verify_scoop_local.py --packager","python tests/other.py --packager"))
             with self.assertRaises(ValueError):dep.reviewed_git_sources(root)
+    def test_reviewed_arch_oci_pin(self):
+        src=dep.reviewed_oci_images(ROOT)[0]
+        self.assertTrue(src["image"].endswith(src["manifest_sha256"]))
+        self.assertIsNone(src["archive_sha256"])
+        self.assertIsNone(src["advisory_coordinate"])
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            for name in [src["script"],*src["workflows"]]:
+                dst=root/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
+            self.assertEqual(dep.reviewed_oci_images(root),[src])
+            p=root/src["script"];p.write_text(p.read_text().replace(src["manifest_sha256"],"0"*64))
+            with self.assertRaises(ValueError):dep.reviewed_oci_images(root)
     def test_mutations(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td)
             for file in [*dep.LICENSES,"package.blood","sdk/python/pyproject.toml","sdk/python/build-requirements.lock","tests/reference-oracle-requirements.lock","tests/unigram-reference-requirements.lock","tests/jsonschema-requirements.lock","tests/upstream-sdk-requirements.lock","docs/upstream-sdk-wheel-lock.json"]:
                 f=p/file;f.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/file,f)
             shutil.copytree(ROOT/".github/workflows",p/".github/workflows")
-            for name in [dep.SCOOP_GIT["script"]]:
+            for name in [dep.SCOOP_GIT["script"],dep.ARCH_OCI["script"]]:
                 dst=p/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
             f=p/".github/workflows/native-ci.yml"
             old=f.read_text()

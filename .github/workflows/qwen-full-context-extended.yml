@@ -1,0 +1,60 @@
+name: Pinned Qwen2.5 full 8192 context extended qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/qwen-full-context-extended.yml
+      - tests/verify_qwen_full_context_extended.py
+permissions:
+  contents: read
+jobs:
+  full-context-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned native toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          mkdir "$RUNNER_TEMP/altra-blood"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/altra-blood"
+          echo "$RUNNER_TEMP/altra-blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/altra-blood/blood" --version
+      - name: Exact native graph witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/qwen-full-evidence"
+          git rev-parse HEAD > "$RUNNER_TEMP/qwen-full-evidence/commit.txt"
+          blood check
+          blood build --release -o "$RUNNER_TEMP/altra"
+          sha256sum "$RUNNER_TEMP/altra" > "$RUNNER_TEMP/qwen-full-evidence/binary.sha"
+          model="$RUNNER_TEMP/qwen.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf' -o "$model"
+          test "$(stat -c %s "$model")" = 675710816
+          echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $model" | sha256sum -c -
+          python3 -u tests/verify_qwen_full_context_extended.py "$RUNNER_TEMP/altra" "$model" \
+            2> >(tee "$RUNNER_TEMP/qwen-full-evidence/stderr.log" >&2) \
+            | tee "$RUNNER_TEMP/qwen-full-evidence/result.json"
+      - name: Preserve actual evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qwen-full-context-extended-evidence
+          path: ${{ runner.temp }}/qwen-full-evidence/
+          if-no-files-found: warn

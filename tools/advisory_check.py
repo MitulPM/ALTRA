@@ -24,6 +24,9 @@ def targets(lock):
         commit=item["git_commit"]
         require(item["identity_kind"]=="git-commit" and HEX40.fullmatch(commit) and item["advisory_coordinate"]=={"commit":commit} and item["archive_sha256"] is None,"unreviewed Git source coordinate")
         out.append({"scope":item["scope"]+"; exact Git commit query, negative result does not establish ecosystem coverage","name":item["name"],"version":commit,"query":{"commit":commit}})
+    for item in lock.get("oci_images",[]):
+        require(item["image"].endswith("@sha256:"+item["manifest_sha256"]) and item["advisory_coordinate"] is None,"unreviewed OCI advisory coordinate")
+        unmapped.append({"scope":item["scope"],"image":item["image"],"oci_manifest_sha256":item["manifest_sha256"],"status":"no-reviewed-exact-advisory-coordinate"})
     # BLOOD release asset and model/comparator metadata SHA identify exact
     # bytes but are not interchangeable with OSV-indexed package versions.
     for item in lock["artifacts"]:

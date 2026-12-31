@@ -42,6 +42,11 @@ class AdvisoryCheck(unittest.TestCase):
         self.assertEqual(mapped[0]["query"],scoop["advisory_coordinate"])
         self.assertEqual(held,[])
         for change in [{"git_commit":"master"},{"advisory_coordinate":{"commit":"0"*40}},{"archive_sha256":"0"*64}]:
-            with self.assertRaises(ValueError):a.targets({**base,"git_sources":[{**scoop,**change}]})
+            image={"image":"docker.io/library/archlinux@sha256:"+"a"*64,"manifest_sha256":"a"*64,"advisory_coordinate":None,"scope":"hosted test only"}
+        mapped,held=a.targets({"build":{},"actions":[],"artifacts":[],"oci_images":[image]})
+        self.assertEqual(mapped,[])
+        self.assertEqual(held[0]["oci_manifest_sha256"],"a"*64)
+        self.assertEqual(held[0]["status"],"no-reviewed-exact-advisory-coordinate")
+        with self.assertRaises(ValueError):a.targets({**base,"git_sources":[{**scoop,**change}]})
         with self.assertRaises(ValueError):a.targets({'build':{'test':[{'requirement':'numpy>=2'}]},'actions':[],'artifacts':[]})
 if __name__=='__main__':unittest.main()

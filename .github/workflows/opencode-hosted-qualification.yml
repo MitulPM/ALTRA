@@ -1,0 +1,72 @@
+name: Official OpenCode isolated local qualification
+on:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/opencode-hosted-qualification.yml
+      - tests/verify_opencode_hosted.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verified inputs (no agent invocation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap clang-19
+          dpkg-query -W bubblewrap clang-19
+          td="$RUNNER_TEMP/altra-opencode"
+          mkdir -p "$td/toolchain" "$td/inputs"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$td/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $td/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
+          "$td/toolchain/blood" build -o "$td/inputs/altra"
+          q="$td/inputs/qwen.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf -o "$q"
+          test "$(stat -c %s "$q")" = 675710816
+          echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $q" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/opencode/releases/download/v2.7.0/opencode-linux-x64.tar.gz -o "$td/opencode.tar.gz"
+          test "$(stat -c %s "$td/opencode.tar.gz")" = 131118988
+          echo "da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60  $td/opencode.tar.gz" | sha256sum -c -
+          python3 - "$td/opencode.tar.gz" "$td/inputs/opencode" <<'PY'
+          import pathlib,sys,tarfile,shutil
+          with tarfile.open(sys.argv[1],"r:gz") as f:
+              candidates=[m for m in f.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name=="opencode"]
+              assert len(candidates)==1 and candidates[0].size<=512*1024*1024
+              with f.extractfile(candidates[0]) as src,open(sys.argv[2],"xb") as dst:shutil.copyfileobj(src,dst)
+          pathlib.Path(sys.argv[2]).chmod(0o755)
+          PY
+          cp tests/verify_opencode_hosted.py "$td/inputs/verify.py"
+          printf "test:x:%s:%s:Disposable:/home/test:/bin/sh\n" "$(id -u)" "$(id -g)" > "$td/inputs/passwd"
+          printf "test:x:%s:\n" "$(id -g)" > "$td/inputs/group"
+          sha256sum "$td/inputs/altra" "$td/inputs/opencode"
+      - name: Run only inside verified loopback-only sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-opencode"
+          # No checkout or real home, no credential environment, no npm
+          # install, and never invoke the official binary outside bwrap.
+          # An unsupported host is a measured blocker, not a fallback.
+          if bwrap --unshare-user --unshare-net --unshare-pid --unshare-ipc --unshare-uts             --disable-userns --cap-drop ALL --die-with-parent --new-session --clearenv             --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64             --proc /proc --dev /dev --tmpfs /tmp --dir /etc --ro-bind "$td/inputs/passwd" /etc/passwd --ro-bind "$td/inputs/group" /etc/group --dir /home --dir /home/test --dir /work             --ro-bind "$td/inputs" /inputs --chdir /work             --setenv PATH /usr/bin:/bin --setenv HOME /home/test --setenv LC_ALL C.UTF-8             /usr/bin/python3 /inputs/verify.py /inputs/altra /inputs/qwen.gguf /inputs/opencode > "$td/receipt.json" 2> "$td/sandbox.err"; then
+            cat "$td/receipt.json"
+            python3 - "$td/receipt.json" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]));assert r["schema"]==1
+          print("Named host acceptance:",r["named_host_accepted"],r["status"])
+          PY
+          else
+            printf '%s\n' '{"schema":1,"status":"blocked_sandbox_launch_or_harness_failure","named_host_accepted":false,"no_fallback":true}'
+            sha256sum "$td/sandbox.err"
+          fi
