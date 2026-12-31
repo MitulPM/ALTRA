@@ -1,6 +1,6 @@
 namespace altra.local_http
 
-// Deliberately narrow local HTTP/1.1, not OpenAI/Anthropic compatibility.
+// Deliberately narrow local HTTP/1.1; explicitly registered OpenAI subset only.
 // One request per connection; no chunking, upgrade, CORS or proxy support.
 // Authentication is mandatory for every endpoint. Startup fixed-model only.
 pub const HEAD_LIMIT:u64=8192
@@ -10,7 +10,7 @@ pub const PROMPT_LIMIT:u64=64
 pub const GENERATION_LIMIT:u64=16
 
 @derive(Copy,Eq)
-pub enum Route { Health, Models, Capabilities, Generate }
+pub enum Route { Health, Models, Capabilities, Generate, OpenAIModels, OpenAICompletions }
 @derive(Copy)
 pub struct Head {
     pub route:Route
@@ -63,6 +63,14 @@ priv fn header_at(bytes:[u8])->Option<u64>{
     .None
 }
 
+// Error formatting selector only; never used as authorization or routing.
+pub fn wants_openai(bytes:[u8])->bool {
+    for prefix in ["GET /v1/","POST /v1/"] {
+        let p=std.bytes.of_str(prefix)
+        if bytes.len()>=p.len()&&bytes[0..p.len()]==p{return true}
+    }
+    false
+}
 pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
     if bytes.len()>REQUEST_LIMIT{return .Reject{status:413}}
     let .Some(at)=header_at(bytes) else {
@@ -77,6 +85,8 @@ pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
         "GET /altra/v1/models HTTP/1.1"=>.Some(.Models),
         "GET /altra/v1/capabilities HTTP/1.1"=>.Some(.Capabilities),
         "POST /altra/v1/generate HTTP/1.1"=>.Some(.Generate),
+        "GET /v1/models HTTP/1.1"=>.Some(.OpenAIModels),
+        "POST /v1/completions HTTP/1.1"=>.Some(.OpenAICompletions),
         _=>.None
     }
     let host_seen=false
@@ -116,7 +126,7 @@ pub fn parse_head(bytes:[u8],port:u64,token:str)->Parse {
     if !host_seen{return .Reject{status:400}}
     if !auth_seen || !authenticated || !valid_token(token){return .Reject{status:401}}
     let .Some(r)=route else{return .Reject{status:404}}
-    if r==.Generate {
+    if r==.Generate || r==.OpenAICompletions {
         if length.is_none(){return .Reject{status:411}}
         if length==.Some(0){return .Reject{status:400}}
         if !json_seen{return .Reject{status:415}}

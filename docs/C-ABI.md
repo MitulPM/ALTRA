@@ -1,0 +1,96 @@
+# ALTRA native C ABI v1 (codec and container inspection)
+
+This is a **BLOOD-native**, experimental development library built with the
+pinned BLOOD 0.0.28 compiler (#de7e0ab5, store vintage #b6a0044a), using the
+compiler's official `@export`, `--emit cdylib` and `--emit staticlib`
+interfaces. It is linked from an independent C11 consumer for verification.
+No C engine or model-loading implementation exists in this path.
+
+The frozen function contract is in `include/altra_abi.h` (compiler-generated).
+All names end in `_v1`. ABI version `0x00010000` is major 1, minor 0;
+engine version packs major, minor, patch into three bytes (0.0.1 = 1).
+Breaking changes require new names/major; do not repurpose error codes.
+The embedding runtime's exported helper names use `altra_v1_` instead of
+generic BLOOD helper names, avoiding those collisions in a host process.
+
+## Build and independently verify (Linux x86_64)
+
+Place the pinned official compiler on PATH. No downloads, credentials,
+network service, external GGML runtime, privileged install or release tag
+is required. Both builds produce a local `include/` and `lib/`, exact
+generated-header comparison, notices, build metadata and SHA-256 manifest.
+
+```sh
+bash scripts/build-c-abi-linux.sh /absolute/altra-shared shared
+bash scripts/verify-c-abi-linux.sh /absolute/altra-shared /official/stories15M-q8_0.gguf
+bash scripts/build-c-abi-linux.sh /absolute/altra-static static
+bash scripts/verify-c-abi-linux.sh /absolute/altra-static /official/stories15M-q8_0.gguf
+```
+
+The output directory must not already exist. The verifier requires the
+pinned official local TinyStories Q8 file SHA-256
+`2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6`.
+No model is bundled or acquired by these scripts.
+
+For a C consumer, include the generated `altra_abi.h` and link the shared
+library using your loader configuration or the static archive explicitly.
+Static linking of the ALTRA archive does not imply a fully static executable:
+the tested host consumer still depends on the platform libc/loader.
+
+## Functions
+
+| Function | Contract |
+| --- | --- |
+| `altra_abi_version_v1()` | Packed ABI major/minor as above. |
+| `altra_engine_version_v1()` | Packed engine release version. |
+| `altra_codec_flags_v1(code)` | Bit 0 = row decode; bit 1 = row encode. Both are reference codecs, **not** inference support. Zero means unsupported. |
+| `altra_row_bytes_v1(code,elements)` | Exact packed little-endian bytes for a complete aligned row of up to 1,048,576 elements; zero for invalid shape/code/limit. |
+| `altra_decode_row_v1(code,packed,packed_len,output,output_len)` | Decode exactly one caller-owned row into FP32. Reject unsupported format, invalid shape/value; never write on ordinary failure. |
+| `altra_encode_row_v1(code,input,input_len,packed,packed_len)` | Encode exactly one finite FP32 row using reference encoder's explicit supported codes. Reject unsupported or invalid; never write on ordinary failure. |
+| `altra_gguf_preflight_v1(prefix,prefix_len,file_len)` | The caller supplies an in-memory prefix (up to 16 MiB) and asserted file length. Checks ordinary single-file little-endian GGUF v2/v3 header syntax and tensor spans using the native parser. Does **not** read the file, verify payload or hash, inspect portable shards, admit architecture, or prove model inference compatibility. |
+
+Lengths use `size_t`. For FP32 arrays length is the element count, not bytes.
+For packed input/output and GGUF prefix length is bytes. The public maximum
+is 1,048,576 row elements / 4 MiB of packed bytes; decode/encode stage one
+bounded row before copying back on success.
+
+## Status and caller responsibility
+
+Status-returning functions (encode/decode/preflight) return unsigned values:
+`1` success, `2` invalid shape/length, `3` unsupported codec,
+`4` nonfinite or malformed numerical value, `5` resource limit,
+`6` invalid/unsupported GGUF header. Zero is reserved for an embedding
+runtime trap. Capability/size queries also use zero as their ordinary
+negative response; immediately examine `altra_v1_last_trap_code()` if
+a zero must be distinguished from a runtime trap.
+
+All pointers and lengths are caller-owned. The caller must supply properly
+aligned readable/writable storage of the indicated extent for the duration
+of the call, with exclusive access to mutable buffers. Foreign address
+validity beyond the declared pointer/extent cannot be proven by an ABI:
+never pass dangling, invalid, misaligned, or undersized allocations.
+The generated wrappers reject overlapping mutable slices and nonempty
+null slices on entry. Empty null slices are accepted at the ABI boundary
+but fail ordinary row shape checks. No implicit dtype conversion or fallback.
+
+For foreign threads call `altra_v1_thread_enter()` (zero means successful registration) before calling the API
+and `altra_v1_thread_leave()` when done, pairing the same thread. Each
+thread owns its trap record. If a function returns zero, call
+`altra_v1_last_trap_code()` and `altra_v1_last_trap_msg()` immediately
+on that same thread before another call can overwrite the record.
+Treat any trap as a failed call; do not consume output on trap.
+Ordinary failed codec operations preserve caller output (staged commit).
+The C test runs invalid ABI argument traps in separate processes and
+exercises four foreign threads with independent buffers and no shared
+mutable model state.
+
+## Qualified scope and limitations
+
+Actual Linux x86_64 shared and static artifacts were built and linked in
+an independent C11 witness (including 40 separate threaded roundtrips,
+malformed late-block and NaN transactional refusal, shape and bounds
+checks, real TinyStories prefix, separate null/alias traps). The generated
+headers for shared and static modes are byte-identical. This is an ABI
+source/local artifact qualification, not a model/session API or a published
+release. No raw model handles, generation, asynchronous callbacks, Python
+SDK, cross-OS packages, or cross-version ABI stability trials are claimed.

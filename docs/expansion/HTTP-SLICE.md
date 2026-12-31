@@ -2,7 +2,7 @@
 
 This is an explicitly opt-in BLOOD-native, IPv4 loopback-only HTTP/1.1
 service for the existing validated TinyStories Llama reference model
-(single-file Q8_0, CPU scalar). It is not an OpenAI / Anthropic API,
+(single-file Q8_0, CPU scalar). Its native endpoints are not a general OpenAI / Anthropic API,
 general model loader, streaming server or agent integration.
 
 Generate an unpredictable 32-byte bearer as lowercase hexadecimal and pass it
@@ -48,3 +48,7 @@ No remote listeners, TLS, browser CORS, tool execution, network fallback,
 request-supplied paths, persistent conversations or arbitrary model switching.
 Production security review, hard asynchronous cancellation, streaming and
 genuine OpenAI/Anthropic compatibility remain unqualified.
+
+## Narrow OpenAI completion wire subset
+
+For the exact pinned TinyStories artifact only, authenticated `GET /v1/models` and `POST /v1/completions` expose a non-streaming single greedy completion for a raw integer-ID prompt. The endpoint verifies the official model digest, reports actual usage and finish reason, and rejects unknown parameters, incompatible modes, streaming, chat, Responses and Anthropic routes. A valid UTF-8 decoded completion is required. No broad SDK or agent compatibility is claimed. Python stdlib HTTP integration tests are independent client witnesses, not SDK qualification.

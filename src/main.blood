@@ -14,6 +14,11 @@ Usage:
   altra status
   altra serve-local <TinyStories model> <port; 0=ephemeral> <max-connections 1..1024>
   altra capabilities
+  altra catalog-official
+  altra catalog-init <new absolute private dir>
+  altra catalog-add-reference <dir> <alias> <absolute model> <expected SHA-256>
+  altra catalog-list <dir>
+  altra catalog-show <dir> <alias>
   altra model-info <model.gguf>
   altra inspect-gguf <model.gguf>
   altra quant-formats
@@ -25,9 +30,14 @@ Usage:
   altra plan <model.gguf> <context>
   altra tokenize-model <model.gguf> <prompt>
   altra detokenize <model.gguf> <token IDs...>
+  altra constrain-ids <tiny|lfm> <model> <JSON token alternatives> -- <prompt IDs...>
+  altra constrain-json <TinyStories model> <boolean|string-enum JSON schema> -- <prompt IDs...>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
   altra sample-ids <tiny|lfm> <model> <steps> <options and IDs...> (see sample-ids-help)
   altra config-example <exact|fast|quiet>
+  altra config-save <exact|fast|quiet> <new .altra-profile>
+  altra config-show <profile>
+  altra config-clone <profile> <new .altra-profile>
   altra generate [--config <profile>] --model <path> --max-tokens <n> [--context <n>] [--threads <n>] [--mode scalar|fast|fused|q8a|compat] --ids <IDs...>
   altra profile
   altra telemetry
@@ -598,6 +608,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return 0
         }
         if (args[0]=="capabilities" || args[0]=="--capabilities") && args.len()==1 {std.sys.Stdio.write_out(altra.unified.capabilities())?;return 0}
+        if args[0]=="catalog-official"||args[0]=="catalog-init"||args[0]=="catalog-add-reference"||args[0]=="catalog-list"||args[0]=="catalog-show"{return altra.model_catalog.run(args[0],args[1..args.len()])?}
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
         if args[0]=="doctor"&&args.len()==2&&args[1]=="--json"{return altra.doctor_json.run(.None)?}
         if args[0]=="doctor"&&args.len()==4&&args[1]=="--json"&&args[2]=="--model"{return altra.doctor_json.run(.Some(args[3].clone()))?}
@@ -613,7 +624,12 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="detokenize" && args.len()>=3{return altra.unified.detokenize(args[1],args[2..args.len()])?}
         if args[0]=="sample-ids-help" && args.len()==1{std.sys.Stdio.write_out(altra.sampling_cli.usage())?;return 0}
         if args[0]=="sample-ids" && args.len()>=6{return altra.sampling_cli.run(args[1],args[2],std.num.parse_u64(args[3]) ?? 0,args[4..args.len()])?}
+        if args[0]=="constrain-ids" && args.len()>=6{return altra.constraint_cli.raw(args[1],args[2],args[3],args[4..args.len()])?}
+        if args[0]=="constrain-json" && args.len()>=5{return altra.constraint_cli.json(args[1],args[2],args[3..args.len()])?}
         if args[0]=="score" && args.len()>=4{return altra.scoring.run(args[1],args[2..args.len()])?}
+        if args[0]=="config-save" && args.len()==3{return altra.profile_store.save_preset(args[1],args[2])?}
+        if args[0]=="config-show" && args.len()==2{return altra.profile_store.show(args[1])?}
+        if args[0]=="config-clone" && args.len()==3{return altra.profile_store.clone_profile(args[1],args[2])?}
         if args[0]=="config-example" && args.len()==2{let .Some(p)=altra.config_file.preset(args[1]) else{return 2}; std.sys.Stdio.write_out(p)?;return 0}
         if args[0]=="generate" {
             let .Some(expanded)=altra.config_file.load_args(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid or unreadable ALTRA profile.");return 2}

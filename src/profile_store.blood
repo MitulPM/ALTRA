@@ -1,0 +1,76 @@
+namespace altra.profile_store
+
+// Explicit local versioned profile snapshots. No implicit HOME writes, no
+// automatic overwrite/delete, no credential/model/prompt fields, no tuning
+// certificate claim. Clone publishes a new canonical revision.
+pub fn canonical(p:altra.config_file.Profile)->str {
+    let out="ALTRA_PROFILE_V1\n"
+    if p.mode is .Some(v){out.push("mode=${v}\n")}
+    if p.threads is .Some(v){out.push("threads=${v}\n")}
+    if p.context is .Some(v){out.push("context=${v}\n")}
+    if p.steps is .Some(v){out.push("max-tokens=${v}\n")}
+    out
+}
+
+@derive(Copy,Eq)
+pub enum Error { Invalid, OutputExists, PrivateParent, Changed }
+pub struct Receipt {pub sha256:str,pub durable:bool,pub temporary_clean:bool}
+
+pub fn save(path:str,p:altra.config_file.Profile)->Receipt needs {std.sys.Fs}
+    fails {std.sys.IoError,Error}{
+    if path.len()>4096||!path.ends_with(".altra-profile") {fail .Invalid}
+    let raw_parent=std.path.parent_view(path)??"."
+    let parent=if raw_parent.is_empty(){"."}else{raw_parent.to_owned()}
+    let identity=std.sys.Fs.lstat(parent)?
+    if identity.kind!=.Dir||identity.mode&18!=0{fail .PrivateParent}
+    if (try std.sys.Fs.lstat(path)).is_ok(){fail .OutputExists}
+    let text=canonical(p)
+    if altra.config_file.parse(text).is_none(){fail .Invalid}
+    let temp=std.sys.AtomicFile.create(path,384)?
+    let (name,fd)=std.sys.AtomicFile.into_parts(move temp)
+    errdefer{let _:Option<()>=try std.sys.Fs.remove_os(name)}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    std.sys.Fs.write_all(fd,std.bytes.of_str(text))?
+    std.sys.Fs.sync(fd,.Stable)?
+    let written=std.sys.Fs.stat_fd(fd)?
+    let current=std.sys.Fs.lstat(parent)?
+    if current.kind!=.Dir||current.dev!=identity.dev||current.inode!=identity.inode||current.inode_hi!=identity.inode_hi||current.mode&18!=0||written.kind!=.File||std.sys.Fs.stat_os(name)?!=written{fail .Changed}
+    // Kernel-level no-replace publication, including symlinks and hardlinks.
+    std.sys.Fs.link_os(name,std.path.OsPath.from_str(path))?
+    let cleaned:Option<()>=try std.sys.Fs.remove_os(name)
+    let synced:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+    Receipt{sha256:std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))),durable:synced.is_some(),temporary_clean:cleaned.is_some()}
+}
+pub fn publish(path:str,p:altra.config_file.Profile)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(r):Option<Receipt>=try save(path,p) else{std.sys.Stdio.eprintln("Profile publication refused. Use a new .altra-profile file in a private directory.");return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"published\",\"canonical_sha256\":\"${r.sha256}\",\"directory_synced\":${r.durable},\"temporary_clean\":${r.temporary_clean}}\n")?
+    if r.durable&&r.temporary_clean{0}else{2}
+}
+pub fn save_preset(name:str,path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(t)=altra.config_file.preset(name) else{return 2}
+    let .Some(p)=altra.config_file.parse(t) else{return 2}
+    publish(path,p)?
+}
+pub fn clone_profile(input:str,output:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(p)=altra.config_file.read(input) else{return 2}
+    publish(output,p)?
+}
+pub fn show(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(p)=altra.config_file.read(path) else{return 2}
+    std.sys.Stdio.write_out(canonical(p))?
+    0
+}
+test "profiles canonicalize without storing prompts or credentials; no overwrite of revisions"{
+    provide {std.sys.Host}{
+        let d=std.test.TempDir.new()?
+        defer{std.test.TempDir.close_quiet(move d)}
+        let path=d.join("quiet.altra-profile")?
+        let .Some(p)=altra.config_file.parse("ALTRA_PROFILE_V1\nthreads=1\nmode=scalar\n") else{assert false;return}
+        let out=save(path,p)?
+        assert out.durable&&out.temporary_clean
+        let .Some(r)=altra.config_file.read(path) else{assert false;return}
+        assert canonical(r)=="ALTRA_PROFILE_V1\nmode=scalar\nthreads=1\n"
+        let denied:Option<Receipt>=try save(path,p)
+        assert denied.is_none()
+    }
+}

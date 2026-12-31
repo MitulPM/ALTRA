@@ -23,7 +23,7 @@ priv fn until(mut poll:std.sys.Poller, deadline:u64,write:bool)->bool
 }
 
 priv struct Received {head:altra.local_http.Head, data:std.bytes.Bytes}
-priv enum Incoming{Closed, Reject{status:u64}, Request{value:Received}}
+priv enum Incoming{Closed, Reject{status:u64,openai:bool}, Request{value:Received}}
 priv fn receive(fd:std.os.Fd,port:u64,token:str)->Incoming
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
     let deadline=std.perf.now_ns()+READ_NS
@@ -32,10 +32,10 @@ priv fn receive(fd:std.os.Fd,port:u64,token:str)->Incoming
     std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?
     let bytes=std.bytes.Bytes.with_capacity(altra.local_http.HEAD_LIMIT)
     while true{
-        if std.perf.now_ns()>=deadline{return .Reject{status:408}}
+        if std.perf.now_ns()>=deadline{return .Reject{status:408,openai:altra.local_http.wants_openai(bytes.view_of())}}
         let result=altra.local_http.parse_head(bytes.view_of(),port,token)
         match result{
-            .Reject{status}=>return .Reject{status:status},
+            .Reject{status}=>return .Reject{status:status,openai:altra.local_http.wants_openai(bytes.view_of())},
             .Ready{head}=>{
                 if bytes.len()==head.body_at+head.body_len{
                     return .Request{value:Received{head:head,data:move bytes}}
@@ -43,8 +43,8 @@ priv fn receive(fd:std.os.Fd,port:u64,token:str)->Incoming
             },
             .Incomplete=>{}
         }
-        if bytes.len()>=altra.local_http.REQUEST_LIMIT{return .Reject{status:413}}
-        if !until(mut poll,deadline,false)?{return .Reject{status:408}}
+        if bytes.len()>=altra.local_http.REQUEST_LIMIT{return .Reject{status:413,openai:altra.local_http.wants_openai(bytes.view_of())}}
+        if !until(mut poll,deadline,false)?{return .Reject{status:408,openai:altra.local_http.wants_openai(bytes.view_of())}}
         let size=std.sys.Net.recv_upto(fd,mut bytes,std.num.min(4096,altra.local_http.REQUEST_LIMIT-bytes.len()))?
         if size==0{return .Closed}
     }
@@ -76,62 +76,94 @@ priv fn result_json(ids:[u64],sha:str,finished:bool)->str{
     body.push("],\"finish_reason\":\"${if finished{"eos"}else{"length"}}\"}")
     body
 }
-priv fn generate(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,request:altra.local_http.Generation,sha:str)->altra.local_http.Reply
+priv struct Generated{ids:Vec<u64>,eos:bool}
+priv fn generate(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,request:altra.local_http.Generation)->Result<Generated,u64>
     needs {std.sys.Fs,std.sys.Clock}{
-    if !altra.session.unchanged(model){return altra.local_http.error(503)}
+    if !altra.session.unchanged(model){return .Err(503)}
     let deadline=std.perf.now_ns()+INFER_NS
     let bytes=altra.session.view_of(model)
     let s=altra.reference.state_new()
     let logits=Vec.new<f32>()
     for token in request.prompt{
-        if std.perf.now_ns()>=deadline{return altra.local_http.error(504)}
-        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut s,token,.F32Scalar) else{return altra.local_http.error(500)}
+        if std.perf.now_ns()>=deadline{return .Err(504)}
+        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut s,token,.F32Scalar) else{return .Err(500)}
         logits=move next
     }
     let out=Vec.with_capacity<u64>(request.steps)
     let eos=false
     for i in 0..request.steps{
-        if std.perf.now_ns()>=deadline{return altra.local_http.error(504)}
-        let .Ok(id)=try altra.reference.greedy(logits) else{return altra.local_http.error(500)}
+        if std.perf.now_ns()>=deadline{return .Err(504)}
+        let .Ok(id)=try altra.reference.greedy(logits) else{return .Err(500)}
         out.push(id)
         if id==2{eos=true;break}
         if i+1<request.steps{
-            let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut s,id,.F32Scalar) else{return altra.local_http.error(500)}
+            let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut s,id,.F32Scalar) else{return .Err(500)}
             logits=move next
         }
     }
     // No partial success or cross-request state; refuse changed model before
     // publication. Actual synchronous model call has boundary deadline only.
-    if std.perf.now_ns()>=deadline{return altra.local_http.error(504)}
-    if !altra.session.unchanged(model){return altra.local_http.error(503)}
-    altra.local_http.Reply{status:200,json:result_json(out,sha,eos)}
+    if std.perf.now_ns()>=deadline{return .Err(504)}
+    if !altra.session.unchanged(model){return .Err(503)}
+    .Ok(Generated{ids:move out,eos})
 }
-priv fn dispatch(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,sha:str,r:Received)->altra.local_http.Reply
-    needs {std.sys.Fs,std.sys.Clock}{
-    if !altra.session.unchanged(model){return altra.local_http.error(503)}
+priv fn wall_seconds()->u64 needs {std.sys.Clock} {
+    let ns=std.sys.Clock.wall().ns
+    if ns<0 {0}else{ns.to_u64()/1000000000}
+}
+priv fn dispatch(model:altra.session.MappedModel,header:altra.gguf.ModelHeader,sha:str,
+    vocabulary:Option<altra.tokenizer.Vocabulary>,registered:u64,r:Received)->altra.local_http.Reply
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Random}{
+    let openai=r.head.route==.OpenAIModels||r.head.route==.OpenAICompletions
+    if !altra.session.unchanged(model){return if openai{altra.openai_subset.http_error(503)}else{altra.local_http.error(503)}}
     match r.head.route{
         .Health=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"status\":\"ready\",\"model_validated\":true,\"workers\":1}"},
         .Models=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"models\":[{\"id\":\"tinystories-llama-reference\",\"sha256\":\"${sha}\",\"backend\":\"cpu-scalar\",\"vocabulary\":32000,\"context\":128,\"evidence\":\"native-reference\"}]}"},
-        .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"input\":\"raw-token-ids\",\"max_prompt_tokens\":64,\"max_new_tokens\":16,\"streaming\":false,\"openai_compatible\":false,\"anthropic_compatible\":false,\"concurrent_inference\":1,\"network_fallback\":false,\"tool_execution\":false,\"loopback_only\":true}"},
+        .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"input\":\"raw-token-ids\",\"max_prompt_tokens\":64,\"max_new_tokens\":16,\"streaming\":false,\"openai_compatible\":false,\"openai_models_subset\":true,\"openai_completions_subset\":${vocabulary.is_some()},\"openai_prompt\":\"single-token-id-array\",\"openai_default_temperature\":0,\"openai_default_max_tokens\":16,\"openai_chat_responses_supported\":false,\"anthropic_compatible\":false,\"concurrent_inference\":1,\"network_fallback\":false,\"tool_execution\":false,\"loopback_only\":true}"},
         .Generate=>{
             let .Some(request)=altra.local_http.parse_generation(r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len]) else{return altra.local_http.error(400)}
-            generate(model,header,request,sha)
+            match move generate(model,header,request){
+                .Ok(g)=>altra.local_http.Reply{status:200,json:result_json(g.ids,sha,g.eos)}
+                .Err(status)=>altra.local_http.error(status)
+            }
+        }
+        .OpenAIModels=>altra.openai_subset.models(vocabulary.is_some(),registered)
+        .OpenAICompletions=>{
+            let parsed=try altra.openai_subset.parse(r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len])
+            let request=match move parsed{
+                .Ok(q)=>q
+                .Err(e)=>return altra.openai_subset.request_error(e)
+            }
+            let .Some(vocab)=vocabulary else{return altra.openai_subset.http_error(503)}
+            let generated=generate(model,header,request)
+            match move generated {
+                .Err(status)=>altra.openai_subset.http_error(status)
+                .Ok(g)=>{
+                    let .Some(text)=altra.openai_subset.decode_complete(vocab,g.ids) else{
+                        return altra.openai_subset.error(500,"output_utf8_unrepresentable","Completion did not end in valid UTF-8; no partial text returned.",.None)
+                    }
+                    if !altra.session.unchanged(model){return altra.openai_subset.http_error(503)}
+                    let .Ok(id_bytes)=try std.sys.Random.bytes(16) else{return altra.openai_subset.http_error(500)}
+                    if id_bytes.len()!=16{return altra.openai_subset.http_error(500)}
+                    altra.openai_subset.completion("cmpl-altra-${std.enc.hex_str(id_bytes)}",wall_seconds(),text,request.prompt.len(),g.ids.len(),g.eos)
+                }
+            }
         }
     }
 }
 priv fn serve_one(fd:std.os.Fd,port:u64,secret:str,model:altra.session.MappedModel,
-    header:altra.gguf.ModelHeader,sha:str)->bool
-    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs} fails {std.sys.IoError}{
+    header:altra.gguf.ModelHeader,sha:str,vocabulary:Option<altra.tokenizer.Vocabulary>,registered:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random} fails {std.sys.IoError}{
     let req=receive(fd,port,secret)?
     match req{
         .Closed=>false,
-        .Reject{status}=>respond(fd,altra.local_http.error(status))?,
-        .Request{value}=>respond(fd,dispatch(model,header,sha,value))?
+        .Reject{status,openai}=>respond(fd,if openai{altra.openai_subset.http_error(status)}else{altra.local_http.error(status)})?,
+        .Request{value}=>respond(fd,dispatch(model,header,sha,vocabulary,registered,value))?
     }
 }
 
 pub fn run(path:str,requested_port:u64,connections:u64)->u8
-    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process}
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Random}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError}{
     if requested_port>65535 || connections==0 || connections>1024{return 2}
     let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{std.sys.Stdio.eprintln("ALTRA_HTTP_TOKEN must contain a random 64-character lowercase hex secret.");return 2}
@@ -149,6 +181,13 @@ pub fn run(path:str,requested_port:u64,connections:u64)->u8
     }
     let .Some(digest)=altra.session.digest(model) else{return 2}
     let sha=std.enc.hex_32(digest)
+    // The adapter's text contract is only claimed for the exact known
+    // TinyStories artifact. Legacy raw routes retain their validated-shape
+    // behavior; non-pinned/tokenizer-failed serving lists no OpenAI model.
+    let vocabulary:Option<altra.tokenizer.Vocabulary>=if sha==altra.openai_subset.official_sha(){
+        try altra.tokenizer.load(altra.session.view_of(model),header)
+    }else{.None}
+    let registered=wall_seconds()
     let options=std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None}
     let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(requested_port.to_u16()),options)?
     defer{std.sys.Net.close_quiet(move listener)}
@@ -165,7 +204,7 @@ pub fn run(path:str,requested_port:u64,connections:u64)->u8
         defer{std.sys.Net.close_quiet(move client)}
         // I/O, disconnect, invalid-request failures never crash the process
         // or expose internal stack traces to the caller.
-        let _=try serve_one(client,port,secret,model,header,sha)
+        let _=try serve_one(client,port,secret,model,header,sha,vocabulary,registered)
         completed+=1
         if !altra.session.unchanged(model){return 2}
     }

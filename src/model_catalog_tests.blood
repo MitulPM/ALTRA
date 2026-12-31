@@ -1,0 +1,88 @@
+namespace altra.model_catalog_tests
+
+priv fn sf(value:u8)->Vec<u8>{
+    let json="{\"x\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}"
+    let b=std.bytes.Bytes.new()
+    b.push_u64_le(json.len());b.push_str(json);b.push_byte(value)
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn gguf()->Vec<u8> {
+    let b=std.bytes.Bytes.new()
+    b.push_str("GGUF");b.push_u32_le(3);b.push_u64_le(1);b.push_u64_le(0)
+    b.push_u64_le(1);b.push_str("x");b.push_u32_le(1);b.push_u64_le(1);b.push_u32_le(0);b.push_u64_le(0)
+    while b.len()%32!=0{b.push_byte(0)}
+    b.push_u32_le(0);std.bytes.Bytes.into_vec(move b)
+}
+test "catalog strict bounded receipt schema and exact provenance match"{
+    assert altra.model_catalog.valid_alias("lfm-2.5_q8")
+    assert !altra.model_catalog.valid_alias("../attack")&&!altra.model_catalog.valid_alias(".hidden")
+    assert !altra.model_catalog.valid_alias("UPPER")&&!altra.model_catalog.valid_alias("a/b")
+    assert !altra.model_catalog.valid_path("/tmp//file")&&!altra.model_catalog.valid_path("/tmp/../file")
+    assert !altra.model_catalog.valid_path("relative")&&!altra.model_catalog.valid_path("/tmp/a\nb")
+    let sha="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+    assert altra.model_catalog.matched_official(sha,26671328)==.Some("stories15m-q8")
+    assert altra.model_catalog.matched_official(sha,26671329).is_none()
+    let r=altra.model_catalog.Receipt{alias:"name",path:"/tmp/model.gguf",sha256:sha,bytes:26671328,format:"gguf-single"}
+    let text=altra.model_catalog.render(r)
+    assert altra.model_catalog.parse(std.bytes.of_str(text)).is_some()
+    let changed=text.replace("\"schema\":1","\"schema\":2")
+    assert altra.model_catalog.parse(std.bytes.of_str(changed)).is_none()
+    let dup=text.replace("\"schema\":1","\"schema\":1,\"schema\":1")
+    assert altra.model_catalog.parse(std.bytes.of_str(dup)).is_none()
+}
+test "catalog durable references never overwrite, actual local hash and stale source refusal"{
+    provide {std.sys.Host}{
+        let tmp=std.test.TempDir.with_prefix("altra-catalog")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir=tmp.join("catalog")?
+        let model=tmp.join("real.safetensors")?
+        let m=sf(3);let digest=std.enc.hex_str(std.crypto.sha256(m))
+        std.sys.Fs.write_durable(model,m,.Stable)?
+        assert altra.model_catalog.initialize(dir)
+        assert !altra.model_catalog.initialize(dir)
+        assert altra.model_catalog.add_reference(dir,"first",model,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_none()
+        let .Some(a)=altra.model_catalog.add_reference(dir,"first",model,digest) else{assert false;return}
+        assert a.durable&&a.temp_clean&&a.receipt.format=="safetensors"
+        assert altra.model_catalog.add_reference(dir,"first",model,digest).is_none()
+        assert altra.model_catalog.resolve(dir,"first").is_some()
+        let .Some(rows)=altra.model_catalog.listing(dir) else{assert false;return}
+        assert rows.len()==1&&rows[0].sha256==digest
+        let .Some(old)=altra.local_artifact.fingerprint(model) else{assert false;return}
+        assert old.sha256==digest
+        std.sys.Fs.write_durable(model,sf(4),.Stable)?
+        assert altra.model_catalog.resolve(dir,"first").is_none()
+        // Listing only stored reference, not a verification claim.
+        assert altra.model_catalog.listing(dir).is_some()
+        std.sys.Fs.remove(model)?
+        assert altra.model_catalog.resolve(dir,"first").is_none()
+    }
+}
+test "catalog rejects link/path traversal, malformed artifact and untrusted receipt"{
+    provide {std.sys.Host}{
+        let tmp=std.test.TempDir.with_prefix("altra-catalog")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir=tmp.join("catalog")?
+        let p=tmp.join("data.gguf")?
+        let q=tmp.join("link.gguf")?
+        let raw=gguf();let digest=std.enc.hex_str(std.crypto.sha256(raw))
+        std.sys.Fs.write_durable(p,raw,.Stable)?
+        std.sys.Fs.symlink(p,q)?
+        assert altra.model_catalog.initialize(dir)
+        assert altra.model_catalog.add_reference(dir,"link",q,digest).is_none()
+        let dlink=tmp.join("fake-dir")?
+        std.sys.Fs.symlink(dir,dlink)?
+        assert altra.model_catalog.listing(dlink).is_none()
+        assert altra.model_catalog.add_reference(dir,"../bad",p,digest).is_none()
+        let plain=tmp.join("plain")?
+        let bad=[1u8,2,3]
+        std.sys.Fs.write_durable(plain,bad,.Stable)?
+        assert altra.model_catalog.add_reference(dir,"invalid",plain,std.enc.hex_str(std.crypto.sha256(bad))).is_none()
+        let .Some(a)=altra.model_catalog.add_reference(dir,"good",p,digest) else{assert false;return}
+        assert a.receipt.format=="gguf-single"
+        assert altra.model_catalog.resolve(dir,"good").is_some()
+        let receipt=std.path.join(dir,"good.ref.json")
+        std.sys.Fs.write_durable(receipt,std.bytes.of_str("not JSON"),.Stable)?
+        assert altra.model_catalog.resolve(dir,"good").is_none()
+        assert altra.model_catalog.listing(dir).is_none()
+    }
+}

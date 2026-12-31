@@ -1,0 +1,132 @@
+namespace altra.constraint_cli
+
+priv fn parse_prompt(raw:[str],vocab:u64)->Option<Vec<u64>>{
+    if raw.len()<2||raw[0]!="--"||raw.len()-1>64{return .None}
+    let ids=Vec.with_capacity<u64>(raw.len()-1)
+    for i in 1..raw.len(){
+        let .Some(id):Option<u64>=try std.num.parse_u64(raw[i]) else{return .None}
+        if id>=vocab{return .None}
+        ids.push(id)
+    }
+    .Some(move ids)
+}
+priv fn emit_ids(ids:[u64],ended_eos:bool) needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let body="{\"schema\":1,\"constraint\":\"finite-token-trie\",\"token_ids\":["
+    for i in 0..ids.len(){if i>0{body.push(",")};body.push("${ids[i]}")}
+    body.push("],\"finish_reason\":\"${if ended_eos{"terminal_eos"}else{"terminal_leaf"}}\"}\n")
+    std.sys.Stdio.write_out(body)?
+}
+priv fn run_tiny(path:str,g:altra.constraint.Grammar,prompt:[u64],literals:[str],options:[Vec<u64>])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError}{
+    let map=altra.session.open(path,64*1024*1024,32*1024*1024)?
+    defer{let cleanup:Option<()>=try altra.session.close(move map);if cleanup.is_none(){std.sys.Stdio.eprintln("Mapping cleanup failed.")}}
+    let bytes=altra.session.view_of(map)
+    let .Ok(h)=altra.gguf.inspect(bytes) else{return 2}
+    altra.reference.validate_model(bytes,h)?
+    let vocab:Option<altra.tokenizer.Vocabulary>=if literals.len()!=0{
+        // GGUF tokenizer load validates all byte-fallback tokens. Verify
+        // each finite grammar sequence decodes exactly to its canonical
+        // literal BEFORE executing the prompt or any generated token.
+        let v=altra.tokenizer.load(bytes,h)?
+        if literals.len()!=options.len(){return 2}
+        for i in 0..literals.len(){
+            let decoded=altra.tokenizer.decode(v,options[i])?
+            if decoded.view_of()!=std.bytes.of_str(literals[i]){return 2}
+        }
+        .Some(move v)
+    }else{.None}
+    let s=altra.reference.state_new()
+    let logits=Vec.new<f32>()
+    let deadline=std.perf.now_ns()+120000000000
+    for id in prompt{
+        if std.perf.now_ns()>=deadline{return 2}
+        logits=altra.reference.step_mode(bytes,h,mut s,id,.F32Scalar)?
+    }
+    let c=altra.constraint.start()
+    let ids=Vec.with_capacity<u64>(altra.constraint.max_depth(g))
+    let ended=false
+    while !altra.constraint.complete(g,c){
+        if std.perf.now_ns()>=deadline||ids.len()>altra.constraint.max_depth(g){return 2}
+        let .Ok(id)=try altra.constraint.choose(g,c,logits) else{return 2}
+        if (try altra.constraint.advance(g,mut c,id)).is_err(){return 2}
+        if id==2{ended=true;break}
+        ids.push(id)
+        if !altra.constraint.complete(g,c){logits=altra.reference.step_mode(bytes,h,mut s,id,.F32Scalar)?}
+    }
+    // No partial output is published on inference/grammar/deadline failure.
+    if std.perf.now_ns()>=deadline||!altra.constraint.validates(g,ids)||!altra.session.unchanged(map){return 2}
+    if vocab is .Some(v){
+        let decoded=altra.tokenizer.decode(v,ids)?
+        let valid=false
+        for literal in literals{if decoded.view_of()==std.bytes.of_str(literal){valid=true}}
+        if !valid{return 2}
+        std.sys.Stdio.write_out(decoded.view_of())?
+        std.sys.Stdio.write_out("\n")?
+    }else{emit_ids(ids,ended)?}
+    0
+}
+priv fn run_lfm(path:str,g:altra.constraint.Grammar,prompt:[u64])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError}{
+    let capacity=prompt.len()+altra.constraint.max_depth(g)
+    let budget=altra.lfm.state_payload_bytes(capacity)?+256*1024*1024
+    let map=altra.session.open(path,3*1024*1024*1024,budget)?
+    let program=altra.lfm.program_compile(move map)?
+    defer {let cleanup:Option<()>=try altra.lfm.program_close(move program);if cleanup.is_none(){std.sys.Stdio.eprintln("Mapping cleanup failed.")}}
+    let state=altra.lfm.state_new(capacity)?
+    let logits=Vec.new<f32>()
+    let deadline=std.perf.now_ns()+120000000000
+    for id in prompt{
+        if std.perf.now_ns()>=deadline{return 2}
+        logits=altra.lfm.step_compiled(program,mut state,id,true,0)?
+    }
+    let c=altra.constraint.start()
+    let ids=Vec.with_capacity<u64>(altra.constraint.max_depth(g))
+    let ended=false
+    while !altra.constraint.complete(g,c){
+        if std.perf.now_ns()>=deadline||ids.len()>altra.constraint.max_depth(g){return 2}
+        let .Ok(id)=try altra.constraint.choose(g,c,logits) else{return 2}
+        if (try altra.constraint.advance(g,mut c,id)).is_err(){return 2}
+        if id==124900{ended=true;break}
+        ids.push(id)
+        if !altra.constraint.complete(g,c){logits=altra.lfm.step_compiled(program,mut state,id,true,0)?}
+    }
+    if std.perf.now_ns()>=deadline||!altra.constraint.validates(g,ids)||!altra.lfm.program_unchanged(program){return 2}
+    emit_ids(ids,ended)?
+    0
+}
+pub fn raw(kind:str,path:str,grammar_json:str,raw_ids:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.lfm.LfmError}{
+    if kind!="tiny"&&kind!="lfm"{return 2}
+    let vocab:u64=if kind=="tiny"{32000}else{128000}
+    let eos:u64=if kind=="tiny"{2}else{124900}
+    let .Some(prompt)=parse_prompt(raw_ids,vocab) else{return 2}
+    let .Some(options)=altra.constraint.parse_ids(std.bytes.of_str(grammar_json)) else{return 2}
+    let .Ok(g)=try altra.constraint.compile(options,vocab,eos) else{return 2}
+    if prompt.len()+altra.constraint.max_depth(g)>128{return 2}
+    if kind=="tiny"{return run_tiny(path,g,prompt,[],options)?}
+    run_lfm(path,g,prompt)?
+}
+pub fn json(path:str,schema:str,raw_ids:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError}{
+    // Reject an unsupported or ambiguous schema prior to touching model I/O.
+    let .Some(literals)=altra.constraint.parse_json_schema(std.bytes.of_str(schema)) else{
+        std.sys.Stdio.eprintln("Unsupported schema: only exact boolean or string-enum schemas are accepted.")
+        return 2
+    }
+    let .Some(prompt)=parse_prompt(raw_ids,32000) else{return 2}
+    let seqs=Vec.with_capacity<Vec<u64>>(literals.len())
+    for literal in literals {
+        // Tiny SentencePiece byte-fallback ID offset confirmed for the real
+        // selected model by tokenizer.load and an exact decode round-trip.
+        let seq=Vec.with_capacity<u64>(literal.len())
+        for i in 0..literal.len(){seq.push(literal.byte(i).to_u64()+3)}
+        seqs.push(move seq)
+    }
+    let .Ok(g)=try altra.constraint.compile(seqs,32000,2) else{return 2}
+    if prompt.len()+altra.constraint.max_depth(g)>128{return 2}
+    run_tiny(path,g,prompt,literals,seqs)?
+}

@@ -67,6 +67,16 @@ jobs:
           printf '%s\n' 471 14610 3026 13 3421 5637 471 11223 > "$RUNNER_TEMP/expected"
           cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"
           python3 tests/verify_local_http.py "$bin" "$model"
+          python3 tests/verify_openai_subset.py "$bin" "$model"
+          "$bin" constrain-json "$model" '{"type":"boolean"}' -- 9038 2501 | python3 -c 'import json,sys; assert isinstance(json.load(sys.stdin),bool)'
+          mkdir -m 700 "$RUNNER_TEMP/altra-profile-dir"
+          "$bin" config-save exact "$RUNNER_TEMP/altra-profile-dir/exact.altra-profile"
+          "$bin" config-show "$RUNNER_TEMP/altra-profile-dir/exact.altra-profile"
+          "$bin" catalog-official | python3 -m json.tool >/dev/null
           python3 tests/verify_cancel.py --binary "$bin" --model "$model" --output "$RUNNER_TEMP/cancel.json"
           python3 tests/verify_package.py --package-script scripts/package-linux.sh --binary "$bin" --model "$model" --output "$RUNNER_TEMP/package.json"
+          for kind in shared static; do
+            bash scripts/build-c-abi-linux.sh "$RUNNER_TEMP/altra-abi-$kind" "$kind"
+            bash scripts/verify-c-abi-linux.sh "$RUNNER_TEMP/altra-abi-$kind" "$model"
+          done
 # No release publishing, hardware/OS claims or GPU passes inferred from this job.

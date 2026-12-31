@@ -1,0 +1,166 @@
+namespace altra.openai_subset
+
+// OpenAI wire-format subset only: one pinned local TinyStories model,
+// one raw token-ID prompt, greedy single completion, bounded non-streaming.
+pub fn model_id()->str {"tinystories-llama-reference"}
+pub fn official_sha()->str {"2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"}
+@derive(Copy,Eq)
+pub enum RequestError {
+    Malformed
+    DuplicateParameter
+    UnknownParameter
+    ModelRequired
+    ModelNotFound
+    RawPromptRequired
+    InvalidMaxTokens
+    StreamingUnsupported
+    GreedyOnly
+    SingleChoiceOnly
+    EchoUnsupported
+}
+pub fn parse(bytes:[u8])->altra.local_http.Generation fails {RequestError} {
+    if bytes.len()==0||bytes.len()>altra.local_http.BODY_LIMIT{fail .Malformed}
+    let stream=std.json.Cursor.new(bytes)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{fail .Malformed}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None)){fail .Malformed}
+    let .Ok(kind)=try std.json.Cursor.kind(doc) else{fail .Malformed}
+    if !(kind is .Object){fail .Malformed}
+    let seen=Vec.new<str>()
+    let model=false
+    let ids:Option<Vec<u64>>=.None
+    let steps:u64=altra.local_http.GENERATION_LIMIT
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{fail .Malformed}
+        let .Some(field)=next else{break}
+        let .Ok(key)=try std.json.Field.key_str(field) else{fail .Malformed}
+        if seen.contains(key){fail .DuplicateParameter}
+        if seen.len()>=16 {fail .UnknownParameter}
+        seen.push(key.clone())
+        if key=="model" {
+            let .Ok(s)=try std.json.Cursor.as_str(field.value) else{fail .ModelRequired}
+            if s!=model_id(){fail .ModelNotFound}
+            model=true
+        } else if key=="prompt" {
+            let value=field.value
+            let .Ok(array_kind)=try std.json.Cursor.kind(value) else{fail .RawPromptRequired}
+            if !(array_kind is .Array){fail .RawPromptRequired}
+            let prompt=Vec.new<u64>()
+            while true {
+                let .Ok(elem)=try std.json.Cursor.next_elem(mut value) else{fail .RawPromptRequired}
+                let .Some(item)=elem else{break}
+                let .Ok(id)=try std.json.Cursor.as_u64(item) else{fail .RawPromptRequired}
+                if id>=32000||prompt.len()>=altra.local_http.PROMPT_LIMIT{fail .RawPromptRequired}
+                prompt.push(id)
+            }
+            if prompt.len()==0{fail .RawPromptRequired}
+            ids=.Some(move prompt)
+        } else if key=="max_tokens" {
+            let .Ok(n)=try std.json.Cursor.as_u64(field.value) else{fail .InvalidMaxTokens}
+            if n==0||n>altra.local_http.GENERATION_LIMIT{fail .InvalidMaxTokens}
+            steps=n
+        } else if key=="stream" {
+            if (try std.json.Cursor.as_bool(field.value))!=.Ok(false){fail .StreamingUnsupported}
+        } else if key=="temperature"||key=="frequency_penalty"||key=="presence_penalty" {
+            if (try std.json.Cursor.as_f64(field.value))!=.Ok(0.0){fail .GreedyOnly}
+        } else if key=="top_p" {
+            if (try std.json.Cursor.as_f64(field.value))!=.Ok(1.0){fail .GreedyOnly}
+        } else if key=="n" {
+            if (try std.json.Cursor.as_u64(field.value))!=.Ok(1){fail .SingleChoiceOnly}
+        } else if key=="echo" {
+            if (try std.json.Cursor.as_bool(field.value))!=.Ok(false){fail .EchoUnsupported}
+        } else {fail .UnknownParameter}
+    }
+    if !model{fail .ModelRequired}
+    let .Some(prompt)=ids else{fail .RawPromptRequired}
+    altra.local_http.Generation{prompt:move prompt,steps}
+}
+pub fn error(status:u64,code:str,message:str,param:Option<str>)->altra.local_http.Reply {
+    let typ=if status==401{"authentication_error"}else if status>=500{"server_error"}else{"invalid_request_error"}
+    let p=if param is .Some(v){std.json.encode(v)}else{"null"}
+    altra.local_http.Reply{status,json:"{\"error\":{\"message\":${std.json.encode(message)},\"type\":${std.json.encode(typ)},\"param\":${p},\"code\":${std.json.encode(code)}}}"}
+}
+pub fn http_error(status:u64)->altra.local_http.Reply {
+    match status {
+        400=>error(status,"invalid_request","Invalid request or HTTP framing.",.None)
+        401=>error(status,"invalid_api_key","A valid local bearer token is required.",.None)
+        403=>error(status,"forbidden_origin","Cross-origin requests are not accepted.",.None)
+        404=>error(status,"unsupported_endpoint","Only GET /v1/models and POST /v1/completions are implemented.",.None)
+        408=>error(status,"request_timeout","Request read deadline exceeded.",.None)
+        411=>error(status,"length_required","A Content-Length header is required.",.None)
+        413=>error(status,"request_too_large","Request exceeds local size limit.",.None)
+        415=>error(status,"unsupported_media_type","Only application/json is accepted for POST.",.None)
+        431=>error(status,"headers_too_large","Request headers exceed local size limit.",.None)
+        503=>error(status,"model_unavailable","Pinned model or tokenizer unavailable or changed.",.None)
+        504=>error(status,"inference_deadline","Local inference deadline exceeded.",.None)
+        _=>error(status,"generation_failed","Local generation failed.",.None)
+    }
+}
+pub fn request_error(e:RequestError)->altra.local_http.Reply {
+    match e {
+        .Malformed=>http_error(400)
+        .DuplicateParameter=>error(400,"duplicate_parameter","Each parameter must occur only once.",.None)
+        .UnknownParameter=>error(400,"unsupported_parameter","Request includes a parameter outside the supported local subset.",.None)
+        .ModelRequired=>error(400,"model_required","Supply the listed model ID.",.Some("model"))
+        .ModelNotFound=>error(404,"model_not_found","Requested model is not served by this instance.",.Some("model"))
+        .RawPromptRequired=>error(400,"raw_token_prompt_required","prompt must be one nonempty array of 0..31999 integer token IDs (maximum 64).",.Some("prompt"))
+        .InvalidMaxTokens=>error(400,"max_tokens_out_of_range","max_tokens must be an integer from 1 through 16.",.Some("max_tokens"))
+        .StreamingUnsupported=>error(400,"streaming_unsupported","This local endpoint does not stream. Use stream=false.",.Some("stream"))
+        .GreedyOnly=>error(400,"greedy_only","Supported controls: temperature=0, top_p=1, and zero penalties.",.None)
+        .SingleChoiceOnly=>error(400,"single_choice_only","Only n=1 is implemented.",.Some("n"))
+        .EchoUnsupported=>error(400,"echo_unsupported","Only echo=false is implemented.",.Some("echo"))
+    }
+}
+pub fn models(available:bool,registered:u64)->altra.local_http.Reply {
+    let entry=if available{"{\"id\":${std.json.encode(model_id())},\"object\":\"model\",\"created\":${registered},\"owned_by\":\"altra\"}"}else{""}
+    altra.local_http.Reply{status:200,json:"{\"object\":\"list\",\"data\":[${entry}]}"}
+}
+// Decode every output byte together at the final boundary, not individual
+// potentially partial UTF-8 byte-fallback token pieces. A malformed or
+// incomplete final sequence is refused with a structured error (no loss/guess).
+pub fn decode_complete(v:altra.tokenizer.Vocabulary,ids:[u64])->Option<str> {
+    let .Ok(raw)=try altra.tokenizer.decode(v,ids) else{return .None}
+    let .Ok(text)=try std.text.from_utf8_slice(raw.view_of()) else{return .None}
+    .Some(text)
+}
+pub fn completion(id:str,created:u64,text:str,prompt_tokens:u64,completion_tokens:u64,eos:bool)->altra.local_http.Reply {
+    let reason=if eos{"stop"}else{"length"}
+    altra.local_http.Reply{status:200,json:"{\"id\":${std.json.encode(id)},\"object\":\"text_completion\",\"created\":${created},\"model\":${std.json.encode(model_id())},\"choices\":[{\"text\":${std.json.encode(text)},\"index\":0,\"logprobs\":null,\"finish_reason\":${std.json.encode(reason)}}],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${completion_tokens},\"total_tokens\":${prompt_tokens+completion_tokens}}}"}
+}
+test "OpenAI raw token subset validates strict parameters and defaults" {
+    let good="{\"model\":\"tinystories-llama-reference\",\"prompt\":[1,9038,2501],\"max_tokens\":8,\"temperature\":0,\"top_p\":1,\"n\":1,\"stream\":false,\"echo\":false}"
+    let x=parse(std.bytes.of_str(good))?
+    assert x.prompt==[1,9038,2501]&&x.steps==8
+    let y=parse(std.bytes.of_str("{\"model\":\"tinystories-llama-reference\",\"prompt\":[1]}"))?
+    assert y.steps==16
+    for invalid in [
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":\"text\"}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[[1],[2]]}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[1.1]}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[true]}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[32000]}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[]}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"max_tokens\":17}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"temperature\":0.1}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"n\":2}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"prompt\":[2]}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"stop\":[\"END\"]}",
+        "{\"model\":\"tinystories-llama-reference\",\"prompt\":[1]}{}"
+    ]{assert (try parse(std.bytes.of_str(invalid))).is_err()}
+    assert (try parse(std.bytes.of_str("{\"model\":\"tinystories-llama-reference\",\"prompt\":[1],\"stream\":true}"))) is .Err(.StreamingUnsupported)
+    assert (try parse(std.bytes.of_str("{\"model\":\"other\",\"prompt\":[1]}"))) is .Err(.ModelNotFound)
+}
+test "OpenAI whole output byte boundary validates UTF8 and JSON text" {
+    // A synthetic byte-piece vocabulary is adequate for the boundary; the
+    // actual model tokenizer is separately exercised by the installed API.
+    let v=altra.tokenizer.Vocabulary{pieces:Vec.filled<str>(259,""),scores:Vec.filled<f32>(259,0.0),
+        types:Vec.filled<i32>(259,6),index:Map.new<str,u64>()}
+    assert decode_complete(v,[229,133,175])==.Some("€")
+    assert decode_complete(v,[229,133]).is_none()
+    let r=completion("cmpl-id",1700000000,"€\"\n",3,2,true)
+    let doc=std.json.Cursor.new(std.bytes.of_str(r.json))
+    assert doc.field("object")?.as_str()?=="text_completion"
+    let choice=doc.field("choices")?.index(0)?
+    assert choice.field("text")?.as_str()?=="€\"\n"
+    assert choice.field("finish_reason")?.as_str()?=="stop"
+    assert doc.field("usage")?.field("total_tokens")?.as_u64()?==5
+}

@@ -1,0 +1,285 @@
+namespace altra.model_catalog
+
+// Local catalog is intentionally reference-only. No network, no automatic
+// model acquisition, no copying or removal of source files. The operator
+// owns this private directory and trusted ancestors. We reject symlink
+// components; hostile concurrent mutation of ancestors is out of scope.
+priv const MAX_RECEIPT:u64=16384
+priv const MAX_ENTRIES:u64=512
+priv const MARKER:str="ALTRA-CATALOG-V1\n"
+priv const SUFFIX:str=".ref.json"
+
+pub struct Official {
+    pub id:str
+    pub repo:str
+    pub revision:str
+    pub file:str
+    pub sha256:str
+    pub bytes:u64
+    pub license:str
+    pub evidence:str
+}
+pub fn official()->Vec<Official> {
+    [
+        Official{id:"stories15m-q8",repo:"ggml-org/tiny-llamas",revision:"file-digest-pinned; source revision not established",file:"stories15M-q8_0.gguf",sha256:"2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",bytes:26671328,license:"Original karpathy/tinyllamas MIT; test conversion source",evidence:"real CPU reference fixture; not an assistant model"},
+        Official{id:"lfm25-dense-q8",repo:"LiquidAI/LFM2.5-2.6B-GGUF",revision:"e7caca5d835a3901a8e0d63e94009429bafafdfc",file:"LFM2.5-2.6B-Q8_0.gguf",sha256:"1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9",bytes:2874779648,license:"LFM Open License 1.0",evidence:"full official artifact observed; CPU reference; comparator qualification distinct"},
+        Official{id:"smollm135m-q8",repo:"HuggingFaceTB/smollm-135M-instruct-v0.2-Q8_0-GGUF",revision:"53066c72a815622e28d006aefbe32df6dd4b1835",file:"smollm-135m-instruct-add-basics-q8_0.gguf",sha256:"a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220",bytes:144811552,license:"Apache-2.0",evidence:"real GQA CPU generation; experimental generic Llama path, strict comparator mismatch retained"},
+        Official{id:"lfm2-moe-q8",repo:"LiquidAI/LFM2-8B-A1B-GGUF",revision:"145e98524a2ed11d35a45e0080febcee063749b6",file:"LFM2-8B-A1B-Q8_0.gguf",sha256:"3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20",bytes:8868428480,license:"Model license must be checked at pinned source before redistribution",evidence:"published digest and selected-range witness; complete artifact not previously observed"}
+    ]
+}
+pub fn matched_official(sha:str,bytes:u64)->Option<str> {
+    for m in official(){if sha==m.sha256&&bytes==m.bytes{return .Some(m.id.clone())}}
+    .None
+}
+pub fn official_json()->str {
+    let result="{\"schema\":1,\"kind\":\"official-and-reference-catalog\",\"availability_checked\":false,\"network_requests\":false,\"models\":["
+    let models=official()
+    for i in 0..models.len(){
+        let m=models[i]
+        if i!=0{result.push(",")}
+        result.push("{\"id\":${std.json.encode(m.id)},\"repo\":${std.json.encode(m.repo)},\"revision\":${std.json.encode(m.revision)},\"file\":${std.json.encode(m.file)},\"sha256\":${std.json.encode(m.sha256)},\"bytes\":${m.bytes},\"license\":${std.json.encode(m.license)},\"evidence\":${std.json.encode(m.evidence)}}")
+    }
+    result.push("]}\n")
+    result
+}
+
+pub fn valid_alias(a:str)->bool{
+    if a.len()==0||a.len()>64{return false}
+    for i in 0..a.len(){
+        let b=a.byte(i)
+        let alpha=(b>=97&&b<=122)||(b>=48&&b<=57)
+        if !alpha && (i==0||!(b==45||b==46||b==95)){return false}
+    }
+    true
+}
+pub fn valid_path(p:str)->bool {
+    if p.len()<2||p.len()>4000||!p.starts_with("/")||p.ends_with("/"){return false}
+    for i in 0..p.len(){let c=p.byte(i);if c<32||c==127{return false}}
+    let start:u64=1
+    for i in 1..p.len()+1{
+        if i==p.len()||p.byte(i)==47{
+            if i==start||p[start..i]=="."||p[start..i]==".."{return false}
+            start=i+1
+        }
+    }
+    true
+}
+priv fn plain_ancestors(path:str)->bool needs {std.sys.Fs} {
+    if !valid_path(path){return false}
+    for i in 1..path.len(){
+        if path.byte(i)==47{
+            let .Ok(st)=try std.sys.Fs.lstat(path[0..i]) else{return false}
+            if st.kind!=.Dir{return false}
+        }
+    }
+    true
+}
+priv fn private_dir(path:str)->Option<std.sys.Stat> needs {std.sys.Fs} {
+    if !plain_ancestors(path){return .None}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return .None}
+    if st.kind!=.Dir||(st.mode&63)!=0{return .None}
+    .Some(st)
+}
+priv fn same_dir(a:std.sys.Stat,b:std.sys.Stat)->bool{
+    a.kind==.Dir&&b.kind==.Dir&&a.dev==b.dev&&a.inode==b.inode&&a.inode_hi==b.inode_hi&&(b.mode&63)==0
+}
+priv fn read_private_file(path:str,limit:u64)->Option<Vec<u8>> needs {std.sys.Fs} {
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>limit||(st.mode&63)!=0{return .None}
+    let .Ok(buf)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(move buf)
+}
+priv fn catalog_identity(dir:str)->Option<std.sys.Stat> needs {std.sys.Fs} {
+    let .Some(st)=private_dir(dir) else{return .None}
+    let marker=std.path.join(dir,"ALTRA-CATALOG")
+    let .Some(raw)=read_private_file(marker,64) else{return .None}
+    if raw!=std.bytes.of_str(MARKER){return .None}
+    let .Some(after)=private_dir(dir) else{return .None}
+    if !same_dir(st,after){return .None}
+    .Some(after)
+}
+pub fn initialize(dir:str)->bool needs {std.sys.Fs} {
+    if !valid_path(dir)||!plain_ancestors(dir){return false}
+    let .Some(parent)=std.path.parent_view(dir) else{return false}
+    let .Ok(before)=try std.sys.Fs.lstat(parent) else{return false}
+    // New catalog's immediate parent must prevent other users installing
+    // or renaming the selected private directory.
+    if before.kind!=.Dir||(before.mode&18)!=0{return false}
+    match (try std.sys.Fs.lstat(dir)){.Ok(_)=>return false,.Err(e)=>{if e.kind!=.NotFound{return false}}}
+    if (try std.sys.Fs.create_dir_mode(dir,448)).is_err(){return false}
+    let .Some(created)=private_dir(dir) else{return false}
+    let check=try std.sys.Fs.lstat(parent)
+    if !(check is .Ok(s)&&s.dev==before.dev&&s.inode==before.inode&&s.inode_hi==before.inode_hi&&s.kind==.Dir&&(s.mode&18)==0){return false}
+    let marker=std.path.join(dir,"ALTRA-CATALOG")
+    let .Ok(fd)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(marker),.CreateNew,384) else{return false}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(MARKER))).is_err(){return false}
+    if (try std.sys.Fs.sync(fd,.Stable)).is_err(){return false}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_err(){return false}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))).is_err(){return false}
+    let .Some(after)=catalog_identity(dir) else{return false}
+    same_dir(created,after)
+}
+
+pub struct Receipt {
+    pub alias:str
+    pub path:str
+    pub sha256:str
+    pub bytes:u64
+    pub format:str
+}
+pub fn render(r:Receipt)->str {
+    let oid=if matched_official(r.sha256,r.bytes) is .Some(id){std.json.encode(id)}else{"null"}
+    "{\"schema\":1,\"kind\":\"local-model-reference\",\"alias\":${std.json.encode(r.alias)},\"path\":${std.json.encode(r.path)},\"sha256\":${std.json.encode(r.sha256)},\"bytes\":${r.bytes},\"format\":${std.json.encode(r.format)},\"matched_catalog_id\":${oid},\"runtime_validated\":false,\"copied\":false,\"network_requests\":false}\n"
+}
+priv fn text_field(v:std.json.Value,k:str)->Option<str>{
+    let .Ok(f)=try v.get(k) else{return .None}
+    f.as_str()
+}
+priv fn number_field(v:std.json.Value,k:str)->Option<u64>{
+    let .Ok(f)=try v.get(k) else{return .None}
+    f.as_u64()
+}
+pub fn parse(raw:[u8])->Option<Receipt>{
+    if raw.len()==0||raw.len()>MAX_RECEIPT{return .None}
+    let .Ok(v)=try std.json.Value.parse_bytes(raw) else{return .None}
+    let .Some(alias)=text_field(v,"alias") else{return .None}
+    let .Some(path)=text_field(v,"path") else{return .None}
+    let .Some(sha)=text_field(v,"sha256") else{return .None}
+    let .Some(n)=number_field(v,"bytes") else{return .None}
+    let .Some(f)=text_field(v,"format") else{return .None}
+    if !valid_alias(alias)||!valid_path(path)||n==0||!altra.local_artifact.valid_sha(sha)||(f!="gguf-single"&&f!="safetensors"){return .None}
+    let r=Receipt{alias:move alias,path:move path,sha256:move sha,bytes:n,format:move f}
+    // Exactly one canonical bounded schema: no extra/unknown/duplicate keys,
+    // alternate version, escaped aliases, or ambiguous serialization.
+    if raw!=std.bytes.of_str(render(r)){return .None}
+    .Some(move r)
+}
+priv fn receipt_path(dir:str,alias:str)->str {
+    std.path.join(dir,"${alias}${SUFFIX}")
+}
+priv fn read_reference(dir:str,alias:str)->Option<Receipt> needs {std.sys.Fs}{
+    if !valid_alias(alias)||catalog_identity(dir).is_none(){return .None}
+    let .Some(raw)=read_private_file(receipt_path(dir,alias),MAX_RECEIPT) else{return .None}
+    let .Some(r)=parse(raw) else{return .None}
+    if r.alias!=alias{return .None}
+    .Some(move r)
+}
+priv fn structural_format(path:str)->Option<str> needs {std.sys.Fs}{
+    if altra.unified.read_header(path).is_some(){return .Some("gguf-single")}
+    let result:Option<altra.safetensors.ModelInfo>=try altra.safetensors.inspect_file(path)
+    if result.is_some(){return .Some("safetensors")}
+    .None
+}
+priv fn valid_current(r:Receipt)->bool needs {std.sys.Fs}{
+    if !plain_ancestors(r.path){return false}
+    let .Ok(before)=try std.sys.Fs.lstat(r.path) else{return false}
+    if before.kind!=.File||before.len!=r.bytes{return false}
+    let .Some(format)=structural_format(r.path) else{return false}
+    if format!=r.format{return false}
+    let .Some(fp)=altra.local_artifact.fingerprint(r.path) else{return false}
+    if fp.bytes!=r.bytes||fp.sha256!=r.sha256{return false}
+    (try std.sys.Fs.lstat(r.path))==.Ok(before)&&plain_ancestors(r.path)
+}
+pub fn resolve(dir:str,alias:str)->Option<Receipt> needs {std.sys.Fs} {
+    let .Some(r)=read_reference(dir,alias) else{return .None}
+    if !valid_current(r){return .None}
+    let .Some(current)=read_reference(dir,alias) else{return .None}
+    if render(r)!=render(current){return .None}
+    .Some(move r)
+}
+pub struct Added {
+    pub receipt:Receipt
+    pub durable:bool
+    pub temp_clean:bool
+}
+pub fn add_reference(dir:str,alias:str,path:str,expected:str)->Option<Added> needs {std.sys.Fs} {
+    if !valid_alias(alias)||!altra.local_artifact.valid_sha(expected)||!plain_ancestors(path){return .None}
+    let .Some(dir_identity)=catalog_identity(dir) else{return .None}
+    let receipt=receipt_path(dir,alias)
+    match (try std.sys.Fs.lstat(receipt)){.Ok(_)=>return .None,.Err(e)=>{if e.kind!=.NotFound{return .None}}}
+    let .Ok(entries)=try std.sys.Fs.list(dir) else{return .None}
+    if entries.len()>MAX_ENTRIES{return .None}
+    let .Ok(before)=try std.sys.Fs.lstat(path) else{return .None}
+    if before.kind!=.File||before.len==0{return .None}
+    let .Some(format)=structural_format(path) else{return .None}
+    let .Some(fp)=altra.local_artifact.fingerprint(path) else{return .None}
+    if fp.sha256!=expected||fp.bytes!=before.len||(try std.sys.Fs.lstat(path))!=.Ok(before){return .None}
+    let r=Receipt{alias:alias.clone(),path:path.clone(),sha256:expected.clone(),bytes:fp.bytes,format:move format}
+    let wire=render(r)
+    let data=std.bytes.of_str(wire)
+    if data.len()>MAX_RECEIPT||parse(data).is_none(){return .None}
+    let .Ok(temp)=try std.sys.AtomicFile.create(receipt,384) else{return .None}
+    let (temp_path,fd)=std.sys.AtomicFile.into_parts(move temp)
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let linked=false
+    defer{if !linked{let _:Option<()>=try std.sys.Fs.remove_os(temp_path)}}
+    if (try std.sys.Fs.write_all(fd,data)).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return .None}
+    let .Ok(written)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if written.kind!=.File||written.len!=data.len()||(try std.sys.Fs.stat_os(temp_path))!=.Ok(written){return .None}
+    let .Ok(readback)=try std.sys.Fs.open_os(temp_path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move readback)}
+    if (try std.sys.Fs.stat_fd(readback))!=.Ok(written)||(try std.sys.Fs.read_exact_at(readback,0,data.len()))!=.Ok(data){return .None}
+    let .Some(current)=catalog_identity(dir) else{return .None}
+    if !same_dir(dir_identity,current)||(try std.sys.Fs.lstat(path))!=.Ok(before)||!plain_ancestors(path){return .None}
+    // Atomic kernel no-replace publish, even if another writer races this alias.
+    if (try std.sys.Fs.link_os(temp_path,std.path.OsPath.from_str(receipt))).is_err(){return .None}
+    linked=true
+    let cleaned:Option<()>=try std.sys.Fs.remove_os(temp_path)
+    let sync:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+    .Some(Added{receipt:move r,durable:sync.is_some(),temp_clean:cleaned.is_some()})
+}
+// Listing never hashes all referenced weights. Explicit resolve/show performs
+// actual digest verification; stored references are not claims of current bytes.
+pub fn listing(dir:str)->Option<Vec<Receipt>> needs {std.sys.Fs}{
+    let .Some(before)=catalog_identity(dir) else{return .None}
+    let .Ok(entries)=try std.sys.Fs.list(dir) else{return .None}
+    if entries.len()>MAX_ENTRIES+1{return .None}
+    let aliases=Vec.new<str>()
+    for e in entries{
+        let n=e.name
+        if n.ends_with(SUFFIX){
+            let alias=n[0..n.len()-SUFFIX.len()]
+            if !valid_alias(alias){return .None}
+            aliases.push(alias.clone())
+        }
+    }
+    aliases.sort()
+    let out=Vec.with_capacity<Receipt>(aliases.len())
+    for alias in aliases{
+        let .Some(r)=read_reference(dir,alias) else{return .None}
+        out.push(move r)
+    }
+    let .Some(after)=catalog_identity(dir) else{return .None}
+    if !same_dir(before,after){return .None}
+    .Some(move out)
+}
+pub fn run(command:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if command=="catalog-official"&&args.len()==0{
+        std.sys.Stdio.write_out(official_json())?;return 0
+    }
+    if command=="catalog-init"&&args.len()==1{
+        if initialize(args[0]){std.sys.Stdio.write_out("{\"schema\":1,\"created_private_catalog\":true}\n")?;return 0}
+        std.sys.Stdio.eprintln("Catalog initialization refused; choose a new explicit directory under a trusted parent.");return 2
+    }
+    if command=="catalog-add-reference"&&args.len()==4{
+        let .Some(a)=add_reference(args[0],args[1],args[2],args[3]) else{std.sys.Stdio.eprintln("Reference refused; check alias, path, model structure, exact digest and no-overwrite rule.");return 2}
+        std.sys.Stdio.write_out("{\"schema\":1,\"added\":true,\"verified_now\":true,\"durable\":${a.durable},\"temp_clean\":${a.temp_clean},\"receipt\":${render(a.receipt).trim()}}\n")?
+        return 0
+    }
+    if command=="catalog-show"&&args.len()==2{
+        let .Some(r)=resolve(args[0],args[1]) else{std.sys.Stdio.eprintln("Reference missing, stale, changed or invalid; no model admitted.");return 2}
+        std.sys.Stdio.write_out("{\"schema\":1,\"verified_now\":true,\"receipt\":${render(r).trim()}}\n")?
+        return 0
+    }
+    if command=="catalog-list"&&args.len()==1{
+        let .Some(rows)=listing(args[0]) else{std.sys.Stdio.eprintln("Catalog listing refused; malformed, private or stale catalog path.");return 2}
+        let text="{\"schema\":1,\"verified_now\":false,\"status\":\"stored-references-only\",\"models\":["
+        for i in 0..rows.len(){if i!=0{text.push(",")};text.push(render(rows[i]).trim())}
+        text.push("]}\n");std.sys.Stdio.write_out(text)?;return 0
+    }
+    2
+}

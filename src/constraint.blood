@@ -1,0 +1,234 @@
+namespace altra.constraint
+
+// Bounded finite token grammar. Not GBNF or arbitrary context-free grammar.
+// Terminal leaf stops without EOS; at a terminal with outgoing branches,
+// EOS is a valid choice and is not included in the content token sequence.
+// Explicit grammar alternatives cannot contain EOS or zero tokens.
+pub const MAX_ALTERNATIVES:u64=32
+pub const MAX_TOKENS:u64=64
+pub const MAX_VOCAB:u64=1048576
+
+@derive(Copy,Eq)
+pub enum Error { Shape, InvalidToken, Duplicate, InvalidPrefix, NonFinite, Finished }
+@derive(Copy)
+priv struct Edge {token:u64, child:u64}
+priv struct Node {terminal:bool, edges:Vec<Edge>}
+pub struct Grammar {
+    nodes:Vec<Node>
+    vocabulary:u64
+    eos:u64
+    max_depth:u64
+}
+pub struct Cursor {node:u64, eos:bool}
+priv fn empty_node()->Node {Node{terminal:false,edges:Vec.new<Edge>()}}
+
+priv fn child(g:Grammar,node:u64,token:u64)->Option<u64>{
+    if node>=g.nodes.len(){return .None}
+    for e in g.nodes[node].edges {if e.token==token{return .Some(e.child)}}
+    .None
+}
+pub fn compile(alternatives:[Vec<u64>],vocab:u64,eos:u64)->Grammar fails {Error}{
+    if alternatives.len()==0||alternatives.len()>MAX_ALTERNATIVES||vocab==0||vocab>MAX_VOCAB||eos>=vocab{fail .Shape}
+    let nodes=Vec.new<Node>();nodes.push(empty_node())
+    let g=Grammar{nodes:move nodes,vocabulary:vocab,eos:eos,max_depth:0}
+    for seq in alternatives{
+        if seq.len()==0||seq.len()>MAX_TOKENS{fail Error.Shape}
+        g.max_depth=std.num.max(g.max_depth,seq.len())
+        let at:u64=0
+        for id in seq {
+            if id>=vocab||id==eos{fail Error.InvalidToken}
+            if child(g,at,id) is .Some(next){at=next}
+            else{
+                let next=g.nodes.len()
+                g.nodes.push(empty_node())
+                g.nodes[at].edges.push(Edge{token:id,child:next})
+                at=next
+            }
+        }
+        if g.nodes[at].terminal{fail Error.Duplicate}
+        g.nodes[at].terminal=true
+    }
+    g
+}
+pub fn start()->Cursor {Cursor{node:0,eos:false}}
+pub fn max_depth(g:Grammar)->u64{g.max_depth}
+pub fn terminal(g:Grammar,c:Cursor)->bool{c.node<g.nodes.len()&&g.nodes[c.node].terminal}
+pub fn complete(g:Grammar,c:Cursor)->bool {
+    terminal(g,c)&&(c.eos||g.nodes[c.node].edges.len()==0)
+}
+pub fn legal(g:Grammar,c:Cursor,token:u64)->bool{
+    if c.node>=g.nodes.len()||complete(g,c)||token>=g.vocabulary{return false}
+    if token==g.eos{return terminal(g,c)}
+    child(g,c.node,token).is_some()
+}
+// Mask without fabricating +/-infinite logits: choose the maximum over only
+// legal IDs, while validating the ENTIRE original vocabulary is finite.
+// Tie-break by lowest token ID regardless of trie insertion order.
+pub fn choose(g:Grammar,c:Cursor,logits:[f32])->u64 fails {Error}{
+    if logits.len()!=g.vocabulary||c.node>=g.nodes.len(){fail .Shape}
+    if complete(g,c){fail .Finished}
+    for z in logits{if !std.f32.is_finite(z){fail Error.NonFinite}}
+    let found=false
+    let best:u64=0
+    let high=0.0f32
+    if terminal(g,c){found=true;best=g.eos;high=logits[g.eos]}
+    for edge in g.nodes[c.node].edges{
+        let z=logits[edge.token]
+        if !found||z>high||(z==high&&edge.token<best){found=true;best=edge.token;high=z}
+    }
+    if !found{fail Error.InvalidPrefix}
+    best
+}
+pub fn advance(g:Grammar,mut c:Cursor,id:u64) fails {Error}{
+    if !legal(g,c,id){fail .InvalidPrefix}
+    if id==g.eos{c.eos=true;return}
+    let .Some(next)=child(g,c.node,id) else{fail .InvalidPrefix}
+    c.node=next
+}
+// Independent exact output validator, not trusting the generation cursor.
+pub fn validates(g:Grammar,content:[u64])->bool{
+    if content.len()==0||content.len()>g.max_depth{return false}
+    let node:u64=0
+    for id in content{
+        if id==g.eos{return false}
+        let .Some(next)=child(g,node,id) else{return false}
+        node=next
+    }
+    g.nodes[node].terminal
+}
+
+// Strict finite grammar format: JSON array of nonempty arrays of raw IDs.
+// No duplicate or extra documents accepted. Bounds checked before building
+// the native trie; never auto-truncate a grammar.
+pub fn parse_ids(bytes:[u8])->Option<Vec<Vec<u64>>>{
+    if bytes.len()==0||bytes.len()>32768{return .None}
+    let stream=std.json.Cursor.new(bytes)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None)){return .None}
+    let .Ok(kind)=try std.json.Cursor.kind(doc) else{return .None}
+    if !(kind is .Array){return .None}
+    let result=Vec.new<Vec<u64>>()
+    while true{
+        let .Ok(item)=try std.json.Cursor.next_elem(mut doc) else{return .None}
+        let .Some(row)=item else{break}
+        if result.len()>=MAX_ALTERNATIVES{return .None}
+        let .Ok(k)=try std.json.Cursor.kind(row) else{return .None}
+        if !(k is .Array){return .None}
+        let ids=Vec.new<u64>()
+        while true{
+            let .Ok(value)=try std.json.Cursor.next_elem(mut row) else{return .None}
+            let .Some(n)=value else{break}
+            let .Ok(id)=try std.json.Cursor.as_u64(n) else{return .None}
+            if ids.len()>=MAX_TOKENS||id>=MAX_VOCAB{return .None}
+            ids.push(id)
+        }
+        if ids.len()==0{return .None}
+        result.push(move ids)
+    }
+    if result.len()==0{return .None}
+    .Some(move result)
+}
+
+// Strict JSON Schema finite subset only: {"type":"boolean"} OR
+// {"type":"string","enum":[string,...]}. Returns canonical JSON literals.
+pub fn parse_json_schema(bytes:[u8])->Option<Vec<str>>{
+    if bytes.len()==0||bytes.len()>32768{return .None}
+    let stream=std.json.Cursor.new(bytes)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None)){return .None}
+    let .Ok(kind)=try std.json.Cursor.kind(doc) else{return .None}
+    if !(kind is .Object){return .None}
+    let typ:Option<str>=.None
+    let values:Option<Vec<str>>=.None
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(field)=next else{break}
+        let .Ok(key)=try std.json.Field.key_str(field) else{return .None}
+        if key=="type"&&typ.is_none(){
+            let .Ok(e)=try std.json.Cursor.as_str(field.value) else{return .None}
+            typ=.Some(e)
+        }else if key=="enum"&&values.is_none(){
+            let row=field.value
+            let .Ok(array_kind)=try std.json.Cursor.kind(row) else{return .None}
+            if !(array_kind is .Array){return .None}
+            let out=Vec.new<str>()
+            while true{
+                let .Ok(elem)=try std.json.Cursor.next_elem(mut row) else{return .None}
+                let .Some(item)=elem else{break}
+                let .Ok(s)=try std.json.Cursor.as_str(item) else{return .None}
+                let literal=std.json.encode(s)
+                if literal.len()>MAX_TOKENS||out.len()>=MAX_ALTERNATIVES{return .None}
+                for past in out{if past==literal{return .None}}
+                out.push(literal)
+            }
+            if out.len()==0{return .None}
+            values=.Some(move out)
+        }else{return .None}
+    }
+    if typ==.Some("boolean") && values.is_none(){return .Some(["false","true"])}
+    if typ==.Some("string"){return values}
+    .None
+}
+
+test "finite constraint overlap terminal EOS and adversarial prefix logits" {
+    let options:Vec<Vec<u64>>=[[5],[5,6],[7,8]]
+    let g=compile(options,10,2)?
+    let c=start()
+    assert !legal(g,c,2)&&!legal(g,c,6)
+    let z=Vec.filled<f32>(10,-5.0)
+    z[2]=999.0;z[6]=998.0;z[5]=1.0;z[7]=2.0
+    assert choose(g,c,z)?==7
+    advance(g,mut c,5)?
+    assert terminal(g,c)&&!complete(g,c)
+    assert legal(g,c,2)&&legal(g,c,6)&&!legal(g,c,7)
+    assert choose(g,c,z)?==2
+    advance(g,mut c,2)?
+    assert complete(g,c)
+    assert (try advance(g,mut c,6)).is_err()
+    assert validates(g,[5])&&validates(g,[5,6])&&validates(g,[7,8])
+    assert !validates(g,[7])&&!validates(g,[5,2])&&!validates(g,[5,6,8])
+}
+test "finite constraint rejects empty duplicate EOS and out of vocabulary" {
+    assert (try compile(Vec.new<Vec<u64>>(),10,2)).is_err()
+    let empty:Vec<Vec<u64>>=[[]]
+    assert (try compile(empty,10,2)).is_err()
+    let duplicate:Vec<Vec<u64>>=[[1],[1]]
+    assert (try compile(duplicate,10,2)).is_err()
+    let eos:Vec<Vec<u64>>=[[2]]
+    assert (try compile(eos,10,2)).is_err()
+    let upper:Vec<Vec<u64>>=[[10]]
+    assert (try compile(upper,10,2)).is_err()
+}
+test "finite constraint leaf stop and stable tie by token not insertion order" {
+    let options:Vec<Vec<u64>>=[[8],[7]]
+    let g=compile(options,10,2)?
+    let c=start()
+    assert choose(g,c,Vec.filled<f32>(10,0.0))?==7
+    advance(g,mut c,7)?
+    assert complete(g,c)&&!legal(g,c,2)
+    assert (try choose(g,c,Vec.filled<f32>(10,0.0))).is_err()
+}
+test "finite constraint JSON schema accepts only boolean or finite string enum" {
+    let .Some(b)=parse_json_schema(std.bytes.of_str("{\"type\":\"boolean\"}").view_of()) else{assert false;return}
+    assert b==["false","true"]
+    let .Some(c)=parse_json_schema(std.bytes.of_str("{\"enum\":[\"\",\"a\\\"b\"],\"type\":\"string\"}").view_of()) else{assert false;return}
+    assert c==["\"\"","\"a\\\"b\""]
+    for bad in ["{\"type\":\"integer\"}","{\"type\":\"boolean\",\"enum\":[true]}","{\"type\":\"string\"}","{\"type\":\"string\",\"enum\":[\"x\",\"x\"]}","{\"type\":\"string\",\"enum\":[false]}","{\"type\":\"boolean\",\"type\":\"boolean\"}","{\"type\":\"boolean\",\"minLength\":0}","{\"type\":\"boolean\"} {}"]{
+        assert parse_json_schema(std.bytes.of_str(bad).view_of()).is_none()
+    }
+    assert parse_ids(std.bytes.of_str("[[1],[1,3]]").view_of()).is_some()
+    for bad in ["[]","[[]]","[[1,-1]]","[[1]] []","[[1048576]]","{\"ids\":[1]}"] {
+       assert parse_ids(std.bytes.of_str(bad).view_of()).is_none()
+    }
+}
+test "finite constraint non-finite masked logits fail closed" {
+    let options:Vec<Vec<u64>>=[[3]]
+    let g=compile(options,6,2)?
+    let c=start()
+    let z=Vec.filled<f32>(6,0.0)
+    z[0]=std.f32.NAN
+    assert (try choose(g,c,z)).is_err()
+    z[0]=0.0; z[3]=std.f32.INFINITY
+    assert (try choose(g,c,z)).is_err()
+    assert (try choose(g,c,[1.0f32,2.0])).is_err()
+}

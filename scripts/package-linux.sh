@@ -19,7 +19,7 @@ stage="$tmp/altra-0.0.1-dev-linux-x86_64"
 mkdir -p -- "$stage/bin" "$stage/licenses"
 install -m 0755 -- "$binary" "$stage/bin/altra"
 install -m 0644 -- "$root/LICENSE" "$root/NOTICE" "$root/docs/IMPLEMENTATION.md" "$stage/"
-install -m 0644 -- "$root/docs/licenses/llama.cpp-MIT.txt" "$stage/licenses/"
+install -m 0644 -- "$root/docs/licenses/llama.cpp-MIT.txt" "$root/docs/licenses/BLOOD-MIT.txt" "$root/docs/licenses/BLOOD-THIRD-PARTY-NOTICES.md" "$root/docs/licenses/BLOOD-UNICODE-LICENSE.txt" "$stage/licenses/"
 "$stage/bin/altra" version
 "$stage/bin/altra" status
 "$stage/bin/altra" gpu-probe
@@ -44,7 +44,7 @@ install -m 0644 -- "$root/docs/licenses/llama.cpp-MIT.txt" "$stage/licenses/"
 } > "$stage/BUILD-METADATA"
 (
   cd -- "$stage"
-  sha256sum bin/altra LICENSE NOTICE IMPLEMENTATION.md BUILD-METADATA licenses/llama.cpp-MIT.txt > SHA256SUMS
+  sha256sum bin/altra LICENSE NOTICE IMPLEMENTATION.md BUILD-METADATA licenses/* > SHA256SUMS
 )
 archive="altra-0.0.1-dev-linux-x86_64.tar.gz"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=ustar -C "$tmp" -cf - "$(basename -- "$stage")" | gzip -n > "$out/$archive"

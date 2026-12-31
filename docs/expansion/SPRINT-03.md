@@ -1,0 +1,22 @@
+# Completeness sprint 03
+
+Source baseline: second implementation sprint plus verified Linux-only CI at `de02f40dfa055e4346f7b70f30054c07198fd66c`. The 180-bundle scope remains incomplete.
+
+- Native local model catalog for four exact official/reference digest identities (TinyStories, SmolLM, official dense LFM and pinned full MoE identity). Catalog references are mode-0600 receipts in an explicit private directory. List is stored metadata only; show rehashes, refuses stale/symlink/missing files and never copies or deletes weights. No downloader/import conversion/automatic model install.
+- Native finite token grammar and strict boolean/string-enum JSON subset. Actual TinyStories and dense LFM generation follows legal trie edges; unknown schema/duplicate grammar refuses before model open, exact final literal verification, no unqualified partial stream. See [constraints](CONSTRAINT-SLICE.md).
+- Native explicit private profile persistence: canonical config, stored digest, exclusive atomic publication, show and clone, no secrets or prompts; no destructive overwrite or automatic tuning.
+- Native OpenAI wire **subset** for the exact pinned TinyStories artifact: authenticated GET `/v1/models`, POST `/v1/completions` with a single raw integer-ID greedy prompt, actual text and usage. Strict unsupported parameters and modified model refusal. No streaming, chat, Responses, Anthropic, broader SDK or coding-agent compatibility claim.
+- [C ABI v1](../C-ABI.md): seven native BLOOD exports for ABI/engine version, scalar codec flags/size/encode/decode and ordinary GGUF header preflight, namespaced runtime helpers, caller-owned exclusive buffers and transactional ordinary failures. Shared and static Linux x64 libraries; actual independent C11 external consumer, multi-threaded, malformed inputs, nonempty null and overlapping writable slice trap handling. Not full model/context/generation handles or language SDKs. C source is an external verification consumer only.
+- Actual 512-token repetitive raw prompt on official SmolLM, context budget 1024, emitted two IDs in 74.54s on cloud CPU. [Witness](../evidence/sprint-07-smollm-context.json). No retrieval/task accuracy or comparator-quality claim; actual long-context performance remains a development concern.
+
+## Integrated acceptance evidence
+
+BLOOD check, build and **300/300 native tests** passed; independent harness **19/19**. Integrated CLI binary SHA256 `ab4c58917490ab376876606b46e65e9dd24b999da088552c9a5f667c9d53f3d6`.
+
+- Actual profile save/clone and no-replace rejection, exact generation using cloned profile. Actual Tiny reference import/show matches official hash; catalog has four entries. Actual Tiny finite token output [3,5], boolean false, correctly escaped string enum; dense LFM emitted [7] with terminal EOS.
+- Actual OpenAI subset 18 authenticated connections and 3 modified-artifact cases: direct native token/text parity, usage and IDs, negative API cases, clean exit. Legacy HTTP 14-connection regression passed, absolute stalled header deadline 5.023s; actual model/HTTP output unchanged.
+- Exact same-binary reproducible archive: 1,314,379 bytes including pinned BLOOD notices, SHA `49ad93098ffc26b3405fb9e5cd2fa3ee0e094bafe4cc55f7466f2e5795499300`. [Installed package](../evidence/sprint-08-package.json) and [cancel/restart](../evidence/sprint-08-cancel.json) witnesses passed. Independent compiler rebuild reproducibility is unqualified.
+- Namespaced shared library: 246,840 bytes SHA `65559873238b08e5dfcaadf9928a77ff428fbeea61927b1df67a18381c99dc3b`; static archive: 1,067,134 bytes SHA `ef272e99b1971b6b3da7285a9f8e5a714eb5fe3a9c0e0c5e9c74f9b8768ad176`; identical generated headers SHA `86d62a9dcb92fc67db57fa6a3ecfb859cd2e723a54edae7fc0352b937d1e2ccb`. Both tested actual linked C11 callers, 40 threaded roundtrips each and explicit null/alias traps. Source code is BLOOD.
+- Initial hosted [Linux CPU CI](https://github.com/MitulPM/ALTRA/actions/runs/52911965927) passed. Updated workflow adds actual OpenAI subset, constraint/profile/catalog checks and both C ABI client tests. No other OS/device claim.
+
+The current ledger reflects incomplete whole bundles: PARTIAL includes inherited v8 paths and newly implemented capabilities. OPEN remains unverified/not yet implemented. Preserve the original 18 files and frozen benchmark manifest hashes. No release, tags, weights, secrets or public deployment.

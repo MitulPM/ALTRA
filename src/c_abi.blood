@@ -1,0 +1,116 @@
+namespace altra.c_abi
+
+// Stable ABI-v1 row codecs. All buffers are caller-owned; there is no model
+// handle, filesystem side effect, global mutable state, or implicit fallback.
+// Status 0 is reserved for an ABI/runtime trap, never ordinary success.
+priv const ABI_TRAP:u32=0
+priv const ABI_OK:u32=1
+priv const ABI_SHAPE:u32=2
+priv const ABI_UNSUPPORTED:u32=3
+priv const ABI_INVALID_VALUE:u32=4
+priv const ABI_LIMIT:u32=5
+priv const ABI_INVALID_HEADER:u32=6
+priv const MAX_ROW:u64=1048576
+priv const MAX_PREFIX:u64=16777216
+
+@export("altra_abi_version_v1")
+pub fn abi_version()->u32 {65536}
+
+@export("altra_engine_version_v1")
+pub fn engine_version()->u32 {1}
+
+@export("altra_codec_flags_v1")
+pub fn codec_flags(code:u32)->u32 {
+    if altra.quant_formats.layout(code).is_none(){return 0}
+    if altra.quant_encode.can_encode(code){3}else{1}
+}
+
+@export("altra_row_bytes_v1")
+pub fn row_bytes(code:u32,elements:u64)->u64 {
+    if elements>MAX_ROW {return 0}
+    altra.quant_formats.row_bytes(code,elements)??0
+}
+
+priv fn code_status(e:altra.cpu.CpuError)->u32 {
+    match e {
+        .Shape=>ABI_SHAPE,
+        .UnsupportedFormat=>ABI_UNSUPPORTED,
+        _=>ABI_INVALID_VALUE
+    }
+}
+
+priv fn decode_impl(code:u32,packed:[u8],mut output:[f32])->u32 {
+    if output.len()>MAX_ROW || packed.len()>MAX_ROW*4{return ABI_LIMIT}
+    let .Some(layout)=altra.quant_formats.layout(code) else{return ABI_UNSUPPORTED}
+    let .Some(bytes)=altra.quant_formats.row_bytes(code,output.len()) else{return ABI_SHAPE}
+    if packed.len()!=bytes{return ABI_SHAPE}
+    // Stage results so malformed later blocks cannot leave caller data changed.
+    let row=Vec.filled<f32>(output.len(),0.0)
+    for b in 0..output.len()/layout.elements {
+        let at=b*layout.bytes
+        let to=b*layout.elements
+        let result=try altra.quant_formats.decode_block(code,packed[at..at+layout.bytes],mut row[to..to+layout.elements])
+        if result is .Err(e){return code_status(e)}
+    }
+    for i in 0..output.len(){output[i]=row[i]}
+    ABI_OK
+}
+
+@export("altra_decode_row_v1")
+pub fn decode_row(code:u32,packed:[u8],mut output:[f32])->u32 {
+    decode_impl(code,packed,mut output)
+}
+
+priv fn encode_impl(code:u32,input:[f32],mut packed:[u8])->u32 {
+    if input.len()>MAX_ROW || packed.len()>MAX_ROW*4{return ABI_LIMIT}
+    if !altra.quant_encode.can_encode(code){return ABI_UNSUPPORTED}
+    let .Some(bytes)=altra.quant_formats.row_bytes(code,input.len()) else{return ABI_SHAPE}
+    if packed.len()!=bytes{return ABI_SHAPE}
+    let row=Vec.filled<u8>(bytes,0)
+    let result=try altra.quant_encode.encode_row(code,input,mut row)
+    if result is .Err(e){return code_status(e)}
+    for i in 0..bytes{packed[i]=row[i]}
+    ABI_OK
+}
+
+@export("altra_encode_row_v1")
+pub fn encode_row(code:u32,input:[f32],mut packed:[u8])->u32 {
+    encode_impl(code,input,mut packed)
+}
+
+priv fn preflight_impl(prefix:[u8],file_len:u64)->u32 {
+    if prefix.len()>MAX_PREFIX{return ABI_LIMIT}
+    if prefix.len()==0 || prefix.len()>file_len{return ABI_SHAPE}
+    match altra.gguf.inspect_header(prefix,file_len) {
+        .Ok(_)=>ABI_OK,
+        .Err(_)=>ABI_INVALID_HEADER
+    }
+}
+
+// Prefix and declared file length are supplied by the caller. This checks
+// container syntax/tensor spans only, not model hash, bytes, or compatibility.
+@export("altra_gguf_preflight_v1")
+pub fn gguf_preflight(prefix:[u8],file_len:u64)->u32 {
+    preflight_impl(prefix,file_len)
+}
+
+test "ABI row codec staging and shape refusal" {
+    let x=Vec.filled<f32>(64,1.0)
+    let packed=Vec.filled<u8>(68,0)
+    let values=Vec.filled<f32>(64,-321.0)
+    assert encode_impl(8,x,mut packed)==ABI_OK
+    assert decode_impl(8,packed,mut values)==ABI_OK
+    for v in values {assert std.f32.abs(v-1.0)<0.001}
+    packed[35]=124
+    for i in 0..values.len(){values[i]=-321.0}
+    assert decode_impl(8,packed,mut values)==ABI_INVALID_VALUE
+    for v in values{assert v==-321.0}
+    x[35]=std.f32.from_bits(0x7fc00000)
+    for i in 0..packed.len(){packed[i]=77}
+    assert encode_impl(8,x,mut packed)==ABI_INVALID_VALUE
+    for v in packed{assert v==77}
+    assert decode_impl(8,packed[0..67],mut values)==ABI_SHAPE
+    assert decode_impl(4,packed,mut values)==ABI_UNSUPPORTED
+    assert preflight_impl([0u8,0,0,0],4)==ABI_INVALID_HEADER
+    assert ABI_TRAP==0
+}
