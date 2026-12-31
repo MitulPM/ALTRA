@@ -39,3 +39,9 @@ extracted directory. Do not erase model directories implicitly.
 
 Actual Linux x64, [Mac ARM64](https://github.com/MitulPM/ALTRA/actions/runs/52922609684) and [Windows x64](https://github.com/MitulPM/ALTRA/actions/runs/52922609682) two-archive same-binary reproducibility and fresh installed TinyStories exact token generation passed; Linux ARM64 previously passed native tar archive qualification. Windows ARM64/macOS x64 remain
 unqualified. No package-manager, GPU installation or release claim.
+
+For upgrade/rollback, keep the previous verified archive and state separate.
+Use [the upgrade and format migration contract](UPGRADE-COMPATIBILITY.md)
+to verify old model/profile exports, checkpoint state and compatibility
+before selecting a new local executable; unsigned package metadata alone
+cannot prove the relationship between a binary and source checkout.

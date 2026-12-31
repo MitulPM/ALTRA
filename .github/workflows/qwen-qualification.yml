@@ -13,6 +13,9 @@ on:
       - src/catalog_discovery.blood
       - src/model_catalog.blood
       - src/unified.blood
+      - src/architecture_registry.blood
+      - src/plan_receipt.blood
+      - tests/verify_architecture_registry.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -90,6 +93,7 @@ jobs:
             'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$tiny"
           echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $tiny" | sha256sum -c -
           python3 tests/verify_catalog_discovery.py "$bin" "$tiny" "$model"
+          python3 tests/verify_dry_run.py --altra "$bin" --qwen "$model"
           qwen3="$RUNNER_TEMP/Qwen3-0.6B-Q8_0.gguf"
           qwen3sha=9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
           curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
@@ -106,4 +110,6 @@ jobs:
             printf '%s\n' 220 17 11 | cmp - "$RUNNER_TEMP/qwen3-case-three"
           done
           python3 tests/verify_architecture_intake.py --altra "$bin" --model qwen25-05b-q8="$model" --model qwen3-06b-q8="$qwen3"
+          python3 tests/verify_architecture_registry.py --altra "$bin" --qwen "$model" --qwen3 "$qwen3"
+          python3 tests/verify_dry_run.py --altra "$bin" --qwen3 "$qwen3"
 # These exact pinned raw cases are not a full model-family or performance gate.

@@ -59,6 +59,7 @@ pub fn approve(dir:str,name:str,revision:str,model:str,expected:str)->u8
     for entry in altra.model_catalog.official(){if entry.sha256==expected{approved=true;break}}
     if !approved{return 2}
     let .Some(h)=altra.calibration_certificate.current_identity() else{return 2}
+    if p.scope_model.is_some()&&(p.scope_model!=.Some(expected.clone())||p.scope_hardware!=.Some(h.clone())){return 2}
     let .Some(b)=altra.calibration_certificate.self_digest() else{return 2}
     let .Some(f)=altra.local_artifact.fingerprint(model) else{return 2}
     if f.sha256!=expected||altra.calibration_certificate.current_identity()!=.Some(h.clone()){return 2}

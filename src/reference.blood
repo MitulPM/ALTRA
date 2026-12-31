@@ -81,6 +81,27 @@ priv fn tensor(header: altra.gguf.ModelHeader, name: str, cols: u64, rows: u64) 
     fail .MissingTensor
 }
 
+// All tensor roles consumed by the fixed sampler graph, without reading
+// payload bytes. Full mapped execution still validates actual tensor spans.
+priv fn matrix_role(h:altra.gguf.ModelHeader,name:str,cols:u64,rows:u64) fails {ReferenceError}{
+    let t=tensor(h,name,cols,rows)?
+    if t.type_code!=0&&t.type_code!=8&&t.type_code!=12{fail .BadTensor}
+    if (t.type_code==8&&cols%32!=0)||(t.type_code==12&&cols%256!=0){fail .BadTensor}
+}
+pub fn validate_sampling_header(data:[u8],h:altra.gguf.ModelHeader) fails {ReferenceError}{
+    validate_model(data,h)?
+    if tensor(h,"token_embd.weight",288,32000)?.type_code!=8{fail .BadTensor}
+    if tensor(h,"output_norm.weight",288,1)?.type_code!=0{fail .BadTensor}
+    matrix_role(h,"output.weight",288,32000)?
+    for i in 0..6{
+        let p="blk.$i"
+        for role in ["attn_norm","ffn_norm"]{if tensor(h,"${p}.${role}.weight",288,1)?.type_code!=0{fail .BadTensor}}
+        for role in ["attn_q","attn_k","attn_v","attn_output"]{matrix_role(h,"${p}.${role}.weight",288,288)?}
+        for role in ["ffn_gate","ffn_up"]{matrix_role(h,"${p}.${role}.weight",288,768)?}
+        matrix_role(h,"${p}.ffn_down.weight",768,288)?
+    }
+}
+
 priv fn span(data: [u8], t: Span) -> [u8] fails { ReferenceError } {
     if t.offset > data.len() || t.len > data.len() - t.offset { fail .BadTensor }
     data[t.offset..t.offset + t.len]

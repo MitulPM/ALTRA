@@ -383,29 +383,40 @@ pub fn decode_checkpoint(model:BoundModel, bytes:[u8], expected:u64,
 // Dedicated private directory supplied intentionally by the operator. Owner
 // must control the directory and all ancestors. Durable write uses exclusive
 // sibling temp, flush, atomic rename and parent directory flush.
-priv fn checkpoint_path(dir:str, rev:u64) -> str needs {std.sys.Fs} fails {ContextError,std.sys.IoError} {
-    let st=std.sys.Fs.lstat(dir)?
-    if st.kind!=.Dir || (st.mode & 63)!=0 { fail .PrivatePathRequired }
-    std.path.join_in(std.path.host_flavor(),dir,"context-${rev}.altra")
-}
+// All persisted state uses explicit POSIX private directories, canonical
+// immutable revisions and one cooperating mutation lock. Legacy 0644 snapshot
+// files remain readable inside private directories; new files use mode 0600.
 pub fn save_checkpoint(s:Session, dir:str, max_bytes:u64)
-    needs {std.sys.Fs} fails {ContextError,altra.lfm.LfmError,std.sys.IoError} {
-    let path=checkpoint_path(dir,s.revision)?
-    let .Some(lock)=std.sys.Fs.try_lock_path(path)? else { fail .StaleRevision }
-    defer {std.sys.Fs.Lock.release(move lock)}
-    let seen=try std.sys.Fs.lstat(path)
-    match seen {
-        .Ok(_) => fail .StaleRevision
-        .Err(e) => { if e.kind!=.NotFound { fail e } }
-    }
-    let bytes=encode_checkpoint(s,max_bytes)?
-    std.sys.Fs.write_durable(path,bytes,.Stable)?
+    needs {std.sys.Fs,std.sys.Process} fails {ContextError,altra.lfm.LfmError,std.sys.IoError} {
+    if root_identity(dir).is_none(){fail .PrivatePathRequired}
+    let .Some(lock)=std.sys.Fs.try_lock_path(std.path.join(dir,"checkpoint-mutation"))? else{fail .StaleRevision}
+    defer{std.sys.Fs.Lock.release(move lock)}
+    let .Some(r)=record_inventory(dir) else{fail .InvalidCheckpoint}
+    if !save_locked(s,dir,max_bytes,r){fail .BudgetRefused}
+}
+
+pub fn save_checkpoint_after(s:Session, dir:str, previous:u64,max_bytes:u64)
+    needs {std.sys.Fs,std.sys.Process} fails {ContextError,altra.lfm.LfmError,std.sys.IoError} {
+    if root_identity(dir).is_none(){fail .PrivatePathRequired}
+    let .Some(lock)=std.sys.Fs.try_lock_path(std.path.join(dir,"checkpoint-mutation"))? else{fail .StaleRevision}
+    defer{std.sys.Fs.Lock.release(move lock)}
+    let .Some(r)=record_inventory(dir) else{fail .InvalidCheckpoint}
+    if r.high!=previous||invalidated(dir,previous){fail .StaleRevision}
+    if !save_locked(s,dir,max_bytes,r){fail .BudgetRefused}
 }
 pub fn load_checkpoint(model:BoundModel, dir:str, expected:u64, fast:bool,
-    max_bytes:u64) -> Session needs {std.sys.Fs} fails {ContextError,altra.lfm.LfmError,std.sys.IoError} {
-    let path=checkpoint_path(dir,expected)?
-    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,max_bytes)?
-    decode_checkpoint(model,bytes.view_of(),expected,fast,max_bytes)?
+    max_bytes:u64) -> Session needs {std.sys.Fs,std.sys.Process} fails {ContextError,altra.lfm.LfmError,std.sys.IoError} {
+    if root_identity(dir).is_none(){fail .PrivatePathRequired}
+    if invalidated(dir,expected){fail .StaleRevision}
+    if !precheck_retained(dir,expected,std.num.min(max_bytes,MAX_CHECKPOINT_WIRE)){fail .InvalidCheckpoint}
+    let .Some(lock)=std.sys.Fs.try_lock_path(std.path.join(dir,"checkpoint-mutation"))? else{fail .StaleRevision}
+    defer{std.sys.Fs.Lock.release(move lock)}
+    if invalidated(dir,expected){fail .StaleRevision}
+    let .Some(root)=root_identity(dir) else{fail .PrivatePathRequired}
+    let .Some(bytes)=read_retained(dir,expected,std.num.min(max_bytes,MAX_CHECKPOINT_WIRE)) else{fail .InvalidCheckpoint}
+    if !same_root(dir,root){fail .PrivatePathRequired}
+    if !exact_snapshot(bytes){fail .IdentityMismatch}
+    decode_checkpoint(model,wire_inner(bytes),expected,fast,max_bytes)?
 }
 test "serialized wire detects corruption, truncation, invalid revision and budget" {
     let s=Session {digest:[2;32],fast:true,revision:7,state:altra.lfm.state_new(2)?,tokens:Vec.new<u64>(),logits:Vec.new<f32>()}

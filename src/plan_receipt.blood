@@ -141,3 +141,63 @@ test "immutable plan request and receipt identity distinguish context workers mo
     assert render(c,1023,.None).contains("\"observed_available_upper_bound_bytes\":null")
     assert render(c,1023,.Some(100)).contains("\"estimated_fit\":false")
 }
+
+// Use the exact ordinary raw-generation request; no inference is performed.
+// For Tiny/Dense, invoke authoritative graph/metadata validation on the
+// retained mapping, not just the catalog shape. Decoder preflight validates
+// all header roles; pinned Qwen artifacts must match their official digest.
+priv fn mapped_roles(path:str,sha:str,f:altra.unified.Family,workspace:u64)->bool
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo} {
+    let limit:u64=if f==.Tiny{64*1024*1024}else{3*1024*1024*1024}
+    let .Some(m):Option<altra.session.MappedModel>=try altra.session.open(path,limit,workspace) else{return false}
+    defer{let _:Option<()>=try altra.session.close(move m)}
+    let .Some(d)=altra.session.digest(m) else{return false}
+    if std.enc.hex_str(d)!=sha{return false}
+    let data=altra.session.view_of(m)
+    let .Ok(h)=altra.gguf.inspect(data) else{return false}
+    if !altra.architecture_registry.core_roles(data,h,f){return false}
+    if f==.Tiny {
+        let r:Option<()>=try altra.reference.validate_sampling_header(data,h)
+        if r.is_none(){return false}
+        altra.session.unchanged(m)
+    }else{
+        let r:Option<()>=try altra.lfm.validate_model(data,h)
+        r.is_some()&&altra.session.unchanged(m)
+    }
+}
+priv fn dry_refuse(reason:str,remedy:str)->u8 needs {std.sys.Stdio} fails {std.sys.IoError}{
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"native-cpu-dry-run\",\"status\":\"refused\",\"reason\":${std.json.encode(reason)},\"remedy\":${std.json.encode(remedy)},\"inference_run\":false,\"network_requests\":false}\n")?
+    2
+}
+pub fn dry_run(c:altra.unified.Config)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError}{
+    let .Some(sha)=c.expected_sha else{return dry_refuse("trusted-model-digest-required","Supply --sha256 from the official artifact or trusted local manifest.")?}
+    let mode=altra.feature_flags.mode_name(c.mode)
+    let .Some(r)=request(["${c.context}","${c.workers}",mode,"${c.steps}","${c.ids.len()}"]) else{return dry_refuse("invalid-request","Check explicit tokens, context, threads and mode.")?}
+    let .Some(h)=altra.unified.read_header(c.model) else{return dry_refuse("header-refused","Use a supported local single-file GGUF; inspect-gguf shows structure.")?}
+    if !supports(h.family,r){return dry_refuse("unsupported-mode-or-context","Use support-matrix; select a supported CPU mode and smaller context.")?}
+    if h.family==.Qwen2Experimental&&sha!=altra.llama_dense.qwen_official_sha(){return dry_refuse("nonofficial-pinned-qwen2","Use the exact catalog artifact.")?}
+    if h.family==.Qwen3Experimental&&sha!=altra.llama_dense.qwen3_official_sha(){return dry_refuse("nonofficial-pinned-qwen3","Use the exact catalog artifact.")?}
+    if !altra.architecture_registry.core_roles(h.bytes,h.model,h.family){return dry_refuse("tensor-role-refused","Check architecture-registry and model tensor roles.")?}
+    let vocab:u64=0
+    for t in h.model.tensors{if t.name=="token_embd.weight"&&t.dims.len()==2{vocab=t.dims[1]}}
+    if vocab==0{return dry_refuse("missing-vocabulary","Check model embedding dimensions.")?}
+    for id in c.ids{if id>=vocab{return dry_refuse("token-out-of-range","Use tokenizer-info and tokenize-model for the exact model.")?}}
+    let .Some(p)=inspect(c.model,sha,r) else{return dry_refuse("artifact-or-hardware-identity-refused","Verify trusted digest, CPU class and resource availability.")?}
+    let enough=(p.available??0)>=p.fit.total_bytes
+    let roles=false
+    if enough {
+        if h.family==.Tiny||h.family==.Dense{roles=mapped_roles(c.model,sha,h.family,p.fit.state_bytes+p.fit.workspace_bytes)}
+        else{
+            let fit:Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(c.model,c.context)
+            let f=altra.local_artifact.fingerprint(c.model)
+            if f is .Some(v){roles=fit.is_some()&&v.sha256==sha}
+        }
+    }
+    let status=if !enough{"insufficient-observed-memory"}else if roles{"validated-no-inference"}else{"graph-validation-refused"}
+    let advice=if !enough{"Free RAM or choose a smaller compatible model/context; no automatic offload."}else if !roles{"Use the exact supported artifact and graph format; no fallback."}else{"Ordinary generate will recheck live admission and identity before inference."}
+    let plan=render(core(p),p.fit.total_bytes,p.available).trim()
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"native-cpu-dry-run\",\"status\":${std.json.encode(status)},\"backend\":\"cpu\",\"driver\":\"none-cpu-only\",\"gpu_execution_qualified\":false,\"model_sha256\":${std.json.encode(sha)},\"input_ids_validated\":true,\"input_count\":${c.ids.len()},\"vocabulary\":$vocab,\"graph_validation_passed\":$roles,\"inference_run\":false,\"network_requests\":false,\"resource_suggestion\":${std.json.encode(advice)},\"plan_receipt\":$plan}\n")?
+    if enough&&roles{0}else{2}
+}

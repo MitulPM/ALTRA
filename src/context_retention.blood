@@ -1,0 +1,234 @@
+namespace altra.context
+
+// Only explicit private POSIX directory workflows; no hidden HOME storage.
+// Every cooperating save/load/retention/rollback uses a directory lock.
+// The owner must control the directory/ancestors, as with legacy checkpoints.
+priv const MAX_RETAINED:u64=32
+priv const MAX_RETAINED_BYTES:u64=2*1024*1024*1024
+priv const MAX_CHECKPOINT_WIRE:u64=512*1024*1024
+priv const MAX_DIRECTORY_ENTRIES:u64=4096
+// Persisted V2 envelope binds the exact executable to the existing V1
+// state wire and commits a second checksum over the full envelope.
+priv const V2_MAGIC:[u8;8]=[65,76,84,82,67,80,48,50]
+priv fn exact_engine()->Option<[u8;32]> needs {std.sys.Fs,std.sys.Process}{
+    let path=if std.os.target() is .Linux{"/proc/self/exe"}else{let .Ok(name)=try std.sys.Process.self_path() else{return .None};name}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlock) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    altra.local_artifact.digest_fd(fd,st)
+}
+priv fn wire_inner(raw:[u8])->[u8] from {raw}{
+    if raw.len()<8{return raw[0..0]}
+    if raw[0..8]==CHECKPOINT_MAGIC{return raw}
+    if raw[0..8]!=V2_MAGIC||raw.len()<72{return raw[0..0]}
+    let end=raw.len()-32
+    if std.crypto.sha256(raw[0..end])!=raw[end..raw.len()]{return raw[0..0]}
+    raw[40..end]
+}
+priv fn exact_snapshot(raw:[u8])->bool needs {std.sys.Fs,std.sys.Process}{
+    if raw.len()<8{return false}
+    // Explicit backward-compatible legacy read; caller cannot claim exact
+    // executable-bound reproducibility for the legacy representation.
+    if raw[0..8]==CHECKPOINT_MAGIC{return true}
+    let .Some(engine)=exact_engine() else{return false}
+    raw.len()>=72&&raw[0..8]==V2_MAGIC&&raw[8..40]==engine
+}
+priv fn wrapped(s:Session,cap:u64)->Option<Vec<u8>> needs {std.sys.Fs,std.sys.Process}{
+    let .Some(engine)=exact_engine() else{return .None}
+    let wire:Option<u64>=try serialized_bytes(position(s))
+    let .Some(n)=wire else{return .None}
+    if n>MAX_CHECKPOINT_WIRE-72||n+72>=cap{return .None}
+    let raw:Option<Vec<u8>>=try encode_checkpoint(s,cap-n-72)
+    let .Some(inner)=raw else{return .None}
+    if inner.len()>MAX_CHECKPOINT_WIRE-72{return .None}
+    let out=Vec.with_capacity<u8>(inner.len()+72)
+    for b in V2_MAGIC{out.push(b)}
+    for b in engine{out.push(b)}
+    for b in inner{out.push(b)}
+    let sum=std.crypto.sha256(out)
+    for b in sum{out.push(b)}
+    .Some(move out)
+}
+priv struct Retained {rev:u64,bytes:u64,digest:str,invalid:bool,wire:u64,engine:str}
+priv struct Retention {root:std.sys.Stat,rows:Vec<Retained>,total:u64,high:u64}
+priv fn root_identity(dir:str)->Option<std.sys.Stat> needs {std.sys.Fs}{
+    if std.os.target() is .Windows{return .None}
+    altra.model_catalog.private_dir(dir)
+}
+priv fn same_root(dir:str,root:std.sys.Stat)->bool needs {std.sys.Fs}{
+    let .Some(now)=root_identity(dir) else{return false}
+    now.dev==root.dev&&now.inode==root.inode&&now.inode_hi==root.inode_hi
+}
+priv fn canonical_rev(name:str,prefix:str,suffix:str)->Option<u64>{
+    if !name.starts_with(prefix)||!name.ends_with(suffix)||name.len()<=prefix.len()+suffix.len(){return .None}
+    let n=name[prefix.len()..name.len()-suffix.len()]
+    let rev=std.num.parse_u64(n)??std.u64.MAX
+    if rev==std.u64.MAX||"${rev}"!=n{return .None}
+    .Some(rev)
+}
+priv fn invalid_path(dir:str,rev:u64)->str {std.path.join(dir,"invalid-${rev}.altra")}
+priv fn invalidated(dir:str,rev:u64)->bool needs {std.sys.Fs}{
+    let found=try std.sys.Fs.lstat(invalid_path(dir,rev))
+    if found is .Err(e){return e.kind!=.NotFound}
+    true
+}
+// Reject unsupported envelope/version/identity before creating the lock
+// file in a legacy copied directory. The locked full read still repeats all
+// checks; this precheck is not an admission token.
+priv fn precheck_retained(dir:str,rev:u64,cap:u64)->bool needs {std.sys.Fs,std.sys.Process}{
+    let path=std.path.join(dir,"context-${rev}.altra")
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return false}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return false}
+    if st.kind!=.File||st.nlink!=1||st.len<48||st.len>cap||st.mode&18!=0{return false}
+    let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,48) else{return false}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return false}
+    if prefix[0..8]==CHECKPOINT_MAGIC{return true}
+    if prefix[0..8]!=V2_MAGIC||prefix[40..48]!=CHECKPOINT_MAGIC{return false}
+    let .Some(engine)=exact_engine() else{return false}
+    prefix[8..40]==engine
+}
+priv fn read_retained(dir:str,rev:u64,cap:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+    let path=std.path.join(dir,"context-${rev}.altra")
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.nlink!=1||st.len==0||st.len>cap||st.mode&18!=0{return .None}
+    // Legacy files with 0644 are readable only inside the existing private
+    // anchored directory. Newly published files are always 0600.
+    let .Ok(bytes)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(move bytes)
+}
+priv fn record_inventory(dir:str)->Option<Retention> needs {std.sys.Fs}{
+    let .Some(root)=root_identity(dir) else{return .None}
+    let .Ok(entries)=try std.sys.Fs.list(dir) else{return .None}
+    if entries.len()>MAX_DIRECTORY_ENTRIES{return .None}
+    let rows=Vec.new<Retained>()
+    let total:u64=0
+    let high:u64=0
+    for e in entries{
+        let name=e.name
+        if canonical_rev(name,"invalid-",".altra") is .Some(rev){
+            let .Some(data)=altra.model_catalog.read_private_file(invalid_path(dir,rev),128) else{return .None}
+            if data!=std.bytes.of_str("ALTRA-CHECKPOINT-INVALID-V1 ${rev}\n"){return .None}
+            if rev>high{high=rev}
+            rows.push(Retained{rev:rev,bytes:0,digest:"invalidated",invalid:true,wire:0,engine:""})
+            continue
+        }
+        if canonical_rev(name,"context-",".altra") is .Some(rev){
+            let .Some(data)=read_retained(dir,rev,MAX_CHECKPOINT_WIRE) else{return .None}
+            let checked:Option<WireHeader>=try read_wire_header(wire_inner(data),MAX_RETAINED_BYTES)
+            let .Some(h)=checked else{return .None}
+            if h.revision!=rev{return .None}
+            if data.len()>std.u64.MAX-total{return .None}
+            total+=data.len()
+            if rev>high{high=rev}
+            rows.push(Retained{rev:rev,bytes:data.len(),digest:std.enc.hex_str(std.crypto.sha256(data)),invalid:false,wire:if data[0..8]==V2_MAGIC{2}else{1},engine:if data[0..8]==V2_MAGIC{std.enc.hex_str(data[8..40])}else{""}})
+            continue
+        }
+        // Ignore unrelated names, including older compiler lock/staging files;
+        // never inspect, modify or delete them. Malformed context names fail
+        // closed so typo/symlink evidence cannot silently be swept away.
+        if name.starts_with("context-")||name.starts_with("invalid-"){return .None}
+    }
+    rows.sort_by_key {r=>(r.rev,if r.invalid{1u64}else{0u64})}
+    if !same_root(dir,root){return .None}
+    .Some(Retention{root:root,rows:move rows,total:total,high:high})
+}
+priv fn inventory_body(r:Retention)->str{
+    let out="{\"schema\":1,\"max_snapshots\":${MAX_RETAINED},\"max_snapshot_bytes\":${MAX_RETAINED_BYTES},\"retained_bytes\":${r.total},\"highest_revision\":${r.high},\"records\":["
+    for i in 0..r.rows.len(){
+        let x=r.rows[i]
+        if i!=0{out.push(",")}
+        out.push("{\"revision\":${x.rev},\"bytes\":${x.bytes},\"sha256\":${std.json.encode(x.digest)},\"invalidated\":${x.invalid},\"wire_version\":${x.wire},\"engine_sha256\":${std.json.encode(x.engine)}}")
+    }
+    out.push("]}")
+    out
+}
+priv fn inventory_hash(r:Retention)->str{std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(inventory_body(r))))}
+priv fn publish_private(dir:str,path:str,raw:[u8],root:std.sys.Stat)->bool needs {std.sys.Fs}{
+    let .Ok(temp)=try std.sys.AtomicFile.create(path,384) else{return false}
+    let (name,fd)=std.sys.AtomicFile.into_parts(move temp)
+    defer{std.sys.Fs.close_quiet(move fd)}
+    defer{let _:Option<()>=try std.sys.Fs.remove_os(name)}
+    if (try std.sys.Fs.write_all(fd,raw)).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return false}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return false}
+    if st.kind!=.File||st.nlink!=1||st.len!=raw.len()||(st.mode&63)!=0||!same_root(dir,root)||(try std.sys.Fs.stat_os(name))!=.Ok(st){return false}
+    if (try std.sys.Fs.link_os(name,std.path.OsPath.from_str(path))).is_err(){return false}
+    if (try std.sys.Fs.remove_os(name)).is_err(){return false}
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_ok()
+}
+priv fn save_locked(s:Session,dir:str,cap:u64,r:Retention)->bool needs {std.sys.Fs,std.sys.Process}{
+    if invalidated(dir,s.revision)||s.revision<=r.high{return false}
+    let count:u64=0
+    for row in r.rows{if !row.invalid{count+=1}}
+    if count>=MAX_RETAINED||r.total>=MAX_RETAINED_BYTES{return false}
+    let .Some(bytes)=wrapped(s,cap) else{return false}
+    if bytes.len()>MAX_CHECKPOINT_WIRE||bytes.len()>MAX_RETAINED_BYTES-r.total{return false}
+    let path=std.path.join(dir,"context-${s.revision}.altra")
+    publish_private(dir,path,bytes,r.root)
+}
+priv fn invalidate_one(dir:str,r:Retention,rev:u64)->bool needs {std.sys.Fs}{
+    let path=std.path.join(dir,"context-${rev}.altra")
+    let selected:Option<Retained>=.None
+    for row in r.rows{if row.rev==rev&&!row.invalid{selected=.Some(row.clone())}}
+    let .Some(row)=selected else{return false}
+    if !same_root(dir,r.root){return false}
+    let .Some(bytes)=read_retained(dir,rev,MAX_CHECKPOINT_WIRE) else{return false}
+    if bytes.len()!=row.bytes||std.enc.hex_str(std.crypto.sha256(bytes))!=row.digest{return false}
+    // Durable tombstone first: a crash can leave invalidated bytes, but never
+    // restore their admission. Explicit retry may clean the same owned path.
+    if !invalidated(dir,rev){
+        if !publish_private(dir,invalid_path(dir,rev),std.bytes.of_str("ALTRA-CHECKPOINT-INVALID-V1 ${rev}\n"),r.root){return false}
+    }
+    if !same_root(dir,r.root){return false}
+    let .Some(current)=read_retained(dir,rev,MAX_CHECKPOINT_WIRE) else{return false}
+    if std.enc.hex_str(std.crypto.sha256(current))!=row.digest{return false}
+    if (try std.sys.Fs.remove(path)).is_err(){return false}
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_ok()
+}
+pub fn retention_command(command:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()==0||root_identity(args[0]).is_none(){return 2}
+    let dir=args[0]
+    let .Some(lock)=std.sys.Fs.try_lock_path(std.path.join(dir,"checkpoint-mutation"))? else{return 2}
+    defer{std.sys.Fs.Lock.release(move lock)}
+    let .Some(r)=record_inventory(dir) else{return 2}
+    let hash=inventory_hash(r)
+    if command=="checkpoint-list"&&args.len()==1 {
+        std.sys.Stdio.write_out("{\"inventory_sha256\":\"${hash}\",\"inventory\":${inventory_body(r)}}\n")?
+        return 0
+    }
+    if args.len()!=3||args[1]!=hash{return 2}
+    let n=std.num.parse_u64(args[2])??std.u64.MAX
+    if n==std.u64.MAX{return 2}
+    if command=="checkpoint-erase" {
+        return if invalidate_one(dir,r,n){0}else{2}
+    }
+    if command!="checkpoint-retain"||n>MAX_RETAINED{return 2}
+    let count:u64=0
+    for row in r.rows{if !row.invalid{count+=1}}
+    let removed:u64=0
+    for row in r.rows {
+        if row.invalid{continue}
+        if removed>=count-std.num.min(count,n){break}
+        if !invalidate_one(dir,r,row.rev){return 2}
+        removed+=1
+    }
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"retained\",\"removed\":${removed}}\n")?
+    0
+}
+pub fn rollback_checkpoint(model:BoundModel,dir:str,target:u64,expected_hash:str,cap:u64)->bool needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    if root_identity(dir).is_none(){return false}
+    let .Some(lock)=std.sys.Fs.try_lock_path(std.path.join(dir,"checkpoint-mutation"))? else{return false}
+    defer{std.sys.Fs.Lock.release(move lock)}
+    let .Some(r)=record_inventory(dir) else{return false}
+    if inventory_hash(r)!=expected_hash||r.high==std.u64.MAX-1||invalidated(dir,target){return false}
+    let .Some(bytes)=read_retained(dir,target,MAX_CHECKPOINT_WIRE) else{return false}
+    if !exact_snapshot(bytes){return false}
+    let restored:Option<Session>=try decode_checkpoint(model,wire_inner(bytes),target,true,cap)
+    let .Some(s)=restored else{return false}
+    s.revision=r.high+1
+    if bytes.len()>=cap{return false}
+    save_locked(s,dir,cap-bytes.len(),r)
+}

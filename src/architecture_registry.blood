@@ -1,0 +1,116 @@
+namespace altra.architecture_registry
+
+// Versioned declaration of the existing graph admission candidates.
+// This table is NOT a full model compatibility list. A matched candidate
+// still requires its own authoritative tensor-role/shape validator.
+pub const VERSION:u64=1
+pub struct Entry {
+    pub family:altra.unified.Family
+    pub architecture:str
+    pub tensor_count:u64
+    pub embedding:u64
+    pub layers:u64
+    pub context_match:u64
+    pub vocabulary:u64
+    pub norm:str
+    pub output:str
+    pub validator:str
+    pub graph:str
+}
+pub fn entries()->Vec<Entry>{
+    [
+      Entry{family:.Tiny,architecture:"llama",tensor_count:57,embedding:288,layers:6,context_match:128,vocabulary:32000,norm:"output_norm.weight",output:"required",validator:"reference.validate_model + native tensor role execution",graph:"reference-dense"},
+      Entry{family:.Dense,architecture:"lfm2",tensor_count:266,embedding:2048,layers:30,context_match:0,vocabulary:128000,norm:"token_embd_norm.weight",output:"tied",validator:"lfm.program_compile",graph:"hybrid-attention-shortconv"},
+      Entry{family:.Moe,architecture:"lfm2moe",tensor_count:256,embedding:2048,layers:24,context_match:0,vocabulary:65536,norm:"token_embd_norm.weight",output:"tied",validator:"moerun pinned verified streamed graph",graph:"hybrid-routed-experts"},
+      Entry{family:.Qwen2Experimental,architecture:"qwen2",tensor_count:291,embedding:896,layers:24,context_match:0,vocabulary:151936,norm:"output_norm.weight",output:"required",validator:"llama_dense.preflight + pinned runtime",graph:"decoder-only-gqa-qkv-bias"},
+      Entry{family:.Qwen3Experimental,architecture:"qwen3",tensor_count:310,embedding:1024,layers:28,context_match:0,vocabulary:151936,norm:"output_norm.weight",output:"tied",validator:"llama_dense.preflight + pinned runtime",graph:"decoder-only-gqa-head-qk-norm"},
+      Entry{family:.LlamaExperimental,architecture:"llama",tensor_count:0,embedding:0,layers:0,context_match:0,vocabulary:0,norm:"output_norm.weight",output:"tied-or-explicit",validator:"llama_dense.preflight + runtime",graph:"decoder-only-gqa"}
+    ]
+}
+pub fn candidate(data:[u8],h:altra.gguf.ModelHeader)->altra.unified.Family {
+    let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{return .Unknown}
+    for e in entries(){
+        if e.architecture!=arch{continue}
+        if e.tensor_count!=0&&h.tensor_count!=e.tensor_count{continue}
+        if e.embedding!=0&&altra.gguf.metadata_uint(data,h,"$arch.embedding_length")!=.Ok(e.embedding){continue}
+        if e.layers!=0&&altra.gguf.metadata_uint(data,h,"$arch.block_count")!=.Ok(e.layers){continue}
+        if e.context_match!=0&&altra.gguf.metadata_uint(data,h,"$arch.context_length")!=.Ok(e.context_match){continue}
+        return e.family
+    }
+    .Unknown
+}
+priv fn nullable(v:u64)->str{if v==0{"null"}else{"$v"}}
+pub fn json()->str{
+    let out="{\"schema\":1,\"registry_version\":$VERSION,\"scope\":\"existing-native-graph-candidates\",\"unknown_architecture\":\"refuse\",\"runtime_admission\":false,\"entries\":["
+    let rows=entries()
+    for i in 0..rows.len(){
+        let e=rows[i]
+        if i!=0{out.push(",")}
+        out.push("{\"family\":${std.json.encode(altra.unified.family_name(e.family))},\"architecture\":${std.json.encode(e.architecture)},\"tensor_count\":${nullable(e.tensor_count)},\"embedding\":${nullable(e.embedding)},\"layers\":${nullable(e.layers)},\"exact_context_metadata\":${nullable(e.context_match)},\"vocabulary\":${nullable(e.vocabulary)},\"core_roles\":{\"embedding\":\"token_embd.weight\",\"normalization\":${std.json.encode(e.norm)},\"output\":${std.json.encode(e.output)}},\"graph_primitive_family\":${std.json.encode(e.graph)},\"authoritative_validator\":${std.json.encode(e.validator)},\"classification_not_execution\":true}")
+    }
+    out.push("]}\n")
+    out
+}
+priv fn tensor(h:altra.gguf.ModelHeader,name:str)->Option<altra.gguf.TensorDesc>{
+    for t in h.tensors{if t.name==name{return .Some(t.clone())}}
+    .None
+}
+pub fn core_roles(data:[u8],h:altra.gguf.ModelHeader,f:altra.unified.Family)->bool{
+    for e in entries(){
+        if e.family!=f{continue}
+        let .Some(emb)=tensor(h,"token_embd.weight") else{return false}
+        let .Some(norm)=tensor(h,e.norm) else{return false}
+        let .Ok(width)=altra.gguf.metadata_uint(data,h,"${e.architecture}.embedding_length") else{return false}
+        if emb.dims.len()!=2||emb.dims[0]!=width||emb.dims[1]==0{return false}
+        if e.embedding!=0&&width!=e.embedding{return false}
+        if e.vocabulary!=0&&emb.dims[1]!=e.vocabulary{return false}
+        if norm.dims.len()!=1||norm.dims[0]!=width||norm.type_code!=0{return false}
+        if e.family!=.LlamaExperimental&&emb.type_code!=8{return false}
+        if e.family==.LlamaExperimental&&altra.quant_formats.layout(emb.type_code).is_none(){return false}
+        let out=tensor(h,"output.weight")
+        if e.output=="tied"&&out.is_some(){return false}
+        if e.output=="required"&&out.is_none(){return false}
+        if out is .Some(t){
+            if t.dims!=emb.dims{return false}
+            if e.family==.Tiny&&t.type_code!=0&&t.type_code!=8&&t.type_code!=12{return false}
+            if e.family!=.LlamaExperimental&&e.family!=.Tiny&&t.type_code!=8{return false}
+            if e.family==.LlamaExperimental&&altra.quant_formats.layout(t.type_code).is_none(){return false}
+        }
+        return true
+    }
+    false
+}
+pub fn check(path:str,context:u64)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if context==0||context>8192{return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    let roles=core_roles(h.bytes,h.model,h.family)
+    let graph=false
+    let stage="unknown-or-core-role-refused"
+    if roles {
+        if h.family==.Tiny{
+            let ok:Option<()>=try altra.reference.validate_sampling_header(h.bytes,h.model)
+            graph=ok.is_some()&&context<=128
+            stage=if graph{"full-reference-header-graph-preflight"}else{"reference-preflight-refused"}
+        }else if h.family==.LlamaExperimental||h.family==.Qwen2Experimental||h.family==.Qwen3Experimental{
+            let fit:Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,context)
+            graph=fit.is_some()
+            stage=if graph{"full-decoder-header-graph-preflight"}else{"decoder-graph-preflight-refused"}
+        }else if h.family==.Dense{
+            let ok:Option<()>=try altra.lfm.validate_sampling_header(h.bytes,h.model)
+            graph=ok.is_some()&&context<=8192
+            stage=if graph{"full-dense-header-graph-preflight"}else{"dense-graph-preflight-refused"}
+        }else{
+            // MoE have full graph validators whose ordinary
+            // retained weight mapping/streaming admission is separate.
+            stage="core-roles-only-full-runtime-validator-required"
+        }
+    }
+    std.sys.Stdio.write_out("{\"schema\":1,\"registry_version\":$VERSION,\"family\":${std.json.encode(altra.unified.family_name(h.family))},\"core_roles_passed\":$roles,\"additional_header_preflight_passed\":$graph,\"stage\":${std.json.encode(stage)},\"runtime_validated\":false,\"numerical_execution\":false}\n")?
+    if roles&&(graph||h.family==.Moe){0}else{2}
+}
+test "registry has canonical unique candidate names and explicit validator"{
+    let rows=entries();assert rows.len()==6
+    let seen=Set.new<str>()
+    for r in rows{assert seen.insert(altra.unified.family_name(r.family));assert r.validator.len()>0}
+    assert json().contains("\"unknown_architecture\":\"refuse\"")
+}

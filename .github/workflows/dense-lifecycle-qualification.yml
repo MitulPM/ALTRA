@@ -1,0 +1,70 @@
+name: Official dense LFM CPU lifecycle qualification
+on:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/dense-lifecycle-qualification.yml
+      - src/context*.blood
+      - src/plan_receipt.blood
+      - src/architecture_registry.blood
+      - src/sampling_cli.blood
+      - src/lfm.blood
+      - tests/verify_checkpoint_lifecycle.py
+      - tests/verify_sampler_preflight.py
+      - tests/verify_dry_run.py
+      - tests/verify_architecture_registry.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dense-lifecycle-qualification
+  cancel-in-progress: true
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          export TOOLCHAIN="$RUNNER_TEMP/altra-blood"
+          mkdir "$TOOLCHAIN"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' \
+            --output "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$TOOLCHAIN"
+          echo "$TOOLCHAIN" >> "$GITHUB_PATH"
+      - name: Build exact native candidate and acquire official pinned model
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood build -o "$RUNNER_TEMP/altra"
+          model="$RUNNER_TEMP/LFM2.5-2.6B-Q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF/resolve/e7caca5d835a3901a8e0d63e94009429bafafdfc/LFM2.5-2.6B-Q8_0.gguf -o "$model"
+          test "$(stat -c %s "$model")" = 2874779648
+          echo "1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9  $model" | sha256sum -c -
+      - name: Actual dense CPU state lifecycle and preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/altra"
+          model="$RUNNER_TEMP/LFM2.5-2.6B-Q8_0.gguf"
+          python3 tests/verify_architecture_registry.py --altra "$bin" --dense "$model"
+          python3 tests/verify_dry_run.py --altra "$bin" --dense "$model"
+          python3 tests/verify_sampler_preflight.py --altra "$bin" --lfm "$model"
+          python3 tests/verify_checkpoint_lifecycle.py --binary "$bin" --model "$model"
+# Actual CPU lifecycle only; no portability, physical GPU or performance gate claim.

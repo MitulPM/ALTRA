@@ -1,0 +1,211 @@
+namespace altra.model_fetch
+
+// Native state, locking, disk allocation, checksum, publication and progress;
+// explicitly selected external, system-maintained curl transport. The pinned
+// BLOOD TLS package is documented as unaudited. No credentials, arbitrary
+// external URLs, implicit acquisition or hidden network transport fallback.
+priv const CHUNK:u64=4*1024*1024
+priv const MARGIN:u64=64*1024*1024
+priv const MAX_SIZE:u64=16*1024*1024*1024
+priv struct Input {source:str,sha:str,size:u64,loopback:bool}
+priv fn offline()->bool needs {std.sys.Env}{
+    if std.sys.Env.var("ALTRA_OFFLINE") is .Some(v){if v!=""&&v!="0"{return true}}
+    // The compiler uses this environment to disable package downloads;
+    // leave it separate from ALTRA's explicit runtime acquisition mode.
+    false
+}
+priv fn revision(s:str)->bool {
+    if s.len()!=40{return false}
+    for b in std.bytes.of_str(s){if !((b>=48&&b<=57)||(b>=97&&b<=102)){return false}}
+    true
+}
+priv fn marker(x:Input,committed:u64)->str{"ALTRA_DOWNLOAD_V1\nsource=${x.source}\nsha256=${x.sha}\nbytes=${x.size}\ncommitted=$committed\n"}
+priv fn read_progress(path:str,x:Input)->Option<u64> needs {std.sys.Fs}{
+    let .Some(raw)=altra.model_catalog.read_private_file(path,4096) else{return .None}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return .None}
+    let lines=text.lines()
+    if lines.len()!=5||!lines[4].starts_with("committed="){return .None}
+    let .Some(pos):Option<u64>=try std.num.parse_u64(lines[4][10..lines[4].len()]) else{return .None}
+    if pos>x.size||(pos!=x.size&&pos%CHUNK!=0)||marker(x,pos)!=text{return .None}
+    .Some(pos)
+}
+priv fn write_progress(path:str,x:Input,pos:u64)->bool needs {std.sys.Fs}{
+    let .Ok(t)=try std.sys.AtomicFile.create(path,384) else{return false}
+    let (tmp,fd)=std.sys.AtomicFile.into_parts(move t)
+    defer{std.sys.Fs.close_quiet(move fd)}
+    defer{let _:Option<()>=try std.sys.Fs.remove_os(tmp)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(marker(x,pos)))).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return false}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return false}
+    if st.kind!=.File||(try std.sys.Fs.stat_os(tmp))!=.Ok(st){return false}
+    if (try std.sys.Fs.rename_os(tmp,std.path.OsPath.from_str(path))).is_err(){return false}
+    let .Some(parent)=std.path.parent_view(path) else{return false}
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))).is_ok()
+}
+priv fn ok_exit(s:std.sys.Exit)->bool{if s is .Code{code:v}{v==0}else{false}}
+priv fn disk_available(path:str)->Option<u64> needs {std.sys.Process}{
+    let cmd=std.sys.command("/usr/bin/df")
+    cmd.env=.Some(["LC_ALL=C","PATH=/usr/bin:/bin"])
+    for a in ["--output=avail","-B1","--",path.clone()]{std.sys.arg(mut cmd,a)}
+    std.sys.timeout(mut cmd,5*1000000000)
+    let .Ok(o)=try std.sys.run_bytes(cmd,4096) else{return .None}
+    if !ok_exit(o.status)||o.truncated||o.timed_out{return .None}
+    let .Ok(txt)=try std.bytes.to_str(o.stdout) else{return .None}
+    let ls=txt.lines()
+    if ls.len()!=2||ls[0].trim()!="Avail"{return .None}
+    try std.num.parse_u64(ls[1].trim())
+}
+priv fn curl_env()->Vec<str> needs {std.sys.Env}{
+    let out:Vec<str>=["LC_ALL=C","PATH=/usr/bin:/bin"]
+    for key in ["HTTPS_PROXY","https_proxy","HTTP_PROXY","http_proxy","ALL_PROXY","all_proxy","NO_PROXY","no_proxy","SSL_CERT_FILE","SSL_CERT_DIR","CURL_CA_BUNDLE"]{
+        if std.sys.Env.var(key) is .Some(value){if value.len()>0&&value.len()<=8192{out.push("$key=$value")}}
+    }
+    out
+}
+// Byte-range response trailer is separate from exact body bytes. No
+// response headers/logs/signed CDN redirects ever enter user diagnostics.
+priv fn fetch_chunk(x:Input,pos:u64,count:u64)->Option<Vec<u8>>
+    needs {std.sys.Process,std.sys.Env}{
+    let cmd=std.sys.command("/usr/bin/curl")
+    cmd.env=.Some(curl_env())
+    for a in ["--disable","--silent","--fail","--globoff","--connect-timeout","10","--max-time","30","--max-filesize","$count","--range","$pos-${pos+count-1}","--header","Accept-Encoding: identity","--write-out","%{http_code}\n%header{content-range}\n"]{
+        std.sys.arg(mut cmd,a)
+    }
+    if x.loopback{
+        for a in ["--proto","=http","--noproxy","*"]{std.sys.arg(mut cmd,a)}
+    }else{
+        for a in ["--proto","=https","--proto-redir","=https","--tlsv1.2","--location","--max-redirs","4"]{std.sys.arg(mut cmd,a)}
+    }
+    std.sys.arg(mut cmd,"--")
+    std.sys.arg(mut cmd,x.source)
+    std.sys.timeout(mut cmd,35*1000000000)
+    let .Ok(o)=try std.sys.run_bytes(cmd,count+4096) else{return .None}
+    if !ok_exit(o.status)||o.truncated||o.timed_out||o.stdout.len()<count{return .None}
+    let .Ok(trailer)=try std.bytes.to_str(o.stdout[count..o.stdout.len()]) else{return .None}
+    let exact="206\nbytes $pos-${pos+count-1}/${x.size}\n"
+    if trailer!=exact&&!(pos==0&&count==x.size&&trailer=="200\n\n"){return .None}
+    .Some(o.stdout.slice(0,count))
+}
+priv fn normal_output(path:str)->bool needs {std.sys.Fs}{
+    if !path.ends_with(".gguf")||!altra.model_catalog.plain_ancestors(path){return false}
+    let .Some(parent)=std.path.parent_view(path) else{return false}
+    let .Ok(st)=try std.sys.Fs.lstat(parent) else{return false}
+    if st.kind!=.Dir||(st.mode&18)!=0{return false}
+    match (try std.sys.Fs.lstat(path)){.Err(e)=>e.kind==.NotFound,.Ok(_)=>false}
+}
+priv fn report(pos:u64,size:u64) needs {std.sys.Stdio}{
+    std.sys.Stdio.eprintln("ALTRA download committed_bytes=$pos total_bytes=$size")
+}
+priv fn run(x:Input,out:str)->u8
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.os.Libc}
+    fails {std.sys.IoError}{
+    if !std.os.linux()||offline()||!normal_output(out)||!altra.local_artifact.valid_sha(x.sha)||x.size==0||x.size>MAX_SIZE{return 2}
+    let .Some(parent)=std.path.parent_view(out) else{return 2}
+    let stage="$out.altra-download"
+    let created=false
+    match (try std.sys.Fs.lstat(stage)){
+        .Err(e)=>{if e.kind!=.NotFound{return 2};if (try std.sys.Fs.create_dir_mode(stage,448)).is_err(){return 2};created=true},
+        .Ok(_)=>{}
+    }
+    let .Some(anchor)=altra.model_catalog.private_dir(stage) else{return 2}
+    let lock_path=std.path.join(stage,"LOCK")
+    let .Ok(lock)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path),.ReadWriteCreateNoFollow,384) else{return 2}
+    defer{std.sys.Fs.close_quiet(move lock)}
+    let .Ok(lst)=try std.sys.Fs.stat_fd(lock) else{return 2}
+    if lst.kind!=.File||lst.len!=0||(lst.mode&63)!=0||(try std.sys.Fs.lstat(lock_path))!=.Ok(lst){return 2}
+    if (try std.sys.Fs.lock(lock,.ExclusiveNonBlocking)).is_err(){return 2}
+    let progress=std.path.join(stage,"PROGRESS")
+    if created {
+        if !write_progress(progress,x,0){return 2}
+    }
+    let .Some(start)=read_progress(progress,x) else{return 2}
+    let part=std.path.join(stage,"PAYLOAD")
+    let exists=(try std.sys.Fs.lstat(part)).is_ok()
+    if !exists&&start!=0{return 2}
+    let how:std.sys.OpenHow=if exists{.ReadWriteNoFollow}else{.ReadWriteCreateNew}
+    let .Ok(fd)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part),how,384) else{return 2}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return 2}
+    if st.kind!=.File||(st.mode&63)!=0||(try std.sys.Fs.lstat(part))!=.Ok(st){return 2}
+    if st.len==0&&start==0{
+        if (disk_available(parent)??0)<x.size+MARGIN{
+            std.sys.Stdio.eprintln("Download refused: insufficient disk space for full allocation and 64 MiB reserve.")
+            return 2
+        }
+        if (try std.os.preallocate(fd,x.size)).is_err(){return 2}
+        if (try std.sys.Fs.sync(fd,.Stable)).is_err(){return 2}
+    }
+    let .Ok(allocated)=try std.sys.Fs.stat_fd(fd) else{return 2}
+    if allocated.len!=x.size||(try std.sys.Fs.lstat(part))!=.Ok(allocated){return 2}
+    let pos=start
+    report(pos,x.size)
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer{let _:Option<()>=try std.sys.Signals.close(move watch)}
+    let started=std.sys.Clock.now()
+    while pos<x.size{
+        if altra.cancel.inspect(watch,started,0)? is .Some(stop){return altra.cancel.stop_code(stop)}
+        if (disk_available(parent)??0)<MARGIN{return 2}
+        let amount=std.num.min(CHUNK,x.size-pos)
+        let .Some(bytes)=fetch_chunk(x,pos,amount) else{
+            if altra.cancel.inspect(watch,started,0)? is .Some(stop){return altra.cancel.stop_code(stop)}
+            std.sys.Stdio.eprintln("Download transport refused; committed prefix retained for explicit retry.")
+            return 2
+        }
+        if altra.cancel.inspect(watch,started,0)? is .Some(stop){return altra.cancel.stop_code(stop)}
+        let .Some(now)=altra.model_catalog.private_dir(stage) else{return 2}
+        if !altra.model_catalog.same_dir(anchor,now)||!normal_output(out){return 2}
+        let .Ok(before)=try std.sys.Fs.stat_fd(fd) else{return 2}
+        if before.len!=x.size||(try std.sys.Fs.lstat(part))!=.Ok(before){return 2}
+        let .Ok(written)=try std.sys.Fs.write_at(fd,pos,bytes) else{return 2}
+        if written!=amount||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return 2}
+        pos+=amount
+        if !write_progress(progress,x,pos){return 2}
+        report(pos,x.size)
+    }
+    if altra.cancel.inspect(watch,started,0)? is .Some(stop){return altra.cancel.stop_code(stop)}
+    let .Ok(final)=try std.sys.Fs.stat_fd(fd) else{return 2}
+    if final.len!=x.size||(try std.sys.Fs.lstat(part))!=.Ok(final){return 2}
+    let .Some(d)=altra.local_artifact.digest_fd(fd,final) else{return 2}
+    if std.enc.hex_str(d)!=x.sha {
+        std.sys.Stdio.eprintln("Complete download checksum mismatch. No publication; inspect/remove explicit staging directory before retry.")
+        return 2
+    }
+    if !x.loopback&&altra.unified.read_header(part).is_none(){return 2}
+    if altra.cancel.inspect(watch,started,0)? is .Some(stop){return altra.cancel.stop_code(stop)}
+    let .Some(now)=altra.model_catalog.private_dir(stage) else{return 2}
+    if !altra.model_catalog.same_dir(anchor,now)||!normal_output(out)||(try std.sys.Fs.stat_fd(fd))!=.Ok(final)||(try std.sys.Fs.lstat(part))!=.Ok(final){return 2}
+    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(part),std.path.OsPath.from_str(out))).is_err(){return 2}
+    let .Some(parent_path)=std.path.parent_view(out) else{return 2}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_path))).is_err(){return 2}
+    let .Ok(published)=try std.sys.Fs.lstat(out) else{return 2}
+    if published.kind!=.File||published.dev!=final.dev||published.inode!=final.inode||published.inode_hi!=final.inode_hi||published.len!=x.size{return 2}
+    // Only our known payload link is removed. Progress and lock remain.
+    if (try std.sys.Fs.remove(part)).is_err(){return 2}
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage))).is_err(){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"published\":true,\"sha256\":${std.json.encode(x.sha)},\"bytes\":${x.size},\"resumed_from_bytes\":$start,\"transport\":\"explicit-system-curl\",\"gated_credentials_supported\":false,\"runtime_validated\":false}\n")?
+    0
+}
+pub fn official(id:str,path:str,authority:str)->u8
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.os.Libc}
+    fails {std.sys.IoError}{
+    if authority!="allow-network"{return 2}
+    for m in altra.model_catalog.official(){
+        if m.id==id&&revision(m.revision){
+            return run(Input{source:"https://huggingface.co/${m.repo}/resolve/${m.revision}/${m.file}",sha:m.sha256.clone(),size:m.bytes,loopback:false},path)?
+        }
+    }
+    2
+}
+pub fn loopback(port:str,size:str,sha:str,path:str,authority:str)->u8
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.os.Libc}
+    fails {std.sys.IoError}{
+    if authority!="allow-loopback-test"{return 2}
+    let .Some(p):Option<u64>=try std.num.parse_u64(port) else{return 2}
+    let .Some(n):Option<u64>=try std.num.parse_u64(size) else{return 2}
+    if p==0||p>65535||n==0||n>64*1024*1024{return 2}
+    run(Input{source:"http://127.0.0.1:$p/fixture",sha:sha.clone(),size:n,loopback:true},path)?
+}
+test "download immutable progress markers bind exact source size hash and range"{
+    let x=Input{source:"http://127.0.0.1:1234/fixture",sha:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",size:CHUNK+1,loopback:true}
+    assert marker(x,0)!=marker(x,CHUNK)
+    assert revision("99dd1a73db5a37100bd4ae633f4cfce6560e1567")&&!revision("main")
+}

@@ -8,11 +8,26 @@ pub struct Profile {
     pub threads:Option<u64>
     pub steps:Option<u64>
     pub mode:Option<str>
+    pub scope_model:Option<str>
+    pub scope_hardware:Option<str>
+    pub scope_usage:Option<str>
 }
 
+// Scope is a complete optional triple, not a filename or raw host identity.
+pub fn valid_usage(s:str)->bool{
+    if s.len()==0||s.len()>32{return false}
+    for i in 0..s.len(){
+        let b=s.byte(i)
+        if !((b>=97&&b<=122)||(b>=48&&b<=57)||(i>0&&b==45)){return false}
+    }
+    true
+}
+pub fn same_scope(a:Profile,b:Profile)->bool{
+    a.scope_model==b.scope_model&&a.scope_hardware==b.scope_hardware&&a.scope_usage==b.scope_usage
+}
 pub fn parse(text:str)->Option<Profile> {
     if text.len()>8192{return .None}
-    let p=Profile{context:.None,threads:.None,steps:.None,mode:.None}
+    let p=Profile{context:.None,threads:.None,steps:.None,mode:.None,scope_model:.None,scope_hardware:.None,scope_usage:.None}
     let lines=text.lines()
     if lines.len()==0||lines[0].trim()!="ALTRA_PROFILE_V1"{return .None}
     for i in 1..lines.len(){
@@ -24,6 +39,12 @@ pub fn parse(text:str)->Option<Profile> {
         if k=="mode"&&p.mode.is_none() {
             if !altra.feature_flags.valid_mode(v){return .None}
             p.mode=.Some(v.clone())
+        }else if k=="model-sha256"&&p.scope_model.is_none(){
+            if !altra.local_artifact.valid_sha(v){return .None};p.scope_model=.Some(v.clone())
+        }else if k=="hardware-sha256"&&p.scope_hardware.is_none(){
+            if !altra.local_artifact.valid_sha(v){return .None};p.scope_hardware=.Some(v.clone())
+        }else if k=="usage"&&p.scope_usage.is_none(){
+            if !valid_usage(v){return .None};p.scope_usage=.Some(v.clone())
         }else{
             let .Some(value):Option<u64>=try std.num.parse_u64(v) else{return .None}
             if value==0{return .None}
@@ -33,6 +54,7 @@ pub fn parse(text:str)->Option<Profile> {
             else{return .None}
         }
     }
+    if p.scope_model.is_some()!=p.scope_hardware.is_some()||p.scope_model.is_some()!=p.scope_usage.is_some(){return .None}
     .Some(move p)
 }
 pub fn read(path:str)->Option<Profile> needs {std.sys.Fs}{
@@ -66,10 +88,10 @@ pub fn merge(p:Profile,args:[str])->Vec<str>{
     for arg in args{out.push(arg.clone())}
     out
 }
-pub fn load_args(args:[str])->Option<Vec<str>> needs {std.sys.Fs}{
+pub fn load_args(args:[str])->Option<Vec<str>> needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
     if args.len()>=2&&args[0]=="--config"{
         let .Some(p)=read(args[1]) else{return .None}
-        return .Some(merge(p,args[2..args.len()]))
+        return altra.profile_scope.merge_checked(p,args[2..args.len()])
     }
     let out=Vec.with_capacity<str>(args.len())
     for arg in args{out.push(arg.clone())}

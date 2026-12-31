@@ -234,12 +234,13 @@ priv fn latest_active(s:State,name:str,expected:str)->Option<altra.config_file.P
 pub fn resolve(dir:str,name:str,expected:str)->Option<altra.config_file.Profile> needs {std.sys.Fs}{
     if !valid_name(name)||!altra.local_artifact.valid_sha(expected){return .None}
     let .Some(s)=load(dir) else{return .None}
+    if !unsealed(dir)&&!sealed(dir,s){return .None}
     latest_active(s,name,expected)
 }
-pub fn expand(args:[str])->Option<Vec<str>> needs {std.sys.Fs}{
+pub fn expand(args:[str])->Option<Vec<str>> needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
     if args.len()>=4&&args[0]=="--named-profile"{
         let .Some(p)=resolve(args[1],args[2],args[3]) else{return .None}
-        return .Some(altra.config_file.merge(p,args[4..args.len()]))
+        return altra.profile_scope.merge_checked(p,args[4..args.len()])
     }
     altra.config_file.load_args(args)
 }
@@ -255,11 +256,44 @@ priv fn explicit(args:[str],key:str)->bool {
 priv fn origin(args:[str],key:str,saved:bool)->str{
     if explicit(args,key){"explicit-cli"}else if saved{"named-profile"}else{"ordinary-default"}
 }
-priv fn effective(dir:str,name:str,expected:str,args:[str])->Option<str> needs {std.sys.Fs}{
+priv fn effective(dir:str,name:str,expected:str,args:[str])->Option<str> needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
     let .Some(p)=resolve(dir,name,expected) else{return .None}
-    let .Some(c)=altra.unified.parse(altra.config_file.merge(p,args)) else{return .None}
+    let .Some(merged)=altra.profile_scope.merge_checked(p,args) else{return .None}
+    let .Some(c)=altra.unified.parse(merged) else{return .None}
     let mode=match c.mode{.Scalar=>"scalar",.Fast=>"fast",.Fused=>"fused",.Q8Activation=>"q8a",.Compat=>"compat",.Q8Zen4=>"q8zen4"}
-    .Some("{\"schema\":1,\"name\":${std.json.encode(name)},\"revision_sha256\":${std.json.encode(expected)},\"context\":${c.context},\"threads_requested\":${c.workers},\"max_tokens\":${c.steps},\"mode\":${std.json.encode(mode)},\"source\":{\"context\":${std.json.encode(origin(args,"--context",p.context.is_some()))},\"threads\":${std.json.encode(origin(args,"--threads",p.threads.is_some()))},\"max_tokens\":${std.json.encode(origin(args,"--max-tokens",p.steps.is_some()))},\"mode\":${std.json.encode(origin(args,"--mode",p.mode.is_some()))}},\"model_loaded\":false,\"runtime_admitted\":false,\"precedence\":\"explicit-cli > named-profile > ordinary-default\"}\n")
+    .Some("{\"schema\":1,\"name\":${std.json.encode(name)},\"revision_sha256\":${std.json.encode(expected)},\"context\":${c.context},\"threads_requested\":${c.workers},\"max_tokens\":${c.steps},\"mode\":${std.json.encode(mode)},\"source\":{\"context\":${std.json.encode(origin(args,"--context",p.context.is_some()))},\"threads\":${std.json.encode(origin(args,"--threads",p.threads.is_some()))},\"max_tokens\":${std.json.encode(origin(args,"--max-tokens",p.steps.is_some()))},\"mode\":${std.json.encode(origin(args,"--mode",p.mode.is_some()))}},\"scope\":${altra.profile_scope.scope_json(p)},\"model_loaded\":false,\"runtime_admitted\":false,\"precedence\":\"explicit-cli > named-profile > ordinary-default\"}\n")
+}
+pub struct ScopedSelection {
+    pub name:Option<str>
+    pub revision:Option<str>
+    pub model_sha:str
+    pub hardware_sha:str
+    pub usage:str
+}
+pub fn select(dir:str,usage:str,model:str,sha:str,policy:str)->Option<ScopedSelection>
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    if !altra.config_file.valid_usage(usage)||!altra.local_artifact.valid_sha(sha)||(policy!="refuse"&&policy!="defaults"){return .None}
+    let .Some(hardware)=altra.profile_scope.observed(model,sha) else{return .None}
+    let .Some(s)=load(dir) else{return .None}
+    if !unsealed(dir)&&!sealed(dir,s){return .None}
+    let name:Option<str>=.None
+    let revision:Option<str>=.None
+    for i in 0..s.rows.len(){
+        let r=s.rows[i]
+        if r.status!="active"||latest(s.rows,r.name)!=.Some(i){continue}
+        let .Some(p)=altra.config_file.parse(r.config) else{return .None}
+        if p.scope_model!=.Some(sha.clone())||p.scope_hardware!=.Some(hardware.clone())||p.scope_usage!=.Some(usage.clone()){continue}
+        // Ambiguity is a refusal even when defaults were explicitly allowed.
+        if name.is_some(){return .None}
+        name=.Some(r.name.clone());revision=.Some(digest(r))
+    }
+    if name.is_none()&&policy!="defaults"{return .None}
+    .Some(ScopedSelection{name:move name,revision:move revision,model_sha:sha.clone(),hardware_sha:hardware,usage:usage.clone()})
+}
+pub fn selection_json(s:ScopedSelection)->str{
+    let name=if s.name is .Some(n){std.json.encode(n)}else{"null"}
+    let revision=if s.revision is .Some(r){std.json.encode(r)}else{"null"}
+    "{\"schema\":1,\"status\":${std.json.encode(if s.name.is_some(){"exact-scope-match"}else{"ordinary-defaults-explicit"})},\"name\":$name,\"revision_sha256\":$revision,\"model_sha256\":${std.json.encode(s.model_sha)},\"hardware_sha256\":${std.json.encode(s.hardware_sha)},\"usage\":${std.json.encode(s.usage)},\"quality_certified\":false,\"model_loaded\":false}\n"
 }
 priv fn seal_text(s:State)->str {
     "ALTRA_PROFILE_BACKUP_V1\nrecords=${s.rows.len()}\nhead_sha256=${head(s.rows)}\n"
@@ -295,7 +329,7 @@ priv fn copy_registry(source:str,dest:str,restoring:bool)->Option<str> needs {st
     if !restoring&&!write_seal(dest,verify){return .None}
     .Some("{\"schema\":1,\"copied_records\":${verify.rows.len()},\"snapshot_head_sha256\":${std.json.encode(h)},\"source_unchanged_by_operation\":true,\"destination_new\":true}\n")
 }
-pub fn run(command:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio}
+pub fn run(command:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo}
     fails {std.sys.IoError}{
     if command=="profiles-init"&&args.len()==1 {
         if !initialize(args[0]){return 2}
@@ -304,6 +338,10 @@ pub fn run(command:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio}
     if (command=="profiles-backup"||command=="profiles-restore")&&args.len()==2{
         let .Some(out)=copy_registry(args[0],args[1],command=="profiles-restore") else{return 2}
         std.sys.Stdio.write_out(out)?;return 0
+    }
+    if command=="profiles-select"&&args.len()==5{
+        let .Some(p)=select(args[0],args[1],args[2],args[3],args[4]) else{std.sys.Stdio.eprintln("Profile selection refused: exact scope unavailable, ambiguous, invalid registry or model identity. Choose a unique scope; defaults policy is explicit and only permits a missing match.");return 2}
+        std.sys.Stdio.write_out(selection_json(p))?;return 0
     }
     if args.len()<1{return 2}
     let .Some(s)=load(args[0]) else{std.sys.Stdio.eprintln("Profile registry invalid, changed, unreadable or not private.");return 2}
@@ -349,7 +387,13 @@ pub fn run(command:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio}
         return altra.profile_store.publish(args[3],p)?
     }
     let output:Option<str>=.None
-    if command=="profiles-create"&&args.len()==3 {
+    if command=="profiles-bind"&&args.len()==6{
+        let .Some(old)=latest_active(s,name,args[2]) else{return 2}
+        if !altra.config_file.valid_usage(args[5]){return 2}
+        let .Some(hardware)=altra.profile_scope.observed(args[3],args[4]) else{return 2}
+        old.scope_model=.Some(args[4].clone());old.scope_hardware=.Some(hardware);old.scope_usage=.Some(args[5].clone())
+        output=receipt(dir,s,name,.Some(args[2].clone()),altra.profile_store.canonical(old),"active")
+    }else if command=="profiles-create"&&args.len()==3 {
         let .Some(preset)=altra.config_file.preset(args[2]) else{return 2}
         let .Some(p)=altra.config_file.parse(preset) else{return 2}
         output=receipt(dir,s,name,.None,altra.profile_store.canonical(p),"active")
@@ -359,8 +403,10 @@ pub fn run(command:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio}
         output=receipt(dir,s,name,.None,altra.profile_store.canonical(p),"active")
     }else if command=="profiles-edit"&&args.len()==4{
         if !posix_path(args[3]){return 2}
-        let .Some(_)=latest_active(s,name,args[2]) else{return 2}
+        let .Some(old)=latest_active(s,name,args[2]) else{return 2}
         let .Some(p)=altra.config_file.read(args[3]) else{return 2}
+        // Editing defaults must not silently strip or replace identity.
+        if !altra.config_file.same_scope(old,p){std.sys.Stdio.eprintln("Profile identity change refused in defaults edit; preserve scope fields or explicitly bind the next revision.");return 2}
         output=receipt(dir,s,name,.Some(args[2].clone()),altra.profile_store.canonical(p),"active")
     }else if command=="profiles-clone"&&args.len()==4{
         let .Some(p)=latest_active(s,name,args[2]) else{return 2}

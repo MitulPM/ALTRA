@@ -1,0 +1,7 @@
+# Native architecture candidate registry v1
+
+The native versioned `architecture-registry` command describes six current graph candidates. Its rows are the single source for `unified.classify`: exact architecture, tensor count, embedding width, layer count and (where fixed) context metadata; the generic Llama row intentionally falls back to its full metadata-driven decoder graph validator. No new family becomes supported merely by adding a row.
+
+`architecture-check /path/model.gguf 128` checks the required embedding, final norm and output/tie roles, dimensions and scoped matrix types. It reuses the ordinary native Tiny and LFM dense complete header-role validators and full decoder header graph preflight for Llama/Qwen. Routed MoE reports core roles only because its authoritative complete graph requires streamed-reader admission. The registry names these exact validators and their graph primitive families; `generate` and actual services still enforce full family-specific roles and exact artifact identity. Unknown architectures and missing roles refuse. No numeric inference, broad model support, or GPU capability is inferred from header inspection.
+
+Test the real available official artifacts using `python3 tests/verify_architecture_registry.py --altra /path/altra --tiny /path/tiny --dense /path/lfm --qwen /path/qwen`. Add `--qwen3` or `--moe` only with separately digest-verified official artifacts. A real model header mutation test is separate from a supported runtime witness.

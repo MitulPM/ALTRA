@@ -2,7 +2,10 @@ name: Official MoE matched resident CPU and live diagnostics qualification
 on:
   push:
     branches: [develop]
-    paths: ['.github/workflows/moe-resident-qualification.yml']
+    paths:
+      - .github/workflows/moe-resident-qualification.yml
+      - src/architecture_registry.blood
+      - tests/verify_architecture_registry.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -68,6 +71,7 @@ jobs:
           server=$(find "$RUNNER_TEMP/comparator" -type f -name llama-server -print -quit)
           test -x "$server"
           python3 tests/verify_capabilities.py --altra "$bin" --moe "$model"
+          python3 tests/verify_architecture_registry.py --altra "$bin" --moe "$model"
           python3 tests/verify_openapi_contract.py --altra "$bin" --moe "$model"
           python3 tests/qualify_resident_cpu.py --profile lfm2-moe-q8 --mode x86-q8-moe-comparator --repeats 5 \
             --timeout 180 --altra "$bin" --server "$server" --model "$model" --output "$RUNNER_TEMP/moe-resident.json"

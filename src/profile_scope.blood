@@ -1,0 +1,55 @@
+namespace altra.profile_scope
+
+// Observed class rather than a raw hardware identifier. Full artifact digest
+// read binds exact bytes; observation is checked across that read.
+pub fn observed(model:str,expected:str)->Option<str>
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    if !altra.local_artifact.valid_sha(expected)||altra.unified.read_header(model).is_none(){return .None}
+    let .Some(h)=altra.calibration_certificate.current_identity() else{return .None}
+    let .Some(f)=altra.local_artifact.fingerprint(model) else{return .None}
+    if f.sha256!=expected||altra.calibration_certificate.current_identity()!=.Some(h.clone()){return .None}
+    .Some(h)
+}
+pub fn scope_json(p:altra.config_file.Profile)->str{
+    if p.scope_model is .Some(model){
+        let hardware=p.scope_hardware??""
+        let usage=p.scope_usage??""
+        return "{\"model_sha256\":${std.json.encode(model)},\"hardware_sha256\":${std.json.encode(hardware)},\"usage\":${std.json.encode(usage)},\"identity_verified\":true}"
+    }
+    "null"
+}
+// Binding is not an execution default; explicit flags may override numeric
+// controls but never the scope identity. Pin exact digest into native model
+// admission even if caller omitted --sha256. No automatic profile fallback.
+pub fn merge_checked(p:altra.config_file.Profile,args:[str])->Option<Vec<str>>
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    let .Some(sha)=p.scope_model else{return .Some(altra.config_file.merge(p,args))}
+    let model:Option<str>=.None
+    let expected:Option<str>=.None
+    let i:u64=0
+    while i<args.len(){
+        let k=args[i]
+        if k=="--ids"{break}
+        if i+1>=args.len(){return .None}
+        if k=="--model"{if model.is_some(){return .None};model=.Some(args[i+1].clone())}
+        if k=="--sha256"{if expected.is_some(){return .None};expected=.Some(args[i+1].clone())}
+        i+=2
+    }
+    let .Some(path)=model else{return .None}
+    if expected.is_some()&&expected!=.Some(sha.clone()){return .None}
+    if observed(path,sha)!=p.scope_hardware{return .None}
+    let out=Vec.new<str>()
+    if expected.is_none(){out.push("--sha256");out.push(sha.clone())}
+    for x in altra.config_file.merge(p,args){out.push(x.clone())}
+    .Some(out)
+}
+test "profile scope parses complete triple and rejects partial or unsafe metadata"{
+    let a="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let .Some(p)=altra.config_file.parse("ALTRA_PROFILE_V1\nmode=scalar\nmodel-sha256=$a\nhardware-sha256=$b\nusage=batch\n") else{assert false;return}
+    assert p.scope_model==.Some(a.clone())&&p.scope_hardware==.Some(b.clone())&&p.scope_usage==.Some("batch")
+    assert altra.config_file.parse("ALTRA_PROFILE_V1\nmodel-sha256=$a\n").is_none()
+    assert altra.config_file.parse("ALTRA_PROFILE_V1\nmodel-sha256=$a\nhardware-sha256=$b\nusage=../unsafe\n").is_none()
+    let .Some(q)=altra.config_file.parse(altra.profile_store.canonical(p)) else{assert false;return}
+    assert altra.config_file.same_scope(p,q)
+}

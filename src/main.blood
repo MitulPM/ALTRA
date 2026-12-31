@@ -19,6 +19,8 @@ Usage:
   altra serve-local-qwen <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra serve-local-moe-compat <official LFM2-8B-A1B Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra capabilities
+  altra architecture-registry  # versioned candidate/validator declarations
+  altra architecture-check <model.gguf> <context>
   altra support-matrix  # scoped evidence, not live detection
   altra feature-flags  # versioned controls and runtime receipt contract
   altra format-policy  # native admission versus inspection-only formats
@@ -26,6 +28,8 @@ Usage:
   altra catalog-official-fit <context>
   altra catalog-discover <absolute model-or-folder> <context> [expected SHA-256 for file]
   altra catalog-cache <absolute HF hub cache> <repo> <revision> <file.gguf> <sha256> <context>
+  altra catalog-fetch <official-id> <new absolute output.gguf> allow-network
+  altra catalog-fetch-loopback-test <port> <bytes> <sha256> <new absolute output.gguf> allow-loopback-test
   altra catalog-init <new absolute private dir>
   altra catalog-managed-init <new absolute private dir>
   altra catalog-import <dir> <alias> <new|current-revision-sha> <absolute source> <expected SHA-256>
@@ -53,6 +57,7 @@ Usage:
   altra host-memory-probe
   altra host-session-proof
   altra plan <model.gguf> <context>
+  altra dry-run --model <path> --sha256 <trusted SHA> --max-tokens <n> [--context <n>] [--threads <n>] [--mode <CPU mode>] --ids <IDs...>
   altra plan-receipt <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-check <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
@@ -98,6 +103,9 @@ Usage:
   altra profiles-backup <dir> <new private dir>
   altra profiles-restore <backup-dir> <new private dir>
   altra profiles-effective <dir> <name> <current-revision-sha> <generate options...>
+  altra profiles-bind <dir> <name> <current-revision-sha> <model> <model-sha> <usage>
+  altra profiles-select <dir> <usage> <model> <model-sha> <refuse|defaults>
+  altra profiles-run <dir> <usage> <model> <model-sha> <refuse|defaults> <generate options, excluding --model/--sha256>
   altra profile-preset-approve <dir> <name> <current-revision-sha> <model> <model-sha>
   altra profile-preset-check <preset-json> <preset-sha> <model>
   altra profile-preset-run <preset-json> <preset-sha> <model> <IDs...>
@@ -175,6 +183,10 @@ Usage:
   altra lfm-chat <LFM model> <steps> <system (or empty)> <user>
   altra lfm-profile-run <LFM model> <steps> <workers> <prompt token IDs...>
   altra lfm-trace <LFM model> <steps (1..8)> <prompt token IDs...>
+  altra checkpoint-list <private-dir>
+  altra checkpoint-erase <private-dir> <inventory SHA> <revision>
+  altra checkpoint-retain <private-dir> <inventory SHA> <keep-count>
+  altra lfm-checkpoint-rollback <model> <private-dir> <target revision> <inventory SHA>
   altra lfm-checkpoint-save <model> <private-dir> <capacity> <prompt IDs...>
   altra lfm-checkpoint-resume-batched <model> <private-dir> <revision> <steps> <full prompt IDs...>
   altra lfm-checkpoint-resume <model> <private-dir> <revision> <steps> <full prompt IDs...>
@@ -711,6 +723,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return 0
         }
         if args[0]=="feature-flags" && args.len()==1 {std.sys.Stdio.write_out(altra.feature_flags.json())?;return 0}
+        if args[0]=="architecture-registry"&&args.len()==1{std.sys.Stdio.write_out(altra.architecture_registry.json())?;return 0}
+        if args[0]=="architecture-check"&&args.len()==3{return altra.architecture_registry.check(args[1],std.num.parse_u64(args[2])??0)?}
         if args[0]=="support-matrix" && args.len()==1 {std.sys.Stdio.write_out(altra.support_contract.json())?;return 0}
         if (args[0]=="capabilities" || args[0]=="--capabilities") && args.len()==1 {std.sys.Stdio.write_out(altra.unified.capabilities())?;return 0}
         if args[0]=="format-policy" && args.len()==1 {std.sys.Stdio.write_out(altra.format_policy.json())?;return 0}
@@ -725,6 +739,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="catalog-managed-init"||args[0]=="catalog-import"||args[0]=="catalog-copy"||args[0]=="catalog-export"||args[0]=="catalog-remove"||args[0]=="catalog-release-history"||args[0]=="catalog-reclaim"||args[0]=="catalog-history"||args[0]=="catalog-rollback"{return altra.managed_catalog.run(args[0],args[1..args.len()])?}
         if (args[0]=="catalog-list"||args[0]=="catalog-show")&&args.len()>=2&&altra.managed_catalog.selected(args[1]){return altra.managed_catalog.run(args[0],args[1..args.len()])?}
+        if args[0]=="catalog-fetch"&&args.len()==4{return provide {std.os.Libc}{altra.model_fetch.official(args[1],args[2],args[3])?}}
+        if args[0]=="catalog-fetch-loopback-test"&&args.len()==6{return provide {std.os.Libc}{altra.model_fetch.loopback(args[1],args[2],args[3],args[4],args[5])?}}
         if args[0]=="catalog-official-fit"&&args.len()==2{return altra.catalog_discovery.official_report(args[1])?}
         if args[0]=="catalog-discover"&&(args.len()==3||args.len()==4){return altra.catalog_discovery.discover(args[1],args[2],if args.len()==4{.Some(args[3].clone())}else{.None})?}
         if args[0]=="catalog-cache"&&args.len()==7{return altra.catalog_discovery.cache(args[1],args[2],args[3],args[4],args[5],args[6])?}
@@ -747,6 +763,11 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="aux-row" && args.len()==4{return altra.aux_row.run(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
         if args[0]=="quant-row" && args.len()==4{return altra.quant_cli.row_probe(args[1],args[2],std.num.parse_u64(args[3])??std.u64.MAX)?}
         if args[0]=="model-info" && args.len()==2{return altra.unified.info(args[1])?}
+        if args[0]=="dry-run"{
+            if !altra.cli_help.generate_shape(args[1..args.len()]){std.sys.Stdio.eprintln("Invalid dry-run options. Use explicit CPU raw-token options; GPU qualification is separate.");return 2}
+            let .Some(cfg)=altra.unified.parse(args[1..args.len()]) else{return 2}
+            return altra.plan_receipt.dry_run(cfg)?
+        }
         if args[0]=="plan-receipt"&&args.len()==8{return altra.plan_receipt.create(args[1],args[2],args[3..8])?}
         if args[0]=="plan-check"&&args.len()==10{return altra.plan_receipt.check(args[1],args[2],args[3],args[4],args[5..10])?}
         if args[0]=="plan-run"&&args.len()>=11{
@@ -778,6 +799,25 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="profile-preset-check"&&args.len()==4{return altra.approved_preset.check(args[1],args[2],args[3])?}
         if args[0]=="profile-preset-run"&&args.len()>=5{
             let .Some(cfg)=altra.approved_preset.config(args[1],args[2],args[3],args[4..args.len()]) else{return 2}
+            return altra.unified.generate(cfg)?
+        }
+        if args[0]=="profiles-run"&&args.len()>=7{
+            let base:Vec<str>=["--model",args[3].clone(),"--sha256",args[4].clone()]
+            for x in args[6..args.len()]{base.push(x.clone())}
+            // Validate full argument syntax before model digest or profile read.
+            let input=altra.generate_input.requested(base)
+            if (input&&!altra.generate_input.valid_shape(base))||(!input&&!altra.cli_help.generate_shape(base)){std.sys.Stdio.eprintln("Invalid profiles-run input or flags. Do not repeat model/SHA; see profiles-run --help.");return 2}
+            let .Some(sel)=altra.profile_registry.select(args[1],args[2],args[3],args[4],args[5]) else{std.sys.Stdio.eprintln("Profile selection refused: no unique exact match or model/registry identity invalid. Explicit defaults only permits missing compatible scope.");return 2}
+            std.sys.Stdio.eprintln("ALTRA profile-selection ${altra.profile_registry.selection_json(sel).trim()}")
+            let chosen=Vec.new<str>()
+            if sel.name is .Some(name){
+                let .Some(rev)=sel.revision else{return 2}
+                chosen.push("--named-profile");chosen.push(args[1].clone());chosen.push(name);chosen.push(rev)
+            }
+            for x in base{chosen.push(x.clone())}
+            if input{return altra.generate_input.run(chosen)?}
+            let .Some(expanded)=altra.profile_registry.expand(chosen) else{return 2}
+            let .Some(cfg)=altra.unified.parse(expanded) else{return 2}
             return altra.unified.generate(cfg)?
         }
         if args[0].starts_with("profiles-"){return altra.profile_registry.run(args[0],args[1..args.len()])?}
@@ -963,7 +1003,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0] == "lfm-chat" && args.len() == 5 { return lfm_text(args[1],std.num.parse_u64(args[2]) ?? 0,args[4],false,true,true,args[3])? }
         if args[0]=="lfm-profile-run" && args.len()>=5 {return lfm_profile_run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[4..args.len()])?}
         if args[0] == "lfm-trace" && args.len() >= 4 {return lfm_trace(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])?}
-        if args[0]=="lfm-checkpoint-save" || args[0]=="lfm-checkpoint-resume" || args[0]=="lfm-checkpoint-resume-batched" {return altra.context_cli.run(args[0],args[1..args.len()])?}
+        if args[0]=="checkpoint-list"||args[0]=="checkpoint-erase"||args[0]=="checkpoint-retain"{return altra.context.retention_command(args[0],args[1..args.len()])?}
+        if args[0]=="lfm-checkpoint-save"||args[0]=="lfm-checkpoint-rollback" || args[0]=="lfm-checkpoint-resume" || args[0]=="lfm-checkpoint-resume-batched" {return altra.context_cli.run(args[0],args[1..args.len()])?}
         if args[0] == "lfm-context" && args.len() >= 4 { return lfm_context(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])? }
         if altra.cli_help.command_help(help_text(),args[0]).is_some(){std.sys.Stdio.eprintln("Invalid arguments. Run altra COMMAND --help for usage and defaults.")}
         else{std.sys.Stdio.eprintln("Unknown command. Run altra --help for valid commands.")}
