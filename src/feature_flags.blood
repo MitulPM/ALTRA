@@ -51,6 +51,10 @@ priv fn sample_controls()->Vec<Control>{
     let c="sample-ids"
     let t="scoped-real-native-sampler"
     [
+      Control{command:c.clone(),flag:"--context",values:"1..128 Tiny; 1..8192 admitted Dense",default_value:"128",constraints:"prompt+output-1 fits; exact model limits, memory admission",effect:"logical context and actual Dense state reservation",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--sha256",values:"64 lowercase hex",default_value:"none",constraints:"full digest checked on retained mapping before token output",effect:"pin model identity; preflight reports requested only",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--sampler-order",values:"permutation top-k,min-p,top-p,typical",default_value:"top-k,min-p,top-p,typical",constraints:"positive temperature; dynatemp requires top-k first",effect:"sequence probability filters; exact configured and enabled order",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--no-logprobs",values:"present or absent",default_value:"false",constraints:"cannot combine with nonzero top-logprobs",effect:"omit numeric probabilities; token IDs and stop behavior unchanged",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--seed",values:"u64",default_value:"0",constraints:"explicit seed; greedy ignores stochastic sampling",effect:"seed stochastic generator",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--temperature",values:"0 or 0.000001..1000",default_value:"0",constraints:"finite",effect:"0 greedy, otherwise stochastic filters active",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--top-k",values:"0..vocabulary",default_value:"0",constraints:"0 disabled; stochastic only",effect:"truncate candidates",tier:t.clone(),active_report:r.clone()},
@@ -61,7 +65,7 @@ priv fn sample_controls()->Vec<Control>{
       Control{command:c.clone(),flag:"--repeat-penalty",values:"0.001..1000",default_value:"1",constraints:"finite, bounded history",effect:"repetition penalty",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--presence-penalty",values:"-1000..1000",default_value:"0",constraints:"finite",effect:"presence penalty",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--frequency-penalty",values:"-1000..1000",default_value:"0",constraints:"finite",effect:"frequency penalty",tier:t.clone(),active_report:r.clone()},
-      Control{command:c.clone(),flag:"--repeat-last-n",values:"0..128",default_value:"64",constraints:"bounded sampler context; zero with nondefault penalties refused",effect:"penalty window",tier:t.clone(),active_report:r.clone()},
+      Control{command:c.clone(),flag:"--repeat-last-n",values:"0..context",default_value:"64",constraints:"explicit window bounded by sampler context; zero with nondefault penalties refused",effect:"penalty window",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--dry-multiplier",values:"0..10",default_value:"0",constraints:"0 disabled; history bounded",effect:"penalize repeated continuation suffixes",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--dry-base",values:"1..3",default_value:"1.75",constraints:"DRY active only",effect:"exponential DRY penalty base",tier:t.clone(),active_report:r.clone()},
       Control{command:c.clone(),flag:"--dry-allowed-length",values:"1..16",default_value:"2",constraints:"DRY active only; less than window",effect:"minimum repeated suffix length",tier:t.clone(),active_report:r.clone()},

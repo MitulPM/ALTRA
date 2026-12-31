@@ -1,0 +1,1616 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ALTRA local bounded serial inference queue",
+    "version": "1.0.0",
+    "description": "One pinned CPU model, two independent authenticated owners, bounded in-memory queue, serial fallback."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "variables": {
+        "port": {
+          "default": "8080"
+        }
+      }
+    }
+  ],
+  "security": [
+    {
+      "adminBearer": []
+    },
+    {
+      "ownerABearer": []
+    },
+    {
+      "ownerBBearer": []
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "description": "Authenticated admitted model and aggregate scheduler status.",
+        "security": [
+          {
+            "adminBearer": []
+          },
+          {
+            "ownerABearer": []
+          },
+          {
+            "ownerBBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated wrong scope or forbidden origin/CORS",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Forbidden"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unsupported endpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Headers too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or lifecycle transition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pending"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Authenticated request budget exceeded for this key in current monotonic fixed window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Limited"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/queue/status": {
+      "get": {
+        "operationId": "status",
+        "description": "Aggregate metrics only, no other owner request identities or outputs.",
+        "security": [
+          {
+            "adminBearer": []
+          },
+          {
+            "ownerABearer": []
+          },
+          {
+            "ownerBBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated wrong scope or forbidden origin/CORS",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Forbidden"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unsupported endpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Headers too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or lifecycle transition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pending"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Authenticated request budget exceeded for this key in current monotonic fixed window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Limited"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/queue/submit": {
+      "post": {
+        "operationId": "submit",
+        "description": "Accept owner-scoped request ID and exact pinned profile into bounded pending queue; no inference result fabricated.",
+        "security": [
+          {
+            "ownerABearer": []
+          },
+          {
+            "ownerBBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobQueued"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated wrong scope or forbidden origin/CORS",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Forbidden"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unsupported endpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Missing Content-Length",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported media type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Headers too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Generation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference boundary deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or lifecycle transition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pending"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Authenticated request budget exceeded for this key in current monotonic fixed window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Limited"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Submit"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/queue/result": {
+      "post": {
+        "operationId": "result",
+        "description": "Owner-scoped receipt, result or terminal state; other owners receive not found.",
+        "security": [
+          {
+            "ownerABearer": []
+          },
+          {
+            "ownerBBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated wrong scope or forbidden origin/CORS",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Forbidden"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unsupported endpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Missing Content-Length",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported media type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Headers too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Generation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference boundary deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or lifecycle transition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pending"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Authenticated request budget exceeded for this key in current monotonic fixed window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Limited"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Identity"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/queue/cancel": {
+      "post": {
+        "operationId": "cancel",
+        "description": "Cancel own queued or active job. Active cancellation checks native token boundaries; no partial output publication.",
+        "security": [
+          {
+            "ownerABearer": []
+          },
+          {
+            "ownerBBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated wrong scope or forbidden origin/CORS",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Forbidden"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unsupported endpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Missing Content-Length",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported media type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Headers too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Generation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference boundary deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or lifecycle transition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pending"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Authenticated request budget exceeded for this key in current monotonic fixed window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Limited"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Identity"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/altra/v1/queue/stop": {
+      "post": {
+        "operationId": "stop",
+        "description": "Only admin, exact {} bytes, refuses while any active or queued job remains.",
+        "security": [
+          {
+            "adminBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated wrong scope or forbidden origin/CORS",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Forbidden"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unsupported endpoint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Request read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "411": {
+            "description": "Missing Content-Length",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Unsupported media type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Headers too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Generation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Inference boundary deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or lifecycle transition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pending"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Authenticated request budget exceeded for this key in current monotonic fixed window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Limited"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "adminBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "64 lowercase hex; ALTRA_QUEUE_ADMIN_TOKEN"
+      },
+      "ownerABearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "64 lowercase hex; ALTRA_QUEUE_USER_A_TOKEN"
+      },
+      "ownerBBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "64 lowercase hex; ALTRA_QUEUE_USER_B_TOKEN"
+      }
+    },
+    "schemas": {
+      "NativeError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "enum": [
+              "invalid_request",
+              "unauthorized",
+              "forbidden_origin",
+              "not_found",
+              "request_timeout",
+              "length_required",
+              "request_too_large",
+              "unsupported_media_type",
+              "headers_too_large",
+              "model_unavailable",
+              "inference_deadline",
+              "generation_failed"
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Forbidden": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "enum": [
+              "forbidden_scope",
+              "forbidden_origin"
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Limited": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "enum": [
+              "rate_limit",
+              "queue_full"
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Pending": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "enum": [
+              "jobs_pending"
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Empty": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "Identity": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "required": [
+          "request_id"
+        ],
+        "additionalProperties": false
+      },
+      "TinySubmit": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "const": "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+          },
+          "input_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 31999
+            },
+            "minItems": 1,
+            "maxItems": 64
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          }
+        },
+        "required": [
+          "request_id",
+          "alias",
+          "sha256",
+          "input_ids",
+          "max_tokens"
+        ],
+        "additionalProperties": false
+      },
+      "QwenSubmit": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "const": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+          },
+          "input_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 1,
+            "maxItems": 64
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          }
+        },
+        "required": [
+          "request_id",
+          "alias",
+          "sha256",
+          "input_ids",
+          "max_tokens"
+        ],
+        "additionalProperties": false
+      },
+      "Submit": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/TinySubmit"
+          },
+          {
+            "$ref": "#/components/schemas/QwenSubmit"
+          }
+        ]
+      },
+      "JobQueued": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "state": {
+            "const": "queued"
+          },
+          "dispatch_sequence": {
+            "const": 0
+          },
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "serial_fallback": {
+            "const": true
+          }
+        },
+        "required": [
+          "schema",
+          "request_id",
+          "alias",
+          "sha256",
+          "state",
+          "dispatch_sequence",
+          "token_ids",
+          "serial_fallback"
+        ],
+        "additionalProperties": false
+      },
+      "JobActive": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "state": {
+            "const": "active"
+          },
+          "dispatch_sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "serial_fallback": {
+            "const": true
+          }
+        },
+        "required": [
+          "schema",
+          "request_id",
+          "alias",
+          "sha256",
+          "state",
+          "dispatch_sequence",
+          "token_ids",
+          "serial_fallback"
+        ],
+        "additionalProperties": false
+      },
+      "JobCancelRequested": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "state": {
+            "const": "cancel-requested"
+          },
+          "dispatch_sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "serial_fallback": {
+            "const": true
+          }
+        },
+        "required": [
+          "schema",
+          "request_id",
+          "alias",
+          "sha256",
+          "state",
+          "dispatch_sequence",
+          "token_ids",
+          "serial_fallback"
+        ],
+        "additionalProperties": false
+      },
+      "JobComplete": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "state": {
+            "const": "complete"
+          },
+          "dispatch_sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 1,
+            "maxItems": 16
+          },
+          "serial_fallback": {
+            "const": true
+          }
+        },
+        "required": [
+          "schema",
+          "request_id",
+          "alias",
+          "sha256",
+          "state",
+          "dispatch_sequence",
+          "token_ids",
+          "serial_fallback"
+        ],
+        "additionalProperties": false
+      },
+      "JobCancelled": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "state": {
+            "const": "cancelled"
+          },
+          "dispatch_sequence": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "serial_fallback": {
+            "const": true
+          }
+        },
+        "required": [
+          "schema",
+          "request_id",
+          "alias",
+          "sha256",
+          "state",
+          "dispatch_sequence",
+          "token_ids",
+          "serial_fallback"
+        ],
+        "additionalProperties": false
+      },
+      "JobExpired": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "state": {
+            "const": "expired"
+          },
+          "dispatch_sequence": {
+            "const": 0
+          },
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "serial_fallback": {
+            "const": true
+          }
+        },
+        "required": [
+          "schema",
+          "request_id",
+          "alias",
+          "sha256",
+          "state",
+          "dispatch_sequence",
+          "token_ids",
+          "serial_fallback"
+        ],
+        "additionalProperties": false
+      },
+      "JobFailed": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "state": {
+            "const": "failed"
+          },
+          "dispatch_sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 151935
+            },
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "serial_fallback": {
+            "const": true
+          }
+        },
+        "required": [
+          "schema",
+          "request_id",
+          "alias",
+          "sha256",
+          "state",
+          "dispatch_sequence",
+          "token_ids",
+          "serial_fallback"
+        ],
+        "additionalProperties": false
+      },
+      "Job": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/JobQueued"
+          },
+          {
+            "$ref": "#/components/schemas/JobActive"
+          },
+          {
+            "$ref": "#/components/schemas/JobCancelRequested"
+          },
+          {
+            "$ref": "#/components/schemas/JobComplete"
+          },
+          {
+            "$ref": "#/components/schemas/JobCancelled"
+          },
+          {
+            "$ref": "#/components/schemas/JobExpired"
+          },
+          {
+            "$ref": "#/components/schemas/JobFailed"
+          }
+        ]
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "queued": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 8
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "queue_capacity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          },
+          "queue_wait_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 30000
+          },
+          "dispatches": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "backpressure_refusals": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expired": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cancelled": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "resident_models": {
+            "const": 1
+          },
+          "concurrent_inference": {
+            "const": 1
+          },
+          "continuous_batching": {
+            "const": false
+          },
+          "serial_fallback": {
+            "const": true
+          },
+          "record_limit": {
+            "const": 64
+          },
+          "per_key_requests_per_second": {
+            "const": 64
+          }
+        },
+        "required": [
+          "schema",
+          "alias",
+          "sha256",
+          "queued",
+          "active",
+          "queue_capacity",
+          "queue_wait_ms",
+          "dispatches",
+          "accepted",
+          "backpressure_refusals",
+          "expired",
+          "cancelled",
+          "resident_models",
+          "concurrent_inference",
+          "continuous_batching",
+          "serial_fallback",
+          "record_limit",
+          "per_key_requests_per_second"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

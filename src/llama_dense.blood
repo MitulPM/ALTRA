@@ -668,3 +668,29 @@ pub fn qwen_generate(p:Program,prompt:[u64],steps:u64,deadline:u64)->Vec<u64>
     if std.perf.now_ns()>=deadline{fail .Budget}
     out
 }
+
+// Same pinned graph, cancellation checked at native token boundaries.
+pub fn qwen_generate_cancel(p:Program,prompt:[u64],steps:u64,deadline:u64,cancel:std.sync.WaitFlag)->Vec<u64>
+    needs {std.sys.Fs,std.sys.Clock} fails {Error,altra.cpu.CpuError,altra.kv.Error} {
+    if !qwen_program_unchanged(p){fail .StaleModel}
+    if prompt.len()==0 || prompt.len()>64 || steps==0 || steps>16 || prompt.len()+steps>p.capacity{fail .ContextFull}
+    for t in prompt{if t>=p.graph.dims.vocab{fail .TokenOutOfRange}}
+    let state=state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?
+    let logits=Vec.new<f32>()
+    for t in prompt{
+        if std.sync.WaitFlag.is_set(cancel)||std.perf.now_ns()>=deadline{fail .Budget}
+        logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut state,t)?
+        if !qwen_program_unchanged(p){fail .StaleModel}
+    }
+    let out=Vec.new<u64>()
+    for i in 0..steps {
+        if std.sync.WaitFlag.is_set(cancel)||std.perf.now_ns()>=deadline{fail .Budget}
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{fail Error.NonFinite}
+        out.push(next)
+        if qwen_end(next) || i+1==steps{break}
+        logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut state,next)?
+        if !qwen_program_unchanged(p){fail .StaleModel}
+    }
+    if std.sync.WaitFlag.is_set(cancel)||std.perf.now_ns()>=deadline{fail .Budget}
+    out
+}

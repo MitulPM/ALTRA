@@ -215,3 +215,18 @@ test "advanced sampler fails closed on incompatible or nonfinite controls"{
     a.dynamic_range=0.0;a.dry_multiplier=1.0;a.dry_window=2;assert (try validate_advanced(a,cfg)).is_err()
     a.dry_multiplier=0.0;a.mirostat_tau=.Some(std.f64.NAN);assert (try validate_advanced(a,cfg)).is_err()
 }
+
+test "sampler sequencing applies actual probability filters in explicit safe order"{
+    let c=defaults();c.temperature=1.0;c.top_p=0.5;c.typical_p=0.2
+    let a=advanced_defaults()
+    let d=base_distribution([3.0,2.0,1.0,0.0],[],c,[],[],a)?
+    assert d.len()==1&&d[0].token==0
+    let .Some(order)=parse_order("typical,top-p,top-k,min-p") else{assert false;return}
+    a.order=move order
+    let changed=base_distribution([3.0,2.0,1.0,0.0],[],c,[],[],a)?
+    assert changed.len()==1&&changed[0].token==1
+    assert parse_order("top-k,top-p,top-p,typical").is_none()
+    assert parse_order("bias,top-p,min-p,typical").is_none()
+    a.dynamic_range=0.1;assert (try validate_advanced(a,c)).is_err()
+    a.dynamic_range=0.0;c.temperature=0.0;assert (try validate_advanced(a,c)).is_err()
+}

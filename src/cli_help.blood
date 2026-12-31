@@ -37,6 +37,8 @@ pub fn command_help(help:str,verb:str)->Option<str>{
         out.push("No implicit listener, model or connection budget. Use port 0 for an ephemeral loopback port; connections must be 1..1024. ALTRA_HTTP_TOKEN must be an explicit random 64-character lowercase hex secret. Check model digest and support matrix. No cloud fallback.\n")
     }else if verb=="serve-local-tokenizer"{
         out.push("Metadata-only exact dense LFM2.5/SmolLM official artifact. Supply its trusted SHA-256, loopback port 0..65535 and cap 1..1024. ALTRA_HTTP_TOKEN mandatory. Full file SHA streamed before listening; header-only tokenizer, no model mapping/inference. See docs/openapi-tokenizer-v1.json.\n")
+    }else if verb=="serve-local-queue"{
+        out.push("Explicit pinned local CPU model, three distinct env bearer keys (ALTRA_QUEUE_ADMIN_TOKEN, ALTRA_QUEUE_USER_A_TOKEN, ALTRA_QUEUE_USER_B_TOKEN). 1..8 pending jobs, 100..30000 ms queue wait, 64 bounded records; two-owner round-robin, serial inference only, no continuous batching. See docs/openapi-queue-v1.json.\n")
     }else if verb=="serve-local-router-scoped"{
         out.push("Explicit env-only distinct random hex ALTRA_ROUTER_ADMIN_TOKEN and ALTRA_ROUTER_INFERENCE_TOKEN; admin controls, inference generation, either read-only status. Independent fixed-window authenticated request budgets (1000..60000 ms, 1..1024 per key), connection cap 1..1024, zero application queue, no CORS or network fallback. See docs/openapi-router-scoped-v1.json.\n")
     }else if verb=="serve-local-router"{
@@ -80,6 +82,14 @@ pub fn server_values_ok(args:[str])->bool{
         let .Some(port):Option<u64>=try std.num.parse_u64(args[3]) else{return false}
         let .Some(cap):Option<u64>=try std.num.parse_u64(args[4]) else{return false}
         return port<=65535&&cap>=1&&cap<=1024
+    }
+    if k=="serve-local-queue"{
+        if args.len()!=8||args[1].len()==0||args[1].starts_with("-")||!altra.model_catalog.valid_alias(args[2])||!altra.local_artifact.valid_sha(args[3]){return false}
+        let .Some(port):Option<u64>=try std.num.parse_u64(args[4]) else{return false}
+        let .Some(cap):Option<u64>=try std.num.parse_u64(args[5]) else{return false}
+        let .Some(queue):Option<u64>=try std.num.parse_u64(args[6]) else{return false}
+        let .Some(wait):Option<u64>=try std.num.parse_u64(args[7]) else{return false}
+        return port<=65535&&cap>=1&&cap<=1024&&queue>=1&&queue<=8&&wait>=100&&wait<=30000
     }
     if k=="serve-local-router-scoped"{
         if args.len()!=12||args[1].len()==0||args[1].starts_with("-")||!altra.model_catalog.valid_alias(args[2])||!altra.model_catalog.valid_alias(args[4])||!altra.local_artifact.valid_sha(args[3])||!altra.local_artifact.valid_sha(args[5]){return false}

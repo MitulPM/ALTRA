@@ -16,11 +16,12 @@ altra sample-ids tiny /path/to/stories15M-q8_0.gguf 16 \
   --mirostat-tau 3 --mirostat-eta 0.1 --top-logprobs 8 -- 1
 ```
 
-All advanced policies default off and compose explicitly in the order:
+All advanced policies default off and compose explicitly in the default order:
 logit bias and bans; repetition, presence, frequency and DRY penalties;
 sigma and top-k; dynamic temperature and normalized min-p, top-p,
 typical-p; XTC; Mirostat v2; categorical draw. In the absence of advanced
 flags the old categorical draw and greedy tie-breaking are preserved.
+The optional `--sampler-order` can safely permute the four probability filters; see [Sampler contract](SAMPLER-CONTRACT.md) for sequencing and context rules.
 `--preflight` validates the precise file header without mapping payloads,
 reports requested settings, and marks runtime validation false. A normal
 run emits the advanced configuration and actual normalized post-filter

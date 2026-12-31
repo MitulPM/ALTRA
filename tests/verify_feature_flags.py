@@ -24,7 +24,7 @@ generate_flags={"--model","--sha256","--max-tokens","--context","--threads","--m
 assert {k for c,k in keys if c=="generate"}==generate_flags
 assert all(k in help_text for k in generate_flags)
 sample_help=ok("sample-ids-help").stdout.decode()
-assert {k for c,k in keys if c=="sample-ids"}==set(re.findall(r"--[a-z][a-z-]+",sample_help))
+assert {k for c,k in keys if c=="sample-ids"}==set(re.findall(r"--[a-z][a-z0-9-]+",sample_help))
 assert {c for c,_ in keys}>={"lfm-speculate","lfm-batched","moe-run-mode","lfm-graph","lfm-graph-trace","lfm-graph-auto","lfm-resident","lfm-thermal-run"}
 assert ok("verify-model",model,SHA).returncode==0
 PREFIX=b"ALTRA feature-state "

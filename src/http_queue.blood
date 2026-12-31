@@ -1,0 +1,329 @@
+namespace altra.http_cli
+
+// Explicit two authenticated inference owners; one selected local CPU mapping,
+// bounded in-memory jobs, round-robin owners and FIFO within each owner.
+// Existing router/lifecycle profiles unchanged.
+@derive(Copy,Eq)
+priv enum JobOp{Health,Status,Submit,Result,Cancel,Stop,Other}
+priv struct JobAuth{admin:str,a:str,b:str}
+priv struct JobHead{op:JobOp,head:altra.local_http.Head,owner:u64}
+priv enum JobParse{Incomplete,Reject{status:u64},Ready{info:JobHead}}
+priv enum JobIncoming{Closed,Reject{status:u64},Request{op:JobOp,r:Received,owner:u64}}
+priv fn job_parse(bytes:[u8],port:u64,auth:JobAuth)->JobParse{
+    if bytes.len()>altra.local_http.REQUEST_LIMIT{return .Reject{status:413}}
+    let end:Option<u64>=.None
+    if bytes.len()>=4{for i in 0..bytes.len()-3{if bytes[i]==13&&bytes[i+1]==10&&bytes[i+2]==13&&bytes[i+3]==10{end=.Some(i);break}}}
+    let .Some(at)=end else{return if bytes.len()>=altra.local_http.HEAD_LIMIT{.Reject{status:431}}else{.Incomplete}}
+    if at+4>altra.local_http.HEAD_LIMIT{return .Reject{status:431}}
+    let first:u64=0
+    for i in 0..at+1{if bytes[i]==13&&bytes[i+1]==10{first=i;break}}
+    if first==0{return .Reject{status:400}}
+    let .Ok(line)=try std.bytes.to_str_ascii(bytes[0..first]) else{return .Reject{status:400}}
+    let op:JobOp=match line{
+        "GET /health HTTP/1.1"=>.Health,
+        "GET /altra/v1/queue/status HTTP/1.1"=>.Status,
+        "POST /altra/v1/queue/submit HTTP/1.1"=>.Submit,
+        "POST /altra/v1/queue/result HTTP/1.1"=>.Result,
+        "POST /altra/v1/queue/cancel HTTP/1.1"=>.Cancel,
+        "POST /altra/v1/queue/stop HTTP/1.1"=>.Stop,
+        _=>.Other
+    }
+    let mapped=if op==.Submit||op==.Result||op==.Cancel||op==.Stop{"POST /altra/v1/generate HTTP/1.1"}else if op==.Status{"GET /health HTTP/1.1"}else{line.clone()}
+    let transformed=std.bytes.Bytes.new()
+    transformed.push_str(mapped);transformed.push_bytes(bytes[first..bytes.len()])
+    let owner:u64=2
+    let result=altra.local_http.parse_head(transformed.view_of(),port,auth.admin)
+    if result is .Reject{status:401}{result=altra.local_http.parse_head(transformed.view_of(),port,auth.a);owner=0}
+    if result is .Reject{status:401}{result=altra.local_http.parse_head(transformed.view_of(),port,auth.b);owner=1}
+    match result{
+        .Incomplete=>.Incomplete,.Reject{status}=>.Reject{status:status},
+        .Ready{head}=>.Ready{info:JobHead{op:op,head:altra.local_http.Head{route:head.route,body_at:at+4,body_len:head.body_len},owner:owner}}
+    }
+}
+priv fn job_receive(fd:std.os.Fd,port:u64,auth:JobAuth)->JobIncoming
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let deadline=std.perf.now_ns()+READ_NS
+    let poll=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:4},std.sys.Interest.of(.Readable))?
+    let bytes=std.bytes.Bytes.with_capacity(altra.local_http.HEAD_LIMIT)
+    while true{
+        if std.perf.now_ns()>=deadline{return .Reject{status:408}}
+        match job_parse(bytes.view_of(),port,auth){
+            .Reject{status}=>return .Reject{status:status},
+            .Ready{info}=>{if bytes.len()==info.head.body_at+info.head.body_len{return .Request{op:info.op,r:Received{head:info.head,data:move bytes},owner:info.owner}}},
+            .Incomplete=>{}
+        }
+        if bytes.len()>=altra.local_http.REQUEST_LIMIT{return .Reject{status:413}}
+        if !until(mut poll,deadline,false)?{return .Reject{status:408}}
+        let n=std.sys.Net.recv_upto(fd,mut bytes,std.num.min(4096,altra.local_http.REQUEST_LIMIT-bytes.len()))?
+        if n==0{return .Closed}
+    }
+    .Closed
+}
+priv struct JobInput{id:str,alias:str,sha:str,ids:Vec<u64>,steps:u64}
+priv fn job_input(r:Received,submit:bool)->Option<JobInput>{
+    let raw=r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len]
+    let stream=std.json.Cursor.new(raw)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .None}
+    let id:Option<str>=.None
+    let alias:Option<str>=.None
+    let sha:Option<str>=.None
+    let ids:Option<Vec<u64>>=.None
+    let steps:Option<u64>=.None
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=next else{break}
+        let k=try std.json.Field.key_str(f)
+        if k==.Ok("request_id")&&id.is_none(){
+            let .Ok(x)=try std.json.Cursor.as_str(f.value) else{return .None}
+            if !altra.local_artifact.valid_sha(x){return .None}
+            id=.Some(x)
+        }else if submit&&k==.Ok("alias")&&alias.is_none(){
+            let .Ok(x)=try std.json.Cursor.as_str(f.value) else{return .None}
+            if !altra.model_catalog.valid_alias(x){return .None}
+            alias=.Some(x)
+        }else if submit&&k==.Ok("sha256")&&sha.is_none(){
+            let .Ok(x)=try std.json.Cursor.as_str(f.value) else{return .None}
+            if !altra.local_artifact.valid_sha(x){return .None}
+            sha=.Some(x)
+        }else if submit&&k==.Ok("max_tokens")&&steps.is_none(){
+            let .Ok(n)=try std.json.Cursor.as_u64(f.value) else{return .None}
+            if n==0||n>16{return .None};steps=.Some(n)
+        }else if submit&&k==.Ok("input_ids")&&ids.is_none(){
+            let v=f.value
+            if (try std.json.Cursor.kind(v))!=.Ok(.Array){return .None}
+            let a=Vec.new<u64>()
+            while true{
+                let .Ok(elem)=try std.json.Cursor.next_elem(mut v) else{return .None}
+                let .Some(e)=elem else{break}
+                let .Ok(n)=try std.json.Cursor.as_u64(e) else{return .None}
+                if n>=151936||a.len()>=64{return .None};a.push(n)
+            }
+            if a.len()==0{return .None};ids=.Some(move a)
+        }else{return .None}
+    }
+    let .Some(request)=id else{return .None}
+    if !submit{return .Some(JobInput{id:request,alias:"",sha:"",ids:[],steps:0})}
+    let .Some(a)=alias else{return .None}
+    let .Some(h)=sha else{return .None}
+    let .Some(v)=ids else{return .None}
+    let .Some(n)=steps else{return .None}
+    .Some(JobInput{id:request,alias:a,sha:h,ids:v,steps:n})
+}
+priv struct JobRecord{owner:u64,id:str,ids:Vec<u64>,steps:u64,deadline:u64,state:str,dispatch:u64,result:Vec<u64>}
+priv struct Work{index:u64,ids:Vec<u64>,steps:u64}
+priv struct JobState{
+    rows:Vec<JobRecord>,next_owner:u64,dispatches:u64,connections:u64,accepted:u64,
+    rejected:u64,expired:u64,cancelled:u64,stop:bool,
+    rate_start:Vec<u64>,rate_used:Vec<u64>
+}
+priv fn pending(s:JobState)->u64{
+    let n:u64=0
+    for r in s.rows{if r.state=="queued"{n+=1}};n
+}
+priv fn active(s:JobState)->bool{
+    for r in s.rows{if r.state=="active"||r.state=="cancel-requested"{return true}}
+    false
+}
+priv fn index(s:JobState,owner:u64,id:str)->Option<u64>{
+    for i in 0..s.rows.len(){if s.rows[i].owner==owner&&s.rows[i].id==id{return .Some(i)}};.None
+}
+priv fn expire(mut s:JobState,now:u64){
+    for i in 0..s.rows.len(){
+        if s.rows[i].state=="queued"&&now>=s.rows[i].deadline{
+            s.rows[i].state="expired";s.rows[i].ids=[];s.expired+=1
+        }
+    }
+}
+priv fn choose(mut s:JobState,now:u64)->Option<Work>{
+    expire(mut s,now)
+    let chosen:Option<u64>=.None
+    for i in 0..s.rows.len(){if s.rows[i].state=="queued"&&s.rows[i].owner==s.next_owner{chosen=.Some(i);break}}
+    if chosen.is_none(){for i in 0..s.rows.len(){if s.rows[i].state=="queued"{chosen=.Some(i);break}}}
+    let .Some(i)=chosen else{return .None}
+    let row=s.rows[i]
+    let work=Work{index:i,ids:row.ids.clone(),steps:row.steps}
+    s.dispatches+=1
+    s.next_owner=1-row.owner
+    s.rows[i].dispatch=s.dispatches;s.rows[i].state="active";s.rows[i].ids=[]
+    .Some(work)
+}
+priv fn job_json(r:JobRecord,p:Pinned)->altra.local_http.Reply{
+    let out="{\"schema\":1,\"request_id\":${std.json.encode(r.id)},\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"state\":${std.json.encode(r.state)},\"dispatch_sequence\":${r.dispatch},\"token_ids\":["
+    for i in 0..r.result.len(){if i!=0{out.push(",")};out.push("${r.result[i]}")}
+    out.push("],\"serial_fallback\":true}")
+    altra.local_http.Reply{status:200,json:out}
+}
+priv fn queue_status(s:JobState,p:Pinned,capacity:u64,wait:u64)->altra.local_http.Reply{
+    altra.local_http.Reply{status:200,json:"{\"schema\":1,\"alias\":${std.json.encode(p.alias)},\"sha256\":${std.json.encode(p.sha)},\"queued\":${pending(s)},\"active\":${active(s)},\"queue_capacity\":$capacity,\"queue_wait_ms\":$wait,\"dispatches\":${s.dispatches},\"accepted\":${s.accepted},\"backpressure_refusals\":${s.rejected},\"expired\":${s.expired},\"cancelled\":${s.cancelled},\"resident_models\":1,\"concurrent_inference\":1,\"continuous_batching\":false,\"serial_fallback\":true,\"record_limit\":64,\"per_key_requests_per_second\":64}"}
+}
+priv fn queue_error(code:u64,msg:str)->altra.local_http.Reply{altra.local_http.Reply{status:code,json:"{\"error\":${std.json.encode(msg)}}"}}
+priv struct JobReply{reply:altra.local_http.Reply,submitted:Option<u64>}
+priv fn handle_job(mut s:JobState,p:Pinned,capacity:u64,wait:u64,op:JobOp,r:Received,owner:u64,cancel:std.sync.WaitFlag)->JobReply
+ needs {std.sys.Clock}{
+    let now=std.perf.now_ns()
+    expire(mut s,now)
+    if now-s.rate_start[owner]>=1000000000{s.rate_start[owner]=now;s.rate_used[owner]=0}
+    if s.rate_used[owner]>=64{return JobReply{reply:queue_error(429,"rate_limit"),submitted:.None}}
+    s.rate_used[owner]+=1
+    if op==.Health||op==.Status{return JobReply{reply:queue_status(s,p,capacity,wait),submitted:.None}}
+    if op==.Stop{
+        if owner!=2{return JobReply{reply:queue_error(403,"forbidden_scope"),submitted:.None}}
+        if !body_empty(r){return JobReply{reply:altra.local_http.error(400),submitted:.None}}
+        if active(s)||pending(s)>0{return JobReply{reply:queue_error(503,"jobs_pending"),submitted:.None}}
+        s.stop=true;return JobReply{reply:queue_status(s,p,capacity,wait),submitted:.None}
+    }
+    if op!=.Submit&&op!=.Result&&op!=.Cancel{return JobReply{reply:altra.local_http.error(404),submitted:.None}}
+    if owner==2{return JobReply{reply:queue_error(403,"forbidden_scope"),submitted:.None}}
+    let .Some(input)=job_input(r,op==.Submit) else{return JobReply{reply:altra.local_http.error(400),submitted:.None}}
+    let found=index(s,owner,input.id)
+    if op==.Submit{
+        if found.is_some()||input.alias!=p.alias||input.sha!=p.sha{return JobReply{reply:altra.local_http.error(400),submitted:.None}}
+        if p.family==.Tiny{for id in input.ids{if id>=32000{return JobReply{reply:altra.local_http.error(400),submitted:.None}}}}
+        if pending(s)>=capacity||s.rows.len()>=64{s.rejected+=1;return JobReply{reply:queue_error(429,"queue_full"),submitted:.None}}
+        let i=s.rows.len()
+        let row=JobRecord{owner:owner,id:input.id,ids:input.ids,steps:input.steps,deadline:now+wait*1000000,state:"queued",dispatch:0,result:[]}
+        let reply=job_json(row,p)
+        s.rows.push(row);s.accepted+=1
+        return JobReply{reply:reply,submitted:.Some(i)}
+    }
+    let .Some(i)=found else{return JobReply{reply:altra.local_http.error(404),submitted:.None}}
+    if op==.Cancel{
+        if s.rows[i].state=="queued"{s.rows[i].state="cancelled";s.rows[i].ids=[];s.cancelled+=1}
+        else if s.rows[i].state=="active"{s.rows[i].state="cancel-requested";std.sync.WaitFlag.notify_all(cancel)}
+    }
+    JobReply{reply:job_json(s.rows[i],p),submitted:.None}
+}
+priv fn serve_job(listener:std.os.Fd,port:u64,auth:JobAuth,p:Pinned,capacity:u64,wait:u64,maximum:u64,state:std.sync.Mutex<JobState>,cancel:std.sync.WaitFlag,deadline:u64)->bool
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if (state.with {mut s=>s.connections>=maximum||s.stop}){return false}
+    let .Ok(poll)=try std.sys.Poll.open() else{return false}
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))).is_err(){return false}
+    if (try until(mut poll,deadline,false))!=.Ok(true){return false}
+    let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{return false}
+    defer{std.sys.Net.close_quiet(move client)}
+    state.with {mut s=>s.connections+=1}
+    match (try job_receive(client,port,auth)){
+        .Ok(.Reject{status:code})=>{let _=try respond(client,altra.local_http.error(code))},
+        .Ok(.Request{op,r,owner})=>{
+            let result=state.with {mut s=>handle_job(mut s,p,capacity,wait,op,r,owner,cancel)}
+            if (try respond(client,result.reply))!=.Ok(true){
+                // Submission did not successfully reach transport; do not
+                // dispatch a job for which publication failed.
+                if result.submitted is .Some(i){
+                    state.with {mut s=>if s.rows[i].state=="queued"{s.rows[i].state="cancelled";s.rows[i].ids=[];s.cancelled+=1}}
+                }
+            }
+        },
+        _=>{}
+    }
+    true
+}
+priv fn job_intake(listener:std.os.Fd,port:u64,auth:JobAuth,p:Pinned,capacity:u64,wait:u64,maximum:u64,state:std.sync.Mutex<JobState>,cancel:std.sync.WaitFlag,done:std.sync.WaitFlag)
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    while !std.sync.WaitFlag.is_set(done){
+        if (state.with {mut s=>s.connections>=maximum||s.stop}){return}
+        let _=serve_job(listener,port,auth,p,capacity,wait,maximum,state,cancel,std.perf.now_ns()+25000000)
+    }
+}
+priv fn job_generate(r:Resident,p:Pinned,work:Work,cancel:std.sync.WaitFlag)->Option<Vec<u64>>
+ needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    if !valid_resident(r,p)||std.sync.WaitFlag.is_set(cancel){return .None}
+    let deadline=std.perf.now_ns()+INFER_NS
+    match r{
+        .Tiny{model,header}=>{
+            let bytes=altra.session.view_of(model)
+            let state=altra.reference.state_new()
+            let logits=Vec.new<f32>()
+            for id in work.ids{
+                if std.sync.WaitFlag.is_set(cancel)||std.perf.now_ns()>=deadline||!altra.session.unchanged(model){return .None}
+                let .Some(x):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar) else{return .None}
+                logits=x
+            }
+            let out=Vec.new<u64>()
+            for i in 0..work.steps{
+                if std.sync.WaitFlag.is_set(cancel)||std.perf.now_ns()>=deadline||!altra.session.unchanged(model){return .None}
+                let .Some(n):Option<u64>=try altra.reference.greedy(logits) else{return .None}
+                out.push(n)
+                if n==2||i+1==work.steps{break}
+                let .Some(x):Option<Vec<f32>>=try altra.reference.step_mode(bytes,header,mut state,n,.F32Scalar) else{return .None}
+                logits=x
+            }
+            if std.sync.WaitFlag.is_set(cancel)||std.perf.now_ns()>=deadline||!valid_resident(r,p){return .None}
+            .Some(out)
+        },
+        .Qwen{program}=>{
+            if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(program).workspace_bytes{return .None}
+            let .Some(ids):Option<Vec<u64>>=try altra.llama_dense.qwen_generate_cancel(program,work.ids,work.steps,deadline,cancel) else{return .None}
+            if std.sync.WaitFlag.is_set(cancel)||!valid_resident(r,p){return .None}
+            .Some(ids)
+        }
+    }
+}
+pub fn run_job_queue(dir:str,alias:str,sha:str,port_arg:u64,maximum:u64,capacity:u64,wait:u64)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo}
+ fails {std.sys.IoError}{
+    if port_arg>65535||maximum==0||maximum>1024||capacity==0||capacity>8||wait<100||wait>30000||std.tasks.Tasks.width()<2{return 2}
+    let .Some(admin)=std.sys.Env.var("ALTRA_QUEUE_ADMIN_TOKEN") else{return 2}
+    let .Some(a)=std.sys.Env.var("ALTRA_QUEUE_USER_A_TOKEN") else{return 2}
+    let .Some(b)=std.sys.Env.var("ALTRA_QUEUE_USER_B_TOKEN") else{return 2}
+    if !altra.local_http.valid_token(admin)||!altra.local_http.valid_token(a)||!altra.local_http.valid_token(b)||a==b||a==admin||b==admin{return 2}
+    let auth=JobAuth{admin:admin,a:a,b:b}
+    let .Some(p)=pin(dir,alias) else{return 2}
+    if p.sha!=sha||!router_target_current(p){return 2}
+    let .Some(r)=acquire(p) else{return 2}
+    defer{let _=release(move r)}
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port_arg.to_u16()),std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None})?
+    defer{std.sys.Net.close_quiet(move listener)}
+    std.sys.Process.ignore_sigpipe()
+    std.sys.Net.set_nonblocking(listener,true)?
+    let port=std.sys.Net.local_port(listener)?.to_u64()
+    std.sys.Stdio.eprintln("ALTRA job queue listening at http://127.0.0.1:$port; bearer required; serial native fallback.")
+    let now=std.perf.now_ns()
+    let state=std.sync.Mutex.new(JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[now,now,now],rate_used:[0u64,0,0]})
+    defer{let _=std.sync.Mutex.into_inner(move state)}
+    while true{
+        if !valid_resident(r,p){return 2}
+        if (state.with {mut s=>s.stop||(s.connections>=maximum&&pending(s)==0)}){break}
+        let work=state.with {mut s=>choose(mut s,std.perf.now_ns())}
+        let cancel=std.sync.WaitFlag.new()
+        if work is .Some(w){
+            let done=std.sync.WaitFlag.new()
+            let result=scope {
+                let task=fork{job_intake(listener,port,auth,p,capacity,wait,maximum,state,cancel,done)}
+                let out=job_generate(r,p,w,cancel)
+                std.sync.WaitFlag.notify_all(done)
+                std.tasks.Task.join_ok(move task)
+                move out
+            }
+            std.sync.WaitFlag.close(move done)
+            state.with {mut s=>
+                if s.rows[w.index].state=="cancel-requested"||std.sync.WaitFlag.is_set(cancel){
+                    s.rows[w.index].state="cancelled";s.cancelled+=1
+                }else if result is .Some(ids){s.rows[w.index].state="complete";s.rows[w.index].result=ids.clone()}
+                else{s.rows[w.index].state="failed"}
+            }
+            std.sync.WaitFlag.close(move cancel)
+        }else{
+            let got=serve_job(listener,port,auth,p,capacity,wait,maximum,state,cancel,std.perf.now_ns()+IDLE_NS)
+            std.sync.WaitFlag.close(move cancel)
+            if !got{break}
+        }
+    }
+    0
+}
+
+test "queued round robin owners FIFO and deadline avoid dispatch"{
+    let s=JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[0u64,0,0],rate_used:[0u64,0,0]}
+    s.rows.push(JobRecord{owner:0,id:"a1",ids:[1u64],steps:1,deadline:100,state:"queued",dispatch:0,result:[]})
+    s.rows.push(JobRecord{owner:0,id:"a2",ids:[1u64],steps:1,deadline:100,state:"queued",dispatch:0,result:[]})
+    s.rows.push(JobRecord{owner:1,id:"b1",ids:[1u64],steps:1,deadline:100,state:"queued",dispatch:0,result:[]})
+    s.rows.push(JobRecord{owner:1,id:"expired",ids:[1u64],steps:1,deadline:1,state:"queued",dispatch:0,result:[]})
+    let .Some(a)=choose(mut s,2) else{assert false;return}
+    let .Some(b)=choose(mut s,2) else{assert false;return}
+    let .Some(c)=choose(mut s,2) else{assert false;return}
+    assert a.index==0&&b.index==2&&c.index==1&&s.expired==1&&s.rows[3].dispatch==0
+}

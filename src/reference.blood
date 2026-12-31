@@ -185,7 +185,8 @@ pub fn step(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token:
 }
 
 pub fn step_mode(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token: u64, arithmetic: Arithmetic) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
-    step_body(data,header,mut state,token,arithmetic,true)?
+    let trace=Vec.new<Vec<f32>>()
+    step_body(data,header,mut state,token,arithmetic,true,false,mut trace)?
 }
 
 // Only for the exact pinned immutable TinyStories Q8 artifact whose full
@@ -194,15 +195,27 @@ pub fn step_mode(data: [u8], header: altra.gguf.ModelHeader, mut state: State, t
 // the activation validation. Other artifacts or arithmetic retain full logits.
 pub fn step_prefill_q8(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64)
     fails {ReferenceError,altra.cpu.CpuError} {
-    let _empty=step_body(data,header,mut state,token,.X86Q8Activation,false)?
+    let trace=Vec.new<Vec<f32>>()
+    let _empty=step_body(data,header,mut state,token,.X86Q8Activation,false,false,mut trace)?
 }
 
+// A diagnostic-only view of the actual scalar execution, not a second
+// graph or sampled/repeated final activation. Ordered values: embedding,
+// six post-residual FFN layer vectors, final RMS-normalized vector.
+pub struct TraceStep{pub logits:Vec<f32>,pub activations:Vec<Vec<f32>>}
+pub fn step_trace_scalar(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64)->TraceStep
+    fails {ReferenceError,altra.cpu.CpuError}{
+    let trace=Vec.new<Vec<f32>>()
+    let logits=step_body(data,header,mut state,token,.F32Scalar,true,true,mut trace)?
+    TraceStep{logits:move logits,activations:move trace}
+}
 priv fn step_body(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64,
-    arithmetic:Arithmetic,emit_logits:bool)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
+    arithmetic:Arithmetic,emit_logits:bool,collect:bool,mut trace:Vec<Vec<f32>>)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
     let pos = state.position
     if pos >= 128 { fail .ContextFull }
     if state.keys.len() != 6 * 128 * 288 || state.values.len() != 6 * 128 * 288 { fail .UnsupportedShape }
     let x = embed(data, header, token)?
+    if collect{trace.push(x.clone())}
     for layer in 0..6 {
         let prefix = "blk.${layer}"
         let z = norm(data, header, "${prefix}.attn_norm.weight", x)?
@@ -225,8 +238,10 @@ priv fn step_body(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:
         for d in 0..768 { gate[d] = gate[d] / (1.0 + std.f32.exp(-gate[d])) * up[d] }
         let down = multiply(data, header, "${prefix}.ffn_down.weight", gate, 288, arithmetic)?
         for d in 0..288 { x[d] += down[d] }
+        if collect{trace.push(x.clone())}
     }
     let final_x = norm(data, header, "output_norm.weight", x)?
+    if collect{trace.push(final_x.clone())}
     if !emit_logits {
         // A previously executed full head and exact model digest establish
         // finite immutable Q8 scales. Retain the tensor extents and activation

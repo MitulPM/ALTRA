@@ -40,6 +40,7 @@ Usage:
   altra serve-local-qwen-chat <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (synchronous plain chat)
   altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain chat, Responses, Messages subsets)
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
+  altra serve-local-queue <catalog-dir> <alias> <sha> <port> <max-connections> <queue-capacity> <queue-wait-ms>
   altra serve-local-router-scoped <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms> <rate-window-ms> <admin-limit> <inference-limit>
   altra serve-local-router <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms>
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
@@ -108,6 +109,9 @@ Usage:
   altra smol-chat-help
   altra smol-chat-render <model.gguf> <generate|complete> <role> <text>...
   altra qwen-chat-render <model.gguf> <generate|complete> <role> <text>...
+  altra tool-capabilities <model.gguf>  # metadata-only, never executes tools
+  altra qwen-tool-prepare <model.gguf> <typed-request.json>  # nonexecuting template/ID preparation
+  altra qwen-tool-validate <model.gguf> <typed-request.json> <IDs...>  # nonexecuting strict single-call check
   altra smol-chat-tokenize <model.gguf> <generate|complete> <role> <text>...
   altra qwen-chat-tokenize <model.gguf> <generate|complete> <role> <text>...
   altra smol-chat <model.gguf> <context> <steps> <mode> <role> <text>...
@@ -118,7 +122,9 @@ Usage:
   altra constrain-ids <tiny|lfm> <model> <JSON token alternatives> -- <prompt IDs...>
   altra constrain-json <TinyStories model> <boolean|string-enum JSON schema> -- <prompt IDs...>
   altra logit-compare <reference logits> <candidate logits> <vocabulary-size>
+  altra reference-score <exact Tiny model> <trusted SHA> <top-k 1..32> <summary|full> <IDs 2..9>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
+  altra decision-score <official TinyStories GGUF> <trusted SHA> <prefix IDs...> --choices <candidate IDs...>
   altra interactive <tiny|lfm-chat> <model.gguf> <sha256> <max-new-tokens> <exact|fast> [--history] [--system TEXT]
   altra sample-ids-help
   altra sample-ids <tiny|lfm> <model> <steps> <options and IDs...> (see sample-ids-help)
@@ -183,6 +189,7 @@ Usage:
   altra inspect-split <first shard.gguf>
   altra verify-split <first shard.gguf>
   altra inspect-safetensors <model.safetensors>
+  altra inspect-hf-import <absolute local bundle directory> <absolute manifest JSON> <expected manifest SHA> <max total bytes>
   altra merge-gguf <any shard> <new output.gguf>
   altra convert-gguf-endian <absolute v3 BE input.gguf> <absolute new LE output.gguf> <expected source SHA> <max output bytes>
   altra split-identity <absolute shard>
@@ -792,6 +799,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-q8a" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_mode(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,.X86Q8Activation)?}}
         if args[0]=="serve-local-tokenizer"&&args.len()==5{return altra.http_cli.run_metadata(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
+        if args[0]=="serve-local-queue"&&args.len()==8{return altra.http_cli.run_job_queue(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0)?}
         if args[0]=="serve-local-router-scoped"&&args.len()==12{return altra.http_cli.run_scoped_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,std.num.parse_u64(args[11])??0)?}
         if args[0]=="serve-local-router"&&args.len()==9{return altra.http_cli.run_local_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0)?}
         if args[0]=="serve-local-catalog"&&(args.len()==7||args.len()==8){return altra.http_cli.run_catalog_lifecycle(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,args[6],if args.len()==8{.Some(args[7].clone())}else{.None})?}
@@ -860,6 +868,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="plan" && args.len()==3{return altra.unified.plan(args[1],std.num.parse_u64(args[2])??0)?}
         if args[0]=="smol-chat-help" && args.len()==1{std.sys.Stdio.write_out(altra.smolchat_cli.usage())?;return 0}
         if (args[0]=="smol-chat-render" || args[0]=="smol-chat-tokenize") && args.len()>=5{return altra.smolchat_cli.format(args[1],args[2],args[3..args.len()],args[0]=="smol-chat-tokenize")?}
+        if args[0]=="tool-capabilities"&&args.len()==2{return altra.lfmtokenizer.tool_capabilities(args[1])?}
+        if args[0]=="qwen-tool-prepare"&&args.len()==3{return altra.lfmtokenizer.tool_prepare(args[1],args[2])?}
+        if args[0]=="qwen-tool-validate"&&args.len()>=4{return altra.lfmtokenizer.tool_validate(args[1],args[2],args[3..args.len()])?}
         if (args[0]=="qwen-chat-render" || args[0]=="qwen-chat-tokenize") && args.len()>=5{return altra.qwenchat_cli.format(args[1],args[2],args[3..args.len()],args[0]=="qwen-chat-tokenize")?}
         if (args[0]=="smol-chat" || args[0]=="smol-chat-ids") && args.len()>=7{return altra.smolchat_cli.generate(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],args[0]=="smol-chat-ids")?}
         if (args[0]=="qwen-chat" || args[0]=="qwen-chat-ids") && args.len()>=7{return altra.qwenchat_cli.generate(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],args[0]=="qwen-chat-ids")?}
@@ -881,6 +892,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="constrain-ids" && args.len()>=6{return altra.constraint_cli.raw(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="constrain-json" && args.len()>=5{return altra.constraint_cli.json(args[1],args[2],args[3..args.len()])?}
         if args[0]=="logit-compare" && args.len()==4{return altra.logit_eval.run(args[1],args[2],std.num.parse_u64(args[3])??0)?}
+        if args[0]=="decision-score"&&args.len()>=7{return altra.decision_score.run(args[1],args[2],args[3..args.len()])?}
+        if args[0]=="reference-score"&&args.len()>=7{return altra.reference_score.run(args[1],args[2],args[3],args[4],args[5..args.len()])?}
         if args[0]=="score" && args.len()>=4{return altra.scoring.run(args[1],args[2..args.len()])?}
         if args[0]=="private-session-start"&&args.len()==6{return altra.private_session.run(args[1],args[2],args[3],args[4],std.num.parse_u64(args[5])??0,.None,.None)?}
         if args[0]=="private-session-continue"&&args.len()==8{return altra.private_session.run(args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,.Some(args[1].clone()),.Some(args[2].clone()))?}
@@ -1084,6 +1097,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
         if args[0]=="llama-model-probe" && args.len()==3{return altra.llama_dense_cli.probe(args[1],std.num.parse_u64(args[2])??0)?}
+        if args[0]=="inspect-hf-import"&&args.len()==5{return altra.hf_import.run(args[1],args[2],args[3],std.num.parse_u64(args[4])??0)?}
         if args[0]=="inspect-safetensors" && args.len()==2{return altra.safetensors.run(args[1])?}
         if args[0]=="verify-split" && args.len()==2{return altra.split_inspect.run(args[1],true)?}
         if args[0] == "inspect" && args.len() == 2 {

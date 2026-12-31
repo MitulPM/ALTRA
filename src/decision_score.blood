@@ -1,0 +1,67 @@
+namespace altra.decision_score
+
+// Explicit conditional next-token ranking. No learned classifier is claimed;
+// probability normalized among caller-selected candidate IDs is distinct from
+// the model's full-vocabulary conditional probability.
+priv const EXACT_TINY:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+priv struct DecisionIDs{prefix:Vec<u64>,choices:Vec<u64>}
+priv fn parse(args:[str])->Option<DecisionIDs>{
+    let prefix=Vec.new<u64>();let choices=Vec.new<u64>();let separated=false
+    for field in args{
+        if field=="--choices"&&!separated&&prefix.len()>0{separated=true;continue}
+        let .Some(id):Option<u64>=try std.num.parse_u64(field) else{return .None}
+        if id>=32000{return .None}
+        if separated{if choices.len()>=32||choices.contains(id){return .None};choices.push(id)}
+        else{if prefix.len()>=64{return .None};prefix.push(id)}
+    }
+    if !separated||prefix.len()==0||choices.len()<2{return .None}
+    .Some(DecisionIDs{prefix:move prefix,choices:move choices})
+}
+pub fn run(path:str,expected:str,args:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    if expected!=EXACT_TINY{return 2}
+    let .Some(ids)=parse(args) else{return 2}
+    let map=altra.session.open(path,64*1024*1024,32*1024*1024)?
+    defer{let _:Option<()>=try altra.session.close(move map)}
+    let .Some(digest)=altra.session.digest(map) else{return 2}
+    if std.enc.hex_str(digest)!=expected{return 2}
+    let data=altra.session.view_of(map)
+    let .Ok(h)=altra.gguf.inspect(data) else{return 2}
+    altra.reference.validate_model(data,h)?
+    let state=altra.reference.state_new()
+    let logits=Vec.new<f32>()
+    for i in 0..ids.prefix.len(){
+        if std.tasks.scope_cancelled()||!altra.session.unchanged(map){return 2}
+        logits=altra.reference.step_mode(data,h,mut state,ids.prefix[i],.F32Scalar)?
+    }
+    if logits.len()!=32000||!altra.session.unchanged(map){return 2}
+    let best=ids.choices[0]
+    for id in ids.choices{if logits[id]>logits[best]||(logits[id]==logits[best]&&id<best){best=id}}
+    let high=logits[best].to_f64();let mass:f64=0.0
+    for id in ids.choices{mass+=std.f64.exp(logits[id].to_f64()-high)}
+    if !std.f64.is_finite(mass)||mass<=0.0{return 2}
+    let rows="["
+    for i in 0..ids.choices.len(){
+        let id=ids.choices[i]
+        let .Some(s)=altra.scoring.score(logits,id) else{return 2}
+        let conditional=std.f64.exp(logits[id].to_f64()-high)/mass
+        if i>0{rows.push(",")}
+        rows.push("{\"id\":${id},\"logit\":${logits[id]},\"full_vocabulary_rank\":${s.rank},\"full_vocabulary_log_probability\":${s.log_probability},\"full_vocabulary_probability\":${std.f64.exp(s.log_probability)},\"candidate_set_probability\":${conditional}}")
+    }
+    rows.push("]")
+    let bytes=std.bytes.Bytes.with_capacity(32000*4)
+    for v in logits{bytes.push_u32_le(std.f32.to_bits(v))}
+    let hsh=std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+    let .Some(end)=altra.session.digest(map) else{return 2}
+    if std.enc.hex_str(end)!=expected{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"artifact_sha256\":${std.json.encode(expected)},\"kind\":\"conditional-next-token-decision\",\"prefix_token_count\":${ids.prefix.len()},\"vocabulary\":32000,\"arithmetic\":\"cpu-fp32-scalar\",\"logits_f32le_sha256\":${std.json.encode(hsh)},\"chosen_candidate\":${best},\"learned_classifier\":false,\"generated_tokens\":0,\"candidates\":$rows}\n")?
+    0
+}
+test "decision candidates unique bounded and exact lexical separator"{
+    assert parse(["1","--choices","2","3"]).is_some()
+    assert parse(["1","--choices","2","2"]).is_none()
+    assert parse(["1","--choices","32000","3"]).is_none()
+    assert parse(["--choices","2","3"]).is_none()
+    assert parse(["1","--choices","2"]).is_none()
+}

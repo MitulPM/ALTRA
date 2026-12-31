@@ -7,6 +7,11 @@ on:
       - docs/architecture-intake.json
       - tests/verify_architecture_intake.py
       - src/qwen*.blood
+      - src/tool_contract.blood
+      - tests/verify_tool_prepare.py
+      - src/hf_import.blood
+      - src/safetensors.blood
+      - tests/verify_hf_import.py
       - src/llama_dense*.blood
       - src/generate_input.blood
       - src/generation_output.blood
@@ -19,6 +24,8 @@ on:
       - tests/verify_qwen_chat_http.py
       - src/http_lifecycle.blood
       - src/http_router.blood
+      - src/http_queue.blood
+      - tests/verify_native_queue.py
       - tests/verify_catalog_router.py
       - src/private_session.blood
       - src/user_cli.blood
@@ -118,6 +125,7 @@ jobs:
           python3 tests/verify_catalog_admin.py "$bin" "$tiny" "$model"
           python3 tests/verify_catalog_router.py "$bin" "$tiny" "$model"
           python3 tests/verify_scoped_router.py "$bin" "$tiny" "$model"
+          python3 tests/verify_native_queue.py "$bin" "$tiny" "$model"
           python3 tests/verify_private_session.py "$bin" "$tiny" "$model"
           python3 tests/verify_user_cli.py "$bin" "$tiny" --qwen "$model"
           python3 tests/verify_gguf_defensive_admission.py --binary "$bin" --tiny "$tiny" --qwen "$model"
@@ -128,6 +136,14 @@ jobs:
           PYTHONPATH="$RUNNER_TEMP/token-client" "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_http_tokens.py --altra "$bin" --qwen "$model"
           python3 tests/verify_dry_run.py --altra "$bin" --qwen "$model"
           python3 tests/verify_resource_estimate.py --binary "$bin" --qwen "$model"
+          mkdir "$RUNNER_TEMP/hf-metadata"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/config.json' -o "$RUNNER_TEMP/hf-metadata/config.json"
+          echo "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45  $RUNNER_TEMP/hf-metadata/config.json" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer.json' -o "$RUNNER_TEMP/hf-metadata/tokenizer.json"
+          echo "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539  $RUNNER_TEMP/hf-metadata/tokenizer.json" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer_config.json' -o "$RUNNER_TEMP/hf-metadata/tokenizer_config.json"
+          echo "5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583  $RUNNER_TEMP/hf-metadata/tokenizer_config.json" | sha256sum -c -
+          python3 tests/verify_hf_import.py --altra "$bin" --qwen "$model" --hf-metadata-dir "$RUNNER_TEMP/hf-metadata"
           qwen3="$RUNNER_TEMP/Qwen3-0.6B-Q8_0.gguf"
           qwen3sha=9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
           curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \

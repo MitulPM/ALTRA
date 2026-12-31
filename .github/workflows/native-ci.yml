@@ -71,9 +71,14 @@ jobs:
           "$bin" inspect-gguf "$model" | python3 -m json.tool >/dev/null
           python3 tests/verify_token_api.py --binary "$bin" --tiny "$model"
           python3 tests/verify_artifact_roles.py "$bin" "$model"
+          python3 tests/verify_hf_import.py --altra "$bin"
           python3 tests/verify_cpu_presets.py --altra "$bin" --tiny "$model"
           python3 tests/verify_resource_estimate.py --binary "$bin" --tiny "$model"
           python3 tests/verify_debug_snapshot.py "$bin" "$model"
+          python3 tests/verify_decision_score.py "$bin" "$model"
+          python3.12 -m venv "$RUNNER_TEMP/numeric-oracle"
+          "$RUNNER_TEMP/numeric-oracle/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/reference-oracle-requirements.lock
+          "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_reference_score.py "$bin" "$model"
           python3 tests/verify_local_logging.py "$bin" "$model" --expect-empty-env
           python3 tests/verify_generate_input.py --altra "$bin" --tiny "$model"
           python3 tests/verify_prompt_inspection.py --altra "$bin" --tiny "$model" --generate-real
@@ -82,6 +87,7 @@ jobs:
           python3 tests/verify_scoped_profiles.py "$bin" "$model"
           python3 tests/verify_sampler_preflight.py --altra "$bin" --tiny "$model"
           python3 tests/verify_advanced_sampler.py "$bin" "$model"
+          python3 tests/verify_sampler_contract.py "$bin" "$model"
           python3 tests/verify_model_fetch.py "$bin"
           python3 tests/verify_feature_flags.py "$bin" "$model"
           python3 tests/verify_managed_catalog.py "$bin" "$model"

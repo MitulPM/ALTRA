@@ -24,6 +24,9 @@ ARTIFACTS = {
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf": ("ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e","Apache-2.0","qualification weight"),
     "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf": ("9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031","Apache-2.0","qualification weight"),
     "https://huggingface.co/HuggingFaceTB/smollm-135M-instruct-v0.2-Q8_0-GGUF/resolve/53066c72a815622e28d006aefbe32df6dd4b1835/smollm-135m-instruct-add-basics-q8_0.gguf": ("a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220","Apache-2.0","qualification weight"),
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/config.json": ("18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45","Apache-2.0","qualification metadata only"),
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer.json": ("c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539","Apache-2.0","qualification metadata only"),
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer_config.json": ("5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583","Apache-2.0","qualification metadata only"),
 }
 # Separate Mac compiler digest is populated from reviewed workflow below.
 ACTIONS = {
@@ -51,6 +54,10 @@ def inventory(root):
     pins = [line.strip() for line in (root/"sdk/python/build-requirements.lock").read_text().splitlines() if line.strip() and not line.startswith("#")]
     if pins != [f"{p['requirement']} --hash=sha256:{p['sha256']}" for p in expected_build_pins]:
         raise ValueError("Review changed SDK build-only wheel pins")
+    oracle_pin={"requirement":"numpy==2.3.5","sha256":"0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28","license":"BSD-3-Clause plus bundled wheel notices","scope":"independent numeric oracle only; CPython 3.12 Linux x86-64"}
+    oracle_lines=[line.strip() for line in (root/"tests/reference-oracle-requirements.lock").read_text().splitlines() if line.strip() and not line.startswith("#")]
+    if oracle_lines != [f"{oracle_pin['requirement']} --hash=sha256:{oracle_pin['sha256']}"]:
+        raise ValueError("Review changed reference numeric oracle pin")
     licenses = {p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in LICENSES}
     actions, artifacts = {}, {}
     for path in sorted((root/".github/workflows").glob("*.y*ml")):
@@ -72,7 +79,7 @@ def inventory(root):
                        "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
-            "build":{"sdk_build_only":expected_build_pins,
+            "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],
                      "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},
             "licenses":licenses,
             "actions":[{"pin":a,"license":ACTIONS[a],"workflows":sorted(set(w))} for a,w in sorted(actions.items())],

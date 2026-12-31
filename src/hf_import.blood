@@ -1,0 +1,298 @@
+namespace altra.hf_import
+
+// Explicit read-only local HF bundle intake. The caller pins a manifest of
+// artifact names/sizes/hashes, and a byte budget. This never imports Python,
+// executes tokenizer templates, maps weights, or produces a GGUF/model.
+priv const MAX_MANIFEST:u64=128*1024
+priv const MAX_CONFIG:u64=1024*1024
+priv const MAX_JSON:u64=32*1024*1024
+priv const MAX_SHARDS:u64=256
+priv const MAX_TENSORS:u64=65536
+priv const MAX_NODES:u64=2000000
+priv const MAX_REPORT:u64=32*1024*1024
+
+@derive(Copy,Eq)
+priv enum Error{Manifest,Path,Budget,Identity,Json,Architecture,Quantization,Tokenizer,Index,Shard,Changed}
+priv struct Entry{file:str,bytes:u64,sha:str}
+priv struct Part{index:u64,count:u64}
+priv struct Snapshot{entry:Entry,stat:std.sys.Stat}
+priv struct Config{family:str,architecture:str,hidden:u64,layers:u64,heads:u64,kv_heads:u64,head_dim:u64,intermediate:u64,vocab:u64,context:u64,special:Vec<u64>}
+priv struct Tokens{kind:str,vocab:u64,added:u64,highest:u64,merges:u64}
+priv struct Index{total:u64,map:std.BTreeMap<str,str>}
+priv fn field(n:std.json.DocNode,key:str)->Option<str>{let .Some(v)=n.get(key) else{return .None};v.as_str()}
+priv fn number(n:std.json.DocNode,key:str)->Option<u64>{let .Some(v)=n.get(key) else{return .None};v.as_u64()}
+priv fn contains(rows:[str],key:str)->bool{for x in rows{if x==key{return true}};false}
+priv fn keys(n:std.json.DocNode,allowed:[str])->bool{
+    if !n.is_object()||n.len()!=allowed.len(){return false}
+    let seen=Vec.new<str>();let it=n.fields()
+    while it.next(n) is .Some(f){let key=f.key_str();if seen.contains(key)||!contains(allowed,key){return false};seen.push(key)}
+    seen.len()==allowed.len()
+}
+// JSON's duplicate property semantics differ across parsers; never rely on
+// first/last-wins. Bound recursive validation for tokenizer vocab/merges.
+priv fn unique(n:std.json.DocNode,mut work:u64)->bool{
+    if work>=MAX_NODES{return false};work+=1
+    if n.is_object(){
+        let seen=std.BTreeMap.new<str,bool>();let it=n.fields()
+        while it.next(n) is .Some(f){let k=f.key_str();if seen.contains(k){return false};seen.insert(k,true);if !unique(f.value,mut work){return false}}
+    }else if n.is_array(){let it=n.elems();while it.next(n) is .Some(v){if !unique(v,mut work){return false}}}
+    true
+}
+priv fn json_doc(raw:[u8])->Option<std.json.Doc>{
+    if raw.len()==0||raw.len()>MAX_JSON||!std.bytes.is_valid_utf8_range(raw,0,raw.len()){return .None}
+    let .Ok(doc)=try std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions{max_depth:16,surrogates:.Reject}) else{return .None}
+    let work:u64=0
+    if !doc.root().is_object()||!unique(doc.root(),mut work){return .None}
+    .Some(move doc)
+}
+priv fn digits(s:str)->Option<u64>{
+    if s.len()!=5{return .None}
+    let out:u64=0
+    for c in std.bytes.of_str(s){if c<48||c>57{return .None};out=out*10+(c-48).to_u64()}
+    .Some(out)
+}
+priv fn shard_file(name:str)->Option<Part>{
+    if name=="model.safetensors"{return .Some(Part{index:1,count:1})}
+    if !name.ends_with(".safetensors"){return .None}
+    let base=name[0..name.len()-".safetensors".len()].clone()
+    let pieces=base.split("-")
+    if pieces.len()!=4||pieces[0]!="model"||pieces[2]!="of"{return .None}
+    let .Some(i)=digits(pieces[1]) else{return .None};let .Some(n)=digits(pieces[3]) else{return .None}
+    if n<2||n>MAX_SHARDS||i==0||i>n{return .None}
+    .Some(Part{index:i,count:n})
+}
+priv fn allowed_file(name:str)->bool{
+    name=="config.json"||name=="tokenizer.json"||name=="tokenizer_config.json"||name=="model.safetensors.index.json"||shard_file(name).is_some()
+}
+priv fn parse_manifest(raw:[u8],budget:u64)->Vec<Entry> fails {Error}{
+    let .Some(doc)=json_doc(raw) else{fail .Manifest};let root=doc.root()
+    if !keys(root,["schema","artifacts"])||number(root,"schema")!=.Some(1){fail .Manifest}
+    let .Some(rows)=root.get("artifacts") else{fail .Manifest}
+    if !rows.is_array()||rows.len()<4||rows.len()>MAX_SHARDS+4{fail .Manifest}
+    let out=Vec.new<Entry>();let names=Vec.new<str>();let parts=Vec.new<u64>();let count:u64=0;let total:u64=0
+    for i in 0..rows.len(){
+        let .Some(row)=rows.at(i) else{fail .Manifest}
+        if !keys(row,["file","bytes","sha256"]){fail .Manifest}
+        let .Some(name)=field(row,"file") else{fail .Manifest};let .Some(size)=number(row,"bytes") else{fail .Manifest};let .Some(sha)=field(row,"sha256") else{fail .Manifest}
+        if !allowed_file(name)||names.contains(name)||!altra.local_artifact.valid_sha(sha)||size==0{fail .Manifest}
+        if size>budget-total{fail .Budget};total+=size
+        if shard_file(name) is .Some(p){
+            if count==0{count=p.count}
+            if count!=p.count||parts.contains(p.index){fail .Manifest};parts.push(p.index)
+        }else{if size>(if name=="config.json"||name=="tokenizer_config.json"{MAX_CONFIG}else{MAX_JSON}){fail .Budget}}
+        names.push(name.clone());out.push(Entry{file:name,bytes:size,sha:sha})
+    }
+    if count==0||parts.len()!=count||!names.contains("config.json")||!names.contains("tokenizer.json")||!names.contains("model.safetensors.index.json"){fail .Manifest}
+    out.sort_by_key{e=>e.file.clone()};out
+}
+priv fn same_path(path:str,st:std.sys.Stat)->bool needs {std.sys.Fs}{(try std.sys.Fs.lstat(path))==.Ok(st)&&altra.model_catalog.plain_ancestors(path)}
+priv fn raw_verified(path:str,st:std.sys.Stat,sha:str,limit:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if st.kind!=.File||st.len==0||st.len>limit||!same_path(path,st){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None};defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st){return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if raw.len()!=st.len||std.enc.hex_str(std.crypto.sha256(raw))!=sha||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||!same_path(path,st){return .None}
+    .Some(raw)
+}
+priv fn forbidden(n:std.json.DocNode)->bool{
+    if n.is_object(){let it=n.fields();while it.next(n) is .Some(f){
+        let k=f.key_str()
+        if k=="auto_map"&&!f.value.is_null(){return true}
+        if k=="trust_remote_code"&&f.value.as_bool()!=.Some(false){return true}
+        if (k=="quantization_config"||k=="compression_config"||k=="quant_method"||k=="quantization_method")&&!f.value.is_null(){return true}
+        if (k=="load_in_4bit"||k=="load_in_8bit")&&f.value.as_bool()!=.Some(false){return true}
+        if forbidden(f.value){return true}
+    }}else if n.is_array(){let it=n.elems();while it.next(n) is .Some(v){if forbidden(v){return true}}}
+    false
+}
+// Traverse only structured tokenizer options, not vocabulary/merge text keys.
+priv fn unsafe_tokenizer(n:std.json.DocNode)->bool{
+    if n.is_object(){let it=n.fields();while it.next(n) is .Some(f){
+        let k=f.key_str()
+        if k=="vocab"||k=="merges"||k=="added_tokens"{continue}
+        if k=="auto_map"||k=="quantization_config"||k=="compression_config"{if !f.value.is_null(){return true}}
+        if k=="trust_remote_code"&&f.value.as_bool()!=.Some(false){return true}
+        if unsafe_tokenizer(f.value){return true}
+    }}else if n.is_array(){let it=n.elems();while it.next(n) is .Some(v){if unsafe_tokenizer(v){return true}}}
+    false
+}
+priv fn bounded(n:std.json.DocNode,key:str,max:u64)->u64 fails {Error}{let .Some(v)=number(n,key) else{fail .Architecture};if v==0||v>max{fail .Architecture};v}
+priv fn special_ids(n:std.json.DocNode,key:str,vocab:u64,mut ids:Vec<u64>) fails {Error}{
+    let .Some(v)=n.get(key) else{return};if v.is_null(){return}
+    if v.is_array(){if v.len()==0||v.len()>64{fail .Architecture};for i in 0..v.len(){let .Some(x)=v.at(i) else{fail .Architecture};let .Some(id)=x.as_u64() else{fail .Architecture};if id>=vocab{fail .Architecture};if !ids.contains(id){ids.push(id)}}}
+    else{let .Some(id)=v.as_u64() else{fail .Architecture};if id>=vocab{fail .Architecture};if !ids.contains(id){ids.push(id)}}
+}
+priv fn config(raw:[u8])->Config fails {Error}{
+    let .Some(doc)=json_doc(raw) else{fail .Json};let n=doc.root()
+    if forbidden(n){fail .Quantization}
+    let .Some(f)=field(n,"model_type") else{fail .Architecture}
+    let expected=match f{"llama"=>"LlamaForCausalLM","qwen2"=>"Qwen2ForCausalLM","qwen3"=>"Qwen3ForCausalLM",_=>fail .Architecture}
+    let .Some(a)=n.get("architectures") else{fail .Architecture}
+    if !a.is_array()||a.len()!=1{fail .Architecture};let .Some(arch)=a.at(0) else{fail .Architecture}
+    if arch.as_str()!=.Some(expected.clone()){fail .Architecture}
+    for k in ["torch_dtype","dtype"]{if n.get(k) is .Some(dt){if !dt.is_null(){let .Some(t)=dt.as_str() else{fail .Quantization};if t!="float32"&&t!="float16"&&t!="bfloat16"{fail .Quantization}}}}
+    let hidden=bounded(n,"hidden_size",1048576)?;let layers=bounded(n,"num_hidden_layers",4096)?
+    let heads=bounded(n,"num_attention_heads",4096)?;let kv=bounded(n,"num_key_value_heads",4096)?
+    let intermediate=bounded(n,"intermediate_size",10485760)?;let vocab=bounded(n,"vocab_size",1048576)?;let context=bounded(n,"max_position_embeddings",16777216)?
+    if heads%kv!=0||hidden%heads!=0{fail .Architecture}
+    let head_dim=if n.get("head_dim").is_some(){bounded(n,"head_dim",65536)?}else{hidden/heads}
+    if head_dim%2!=0{fail .Architecture}
+    let ids=Vec.new<u64>();for k in ["bos_token_id","eos_token_id","pad_token_id"]{special_ids(n,k,vocab,mut ids)?}
+    Config{family:f,architecture:expected,hidden:hidden,layers:layers,heads:heads,kv_heads:kv,head_dim:head_dim,intermediate:intermediate,vocab:vocab,context:context,special:ids}
+}
+priv fn add_token(mut table:std.BTreeMap<u64,str>,mut reverse:std.BTreeMap<str,u64>,id:u64,text:str,limit:u64,overlap:bool)->bool{
+    if id>=limit||text.len()>65535{return false}
+    if table.get_cloned(id) is .Some(old){return overlap&&old==text&&reverse.get_cloned(text)==.Some(id)}
+    if reverse.contains(text){return false}
+    table.insert(id,text.clone());reverse.insert(text.clone(),id);true
+}
+priv fn tokenizer(raw:[u8],c:Config)->Tokens fails {Error}{
+    let .Some(doc)=json_doc(raw) else{fail .Json};let n=doc.root()
+    // Do not recursively interpret arbitrary vocabulary strings as config
+    // keys; explicit tokenizer top-level execution/quant markers are denied.
+    if unsafe_tokenizer(n){fail .Tokenizer}
+    if field(n,"version")!=.Some("1.0"){fail .Tokenizer}
+    let .Some(m)=n.get("model") else{fail .Tokenizer};let .Some(kind)=field(m,"type") else{fail .Tokenizer}
+    let .Some(v)=m.get("vocab") else{fail .Tokenizer}
+    let table=std.BTreeMap.new<u64,str>();let reverse=std.BTreeMap.new<str,u64>();let highest:u64=0;let merges:u64=0
+    if kind=="BPE"{
+        if !v.is_object()||v.len()==0||v.len()>c.vocab{fail .Tokenizer}
+        let it=v.fields();while it.next(v) is .Some(f){let .Some(id)=f.value.as_u64() else{fail .Tokenizer};if !add_token(mut table,mut reverse,id,f.key_str(),c.vocab,false){fail .Tokenizer};highest=std.num.max(highest,id)}
+        let .Some(rows)=m.get("merges") else{fail .Tokenizer};if !rows.is_array()||rows.len()>MAX_NODES{fail .Tokenizer}
+        let ri=rows.elems();while ri.next(rows) is .Some(row){if row.is_str(){let .Some(s)=row.as_str() else{fail .Tokenizer};if s.len()==0||s.len()>65535{fail .Tokenizer}}else{
+            if !row.is_array()||row.len()!=2{fail .Tokenizer};for j in 0..2{let .Some(x)=row.at(j) else{fail .Tokenizer};let .Some(s)=x.as_str() else{fail .Tokenizer};if s.len()==0||s.len()>65535{fail .Tokenizer}}
+        }};merges=rows.len()
+    }else if kind=="Unigram"{
+        if !v.is_array()||v.len()==0||v.len()>c.vocab{fail .Tokenizer}
+        let i:u64=0;let vi=v.elems();while vi.next(v) is .Some(row){if !row.is_array()||row.len()!=2{fail .Tokenizer};let .Some(a)=row.at(0) else{fail .Tokenizer};let .Some(b)=row.at(1) else{fail .Tokenizer};let .Some(text)=a.as_str() else{fail .Tokenizer};let .Some(score)=b.as_f64() else{fail .Tokenizer};if !score.is_finite()||!add_token(mut table,mut reverse,i,text,c.vocab,false){fail .Tokenizer};highest=i;i+=1}
+    }else{fail .Tokenizer}
+    let base_count=table.len()
+    let .Some(added)=n.get("added_tokens") else{fail .Tokenizer}
+    if !added.is_array()||added.len()>c.vocab{fail .Tokenizer}
+    let seen=std.BTreeMap.new<u64,bool>()
+    let ai=added.elems();while ai.next(added) is .Some(row){if !keys(row,["id","content","single_word","lstrip","rstrip","normalized","special"]){fail .Tokenizer};for k in ["single_word","lstrip","rstrip","normalized"]{let .Some(v)=row.get(k) else{fail .Tokenizer};if v.as_bool().is_none(){fail .Tokenizer}};let .Some(id)=number(row,"id") else{fail .Tokenizer};let .Some(text)=field(row,"content") else{fail .Tokenizer};let .Some(special)=row.get("special") else{fail .Tokenizer};if special.as_bool().is_none()||seen.contains(id)||!add_token(mut table,mut reverse,id,text,c.vocab,true){fail .Tokenizer};seen.insert(id,true);highest=std.num.max(highest,id)}
+    for id in c.special{if !table.contains(id){fail .Tokenizer}}
+    Tokens{kind:kind,vocab:base_count,added:added.len(),highest:highest,merges:merges}
+}
+priv fn tokenizer_config_ok(raw:[u8])->bool{
+    let .Some(doc)=json_doc(raw) else{return false};let n=doc.root()
+    if forbidden(n){return false}
+    if field(n,"tokenizer_class") is .Some(t){if t!="LlamaTokenizer"&&t!="LlamaTokenizerFast"&&t!="Qwen2Tokenizer"&&t!="Qwen2TokenizerFast"&&t!="PreTrainedTokenizerFast"{return false}}
+    true
+}
+priv fn tensor_name(name:str)->bool{
+    if name.len()==0||name.len()>512{return false}
+    for b in std.bytes.of_str(name){if !(b>=65&&b<=90)&&!(b>=97&&b<=122)&&!(b>=48&&b<=57)&&b!=46&&b!=95{return false}}
+    !name.starts_with(".")&&!name.ends_with(".")&&!name.contains("..")
+}
+priv fn quant_name(name:str)->bool{name.contains(".qweight")||name.contains(".qzeros")||name.contains(".g_idx")||name.contains(".quant_state")||name.ends_with(".absmax")||name.ends_with(".SCB")||name.ends_with(".weight_scale")||name.ends_with(".weight_scale_inv")||name.ends_with(".scales")}
+priv fn index(raw:[u8],entries:[Entry])->Index fails {Error}{
+    let .Some(doc)=json_doc(raw) else{fail .Json};let n=doc.root()
+    if !keys(n,["metadata","weight_map"]){fail .Index}
+    let .Some(md)=n.get("metadata") else{fail .Index};let .Some(total)=number(md,"total_size") else{fail .Index};if total==0{fail .Index}
+    let .Some(rows)=n.get("weight_map") else{fail .Index};if !rows.is_object()||rows.len()==0||rows.len()>MAX_TENSORS{fail .Index}
+    let names=Vec.new<str>();for e in entries{if shard_file(e.file).is_some(){names.push(e.file.clone())}}
+    let map=std.BTreeMap.new<str,str>();let used=std.BTreeMap.new<str,bool>();let it=rows.fields()
+    while it.next(rows) is .Some(f){let key=f.key_str();let .Some(shard)=f.value.as_str() else{fail .Index};if !tensor_name(key)||quant_name(key)||!names.contains(shard)||map.contains(key){fail .Index};map.insert(key,shard.clone());used.insert(shard,true)}
+    if used.len()!=names.len(){fail .Index};Index{total:total,map:move map}
+}
+// For admitted standard decoder config families, check each supplied tensor's
+// known HF role/shape. Missing roles are not invented or accepted as a complete
+// model graph; this remains a verified local import inventory only.
+priv fn role_shape(t:altra.safetensors.Tensor,c:Config)->bool{
+    let q=c.heads*c.head_dim;let kv=c.kv_heads*c.head_dim
+    if t.name=="model.embed_tokens.weight"||t.name=="lm_head.weight"{return t.shape==[c.vocab,c.hidden]}
+    if t.name=="model.norm.weight"{return t.shape==[c.hidden]}
+    if t.name=="model.rotary_emb.inv_freq"{return t.shape==[c.head_dim/2]}
+    let parts=t.name.split(".")
+    if parts.len()<5||parts[0]!="model"||parts[1]!="layers"{return false}
+    let .Some(layer):Option<u64>=try std.num.parse_u64(parts[2]) else{return false}
+    if layer>=c.layers||"${layer}"!=parts[2]{return false}
+    let prefix="model.layers.${layer}.";let role=t.name[prefix.len()..t.name.len()].clone()
+    match role{
+        "input_layernorm.weight"|"post_attention_layernorm.weight"=>t.shape==[c.hidden]
+        "self_attn.q_proj.weight"=>t.shape==[q,c.hidden]
+        "self_attn.k_proj.weight"|"self_attn.v_proj.weight"=>t.shape==[kv,c.hidden]
+        "self_attn.o_proj.weight"=>t.shape==[c.hidden,q]
+        "self_attn.q_proj.bias"=>t.shape==[q]
+        "self_attn.k_proj.bias"|"self_attn.v_proj.bias"=>t.shape==[kv]
+        "self_attn.o_proj.bias"=>t.shape==[c.hidden]
+        "self_attn.q_norm.weight"|"self_attn.k_norm.weight"=>c.family=="qwen3"&&t.shape==[c.head_dim]
+        "self_attn.rotary_emb.inv_freq"=>t.shape==[c.head_dim/2]
+        "mlp.gate_proj.weight"|"mlp.up_proj.weight"=>t.shape==[c.intermediate,c.hidden]
+        "mlp.down_proj.weight"=>t.shape==[c.hidden,c.intermediate]
+        "mlp.gate_proj.bias"|"mlp.up_proj.bias"=>t.shape==[c.intermediate]
+        "mlp.down_proj.bias"=>t.shape==[c.hidden]
+        _=>false
+    }
+}
+priv fn shard_info(path:str,s:Snapshot,c:Config)->altra.safetensors.ModelInfo needs {std.sys.Fs} fails {Error}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{fail .Identity};defer{std.sys.Fs.close_quiet(move fd)}
+    if !same_path(path,s.stat)||(try std.sys.Fs.stat_fd(fd))!=.Ok(s.stat){fail .Identity}
+    let report:Option<altra.safetensors.ModelInfo>=try altra.safetensors.inspect_fd(fd,s.stat)
+    let .Some(h)=report else{fail .Shard}
+    for t in h.tensors{if t.dtype!="F32"&&t.dtype!="F16"&&t.dtype!="BF16"{fail .Quantization};if !tensor_name(t.name)||quant_name(t.name)||t.begin==t.end||!role_shape(t,c){fail .Shard}}
+    let .Some(digest)=altra.local_artifact.digest_fd(fd,s.stat) else{fail .Identity}
+    if std.enc.hex_str(digest)!=s.entry.sha||!same_path(path,s.stat){fail .Identity}
+    h
+}
+priv fn find(entries:[Snapshot],name:str)->Option<Snapshot>{for e in entries{if e.entry.file==name{return .Some(e.clone())}};.None}
+priv fn get_json(dir:str,entries:[Snapshot],name:str)->Vec<u8> needs {std.sys.Fs} fails {Error}{
+    let .Some(s)=find(entries,name) else{fail .Manifest};let .Some(raw)=raw_verified(std.path.join(dir,name),s.stat,s.entry.sha,MAX_JSON) else{fail .Identity};raw
+}
+priv fn inspect(dir:str,manifest_path:str,manifest_sha:str,budget:u64)->str needs {std.sys.Fs} fails {Error}{
+    if budget==0||budget>std.sys.MAX_FILE_LEN||!altra.local_artifact.valid_sha(manifest_sha)||!altra.model_catalog.plain_ancestors(dir)||!altra.model_catalog.plain_ancestors(manifest_path){fail .Path}
+    let .Ok(anchor)=try std.sys.Fs.lstat(dir) else{fail .Path};if anchor.kind!=.Dir{fail .Path}
+    let .Ok(mstat)=try std.sys.Fs.lstat(manifest_path) else{fail .Path}
+    let .Some(raw)=raw_verified(manifest_path,mstat,manifest_sha,MAX_MANIFEST) else{fail .Identity}
+    let entries=parse_manifest(raw,budget)?
+    let .Ok(files)=try std.sys.Fs.list(dir) else{fail .Path};if files.len()!=entries.len(){fail .Manifest}
+    let snapshots=Vec.new<Snapshot>();let total:u64=0
+    for e in entries{
+        let path=std.path.join(dir,e.file);let .Ok(st)=try std.sys.Fs.lstat(path) else{fail .Path}
+        if st.kind!=.File||st.len!=e.bytes||!same_path(path,st){fail .Identity}
+        for old in snapshots{if st.dev==old.stat.dev&&st.inode==old.stat.inode&&st.inode_hi==old.stat.inode_hi{fail .Identity}}
+        total+=st.len;snapshots.push(Snapshot{entry:e.clone(),stat:st})
+    }
+    let c=config(get_json(dir,snapshots,"config.json")?)?;let t=tokenizer(get_json(dir,snapshots,"tokenizer.json")?,c)?
+    if find(snapshots,"tokenizer_config.json").is_some(){if !tokenizer_config_ok(get_json(dir,snapshots,"tokenizer_config.json")?){fail .Tokenizer}}
+    let ix=index(get_json(dir,snapshots,"model.safetensors.index.json")?,entries)?
+    let matched=std.BTreeMap.new<str,bool>();let payload:u64=0;let shards:u64=0
+    let tensor_json="["
+    for s in snapshots{
+        if shard_file(s.entry.file).is_none(){continue};shards+=1
+        let h=shard_info(std.path.join(dir,s.entry.file),s,c)?
+        if h.payload_bytes>ix.total-payload||h.tensors.len()>MAX_TENSORS-matched.len(){fail .Index};payload+=h.payload_bytes
+        for tensor in h.tensors{
+            if matched.contains(tensor.name)||ix.map.get_cloned(tensor.name)!=.Some(s.entry.file.clone()){fail .Index}
+            if matched.len()>0{tensor_json.push(",")};matched.insert(tensor.name.clone(),true)
+            tensor_json.push("{\"name\":${std.json.encode(tensor.name)},\"shard\":${std.json.encode(s.entry.file)},\"dtype\":${std.json.encode(tensor.dtype)},\"absolute_offset\":${h.data_offset+tensor.begin},\"bytes\":${tensor.end-tensor.begin},\"shape\":[")
+            for i in 0..tensor.shape.len(){if i>0{tensor_json.push(",")};tensor_json.push("${tensor.shape[i]}")};tensor_json.push("]}")
+            if tensor_json.len()>MAX_REPORT{fail .Budget}
+        }
+    }
+    tensor_json.push("]")
+    if matched.len()!=ix.map.len()||payload!=ix.total{fail .Index}
+    for s in snapshots{if !same_path(std.path.join(dir,s.entry.file),s.stat){fail .Changed}}
+    if !same_path(dir,anchor)||!same_path(manifest_path,mstat){fail .Changed}
+    let out="{\"schema\":1,\"status\":\"verified-local-import-inventory\",\"manifest_sha256\":\"$manifest_sha\",\"total_artifact_bytes\":$total,\"shard_count\":$shards,\"tensor_count\":${matched.len()},\"payload_bytes\":$payload,\"exact_index_match\":true,\"architecture\":${std.json.encode(c.architecture)},\"model_type\":${std.json.encode(c.family)},\"config\":{\"hidden_size\":${c.hidden},\"layers\":${c.layers},\"heads\":${c.heads},\"kv_heads\":${c.kv_heads},\"head_dim\":${c.head_dim},\"intermediate_size\":${c.intermediate},\"declared_vocab_size\":${c.vocab},\"context\":${c.context}},\"tokenizer\":{\"model_type\":${std.json.encode(t.kind)},\"vocabulary_entries\":${t.vocab},\"added_tokens\":${t.added},\"highest_token_id\":${t.highest},\"merge_count\":${t.merges}},\"artifacts\":["
+    for i in 0..entries.len(){if i>0{out.push(",")};let e=entries[i];out.push("{\"file\":${std.json.encode(e.file)},\"bytes\":${e.bytes},\"sha256\":\"${e.sha}\"}")}
+    out.push("],\"tensors\":$tensor_json,\"known_supplied_tensor_roles_shapes_verified\":true,\"architecture_graph_complete_checked\":false,\"tokenizer_execution_verified\":false,\"gguf_conversion_performed\":false,\"generation_admitted\":false,\"publisher_provenance_verified\":false,\"remote_code_executed\":false,\"network_requests\":false,\"files_modified\":false}\n")
+    out
+}
+priv fn reason(e:Error)->str{
+    match e{.Manifest=>"manifest",.Path=>"path",.Budget=>"budget",.Identity=>"identity",.Json=>"json",.Architecture=>"architecture",.Quantization=>"quantization-or-remote-code",.Tokenizer=>"tokenizer",.Index=>"index",.Shard=>"shard",.Changed=>"changed"}
+}
+pub fn run(dir:str,manifest:str,sha:str,budget:u64)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let r=try {inspect(dir,manifest,sha,budget)?} catch{
+        e=>{std.sys.Stdio.eprintln("HF local import refused: ${reason(e)}. No conversion, code execution, or bundle mutation.");return 2}
+    }
+    std.sys.Stdio.write_out(r)?;0
+}
+
+test "HF filename allowlist requires complete conventional shard identity and refuses executable paths"{
+    assert shard_file("model-00001-of-00002.safetensors").is_some()
+    assert shard_file("model-00000-of-00002.safetensors").is_none()
+    assert shard_file("../model.safetensors").is_none()
+    assert !allowed_file("model.bin")&&!allowed_file("modeling_custom.py")&&!allowed_file("../config.json")
+}

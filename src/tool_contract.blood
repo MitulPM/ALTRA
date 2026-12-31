@@ -1,0 +1,319 @@
+namespace altra.lfmtokenizer
+
+// This is an explicit, nonexecuting preparation boundary. It does not
+// advertise model-generated calls as supported until a strict runtime
+// qualification passes. No hidden tool executor, downloads or callbacks.
+priv const TOOL_QWEN_SHA:str="d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4"
+priv const TOOL_LFM_SHA:str="ea663864491de7ade391839479860ca95541f892f72665c73251fbd4643b1bef"
+priv struct Arg {name:str,kind:str}
+priv struct Tool {name:str,description:str,args:Vec<Arg>,required:Vec<str>}
+priv struct Prepared {tools:Vec<Tool>,messages:Vec<ChatMessage>,choice:str}
+priv fn identifier(s:str)->bool{
+    if s.len()==0||s.len()>64{return false}
+    for i in 0..s.len(){
+        let c=s.byte(i);if !((c>=65&&c<=90)||(c>=97&&c<=122)||c==95||(i>0&&c>=48&&c<=57)){return false}
+    }
+    true
+}
+priv fn scalar(c:std.json.Cursor)->Option<str>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Object){return .None}
+    let doc=c
+    let .Ok(.Some(f))=try std.json.Cursor.next_field(mut doc) else{return .None}
+    if (try std.json.Field.key_str(f))!=.Ok("type"){return .None}
+    let .Ok(k)=try std.json.Cursor.as_str(f.value) else{return .None}
+    if k!="integer"&&k!="string"&&k!="boolean"{return .None}
+    if !((try std.json.Cursor.next_field(mut doc)) is .Ok(.None)){return .None}
+    .Some(move k)
+}
+priv fn props(c:std.json.Cursor)->Option<Vec<Arg>>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Object){return .None}
+    let doc=c;let args=Vec.new<Arg>()
+    let names=Vec.new<str>()
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=n else{break}
+        let .Ok(k)=try std.json.Field.key_str(f) else{return .None}
+        if args.len()>=8||!identifier(k)||names.contains(k){return .None}
+        let .Some(v)=scalar(f.value) else{return .None}
+        names.push(k.clone());args.push(Arg{name:move k,kind:move v})
+    }
+    .Some(move args)
+}
+priv fn required_keys(c:std.json.Cursor)->Option<Vec<str>>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let arr=c;let out=Vec.new<str>()
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_elem(mut arr) else{return .None}
+        let .Some(i)=n else{break}
+        let .Ok(k)=try std.json.Cursor.as_str(i) else{return .None}
+        if out.len()>=8||!identifier(k)||out.contains(k){return .None}
+        out.push(move k)
+    }
+    .Some(move out)
+}
+priv fn function_schema(c:std.json.Cursor)->Option<(Vec<Arg>,Vec<str>)>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Object){return .None}
+    let doc=c;let kind=false;let extra=false;let args:Option<Vec<Arg>>=.None;let required:Option<Vec<str>>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=n else{break}
+        let k=try std.json.Field.key_str(f)
+        if k==.Ok("type")&&!kind&&(try std.json.Cursor.as_str(f.value))==.Ok("object"){kind=true}
+        else if k==.Ok("additionalProperties")&&!extra&&(try std.json.Cursor.as_bool(f.value))==.Ok(false){extra=true}
+        else if k==.Ok("properties")&&args.is_none(){let .Some(a)=props(f.value) else{return .None};args=.Some(move a)}
+        else if k==.Ok("required")&&required.is_none(){let .Some(r)=required_keys(f.value) else{return .None};required=.Some(move r)}
+        else{return .None}
+    }
+    if !kind||!extra{return .None}
+    let .Some(a)=args else{return .None};let .Some(r)=required else{return .None}
+    for key in r{let found=false;for e in a{if e.name==key{found=true}};if !found{return .None}}
+    .Some((move a,move r))
+}
+priv fn function(c:std.json.Cursor)->Option<Tool>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Object){return .None}
+    let doc=c;let name:Option<str>=.None;let desc:Option<str>=.None
+    let parameters:Option<(Vec<Arg>,Vec<str>)>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=n else{break}
+        let k=try std.json.Field.key_str(f)
+        if k==.Ok("name")&&name.is_none(){
+            let .Ok(v)=try std.json.Cursor.as_str(f.value) else{return .None}
+            if !identifier(v){return .None};name=.Some(move v)
+        }else if k==.Ok("description")&&desc.is_none(){
+            let .Ok(v)=try std.json.Cursor.as_str(f.value) else{return .None}
+            if v.len()>256||v.contains("\0"){return .None};desc=.Some(move v)
+        }else if k==.Ok("parameters")&&parameters.is_none(){parameters=function_schema(f.value);if parameters.is_none(){return .None}}
+        else{return .None}
+    }
+    let .Some(a)=name else{return .None};let .Some(d)=desc else{return .None}
+    let .Some(pair)=parameters else{return .None}
+    .Some(Tool{name:move a,description:move d,args:move pair.0,required:move pair.1})
+}
+priv fn tool(c:std.json.Cursor)->Option<Tool>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Object){return .None}
+    let doc=c;let kind=false;let fvalue:Option<Tool>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=n else{break}
+        let key=try std.json.Field.key_str(f)
+        if key==.Ok("type")&&!kind&&(try std.json.Cursor.as_str(f.value))==.Ok("function"){kind=true}
+        else if key==.Ok("function")&&fvalue.is_none(){fvalue=function(f.value);if fvalue.is_none(){return .None}}
+        else{return .None}
+    }
+    if !kind{return .None}
+    fvalue
+}
+priv fn tools(c:std.json.Cursor)->Option<Vec<Tool>>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let arr=c;let out=Vec.new<Tool>();let names=Vec.new<str>()
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_elem(mut arr) else{return .None}
+        let .Some(i)=n else{break}
+        let .Some(t)=tool(i) else{return .None}
+        if out.len()>=4||names.contains(t.name){return .None}
+        names.push(t.name.clone());out.push(move t)
+    }
+    .Some(move out)
+}
+priv fn named_choice(c:std.json.Cursor)->Option<str>{
+    if (try std.json.Cursor.kind(c))==.Ok(.Str){
+        let .Ok(v)=try std.json.Cursor.as_str(c) else{return .None}
+        if v=="none"||v=="auto"{return .Some(move v)}
+        return .None
+    }
+    if (try std.json.Cursor.kind(c))!=.Ok(.Object){return .None}
+    let doc=c;let kind=false;let name:Option<str>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=n else{break}
+        let key=try std.json.Field.key_str(f)
+        if key==.Ok("type")&&!kind&&(try std.json.Cursor.as_str(f.value))==.Ok("function"){kind=true}
+        else if key==.Ok("function")&&name.is_none(){
+            let obj=f.value
+            if (try std.json.Cursor.kind(obj))!=.Ok(.Object){return .None}
+            let .Ok(.Some(k))=try std.json.Cursor.next_field(mut obj) else{return .None}
+            if (try std.json.Field.key_str(k))!=.Ok("name")||!((try std.json.Cursor.next_field(mut obj)) is .Ok(.None)){return .None}
+            let .Ok(v)=try std.json.Cursor.as_str(k.value) else{return .None}
+            if !identifier(v){return .None}
+            name=.Some("named:${v}")
+        }else{return .None}
+    }
+    if !kind{return .None};name
+}
+priv fn parse_tool_prepare(bytes:[u8])->Option<Prepared>{
+    if bytes.len()==0||bytes.len()>8192{return .None}
+    let cursor=std.json.Cursor.new(bytes)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .None}
+    let t:Option<Vec<Tool>>=.None;let m:Option<Vec<ChatMessage>>=.None;let choice:Option<str>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=n else{break}
+        let k=try std.json.Field.key_str(f)
+        if k==.Ok("tools")&&t.is_none(){t=tools(f.value);if t.is_none(){return .None}}
+        else if k==.Ok("messages")&&m.is_none(){m=altra.http_tokens.parse_messages(f.value);if m.is_none(){return .None}}
+        else if k==.Ok("tool_choice")&&choice.is_none(){choice=named_choice(f.value);if choice.is_none(){return .None}}
+        else{return .None}
+    }
+    let .Some(ts)=t else{return .None};let .Some(ms)=m else{return .None}
+    let c=choice??"auto"
+    if c=="auto"&&ts.len()==0{return .None}
+    if c.starts_with("named:"){let found=false;for tool in ts{if tool.name==c[6..c.len()]{found=true}};if !found{return .None}}
+    .Some(Prepared{tools:move ts,messages:move ms,choice:c})
+}
+priv fn json_tool(t:Tool)->str{
+    let out="{\"type\": \"function\", \"function\": {\"name\": ${std.json.encode(t.name)}, \"description\": ${std.json.encode(t.description)}, \"parameters\": {\"type\": \"object\", \"properties\": {"
+    for i in 0..t.args.len(){if i>0{out.push(", ")};out.push("${std.json.encode(t.args[i].name)}: {\"type\": ${std.json.encode(t.args[i].kind)}}")}
+    out.push("}, \"required\": [")
+    for i in 0..t.required.len(){if i>0{out.push(", ")};out.push(std.json.encode(t.required[i]))}
+    out.push("], \"additionalProperties\": false}}}");out
+}
+priv const TOOL_PREAMBLE:str="\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+priv const TOOL_SUFFIX:str="\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>"
+priv fn render_tools(t:QwenChat,r:Prepared)->str fails {TokError}{
+    validate_qwen_chat(t,r.messages,true)?
+    for tool in r.tools{
+        reject_special_literal(t.tokenizer.inner,tool.description)?
+        if tool.description.contains("<tools>")||tool.description.contains("</tools>")||tool.description.contains("<tool_response>")||tool.description.contains("</tool_response>"){fail .UnsupportedSpecialText}
+    }
+    if r.choice=="none"{return render_qwen_chat_inner(t,r.messages,true)?}
+    let out="<|im_start|>system\n"
+    let first:u64=if r.messages[0].role==.System{1}else{0}
+    if first==1{out.push(r.messages[0].content)}else{out.push(QWEN_DEFAULT_SYSTEM)}
+    out.push(TOOL_PREAMBLE)
+    for tool in r.tools{
+        if r.choice=="auto"||r.choice[6..r.choice.len()]==tool.name{out.push("\n");out.push(json_tool(tool))}
+    }
+    out.push(TOOL_SUFFIX);out.push("<|im_end|>\n")
+    for i in first..r.messages.len(){
+        let m=r.messages[i];out.push("<|im_start|>");out.push(role_name(m.role));out.push("\n");out.push(m.content);out.push("<|im_end|>\n")
+    }
+    out.push("<|im_start|>assistant\n")
+    if out.len()>8192{fail .LimitExceeded}
+    out
+}
+priv fn tool_tokens(t:QwenChat,text:str)->Vec<u64> fails {TokError}{
+    if t.tokenizer.inner.tokens[151657]!="<tool_call>"||t.tokenizer.inner.token_types[151657]!=4||
+        t.tokenizer.inner.tokens[151658]!="</tool_call>"||t.tokenizer.inner.token_types[151658]!=4{fail .UnsupportedTemplate}
+    let delimiters=["<|im_start|>","<|im_end|>","<tool_call>","</tool_call>"]
+    let ids=[151644u64,151645,151657,151658]
+    let out=Vec.new<u64>();let at:u64=0;let pos:u64=0
+    while pos<text.len(){
+        let selected:Option<u64>=.None
+        for i in 0..delimiters.len(){let d=delimiters[i];if text[pos..text.len()].starts_with(d){selected=.Some(i);break}}
+        if selected is .Some(i){
+            if pos>at{qwen_plain_segment(t.tokenizer,mut out,text[at..pos])?}
+            out.push(ids[i]);pos+=delimiters[i].len();at=pos
+        }else{pos+=1;while pos<text.len()&&!text.is_char_boundary(pos){pos+=1}}
+    }
+    if at<text.len(){qwen_plain_segment(t.tokenizer,mut out,text[at..text.len()])?}
+    out
+}
+pub fn tool_capabilities(path:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    let sha=if altra.gguf.metadata_string(h.bytes,h.model,"tokenizer.chat_template") is .Ok(t){std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(t)))}else{""}
+    let format=if h.family==.Qwen2Experimental&&sha==TOOL_QWEN_SHA{"qwen-xml-json"}else if h.family==.Dense&&sha==TOOL_LFM_SHA{"lfm-pythonic-list"}else{"unsupported"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"family\":${std.json.encode(altra.unified.family_name(h.family))},\"template_sha256\":${if sha==""{"null"}else{std.json.encode(sha)}},\"native_template_tools_branch\":${format!="unsupported"},\"native_tool_format\":${std.json.encode(format)},\"strict_typed_prepare\":${format=="qwen-xml-json"},\"tool_generation_qualified\":false,\"tool_execution_supported\":false,\"client_execution_only\":true,\"metadata_only\":true,\"artifact_payload_verified\":false}\n")?
+    0
+}
+pub fn tool_prepare(path:str,request:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    if h.family!=.Qwen2Experimental{return 2}
+    let .Ok(t)=load_qwen_chat(h.bytes,h.model) else{return 2}
+    let fd=std.sys.Fs.open(request,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.len==0||st.len>8192{return 2}
+    let bytes=std.sys.Fs.read_exact_at(fd,0,st.len)?
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(request))!=.Ok(st){return 2}
+    let .Some(r)=parse_tool_prepare(bytes) else{std.sys.Stdio.eprintln("Tool request refused: invalid or unsupported typed tool declaration, choice, or messages.");return 2}
+    let .Ok(rendered)=try render_tools(t,r) else{return 2}
+    let .Ok(ids)=try tool_tokens(t,rendered) else{return 2}
+    if ids.len()==0||ids.len()>512{return 2}
+    let out="{\"schema\":1,\"template_sha256\":\"$TOOL_QWEN_SHA\",\"tool_choice\":${std.json.encode(r.choice)},\"rendered\":${std.json.encode(rendered)},\"prompt_tokens\":${ids.len()},\"input_ids\":["
+    for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")}
+    out.push("],\"model_payload_verified\":false,\"inference_run\":false,\"tool_generation_qualified\":false,\"tool_execution_supported\":false}\n")
+    std.sys.Stdio.write_out(out)?;0
+}
+priv fn approved_arguments(t:Tool,doc:std.json.Cursor)->bool{
+    if (try std.json.Cursor.kind(doc))!=.Ok(.Object){return false}
+    let obj=doc;let seen=Vec.new<str>()
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut obj) else{return false}
+        let .Some(f)=n else{break}
+        let .Ok(key)=try std.json.Field.key_str(f) else{return false}
+        if seen.contains(key){return false}
+        let found=false
+        for arg in t.args{
+            if arg.name==key{
+                if arg.kind=="integer"{
+                    if (try std.json.Cursor.as_i64(f.value)).is_err(){return false}
+                }else if arg.kind=="boolean"{
+                    if (try std.json.Cursor.as_bool(f.value)).is_err(){return false}
+                }else{
+                    let .Ok(v)=try std.json.Cursor.as_str(f.value) else{return false}
+                    if v.len()>1024||v.contains("\0"){return false}
+                }
+                found=true;break
+            }
+        }
+        if !found{return false};seen.push(move key)
+    }
+    for name in t.required{if !seen.contains(name){return false}}
+    true
+}
+priv fn validate_call(r:Prepared,bytes:[u8])->Option<str>{
+    if bytes.len()==0||bytes.len()>4096||r.choice=="none"{return .None}
+    let cursor=std.json.Cursor.new(bytes)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .None}
+    let name:Option<str>=.None;let args:Option<std.json.Cursor>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=n else{break}
+        let key=try std.json.Field.key_str(f)
+        if key==.Ok("name")&&name.is_none(){let .Ok(v)=try std.json.Cursor.as_str(f.value) else{return .None};name=.Some(move v)}
+        else if key==.Ok("arguments")&&args.is_none(){args=.Some(f.value)}
+        else{return .None}
+    }
+    let .Some(n)=name else{return .None};let .Some(a)=args else{return .None}
+    if r.choice.starts_with("named:")&&n!=r.choice[6..r.choice.len()]{return .None}
+    for t in r.tools{if t.name==n&&approved_arguments(t,a){return .Some(move n)}}
+    .None
+}
+pub fn tool_validate(path:str,request:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    if h.family!=.Qwen2Experimental{return 2}
+    let .Ok(t)=load_qwen_chat(h.bytes,h.model) else{return 2}
+    let fd=std.sys.Fs.open(request,.ReadNonBlockNoFollow)?
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.len==0||st.len>8192{return 2}
+    let bytes=std.sys.Fs.read_exact_at(fd,0,st.len)?
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(request))!=.Ok(st){return 2}
+    let .Some(r)=parse_tool_prepare(bytes) else{return 2}
+    if (try render_tools(t,r)).is_err(){return 2}
+    if raw.len()<4||raw.len()>128{return 2}
+    let ids=Vec.new<u64>()
+    for s in raw{let .Some(id):Option<u64>=try std.num.parse_u64(s) else{return 2};ids.push(id)}
+    if ids[0]!=151657||ids[ids.len()-2]!=151658||ids[ids.len()-1]!=151645{return 2}
+    for id in ids[1..ids.len()-2]{
+        if id==151645||!qwen_chat_output_allowed(t,id){return 2}
+    }
+    let .Ok(body)=qwen_chat_plain_decode(t,ids[1..ids.len()-2],false) else{return 2}
+    let .Some(name)=validate_call(r,body) else{
+        std.sys.Stdio.eprintln("Tool call refused: strict JSON object, declared identifier, exact allowed argument types and required fields are mandatory; no repair or execution.")
+        return 2
+    }
+    let .Ok(text)=try std.text.from_utf8_slice(body) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"validated_only\":true,\"tool_name\":${std.json.encode(name)},\"raw_call_json\":${std.json.encode(text.trim())},\"model_output_proven\":false,\"tool_generation_qualified\":false,\"tool_execution_supported\":false}\n")?
+    0
+}
+test "strict tool declaration and output: reject double braces, wrong name and properties"{
+    let request="{\"messages\":[{\"role\":\"user\",\"content\":\"Add 2 and 3\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"calculator\",\"description\":\"sum\",\"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}}}],\"tool_choice\":\"auto\"}"
+    let .Some(r)=parse_tool_prepare(std.bytes.of_str(request)) else{assert false;return}
+    assert validate_call(r,std.bytes.of_str("{\"name\":\"calculator\",\"arguments\":{\"a\":2,\"b\":3}}"))==.Some("calculator")
+    for bad in ["{{\"name\":\"calculator\",\"arguments\":{\"a\":2,\"b\":3}}}","{\"name\":\"wrong\",\"arguments\":{\"a\":2,\"b\":3}}","{\"name\":\"calculator\",\"arguments\":{\"a\":2}}","{\"name\":\"calculator\",\"arguments\":{\"a\":true,\"b\":3}}","{\"name\":\"calculator\",\"arguments\":{\"a\":2,\"b\":3,\"c\":4}}"]{assert validate_call(r,std.bytes.of_str(bad)).is_none()}
+    assert parse_tool_prepare(std.bytes.of_str(request.replace("additionalProperties\":false","additionalProperties\":true"))).is_none()
+}

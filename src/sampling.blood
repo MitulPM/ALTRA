@@ -43,7 +43,22 @@ pub fn defaults()->Config {
 }
 
 // Advanced options are explicit opt-ins. Defaults preserve v8 behavior.
+@derive(Copy,Eq)
+pub enum Filter{TopK,MinP,TopP,Typical}
+pub fn default_order()->Vec<Filter>{[.TopK,.MinP,.TopP,.Typical]}
+pub fn parse_order(raw:str)->Option<Vec<Filter>>{
+    let fields=raw.split(",")
+    if fields.len()!=4{return .None}
+    let out=Vec.new<Filter>()
+    for field in fields{
+        let f:Filter=match field{"top-k"=>.TopK,"min-p"=>.MinP,"top-p"=>.TopP,"typical"=>.Typical,_=>return .None}
+        if out.contains(f){return .None};out.push(f)
+    }
+    .Some(out)
+}
+pub fn filter_name(f:Filter)->str{match f{.TopK=>"top_k",.MinP=>"min_p",.TopP=>"top_p",.Typical=>"typical"}}
 pub struct Advanced {
+    pub order:Vec<Filter>
     pub dry_multiplier:f64
     pub dry_base:f64
     pub dry_allowed:u64
@@ -56,10 +71,12 @@ pub struct Advanced {
     pub mirostat_eta:f64
 }
 pub fn advanced_defaults()->Advanced{
-    Advanced{dry_multiplier:0.0,dry_base:1.75,dry_allowed:2,dry_window:64,dynamic_range:0.0,dynamic_exponent:1.0,
+    Advanced{order:default_order(),dry_multiplier:0.0,dry_base:1.75,dry_allowed:2,dry_window:64,dynamic_range:0.0,dynamic_exponent:1.0,
         xtc_probability:0.0,xtc_threshold:0.1,mirostat_tau:.None,mirostat_eta:0.1}
 }
 pub fn validate_advanced(a:Advanced,c:Config) fails {SamplingError}{
+    if a.order.len()!=4||!a.order.contains(.TopK)||!a.order.contains(.MinP)||!a.order.contains(.TopP)||!a.order.contains(.Typical){fail .InvalidParameter}
+    if (a.dynamic_range>0.0&&a.order[0]!=.TopK)||(c.temperature==0.0&&a.order!=default_order()){fail .InvalidParameter}
     for x in [a.dry_multiplier,a.dry_base,a.dynamic_range,a.dynamic_exponent,a.xtc_probability,a.xtc_threshold,a.mirostat_eta]{
         if !std.f64.is_finite(x){fail .NonFinite}
     }
@@ -209,7 +226,7 @@ pub fn base_distribution(logits:[f32], history:[u64], config:Config, biases:[Bia
     rows.sort_by {a,b =>
         if a.logit>b.logit {.Less} else if a.logit<b.logit {.Greater} else {a.token.cmp(b.token)}
     }
-    if config.top_k>0 && rows.len()>config.top_k {rows.truncate(config.top_k)}
+    if a.order[0]==.TopK && config.top_k>0 && rows.len()>config.top_k {rows.truncate(config.top_k)}
     let temperature=config.temperature
     if a.dynamic_range>0.0&&rows.len()>1{
         // Entropy at base temperature over the sigma/top-k support. Low
@@ -229,6 +246,7 @@ pub fn base_distribution(logits:[f32], history:[u64], config:Config, biases:[Bia
     let nonzero=Vec.with_capacity<Work>(rows.len())
     for row in rows {if row.weight>0.0 {nonzero.push(row)}}
     rows=move nonzero
+    if a.order==default_order(){
     if config.min_p>0.0 {
         let threshold=rows[0].weight*config.min_p
         let cut:u64=0
@@ -255,6 +273,35 @@ pub fn base_distribution(logits:[f32], history:[u64], config:Config, biases:[Bia
         for row in rows {cumulative+=row.weight;cut+=1;if cumulative>=config.typical_p {break}}
         rows.truncate(cut)
         normalization(mut rows)?
+    }
+    }else{
+        normalization(mut rows)?
+        for index in 0..a.order.len(){
+            let filter=a.order[index]
+            if filter==.TopK&&index==0{continue}
+            // Re-establish descending probability order before each ranked
+            // filter: typical reorders by surprise rather than probability.
+            rows.sort_by {x,y => if x.weight>y.weight{.Less}else if x.weight<y.weight{.Greater}else{x.token.cmp(y.token)}}
+            if filter==.TopK&&config.top_k>0&&rows.len()>config.top_k{
+                rows.truncate(config.top_k);normalization(mut rows)?
+            }else if filter==.MinP&&config.min_p>0.0{
+                let threshold=rows[0].weight*config.min_p;let cut:u64=0
+                for row in rows{if row.weight<threshold{break};cut+=1}
+                rows.truncate(cut);normalization(mut rows)?
+            }else if filter==.TopP&&config.top_p<1.0{
+                let cumulative:f64=0.0;let cut:u64=0
+                for row in rows{cumulative+=row.weight;cut+=1;if cumulative>=config.top_p{break}}
+                rows.truncate(cut);normalization(mut rows)?
+            }else if filter==.Typical&&config.typical_p<1.0{
+                let entropy:f64=0.0
+                for row in rows{entropy-=row.weight*std.f64.ln(row.weight)}
+                for i in 0..rows.len(){rows[i].typical=std.f64.abs(-std.f64.ln(rows[i].weight)-entropy)}
+                rows.sort_by {x,y => if x.typical<y.typical{.Less}else if x.typical>y.typical{.Greater}else{x.token.cmp(y.token)}}
+                let cumulative:f64=0.0;let cut:u64=0
+                for row in rows{cumulative+=row.weight;cut+=1;if cumulative>=config.typical_p{break}}
+                rows.truncate(cut);normalization(mut rows)?
+            }
+        }
     }
     rows.sort_by {a,b =>
         if a.weight>b.weight {.Less} else if a.weight<b.weight {.Greater} else {a.token.cmp(b.token)}

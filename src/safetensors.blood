@@ -178,13 +178,22 @@ pub fn inspect_file(path:str)->ModelInfo needs {std.sys.Fs} fails {std.sys.IoErr
     let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
     defer {std.sys.Fs.close_quiet(move fd)}
     let st=std.sys.Fs.stat_fd(fd)?
+    let result=inspect_fd(fd,st)?
+    if std.sys.Fs.lstat(path)?!=st {fail .Changed}
+    result
+}
+
+// Retained descriptor preflight for callers that subsequently authenticate
+// the exact same artifact payload without reopening a mutable pathname.
+pub fn inspect_fd(fd:std.os.Fd,st:std.sys.Stat)->ModelInfo needs {std.sys.Fs} fails {std.sys.IoError,FormatError} {
     if st.kind!=.File {fail .NotRegular}
+    if std.sys.Fs.stat_fd(fd)?!=st{fail .Changed}
     if st.len<8 {fail .ShortFile}
     let first=std.sys.Fs.read_exact_at(fd,0,8)?
     let h=header_len(first,st.len)?
     let raw=std.sys.Fs.read_exact_at(fd,0,8+h)?
     let result=parse(raw,st.len)?
-    if std.sys.Fs.stat_fd(fd)?!=st || std.sys.Fs.lstat(path)?!=st {fail .Changed}
+    if std.sys.Fs.stat_fd(fd)?!=st{fail .Changed}
     result
 }
 
