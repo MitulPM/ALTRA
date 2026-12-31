@@ -197,8 +197,8 @@ pub fn step(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token:
 }
 
 pub fn step_mode(data: [u8], header: altra.gguf.ModelHeader, mut state: State, token: u64, arithmetic: Arithmetic) -> Vec<f32> fails { ReferenceError, altra.cpu.CpuError } {
-    let trace=Vec.new<Vec<f32>>()
-    step_body(data,header,mut state,token,arithmetic,true,false,false,mut trace)?
+    let trace=Vec.new<Vec<f32>>();let graph=altra.graph_trace.create(0)
+    step_body(data,header,mut state,token,arithmetic,true,false,false,mut trace,mut graph)?
 }
 
 // Only for the exact pinned immutable TinyStories Q8 artifact whose full
@@ -207,8 +207,8 @@ pub fn step_mode(data: [u8], header: altra.gguf.ModelHeader, mut state: State, t
 // the activation validation. Other artifacts or arithmetic retain full logits.
 pub fn step_prefill_q8(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64)
     fails {ReferenceError,altra.cpu.CpuError} {
-    let trace=Vec.new<Vec<f32>>()
-    let _empty=step_body(data,header,mut state,token,.X86Q8Activation,false,false,false,mut trace)?
+    let trace=Vec.new<Vec<f32>>();let graph=altra.graph_trace.create(0)
+    let _empty=step_body(data,header,mut state,token,.X86Q8Activation,false,false,false,mut trace,mut graph)?
 }
 
 // A diagnostic-only view of the actual scalar execution, not a second
@@ -217,21 +217,24 @@ pub fn step_prefill_q8(data:[u8],header:altra.gguf.ModelHeader,mut state:State,t
 pub struct TraceStep{pub logits:Vec<f32>,pub activations:Vec<Vec<f32>>}
 pub fn step_trace_scalar(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64)->TraceStep
     fails {ReferenceError,altra.cpu.CpuError}{
-    let trace=Vec.new<Vec<f32>>()
-    let logits=step_body(data,header,mut state,token,.F32Scalar,true,true,false,mut trace)?
+    let trace=Vec.new<Vec<f32>>();let graph=altra.graph_trace.create(0)
+    let logits=step_body(data,header,mut state,token,.F32Scalar,true,true,false,mut trace,mut graph)?
     TraceStep{logits:move logits,activations:move trace}
 }
 priv fn step_body(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64,
-    arithmetic:Arithmetic,emit_logits:bool,collect:bool,activation_only:bool,mut trace:Vec<Vec<f32>>)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
+    arithmetic:Arithmetic,emit_logits:bool,collect:bool,activation_only:bool,mut trace:Vec<Vec<f32>>,mut graph:altra.graph_trace.Trace)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
     let pos = state.position
     if state.keys.len()!=state.values.len()||state.keys.len()%(6*288)!=0 {fail .UnsupportedShape}
     let capacity=state.keys.len()/(6*288)
     if bounded_state_bytes(capacity).is_none(){fail .UnsupportedShape}
     if pos>=capacity{fail .ContextFull}
+    let stamp=altra.graph_trace.begin(graph)
     let x = embed(data, header, token)?
+    altra.graph_trace.finish(mut graph,stamp,pos,6,0,9*34,0,0,288*4)
     if collect{trace.push(x.clone())}
     for layer in 0..6 {
         let prefix = "blk.${layer}"
+        stamp=altra.graph_trace.begin(graph)
         let z = norm(data, header, "${prefix}.attn_norm.weight", x)?
         let q = multiply(data, header, "${prefix}.attn_q.weight", z, 288, arithmetic)?
         let k = multiply(data, header, "${prefix}.attn_k.weight", z, 288, arithmetic)?
@@ -243,18 +246,25 @@ priv fn step_body(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:
             state.keys[offset + d] = k[d]
             state.values[offset + d] = v[d]
         }
+        altra.graph_trace.finish(mut graph,stamp,pos,layer,1,288*4+3*288*9*34,0,288*8,288*4)
+        stamp=altra.graph_trace.begin(graph)
         let a = attention(q, state.keys, state.values, layer, pos)?
         let ao = multiply(data, header, "${prefix}.attn_output.weight", a, 288, arithmetic)?
         for d in 0..288 { x[d] += ao[d] }
+        altra.graph_trace.finish(mut graph,stamp,pos,layer,2,288*9*34,(pos+1)*288*8,0,288*4)
+        stamp=altra.graph_trace.begin(graph)
         let zz = norm(data, header, "${prefix}.ffn_norm.weight", x)?
         let gate = multiply(data, header, "${prefix}.ffn_gate.weight", zz, 768, arithmetic)?
         let up = multiply(data, header, "${prefix}.ffn_up.weight", zz, 768, arithmetic)?
         for d in 0..768 { gate[d] = gate[d] / (1.0 + std.f32.exp(-gate[d])) * up[d] }
         let down = multiply(data, header, "${prefix}.ffn_down.weight", gate, 288, arithmetic)?
         for d in 0..288 { x[d] += down[d] }
+        altra.graph_trace.finish(mut graph,stamp,pos,layer,3,288*4+2*768*9*34+288*24*34,0,0,288*4)
         if collect{trace.push(x.clone())}
     }
+    stamp=altra.graph_trace.begin(graph)
     let final_x = norm(data, header, "output_norm.weight", x)?
+    altra.graph_trace.finish(mut graph,stamp,pos,6,4,288*4,0,0,288*4)
     if collect{trace.push(final_x.clone())}
     if activation_only{
         // Explicit separately admitted BLAS output head route only; the
@@ -278,16 +288,25 @@ priv fn step_body(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:
         state.position+=1
         return Vec.new<f32>()
     }
+    stamp=altra.graph_trace.begin(graph)
     let logits = multiply(data, header, "output.weight", final_x, 32000, arithmetic)?
+    altra.graph_trace.finish(mut graph,stamp,pos,6,5,32000*9*34,0,0,32000*4)
+    stamp=altra.graph_trace.begin(graph)
     // The position is the commit boundary; tentative slots are never read by
     // an earlier committed token and are overwritten on retry.
     for val in logits {
         if !std.f32.is_finite(val) { fail .NonFinite }
     }
     state.position += 1
+    altra.graph_trace.finish(mut graph,stamp,pos,6,6,0,0,0,0)
     logits
 }
 
+// Exact scalar/simd reference with a separate opt-in redacted observer.
+pub fn step_graph(data:[u8],header:altra.gguf.ModelHeader,mut state:State,id:u64,fast:bool,mut graph:altra.graph_trace.Trace)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
+    let unused=Vec.new<Vec<f32>>()
+    step_body(data,header,mut state,id,if fast{.F32Simd}else{.F32Scalar},true,false,false,mut unused,mut graph)?
+}
 pub fn greedy(logits: [f32]) -> u64 fails { ReferenceError } {
     if logits.len() == 0 { fail .UnsupportedShape }
     let best: u64 = 0

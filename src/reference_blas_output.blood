@@ -34,7 +34,8 @@ priv fn blas_open_pinned(fd:std.os.Fd)->Option<BlasHandle> needs {BlasIo}{
 }
 priv fn blas_activation(data:[u8],header:altra.gguf.ModelHeader,mut state:State,id:u64)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
     let unused=Vec.new<Vec<f32>>()
-    step_body(data,header,mut state,id,.F32Scalar,false,false,true,mut unused)?
+    let graph=altra.graph_trace.create(0)
+    step_body(data,header,mut state,id,.F32Scalar,false,false,true,mut unused,mut graph)?
 }
 priv fn blas_matrix(data:[u8],header:altra.gguf.ModelHeader)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
     let t=tensor(header,"output.weight",288,32000)?

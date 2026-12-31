@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Actual optional browser on existing exact-pinned two-model router."""
-import argparse,base64,hashlib,http.client,json,os,re,secrets,shutil,subprocess,tempfile,time
+import argparse,base64,hashlib,http.client,json,os,re,secrets,shlex,shutil,subprocess,tempfile,time
 from pathlib import Path
 from verify_catalog_lifecycle import call,TINY_SHA,QWEN_SHA
 B="/altra/v1/router/"
@@ -41,7 +41,7 @@ def run(binary,tiny,qwen,browser):
                 script=re.search(rb"<script>(.*?)</script>",html,re.S)[1]
                 assert "sha256-"+base64.b64encode(hashlib.sha256(script).digest()).decode() in h["Content-Security-Policy"]
                 assert h["X-Frame-Options"]=="DENY" and b"story.gguf" not in html and TINY_SHA.encode() not in html and QWEN_SHA.encode() not in html
-                for route in ("/ui/fit","/ui/presets","/ui/logs",B+"status"):
+                for route in ("/ui/fit","/ui/presets","/ui/logs","/ui/preset-plans",B+"status"):
                     req(route,auth=False,status=401);req(route,origin="https://evil.invalid",status=403)
                 req("/ui",auth=False,host="evil.invalid",status=400)
                 j(B+"select",{"alias":"story","sha256":QWEN_SHA},status=400,origin=base)
@@ -51,6 +51,35 @@ def run(binary,tiny,qwen,browser):
                 assert j("/ui/presets")==json.loads(call(binary,"preset-catalog"))
                 fit=j("/ui/fit");assert {(x["alias"],x["sha256"],x["status"]) for x in fit["profiles"]}=={("story",TINY_SHA,200),("assistant",QWEN_SHA,200)}
                 assert all(x["fit"]["reservation"] is False for x in fit["profiles"])
+                # Explicit preparation must not activate or load either server model.
+                before_plan=j(B+"status")
+                plan_rows=j("/ui/preset-plans")
+                assert plan_rows["schema"]==1 and plan_rows["scope"]=="standalone-owner-local-generation"
+                plans={x["preset"]:x for x in plan_rows["plans"]}
+                assert set(plans)=={"exact","quiet","battery","low-memory"}
+                for name,expected_context in (("exact",4),("quiet",128),("battery",128),("low-memory",64)):
+                    row=plans[name]
+                    assert row["alias"]=="story" and row["sha256"]==TINY_SHA and row["server_unchanged"] is True and row["execution_started"] is False
+                    assert row["fixed_graph_context_capacity"]==128
+                    assert row["requested"]=={"threads":1,"mode":"scalar","context":expected_context,"max_tokens":3}
+                    assert row["profile"]==call(binary,"config-example",name).decode()
+                assert j(B+"status")==before_plan
+                plan=plans["low-memory"]
+                # Use the exact returned profile and command, never shell-eval.
+                # The owner explicitly supplies the two local files; model source is a disposable copy.
+                profile=d/"altra-selected.profile";profile.write_text(plan["profile"])
+                sample=d/"local-model.gguf";shutil.copyfile(tiny,sample)
+                argv=shlex.split(plan["command_template"])
+                assert argv==["altra","generate","--config","./altra-selected.profile","--model","./local-model.gguf","--sha256",TINY_SHA,"--max-tokens","3","--ids","1"]
+                execution=subprocess.run([str(binary),*argv[1:]],cwd=d,capture_output=True,timeout=30)
+                assert execution.returncode==0,(execution.returncode,execution.stderr[:1500])
+                assert [int(x) for x in execution.stdout.split()]==[9038,2501,263],execution.stdout
+                state=json.loads(next(line.removeprefix("ALTRA feature-state ") for line in execution.stderr.decode().splitlines() if line.startswith("ALTRA feature-state ")))
+                assert state["requested"]["context"]==64 and state["requested"]["threads"]==1 and state["requested"]["mode"]=="scalar" and state["requested"]["explicit_digest"] is True
+                assert state["active"]["backend"]=="cpu" and state["active"]["worker_cap"]==1 and state["active"]["context_capacity"]==128
+                assert sha(sample)==TINY_SHA and j(B+"status")==before_plan
+                sample.unlink()
+
                 from playwright.sync_api import sync_playwright,expect
                 with sync_playwright() as pw:
                     b=pw.chromium.launch(executable_path=str(browser),headless=True,chromium_sandbox=True)
@@ -64,6 +93,18 @@ def run(binary,tiny,qwen,browser):
                         page.get_by_label("Local bearer token").fill(key);page.get_by_role("button",name="Connect",exact=True).click();expect(page.locator("#state")).to_have_text("unselected")
                         expect(page.get_by_label("Model to load")).to_be_enabled()
                         page.get_by_label("Preset",exact=True).select_option("low-memory");expect(page.locator("#preset-profile")).to_contain_text("context=64")
+                        page.get_by_label("Model to load").select_option("assistant")
+                        page.get_by_role("button",name="Prepare standalone run").click()
+                        expect(page.locator("#notice")).to_have_text("No qualified standalone run for this model and preset")
+                        expect(page.locator("#run-panel")).to_be_hidden()
+                        page.get_by_label("Model to load").select_option("story")
+                        page.get_by_role("button",name="Prepare standalone run").click()
+                        expect(page.locator("#run-panel")).to_be_visible()
+                        expect(page.locator("#run-settings")).to_have_text("Requested context 64 · 1 worker · scalar · fixed Tiny capacity 128")
+                        expect(page.locator("#run-command")).to_have_text(plan["command_template"])
+                        expect(page.get_by_role("button",name="Copy command template")).to_be_enabled()
+                        assert j(B+"status")["status"]=="unselected"
+
                         def choose(alias,expected):
                             page.get_by_label("Model to load").select_option(alias)
                             expect(page.locator("#choice-sha")).to_have_text(expected)
@@ -89,6 +130,7 @@ def run(binary,tiny,qwen,browser):
                         page.get_by_role("button",name="Select / load").click()
                         expect(page.locator("#notice")).to_have_text("Selection refused (HTTP 503)",timeout=60000)
                         assert j(B+"status")["selected_alias"]=="assistant"
+                        req("/ui/preset-plans",status=503)
                         expect(page.locator("#alias")).to_have_text("assistant")
                         shutil.copyfile(tiny,replacement);os.replace(replacement,source)
                         cstate=choose("story",TINY_SHA);assert cstate["load_count"]==3 and cstate["release_count"]==2
@@ -105,7 +147,7 @@ def run(binary,tiny,qwen,browser):
                 j(B+"stop",{});assert child.wait(timeout=10)==0
                 assert before=={str(x.relative_to(cat)):sha(x) for x in cat.rglob("*") if x.is_file()}
                 assert sha(tiny)==TINY_SHA and sha(qwen)==QWEN_SHA
-                return {"schema":1,"status":"passed","binary_sha256":sha(binary),"actual_sandboxed_chromium":True,"actual_browser_switch_tiny_qwen_tiny":True,"actual_native_selected_generations":[[9038,2501,263],[271,40,1079]],"actual_inactive_stale_source_refusal_preserved_resident":True,"actual_unload_and_reselect_recovery":True,"exact_csp_and_bearer_origin":True,"fixed_presets_and_redacted_native_logs":True,"no_secret_storage_or_off_origin":True,"catalog_unchanged":True,"no_physical_gpu_claim":True}
+                return {"schema":1,"status":"passed","binary_sha256":sha(binary),"actual_sandboxed_chromium":True,"actual_browser_switch_tiny_qwen_tiny":True,"actual_native_selected_generations":[[9038,2501,263],[271,40,1079]],"actual_inactive_stale_source_refusal_preserved_resident":True,"actual_unload_and_reselect_recovery":True,"exact_csp_and_bearer_origin":True,"fixed_presets_and_redacted_native_logs":True,"standalone_preset_plan_actual_cli":[9038,2501,263],"standalone_preset_context_requested":64,"server_unchanged_by_preset_plan":True,"no_secret_storage_or_off_origin":True,"catalog_unchanged":True,"no_physical_gpu_claim":True}
             finally:
                 if child.poll() is None:child.terminate();child.wait(timeout=5)
 if __name__=="__main__":

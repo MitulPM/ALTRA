@@ -1,0 +1,121 @@
+// Exact full GPTQ source conversion; no generic quantized intake or remote code.
+namespace altra.hf_import
+priv const GPTQ_TOK_SHA:str="22bfef58b74d2fa40f402ac0c8d638d9e54d12137da2e2c7e9f32a1e7534e42f"
+priv const GPTQ_TC_SHA:str="e655ea4ae4391d0d1ff98f4483206cd8f0e99dd25f79ee82d791dcea73ca2367"
+priv struct GFullRole{name:str,target:str,cols:u64,rows:u64,code:u32,kind:u8,relative:u64,bytes:u64}
+priv struct GFullPlan{header:Vec<u8>,roles:Vec<GFullRole>,payload:u64,metadata_sha:str}
+priv fn gf_roles()->Vec<GFullRole> fails {Error}{
+    let roles=Vec.new<GFullRole>();let at:u64=0
+    roles.push(GFullRole{name:"model.embed_tokens.weight",target:"token_embd.weight",cols:896,rows:151936,code:1,kind:1,relative:0,bytes:896*151936*2});at=896*151936*2
+    roles.push(GFullRole{name:"model.norm.weight",target:"output_norm.weight",cols:896,rows:1,code:0,kind:2,relative:at,bytes:896*4});at+=896*4
+    for i in 0..24{
+        for role in ["input_layernorm.weight","post_attention_layernorm.weight","self_attn.q_proj.bias","self_attn.k_proj.bias","self_attn.v_proj.bias"]{
+            let cols:u64=if role=="self_attn.k_proj.bias"||role=="self_attn.v_proj.bias"{128}else{896}
+            let to=match role{"input_layernorm.weight"=>"attn_norm.weight","post_attention_layernorm.weight"=>"ffn_norm.weight","self_attn.q_proj.bias"=>"attn_q.bias","self_attn.k_proj.bias"=>"attn_k.bias",_=>"attn_v.bias"}
+            at=aligned(at,32)?;roles.push(GFullRole{name:"model.layers.$i.$role",target:"blk.$i.$to",cols:cols,rows:1,code:0,kind:2,relative:at,bytes:cols*4});at+=cols*4
+        }
+        for role in ["self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj","mlp.gate_proj","mlp.up_proj","mlp.down_proj"]{
+            let cols:u64=if role=="mlp.down_proj"{4864}else{896}
+            let rows:u64=if role=="self_attn.k_proj"||role=="self_attn.v_proj"{128}else if role=="mlp.gate_proj"||role=="mlp.up_proj"{4864}else{896}
+            let to=match role{"self_attn.q_proj"=>"attn_q","self_attn.k_proj"=>"attn_k","self_attn.v_proj"=>"attn_v","self_attn.o_proj"=>"attn_output","mlp.gate_proj"=>"ffn_gate","mlp.up_proj"=>"ffn_up",_=>"ffn_down"}
+            let bytes=cols*rows*4;at=aligned(at,32)?;roles.push(GFullRole{name:"model.layers.$i.$role",target:"blk.$i.$to.weight",cols:cols,rows:rows,code:0,kind:3,relative:at,bytes:bytes});at+=bytes
+        }
+    }
+    roles
+}
+priv fn gf_plan(config_path:str,token_path:str,tc_path:str,budget:u64)->GFullPlan needs {std.sys.Fs} fails {Error}{
+    if budget==0||budget>2*1024*1024*1024||!gptq_config(config_path){fail .Identity}
+    let .Some(cfg)=gptq_read(config_path,GPTQ_CONFIG_SHA,1258) else{fail .Identity}
+    let .Some(tok)=gptq_read(token_path,GPTQ_TOK_SHA,7031645) else{fail .Identity}
+    let .Some(tc)=gptq_read(tc_path,GPTQ_TC_SHA,7307) else{fail .Identity}
+    let c=Config{family:"qwen2",architecture:"Qwen2ForCausalLM",hidden:896,layers:24,heads:14,kv_heads:2,head_dim:64,intermediate:4864,vocab:151936,context:32768,special:[151643u64,151645]}
+    let roles=gf_roles()?;let m="ALTRA-GPTQ-FULL-F32-v1:$GPTQ_SHA:$GPTQ_CONFIG_SHA:$GPTQ_TOK_SHA:$GPTQ_TC_SHA"
+    let msha=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(m)));let map="ALTRA-GPTQ-FULL-ROLES-v1\n"
+    for r in roles{map.push("${r.name}:${r.target}:${r.cols}:${r.rows}:${r.code}:${r.bytes}\n")}
+    let mapsha=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(map)));let meta=qwen_metadata_body(c,cfg,tok,tc,msha,mapsha,true,true)?
+    let head=std.bytes.Bytes.new();head.push_str("GGUF");head.push_u32_le(3);head.push_u64_le(roles.len());head.push_u64_le(30);head.push_bytes(meta)
+    for r in roles{string_wire(mut head,r.target);head.push_u32_le(if r.kind==2{1}else{2});head.push_u64_le(r.cols);if r.kind!=2{head.push_u64_le(r.rows)};head.push_u32_le(r.code);head.push_u64_le(r.relative)}
+    while head.len()%32!=0{head.push_byte(0)}
+    let end=roles[roles.len()-1];let payload=aligned(end.relative+end.bytes,32)?;let header=std.bytes.Bytes.into_vec(move head)
+    if roles.len()!=290||header.len()+payload>budget{fail .Budget}
+    let .Ok(h)=altra.gguf.inspect_header(header,header.len()+payload) else{fail .Architecture}
+    if h.tensor_count!=290||h.data_offset!=header.len()||altra.lfmtokenizer.load_qwen(header,h).is_err(){fail .Tokenizer}
+    if (try altra.llama_dense.preflight_verified_hf(header,h,header.len()+payload,1)).is_err(){fail .Architecture}
+    GFullPlan{header:header,roles:roles,payload:payload,metadata_sha:msha}
+}
+priv fn gf_role_bytes(fd:std.os.Fd,h:altra.safetensors.ModelInfo,r:GFullRole)->Vec<u8> needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    if r.kind==2{
+        let t=gptq_tensor(h,r.name,"F16",[r.cols])?;let raw=gptq_slice(fd,h,t)?;let b=std.bytes.Bytes.with_capacity(r.bytes)
+        for i in 0..r.cols{let bits=raw[2*i].to_u16()|(raw[2*i+1].to_u16()<<8);let .Some(v):Option<f32>=try altra.cpu.decode_f16(bits) else{fail Error.Quantization};b.push_u32_le(std.f32.to_bits(v))}
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    let name=r.name;let cols=r.cols;let rows=r.rows
+    let g=gptq_tensor(h,"$name.g_idx","I32",[cols])?;let q=gptq_tensor(h,"$name.qweight","I32",[cols/8,rows])?;let z=gptq_tensor(h,"$name.qzeros","I32",[cols/128,rows/8])?;let s=gptq_tensor(h,"$name.scales","F16",[cols/128,rows])?
+    gptq_dequant(cols,rows,gptq_slice(fd,h,g)?,gptq_slice(fd,h,q)?,gptq_slice(fd,h,z)?,gptq_slice(fd,h,s)?)?
+}
+priv fn gf_stream(src:std.os.Fd,h:altra.safetensors.ModelInfo,p:GFullPlan,fd:std.os.Fd,mut digest:std.crypto.Sha256) needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    write_bytes(fd,mut digest,p.header)?;let at:u64=0
+    for r in p.roles{
+        if std.tasks.scope_cancelled(){fail Error.Changed};zero_pad(fd,mut digest,r.relative-at)?
+        if r.kind==1{let t=gptq_tensor(h,r.name,"F16",[r.rows,r.cols])?;let off:u64=0;while off<r.bytes{let n=std.num.min(CHUNK,r.bytes-off);let b=std.sys.Fs.read_exact_at(src,h.data_offset+t.begin+off,n)?;for i in 0..b.len()/2{if b[2*i+1]&124==124{fail Error.Quantization}};write_bytes(fd,mut digest,b)?;off+=n}}
+        else{let raw=gf_role_bytes(src,h,r)?;if raw.len()!=r.bytes{fail Error.Changed};write_bytes(fd,mut digest,raw)?}
+        at=r.relative+r.bytes
+    }
+    zero_pad(fd,mut digest,p.payload-at)?
+}
+priv fn gf_verify(src:std.os.Fd,h:altra.safetensors.ModelInfo,p:GFullPlan,fd:std.os.Fd,expected:str)->bool needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    let st=std.sys.Fs.stat_fd(fd)?;if st.kind!=.File||st.len!=p.header.len()+p.payload||st.mode&63!=0||std.sys.Fs.read_exact_at(fd,0,p.header.len())?!=p.header{return false}
+    for r in p.roles{if std.tasks.scope_cancelled(){return false};let target=p.header.len()+r.relative
+        if r.kind==1{let t=gptq_tensor(h,r.name,"F16",[r.rows,r.cols])?;let off:u64=0;while off<r.bytes{let n=std.num.min(CHUNK,r.bytes-off);if std.sys.Fs.read_exact_at(fd,target+off,n)?!=std.sys.Fs.read_exact_at(src,h.data_offset+t.begin+off,n)?{return false};off+=n}}
+        else{let raw=gf_role_bytes(src,h,r)?;if raw.len()!=r.bytes||std.sys.Fs.read_exact_at(fd,target,r.bytes)?!=raw{return false}}
+    }
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{return false};std.enc.hex_str(hash)==expected
+}
+priv fn gf_convert(args:[str])->str needs {std.sys.Fs,std.sys.Process} fails {Error,std.sys.IoError}{
+    let source=args[0];let output=args[5];if args[1]!=GPTQ_SHA||!altra.model_catalog.plain_ancestors(source)||!altra.model_catalog.plain_ancestors(output)||source==output||!output.ends_with(".gguf"){fail Error.Path}
+    match (try std.sys.Fs.lstat(output)){.Ok(_)=>fail Error.Path,.Err(e)=>{if e.kind!=.NotFound{fail e}}}
+    let .Some(parent)=std.path.parent_view(output) else{fail Error.Path};let pst=std.sys.Fs.lstat(parent)?;if pst.kind!=.Dir||pst.mode&18!=0{fail Error.Path}
+    let p=gf_plan(args[2],args[3],args[4],std.num.parse_u64(args[6])??0)?;let size=p.header.len()+p.payload
+    if (altra.model_fetch.disk_available(parent)??0)<size+64*1024*1024{fail Error.Budget}
+    let src=std.sys.Fs.open(source,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move src)};let st=std.sys.Fs.stat_fd(src)?
+    if st.kind!=.File||st.len!=459383592||!same_path(source,st){fail Error.Identity}
+    let h=gptq_header(std.sys.Fs.read_exact_at(src,0,86056)?)?;let .Some(hash)=altra.local_artifact.digest_fd(src,st) else{fail Error.Identity};if std.enc.hex_str(hash)!=GPTQ_SHA{fail Error.Identity}
+    let tmp=std.sys.AtomicFile.create(output,384)?;let (tp,fd)=std.sys.AtomicFile.into_parts(move tmp);errdefer{let _:Option<()>=try std.sys.Fs.remove_os(tp)};defer{std.sys.Fs.close_quiet(move fd)}
+    let digest=std.crypto.Sha256.new();gf_stream(src,h,p,fd,mut digest)?;std.sys.Fs.sync(fd,.Stable)?;let sha=std.enc.hex_str(digest.finish())
+    let read_fd=std.sys.Fs.open_os(tp,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move read_fd)}
+    let actual=std.sys.Fs.stat_fd(fd)?;if std.sys.Fs.stat_fd(read_fd)?!=actual||!gf_verify(src,h,p,read_fd,sha)?{fail Error.Changed}
+    let .Some(after)=altra.local_artifact.digest_fd(src,st) else{fail Error.Changed};if std.enc.hex_str(after)!=GPTQ_SHA||!same_path(source,st){fail Error.Changed}
+    if gptq_read(args[2],GPTQ_CONFIG_SHA,1258).is_none()||gptq_read(args[3],GPTQ_TOK_SHA,7031645).is_none()||gptq_read(args[4],GPTQ_TC_SHA,7307).is_none(){fail Error.Changed}
+    let now=std.sys.Fs.lstat(parent)?;if now.kind!=.Dir||now.dev!=pst.dev||now.inode!=pst.inode||now.inode_hi!=pst.inode_hi||now.mode&18!=0||!altra.model_catalog.plain_ancestors(output)||std.sys.Fs.stat_os(tp)?!=actual||std.sys.Fs.stat_fd(fd)?!=actual{fail Error.Changed}
+    std.sys.Fs.link_os(tp,std.path.OsPath.from_str(output))?;std.sys.Fs.remove_os(tp)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?;sha
+}
+pub fn gptq_full_convert(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    if args.len()!=7{return 2}
+    let sha=try {gf_convert(args)?} catch{std.sys.IoError{..}=>{std.sys.Stdio.eprintln("GPTQ full conversion refused: filesystem");return 2}, e=>{std.sys.Stdio.eprintln("GPTQ full conversion refused: ${reason(e)}");return 2}}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"full-pinned-gptq-f32-tied\",\"sha256\":\"$sha\",\"tensors\":290,\"f32_projections\":168,\"f32_vectors\":121,\"f16_tied_embedding\":true,\"generation_qualified\":false}\n")?;0
+}
+priv fn gf_run_verify(args:[str],p:GFullPlan)->bool needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    let src=std.sys.Fs.open(args[0],.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move src)}
+    let st=std.sys.Fs.stat_fd(src)?;if st.kind!=.File||st.len!=459383592||!same_path(args[0],st){return false}
+    let h=gptq_header(std.sys.Fs.read_exact_at(src,0,86056)?)?;let .Some(hash)=altra.local_artifact.digest_fd(src,st) else{return false};if std.enc.hex_str(hash)!=GPTQ_SHA{return false}
+    let fd=std.sys.Fs.open(args[5],.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move fd)}
+    if !gf_verify(src,h,p,fd,args[6])?{return false}
+    let .Some(after)=altra.local_artifact.digest_fd(src,st) else{return false}
+    std.enc.hex_str(after)==GPTQ_SHA&&same_path(args[0],st)&&gptq_read(args[2],GPTQ_CONFIG_SHA,1258).is_some()&&gptq_read(args[3],GPTQ_TOK_SHA,7031645).is_some()&&gptq_read(args[4],GPTQ_TC_SHA,7307).is_some()
+}
+pub fn gptq_full_run(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if args.len()<10||args[1]!=GPTQ_SHA||!altra.local_artifact.valid_sha(args[6])||!altra.model_catalog.plain_ancestors(args[0])||!altra.model_catalog.plain_ancestors(args[5]){return 2}
+    let ctx=std.num.parse_u64(args[7])??0;let steps=std.num.parse_u64(args[8])??0
+    if ctx==0||ctx>128||steps==0||steps>16||args.len()-9>ctx||steps>ctx-(args.len()-9){return 2}
+    let ids=Vec.new<u64>();for x in args[9..args.len()]{let id=std.num.parse_u64(x)??std.u64.MAX;if id>=151936{return 2};ids.push(id)}
+    let .Ok(p)=try gf_plan(args[2],args[3],args[4],2*1024*1024*1024) else{return 2}
+    let .Some(ok):Option<bool>=try gf_run_verify(args,p) else{return 2};if !ok{return 2}
+    let size=p.header.len()+p.payload;let .Ok(h)=altra.gguf.inspect_header(p.header,size) else{return 2}
+    let fit=altra.llama_dense.preflight_verified_hf(p.header,h,size,ctx)?
+    let model=altra.session.open(args[5],size,fit.workspace_bytes)?;let prog=altra.llama_dense.compile_verified_hf(move model,ctx,args[6])?
+    let r=altra.llama_dense.start(move prog,.Scalar)?;defer{let _:Option<()>=try altra.llama_dense.runtime_close(move r)}
+    let logits=Vec.new<f32>();for id in ids{logits=altra.llama_dense.step(mut r,id)?}
+    let emitted=Vec.new<u64>();for i in 0..steps{let .Ok(n)=altra.model.greedy_argmax(logits) else{return 2};emitted.push(n);if n==151645||i+1==steps{break};logits=altra.llama_dense.step(mut r,n)?}
+    std.sys.Stdio.eprintln("ALTRA source-verified GPTQ-derived F32 native CPU scalar raw IDs. No template execution.")
+    for n in emitted{std.sys.Stdio.write_out("$n\n")?};0
+}

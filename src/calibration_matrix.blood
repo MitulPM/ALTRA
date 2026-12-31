@@ -221,3 +221,69 @@ test "matrix selection uses raw range and rejects illegal keys"{
     assert !legal(12,256,32,2,"prefill-batch4","tiled")
     assert !legal(8,288,32,2,"prefill-batch4","tiled")
 }
+
+// Explicit calibrated operator dispatch. The trusted receipt is applicable only
+// to the exact model tensor prefix, arithmetic, worker count and synthetic
+// input used for its calibration. Dates outside the current UTC hour refuse:
+// no stale receipt or extrapolation to another graph shape.
+priv fn current_hour(stamp:str,now:str)->bool{
+    stamp.len()>=20&&now.len()>=20&&stamp[0..13]==now[0..13]&&stamp<=now&&stamp.ends_with("Z")&&now.ends_with("Z")
+}
+priv fn output_hash(values:[f32])->str{
+    let h=std.crypto.Sha256.new();let b=std.bytes.Bytes.with_capacity(values.len()*4)
+    for v in values{b.push_u32_le(std.f32.to_bits(v))}
+    h.update(b.view_of());std.enc.hex_str(h.finish())
+}
+pub fn execute(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError}{
+    if args.len()!=9||!altra.local_artifact.valid_sha(args[1]){return refusal()}
+    let .Ok(fd)=try std.sys.Fs.open(args[0],.ReadNonBlockNoFollow) else{return refusal()}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return refusal()}
+    if st.kind!=.File||st.len==0||st.len>16384||st.mode&63!=0{return refusal()}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return refusal()}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(args[0]))!=.Ok(st){return refusal()}
+    let .Ok(text)=try std.bytes.to_str(raw) else{return refusal()}
+    if sha(text)!=args[1]{return refusal()}
+    let .Some(r)=parse(text) else{return refusal()}
+    let .Some(rows):Option<u64>=try std.num.parse_u64(args[4]) else{return refusal()}
+    let .Some(workers):Option<u64>=try std.num.parse_u64(args[5]) else{return refusal()}
+    let .Some(width):Option<u64>=try std.num.parse_u64(args[8]) else{return refusal()}
+    if r.key.tensor!=args[3]||r.key.rows!=rows||r.key.workers!=workers||r.key.width!=width||r.key.phase!=args[6]||r.key.mode!=args[7]||workers>std.tasks.Tasks.width()||!altra.cpu_topology.validate_policy("inherit",workers,"inherit","inherit","cpu","cpu",workers){return refusal()}
+    let before=std.time.format_rfc3339(std.sys.Clock.wall())
+    if !current_hour(r.key.stamp,before)||altra.calibration_certificate.self_digest()!=.Some(r.key.binary_sha.clone())||altra.calibration_certificate.current_identity()!=.Some(r.key.host_sha.clone())||altra.host.discover().cpu_flags_first_processor!=.Some(r.key.isa.clone()){return refusal()}
+    let model=altra.session.open(args[2],3*1024*1024*1024,16*1024*1024)?
+    defer{let _:Option<()>=try altra.session.close(move model)}
+    let .Some(d)=altra.session.digest(model) else{return refusal()}
+    if std.enc.hex_str(d)!=r.key.model_sha{return refusal()}
+    let bytes=altra.session.view_of(model);let .Ok(h)=altra.gguf.inspect(bytes) else{return refusal()}
+    if h.big_endian{return refusal()}
+    let index:Option<u64>=.None
+    for i in 0..h.tensors.len(){if h.tensors[i].name==r.key.tensor{index=.Some(i);break}}
+    let .Some(i)=index else{return refusal()}
+    let t=h.tensors[i]
+    if t.dims.len()!=2||t.dims[0]!=width||t.dims[1]<rows||t.type_code.to_u64()!=r.key.quant{return refusal()}
+    let .Some(rb)=altra.quant_formats.row_bytes(t.type_code,width) else{return refusal()}
+    if t.offset>bytes.len()||rb*rows>bytes.len()-t.offset||rb*rows>t.byte_len{return refusal()}
+    let w=bytes[t.offset..t.offset+rb*rows]
+    let count=if r.key.phase=="decode-matvec"{1u64}else{4u64}
+    let x=Vec.filled<f32>(width*count,0.0)
+    for j in 0..x.len(){x[j]=((j%17).to_f32()-8.0)/8.0}
+    let a=Vec.filled<f32>(rows*count,0.0);let b=Vec.filled<f32>(rows*count,0.0)
+    let mode=selected(r);let use_candidate=mode==r.key.mode&&mode!="scalar"
+    let ns=if use_candidate{median(r.candidate)}else{median(r.reference)}
+    let samples=if use_candidate{samples_json(r.candidate)}else{samples_json(r.reference)}
+    if !measure(r.key,w,x,mut a,false)||std.tasks.scope_cancelled(){return refusal()}
+    let start=std.perf.now_ns()
+    if !measure(r.key,w,x,mut b,use_candidate){return refusal()}
+    let elapsed=std.perf.now_ns()-start
+    if elapsed==0||!compare(r.key,a,b)||std.tasks.scope_cancelled()||!altra.session.unchanged(model)||altra.calibration_certificate.current_identity()!=.Some(r.key.host_sha.clone())||!current_hour(r.key.stamp,std.time.format_rfc3339(std.sys.Clock.wall())){return refusal()}
+    let key=key_json(r.key)
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"native-calibrated-cpu-operator-dispatch\",\"receipt_sha256\":${std.json.encode(args[1])},\"key\":$key,\"selected\":${std.json.encode(mode)},\"selected_candidate\":$use_candidate,\"cost_samples_ns\":$samples,\"cost_p50_ns\":$ns,\"actual_elapsed_ns\":$elapsed,\"output_values\":${b.len()},\"output_f32le_sha256\":${std.json.encode(output_hash(b))},\"reference_f32le_sha256\":${std.json.encode(output_hash(a))},\"fresh_bound\":\"same-observed-utc-hour\",\"confidence\":\"five-warm-pairs-observed-range-not-population-ci\",\"live_numeric_parity\":true,\"whole_graph_scheduler_consumed\":false,\"physical_gpu_claimed\":false}\n")?
+    0
+}
+test "calibrated dispatch only accepts nonfuture same-hour observations"{
+    assert current_hour("2026-01-01T00:12:10Z","2026-01-01T00:45:00Z")
+    assert !current_hour("2026-01-01T00:12:10Z","2026-01-01T01:00:00Z")
+    assert !current_hour("2026-01-01T00:46:10Z","2026-01-01T00:45:00Z")
+}

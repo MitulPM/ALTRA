@@ -26,7 +26,7 @@ def verify(binary,tiny,qwen):
     # required on this known nine-CPU cloud fixture, not inferred.
     assert len(os.sched_getaffinity(0))>=2
     cases.append((tiny,td,name,256,2,"decode-matvec","parallel",t[name]))
-    rows=[]
+    rows=[];dispatches=[]
     with tempfile.TemporaryDirectory(prefix="altra-calibration") as d:
         root=Path(d)
         derived=root/"derived-q4.gguf"
@@ -53,6 +53,20 @@ def verify(binary,tiny,qwen):
             assert result["receipt_sha256"]==hashlib.sha256(raw).hexdigest() and result["historical_samples_only"] and not result["auto_apply"]
             expected_cost=statistics.median(p["candidate_ns"] if fast else p["reference_ns"])
             assert result["cost_p50_ns"]==expected_cost
+            run=("execute-cpu-matrix",path,hashlib.sha256(raw).hexdigest(),model,tensor,n,workers,phase,mode,desc[0][0])
+            observed=json.loads(call(*run));assert observed["key"]==k and observed["receipt_sha256"]==run[2]
+            assert observed["kind"]=="native-calibrated-cpu-operator-dispatch" and observed["selected"]==expected
+            assert observed["selected_candidate"]==fast and observed["cost_samples_ns"]==p["candidate_ns" if fast else "reference_ns"]
+            assert observed["cost_p50_ns"]==expected_cost and observed["actual_elapsed_ns"]>0
+            assert observed["output_values"]==n*(4 if phase=="prefill-batch4" else 1)
+            assert observed["live_numeric_parity"] and not observed["whole_graph_scheduler_consumed"] and not observed["physical_gpu_claimed"]
+            assert len(observed["output_f32le_sha256"])==64 and len(observed["reference_f32le_sha256"])==64
+            if mode!="simd" or not fast:assert observed["output_f32le_sha256"]==observed["reference_f32le_sha256"]
+            repeat=json.loads(call(*run));assert repeat["output_f32le_sha256"]==observed["output_f32le_sha256"]
+            wrong=list(run);wrong[2]="0"*64;call(*wrong,ok=False)
+            wrong=list(run);wrong[5]=n+1;call(*wrong,ok=False)
+            dispatches.append(observed)
+
             call(*cmd,ok=False);assert path.read_bytes()==raw
             mismatched=list(check);mismatched[4]=n+1;call(*mismatched,ok=False)
             rows.append(receipt)
@@ -62,6 +76,15 @@ def verify(binary,tiny,qwen):
         first.write_text(json.dumps(receipt,separators=(",",":"))+"\n")
         c=("check-cpu-matrix",first,tiny,name,64,1,"decode-matvec","scalar",t[name][0][0])
         call(*c,ok=False);first.write_bytes(before)
+        live=("execute-cpu-matrix",first,hashlib.sha256(before).hexdigest(),tiny,name,64,1,"decode-matvec","scalar",t[name][0][0])
+        badtime=json.loads(before);badtime["payload"]["key"]["sampled_at"]="2000-01-01T00:00:00Z"
+        badtime["payload_sha256"]=hashlib.sha256(json.dumps(badtime["payload"],separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+        stale=json.dumps(badtime,separators=(",",":"),ensure_ascii=False).encode()+b"\n"
+        first.write_bytes(stale);x=list(live);x[2]=hashlib.sha256(stale).hexdigest();call(*x,ok=False);first.write_bytes(before)
+        affinity=sorted(os.sched_getaffinity(0))
+        one=subprocess.run(["taskset","-c",str(affinity[0]),str(binary),*map(str,live)],capture_output=True,timeout=60)
+        assert one.returncode==2 and not one.stdout
+
         call("check-cpu-matrix",first,qwen,name,64,1,"decode-matvec","scalar",t[name][0][0],ok=False)
         first.chmod(0o644);call(*c,ok=False);first.chmod(0o600)
         bad=root/"bad.altra-cpu-calibration.json"
@@ -69,6 +92,6 @@ def verify(binary,tiny,qwen):
         call("calibrate-cpu-matrix",tiny,td,name,64,2,"prefill-batch4","tiled",bad,ok=False);assert not bad.exists()
         call("calibrate-cpu-matrix",tiny,"0"*64,name,64,1,"decode-matvec","scalar",bad,ok=False);assert not bad.exists()
         assert digest(tiny)==td and digest(qwen)==qd
-    return dict(schema=1,binary_sha256=bd,actual_receipts=len(rows),native_kernel_samples=10*len(rows),exact_readback=True,refusal_count=2*len(rows)+6,actual_raw_receipts=rows,derived_q4_model_sha256=dh,derived_from_official_tiny=True,whole_graph_scheduler_consumed=False,physical_gpu_claimed=False)
+    return dict(schema=1,binary_sha256=bd,actual_receipts=len(rows),native_kernel_samples=10*len(rows),exact_readback=True,refusal_count=4*len(rows)+8,actual_raw_receipts=rows,actual_calibrated_operator_dispatches=dispatches,derived_q4_model_sha256=dh,derived_from_official_tiny=True,whole_graph_scheduler_consumed=False,physical_gpu_claimed=False)
 
 if __name__=="__main__":print(json.dumps(verify(*map(Path,sys.argv[1:])),indent=2))

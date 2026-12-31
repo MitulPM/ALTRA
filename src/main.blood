@@ -280,9 +280,11 @@ Usage:
   altra tiny-profile-run <model> <steps> <scalar|fast> <ids...>
   altra debug-snapshot <exact Tiny model> <SHA> <steps 1..8> <scalar|fast> <IDs 1..32>
   altra debug-replay <private snapshot JSON> <snapshot SHA> <exact Tiny model> <IDs...>
+  altra tiny-graph-profile <exact Tiny model> <SHA> <steps 1..4> <event-cap 1..512> <scalar|fast> <IDs 1..8>
   altra debug-profile <exact Tiny model> <SHA> <steps 1..8> <scalar|fast> <IDs 1..32>
   altra power-profile
   altra calibrate
+  altra execute-cpu-matrix <receipt> <trusted receipt SHA> <model> <tensor> <rows> <workers> <phase> <mode> <width>
   altra calibrate-cpu-matrix <model> <trusted SHA> <tensor> <rows> <workers> <decode-matvec|prefill-batch4> <scalar|simd|parallel|tiled|tiled-simd> <new .altra-cpu-calibration.json>
   altra check-cpu-matrix <receipt> <model> <tensor> <rows> <workers> <phase> <mode> <width>
   altra calibrate-certificate <model> <expected SHA> <new absolute .altra-calibration.json>
@@ -324,6 +326,8 @@ Usage:
   altra awq-inspect <publisher header prefix> <publisher config>
   altra awq-sample <header prefix> <config> <packed range> <scale range> <new partial.gguf>
   altra awq-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
+  altra gptq-run-ids <official safetensors> <trusted SHA> <config> <tokenizer> <tokenizer config> <derived GGUF> <derived SHA> <context> <steps> <IDs...>
+  altra gptq-convert-full <official safetensors> <trusted SHA> <config> <tokenizer> <tokenizer config> <new GGUF> <output cap>
   altra gptq-inspect <publisher header prefix> <publisher config>
   altra gptq-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
   altra gptq-sample <header prefix> <config> <packed range> <scale range> <new partial.gguf>
@@ -375,6 +379,8 @@ Usage:
   altra run <TinyStories Q8_0.gguf> <steps> <prompt>
   altra run-ids-fast <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra tiny-blas-output <pinned Tiny model> <model SHA> <system BLAS SHA> <ram-cap-bytes> <steps> <ids|audit> <IDs...>
+  altra tiny-accelerate-info
+  altra tiny-accelerate-output <pinned Tiny model> <model SHA> <Apple image UUID> <OS build> <ram-cap-bytes> <steps> <ids|audit> <IDs...>
   altra run-ids-q8a <TinyStories Q8_0.gguf> <steps> <prompt IDs...> (x86-style Q8 activation rounding)
   altra run-fast <TinyStories Q8_0.gguf> <steps> <prompt>
   altra run-auto <TinyStories Q8_0.gguf> <steps> <prompt>
@@ -1282,6 +1288,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             std.sys.Stdio.write_out(altra.storage.format_profile(profile))?
             return 0
         }
+        if args[0]=="tiny-graph-profile"&&args.len()>=7{
+            return altra.debug_snapshot.graph_profile(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5],args[6..args.len()])?
+        }
         if (args[0]=="debug-snapshot"||args[0]=="debug-profile")&&args.len()>=6{
             let code=altra.debug_snapshot.run(args[1],args[2],std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],args[0]=="debug-profile")?
             if code!=0{std.sys.Stdio.eprintln("Debug capture refused. Use the exact pinned Tiny artifact, bounded IDs/steps, scalar or fast mode, and qualified hardware identity.")}
@@ -1359,6 +1368,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="pressure-run"{return altra.tune.pressure_run(args[1..args.len()])?}
         if args[0]=="tune-memory-plan"||args[0]=="tune-memory-run"||args[0]=="tune-memory-compare"||args[0]=="tune-memory-apply"||args[0]=="tune-memory-rollback"{return altra.tune.memory_run(args[0],args[1..args.len()])?}
         if args[0]=="tune-plan"||args[0]=="tune-run"||args[0]=="tune-compare"||args[0]=="tune-apply"||args[0]=="tune-rollback"{return altra.tune.run(args[0],args[1..args.len()])?}
+        if args[0]=="execute-cpu-matrix"{return altra.calibration_matrix.execute(args[1..args.len()])?}
         if args[0]=="calibrate-cpu-matrix"{return altra.calibration_matrix.create(args[1..args.len()])?}
         if args[0]=="check-cpu-matrix"{return altra.calibration_matrix.check(args[1..args.len()])?}
         if args[0]=="calibrate-certificate"&&args.len()==4{return altra.calibration_certificate.create(args[1],args[2],args[3])?}
@@ -1469,6 +1479,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="awq-inspect"{return altra.hf_import.awq_inspect(args[1..args.len()])?}
         if args[0]=="awq-sample"{return altra.hf_import.awq_sample(args[1..args.len()])?}
         if args[0]=="awq-project"{return altra.hf_import.awq_project(args[1..args.len()])?}
+        if args[0]=="gptq-run-ids"{return altra.hf_import.gptq_full_run(args[1..args.len()])?}
+        if args[0]=="gptq-convert-full"{return altra.hf_import.gptq_full_convert(args[1..args.len()])?}
         if args[0]=="gptq-inspect"{return altra.hf_import.gptq_inspect(args[1..args.len()])?}
         if args[0]=="gptq-project"{return altra.hf_import.gptq_project(args[1..args.len()])?}
         if args[0]=="gptq-sample"{return altra.hf_import.gptq_sample(args[1..args.len()])?}
@@ -1491,6 +1503,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return provide {altra.session.Seals,std.os.Libc}{sealed_reference_run(args[1],args[2],std.num.parse_u64(args[3])??0,args[4..args.len()])?}
         }
         if args[0]=="tiny-blas-output"{provide {altra.reference.BlasIo}{return altra.reference.blas_run(args[1..args.len()])?}}
+        if args[0]=="tiny-accelerate-info"&&args.len()==1{provide {altra.reference.AccelerateIo}{return altra.reference.accelerate_info()?}}
+        if args[0]=="tiny-accelerate-output"{provide {altra.reference.AccelerateIo}{return altra.reference.accelerate_run(args[1..args.len()])?}}
         if (args[0] == "run-ids" || args[0] == "run-ids-fast" || args[0] == "run-ids-q8a") && args.len() >= 4 {
             let steps = std.num.parse_u64(args[2]) ?? 0
             let mode: altra.reference.Arithmetic = if args[0] == "run-ids-q8a" { .X86Q8Activation } else if args[0] == "run-ids-fast" { .F32Simd } else { .F32Scalar }

@@ -1,0 +1,71 @@
+namespace altra.graph_trace
+
+// Synchronous CPU serial graph observation only. Node boundaries are actual
+// operator groups. Gaps include observer/host scheduling and are not labelled
+// as device time or inferred queue waits.
+@derive(Copy)
+pub struct Record{
+    pub seq:u64
+    pub step:u64
+    pub layer:u64
+    pub stage:u64
+    pub start_ns:u64
+    pub end_ns:u64
+    pub preceding_gap_ns:u64
+    pub weight_bytes:u64
+    pub kv_read_bytes:u64
+    pub kv_write_bytes:u64
+    pub output_payload_bytes:u64
+}
+pub struct Trace{
+    pub cap:u64
+    pub records:Vec<Record>
+    pub observed:u64
+    pub dropped:u64
+    origin:u64
+    pub prior_end:u64
+    pub compute_ns:u64
+    pub gap_ns:u64
+}
+pub fn create(cap:u64)->Trace {
+    let n=std.num.min(cap,512)
+    Trace{cap:n,records:Vec.with_capacity<Record>(n),observed:0,dropped:0,origin:0,prior_end:0,compute_ns:0,gap_ns:0}
+}
+pub fn begin(t:Trace)->u64{
+    if t.cap==0{return 0}
+    std.perf.now_ns()
+}
+pub fn finish(mut t:Trace,start:u64,step:u64,layer:u64,stage:u64,weight:u64,read:u64,write:u64,out:u64){
+    if t.cap==0{return}
+    let end=std.perf.now_ns()
+    if t.observed==0{t.origin=start;t.prior_end=start}
+    let a=start-t.origin;let b=end-t.origin;let gap=start-t.prior_end
+    let rec=Record{seq:t.observed,step:step,layer:layer,stage:stage,start_ns:a,end_ns:b,preceding_gap_ns:gap,weight_bytes:weight,kv_read_bytes:read,kv_write_bytes:write,output_payload_bytes:out}
+    t.observed+=1;t.prior_end=end;t.compute_ns+=end-start;t.gap_ns+=gap
+    if t.records.len()<t.cap{t.records.push(rec)}else{t.dropped+=1}
+}
+pub fn stage_name(stage:u64)->str{
+    match stage{0=>"embedding",1=>"attention-norm-qkv-rope-kv-write",2=>"attention-output-residual",3=>"feedforward-norm-projections-activation-residual",4=>"final-norm",5=>"output-projection",6=>"state-commit",7=>"greedy-select",_=>"unknown"}
+}
+pub fn json(t:Trace,prefill:u64)->str{
+    let out="{\"event_cap\":${t.cap},\"observed_events\":${t.observed},\"dropped_events\":${t.dropped},\"complete_path\":${t.dropped==0},\"observed_compute_ns\":${t.compute_ns},\"observed_preceding_gaps_ns\":${t.gap_ns},\"observed_span_ns\":${t.compute_ns+t.gap_ns},\"records\":["
+    for r in t.records{
+        if r.seq>0{out.push(",")}
+        out.push("{\"seq\":${r.seq},\"depends_on\":${if r.seq==0{"null"}else{"${r.seq-1}"}},\"step\":${r.step},\"layer\":${if r.layer==6{"null"}else{"${r.layer}"}},\"stage\":${std.json.encode(stage_name(r.stage))},\"phase\":${std.json.encode(if r.stage==7||r.step>=prefill{"decode"}else{"prefill"})},\"placement\":\"cpu\",\"start_ns\":${r.start_ns},\"end_ns\":${r.end_ns},\"preceding_gap_ns\":${r.preceding_gap_ns},\"queue_wait_ns\":null,\"device_transfer_bytes\":0,\"logical_packed_weight_bytes\":${r.weight_bytes},\"logical_kv_read_bytes\":${r.kv_read_bytes},\"logical_kv_write_bytes\":${r.kv_write_bytes},\"output_payload_bytes\":${r.output_payload_bytes},\"node_peak_scratch_bytes\":null}")
+    }
+    out.push("]}");out
+}
+
+test "serial redacted observer bounded records and exact elapsed decomposition" {
+    let t=create(2)
+    for i in 0..3{
+        let stamp=begin(t);finish(mut t,stamp,i,6,0,306,0,0,1152)
+    }
+    assert t.observed==3&&t.records.len()==2&&t.dropped==1
+    assert t.records[0].start_ns==0&&t.records[1].seq==1
+    assert t.records[1].start_ns>=t.records[0].end_ns
+    assert t.records[1].preceding_gap_ns==t.records[1].start_ns-t.records[0].end_ns
+    assert json(t,1).contains("\"complete_path\":false")
+    let off=create(0);finish(mut off,begin(off),0,6,0,0,0,0,0)
+    assert off.observed==0
+}

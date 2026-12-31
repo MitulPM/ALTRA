@@ -1,17 +1,17 @@
 # Frozen v8 independent acceptance gap audit
 
-Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. S47-final independent matched-serial raw reference evidence advances S04-AC03 and S14-AC01 within the frozen selected CPU architecture scope; the distinct batch32 quality gate remains held. Actual S64 full official MoE prediction on/off matched every committed route and raw F32 state/logit, with verified ready cache consumption, advancing S12-AC01 in admitted native CPU scope. Actual S67 pinned MoE saturation and precedence with mandatory reserve, cancelled and expired speculative work, exact consumer identity and eventual speculative service advances S12-AC03. S69 exact ordinary stochastic-law model tests and explicit unsupported combinations advance S15-AC02 within frozen CPU scope. This is not a fresh target-laptop or all-criteria rerun.
+Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. S47-final independent matched-serial raw reference evidence advances S04-AC03 and S14-AC01 within the frozen selected CPU architecture scope; the distinct batch32 quality gate remains held. Actual S64 full official MoE prediction on/off matched every committed route and raw F32 state/logit, with verified ready cache consumption, advancing S12-AC01 in admitted native CPU scope. Actual S67 pinned MoE saturation and precedence with mandatory reserve, cancelled and expired speculative work, exact consumer identity and eventual speculative service advances S12-AC03. S69 exact ordinary stochastic-law model tests and explicit unsupported combinations advance S15-AC02 within frozen CPU scope. Actual S69 archived native MoE routes, separate calibration and held-out bounded native capacity replay advance S11-AC04 with independently checked all baselines/oracle. S70 actual Tiny scalar/fast critical path, independent byte/stall reconstruction, cap and paired profiling timings advance S08-AC06. This is not a fresh target-laptop or all-criteria rerun.
 
 A = documentary evidence supports the criterion as written within the frozen selected-model scope; P = partial or missing complete proof; X = actual hardware/target witness required (may also involve unfinished source); Q = explicit failed/held quality gate. A is a provisional audit determination, not a rerun on this commit, target laptop certification, or addition to the separate 180 ledger.
 
 | Status | Count |
 |---|---:|
-| A: Documentary qualified scoped criterion | 56 |
-| P: Partial / combined evidence missing | 23 |
+| A: Documentary qualified scoped criterion | 58 |
+| P: Partial / combined evidence missing | 21 |
 | X: External target-hardware qualification required | 30 |
 | Q: Numerical/quality gate held | 3 |
 
-**56/112 documentary scoped criteria, 56 held; no claim that the v8 product is 100% accepted.**
+**58/112 documentary scoped criteria, 54 held; no claim that the v8 product is 100% accepted.**
 
 | Spec | A | P | X | Q |
 |---|---:|---:|---:|---:|
@@ -22,10 +22,10 @@ A = documentary evidence supports the criterion as written within the frozen sel
 | 05 | 2 | 1 | 3 | 0 |
 | 06 | 4 | 1 | 0 | 1 |
 | 07 | 0 | 0 | 6 | 0 |
-| 08 | 2 | 3 | 1 | 0 |
+| 08 | 3 | 2 | 1 | 0 |
 | 09 | 1 | 1 | 3 | 0 |
 | 10 | 1 | 1 | 3 | 0 |
-| 11 | 2 | 3 | 1 | 0 |
+| 11 | 3 | 2 | 1 | 0 |
 | 12 | 2 | 2 | 2 | 0 |
 | 13 | 4 | 1 | 1 | 0 |
 | 14 | 4 | 1 | 1 | 1 |
@@ -87,7 +87,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S08-AC03 | X | DESKTOP-OPENCL | No real qualified GPU fence and numerical gate. |
 | S08-AC04 | P | CHECKPOINTS; CPU-RESOURCE-REFUSAL; sprint-06-cancel.json | CPU transaction/retry/recovery proven; integrated GPU fallback/device failure not verified. |
 | S08-AC05 | P | PREFILL-OPT-WITNESS; NEGATIVE-RESULTS | Optional capture absent/refused; measured cloud fused/prefill evidence, repeatable whole-token fusion benefit/disable decision not complete for enabled methods. |
-| S08-AC06 | P | sprint-23 redacted trace in SPRINT-17; NATIVE-BENCHMARK | Actual redacted CPU trace and timings; bounded profiling overhead/critical path reconstruction full evidence pending. |
+| S08-AC06 | A | docs/evidence/graph-critical-s70.json | Four actual complete Tiny scalar/fast serial critical paths113 nodes each, independent operator and measured gap reconstruction; exact logical packed/KV bytes, mapped/reserved/RSS and observer cap, two truncated cap4 paths with explicit drops, eight refusals, paired tracing times and exact state/logits/IDs across12 runs. No private prompt/output/digest, opaque queue/scratch unknown and physical GPU trace separately held. |
 | S09-AC01 | X | DESKTOP-OPENCL; QUALIFICATION-MATRIX | CPU path exists, actual physical GPU/offload template qualification absent. |
 | S09-AC02 | A | MOE-RESIDENT-WITNESS; evidence/sprint-05.md; sprint-13-moe-five-pair.json | Selected actual sublayer all 2048 outputs plus actual full CPU model and mixed route fixture; no GPU numeric qualification implied. |
 | S09-AC03 | X | DESKTOP-OPENCL; QUALIFICATION-MATRIX | No actual laptop concurrent CPU/GPU contention timeline. |
@@ -101,7 +101,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S11-AC01 | A | MOE-RESIDENT-WITNESS; C03-R6; evidence/sprint-05.md | Actual selected ranges/full CPU MoE, exact route/cache cold/hot contract; real GPU cache separate. |
 | S11-AC02 | P | MOE-RESIDENT-WITNESS; CPU-RESOURCE-REFUSAL | CPU lease/cache accounting tests, actual in-flight physical device eviction/fence lifecycle not covered. |
 | S11-AC03 | A | CPU-RESOURCE-REFUSAL; evidence/sprint-05.md | Synthetic pressure specifically permitted; bounded refusal and ordinary CPU memory guard. |
-| S11-AC04 | P | replay_cli.blood; QUALIFICATION-MATRIX | Capacity-matched replay implementation; independently retained calibration/evaluation provenance and all baseline trace receipts needed. |
+| S11-AC04 | A | docs/evidence/moe-cache-replay-s69.json; docs/expansion/MOE-ACTUAL-ROUTE-REPLAY.md | Actual independent S61 calibration route and later S67 48 ordered gate-plane demand events from 12 positions, two exact matched capacities; five native baseline policies and exhaustive oracle, 480 independent prefix comparisons and 96 oracle checks. Fixed measured representative modeled costs without evaluation fitting. Scoped bounded route replay, not whole-model or physical runtime speed. |
 | S11-AC05 | X | QUALIFICATION-MATRIX; MOE-RESIDENT-WITNESS | No actual supported laptop comparison latency/memory/quality. |
 | S11-AC06 | P | MOE-RESIDENT-WITNESS; CHECKPOINTS | Explicit policy/off and CPU failure tests; real failed migration with fence/rollover remains separate. |
 | S12-AC01 | A | evidence/moe-prediction-role-s64-hosted.json | Actual full official pinned MoE CPU graph prediction off/on, 16 per-position records and88 routed IDs each identical, exact raw F32 hidden/observed logits digests and8 emitted IDs, 467 ready cache reads and1,821,016,064 bytes hash-verified before consumer return,149 completed/142 cancelled transfers, source verified. Scoped admitted native CPU graph, no physical GPU, speed or broader workload claim. |

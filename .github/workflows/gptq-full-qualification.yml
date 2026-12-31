@@ -1,0 +1,82 @@
+name: Exact publisher Qwen GPTQ full conversion and raw CPU reference
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/gptq-full-qualification.yml
+      - src/hf_gptq_full.blood
+      - src/hf_qwen_metadata.blood
+      - src/hf_import.blood
+      - src/safetensors.blood
+      - src/llama_dense*.blood
+      - tests/verify_gptq_full.py
+      - tests/verify_dense_reference_score.py
+      - tests/verify_gguf_defensive_admission.py
+permissions:
+  contents: read
+concurrency:
+  group: gptq-full-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  full-official-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned BLOOD compiler and native candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          tool="$RUNNER_TEMP/altra-blood"
+          mkdir "$tool"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$tool"
+          "$tool/blood" check
+          "$tool/blood" build --release -o "$RUNNER_TEMP/altra"
+      - name: Official author checkpoint and exact immutable metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/qwen-source"
+          mkdir -m 700 "$bundle"
+          while read -r file size sha url; do
+            curl --fail --location --proto '=https' --tlsv1.2 --retry 3 "$url" -o "$bundle/$file"
+            test "$(stat -c %s "$bundle/$file")" = "$size"
+            echo "$sha  $bundle/$file" | sha256sum -c -
+          done <<'FILES'
+          config.json 1258 91e75496c27fe4281b892ef56467a7153b1e7c285651081466ff1e3c8fa431a5 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/config.json
+          tokenizer.json 7031645 22bfef58b74d2fa40f402ac0c8d638d9e54d12137da2e2c7e9f32a1e7534e42f https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/tokenizer.json
+          tokenizer_config.json 7307 e655ea4ae4391d0d1ff98f4483206cd8f0e99dd25f79ee82d791dcea73ca2367 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/tokenizer_config.json
+          model.safetensors 459383592 44a35e86a46fe9735e3d8bc85a3c015a6d5d51dbf9917f907b18593dbe8bac3a https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4/resolve/c1da1a1c02295e216f275064b3df494628284359/model.safetensors
+          FILES
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz' -o "$RUNNER_TEMP/llama.tar.gz"
+          echo "20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83  $RUNNER_TEMP/llama.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/comparator"
+          tar -xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/comparator"
+      - name: Native private conversion, independent full payload and strict reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          server=$(find "$RUNNER_TEMP/comparator" -type f -name llama-server -print -quit)
+          test -x "$server"
+          python3.12 -m venv "$RUNNER_TEMP/oracle"
+          "$RUNNER_TEMP/oracle/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/reference-oracle-requirements.lock
+          "$RUNNER_TEMP/oracle/bin/python" tests/verify_gptq_full.py --bin "$RUNNER_TEMP/altra" --bundle "$RUNNER_TEMP/qwen-source" --server "$server" --output "$RUNNER_TEMP/gptq-full.json"
+      - name: Retain exact outcome, including held comparison
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gptq-full-receipt
+          path: ${{ runner.temp }}/gptq-full.json
+          if-no-files-found: ignore

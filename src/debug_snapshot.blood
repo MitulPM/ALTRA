@@ -220,3 +220,64 @@ test "debug state fingerprint distinguishes actual position and hardware observa
     assert absent.contains("\"executed_gpu_ops\":0")&&unknown.contains("\"executed_gpu_ops\":0")
     assert tokens(["1","31999"]).is_some()&&tokens(["32000"]).is_none()
 }
+
+priv struct GraphExecution{
+    trace:altra.graph_trace.Trace
+    elapsed:u64
+    state_sha:str
+    logit_sha:str
+    output_sha:str
+    position:u64
+    emitted:u64
+    kv_payload:u64
+}
+priv fn graph_once(bytes:[u8],h:altra.gguf.ModelHeader,ids:[u64],steps:u64,fast:bool,cap:u64)->GraphExecution
+    fails {altra.reference.ReferenceError,altra.cpu.CpuError}{
+    let state=altra.reference.state_new();let graph=altra.graph_trace.create(cap);let logits=Vec.new<f32>();let emitted=Vec.new<u64>()
+    let started=std.perf.now_ns()
+    for id in ids{logits=altra.reference.step_graph(bytes,h,mut state,id,fast,mut graph)?}
+    for i in 0..steps{
+        let stamp=altra.graph_trace.begin(graph)
+        let next=altra.reference.greedy(logits)?
+        emitted.push(next)
+        altra.graph_trace.finish(mut graph,stamp,state.position-1,6,7,0,0,0,8)
+        if next==2||i+1==steps{break}
+        logits=altra.reference.step_graph(bytes,h,mut state,next,fast,mut graph)?
+    }
+    let elapsed=std.perf.now_ns()-started
+    GraphExecution{trace:move graph,elapsed:elapsed,state_sha:state_hash(state),logit_sha:float_hash(logits,"ALTRA-TINY-LOGITS-F32-LE-V1"),output_sha:id_hash(emitted,"ALTRA-TINY-OUTPUT-IDS-U64-LE-V1"),position:state.position,emitted:emitted.len(),kv_payload:(state.keys.len()+state.values.len())*4}
+}
+priv fn graph_equal(a:GraphExecution,b:GraphExecution)->bool{
+    a.state_sha==b.state_sha&&a.logit_sha==b.logit_sha&&a.output_sha==b.output_sha&&a.position==b.position&&a.emitted==b.emitted&&a.kv_payload==b.kv_payload
+}
+pub fn graph_profile(path:str,expected:str,steps:u64,cap:u64,mode:str,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    if expected!=MODEL_SHA||!mode_ok(mode)||steps==0||steps>4||cap==0||cap>512{return 2}
+    let .Some(ids)=tokens(raw) else{return 2}
+    if ids.len()>8{return 2}
+    let .Some(binary)=altra.calibration_certificate.self_digest() else{return 2}
+    let .Some(hardware)=altra.calibration_certificate.current_identity() else{return 2}
+    // Existing exact Tiny memory admission plus explicit 128KiB observer
+    // reservation, sufficient for two 512x88-byte retained record arrays.
+    let m=altra.session.open(path,64*1024*1024,16*1024*1024+128*1024)?
+    defer{let _:Option<()>=try altra.session.close(move m)}
+    let .Some(digest)=altra.session.digest(m) else{return 2}
+    if std.enc.hex_str(digest)!=expected{return 2}
+    let data=altra.session.view_of(m);let .Ok(h)=altra.gguf.inspect(data) else{return 2}
+    altra.reference.validate_model(data,h)?
+    let fast=mode=="fast"
+    // ABBA paired runs on the same admitted read-only artifact. All state
+    // hashes are computed outside measured compute and never serialized.
+    let plain1=graph_once(data,h,ids,steps,fast,0)?
+    let traced1=graph_once(data,h,ids,steps,fast,cap)?
+    let traced2=graph_once(data,h,ids,steps,fast,cap)?
+    let plain2=graph_once(data,h,ids,steps,fast,0)?
+    if !graph_equal(plain1,traced1)||!graph_equal(plain1,traced2)||!graph_equal(plain1,plain2)||!altra.session.unchanged(m)||altra.calibration_certificate.current_identity()!=.Some(hardware.clone()){return 2}
+    let acc=altra.session.accounting(m)?
+    let memory=altra.telemetry.memory()
+    let plain=plain1.elapsed+plain2.elapsed;let traced=traced1.elapsed+traced2.elapsed
+    let out="{\"schema\":1,\"kind\":\"tiny-executed-serial-graph-profile\",\"plan_id\":\"tiny-reference-serial-v1\",\"model_sha256\":${std.json.encode(expected)},\"binary_sha256\":${std.json.encode(binary)},\"observed_hardware_sha256\":${std.json.encode(hardware)},\"mode\":${std.json.encode(mode)},\"placement\":\"cpu\",\"workers\":1,\"trace_clock\":\"monotonic-host-nanoseconds\",\"dependency_policy\":\"actual-synchronous-serial-order\",\"gap_definition\":\"unattributed-host-time-between-completed-and-next-started-node\",\"node_scope\":\"actual-operator-groups-not-kernel-launch-trace\",\"physical_gpu_qualified\":false,\"private_values_logged\":false,\"prompt_or_output_fingerprint_logged\":false,\"actual_state_logits_and_output_equal_all_passes\":true,\"prefill_count\":${ids.len()},\"committed_output_count\":${plain1.emitted},\"executed_model_steps\":${plain1.position},\"baseline_compute_ns\":[${plain1.elapsed},${plain2.elapsed}],\"traced_compute_ns\":[${traced1.elapsed},${traced2.elapsed}],\"observed_traced_slower\":${traced>plain},\"observed_extra_compute_ns\":${if traced>plain{traced-plain}else{0}},\"paired_pass_order\":\"ABBA\",\"traces\":[${altra.graph_trace.json(traced1.trace,ids.len())},${altra.graph_trace.json(traced2.trace,ids.len())}],\"memory\":{\"mapped_bytes\":${acc.mapped_bytes},\"workspace_reserved_bytes\":${acc.workspace_reserved},\"observer_reserved_bytes\":131072,\"actual_allocated_kv_payload_bytes\":${plain1.kv_payload},\"record_wire_fields_payload_upper_bound_bytes\":${cap*11*8*2},\"actual_process_rss_bytes\":${optional(memory.rss_bytes)},\"actual_process_peak_rss_bytes\":${optional(memory.peak_rss_bytes)},\"node_peak_scratch_bytes\":null},\"device_transfer_bytes\":0,\"measured_overhead_not_ceiling_guarantee\":true}\n"
+    std.sys.Stdio.write_out(out)?
+    0
+}

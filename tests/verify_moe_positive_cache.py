@@ -146,16 +146,16 @@ def main():
             records=movement[i*2:i*2+2]
             assert [x["pair"] for x in records]==[i,i]
             assert [x["requested_read_ahead"] for x in records]==[bool(i%2),not bool(i%2)]
-            a=next(x for x in records if not x["requested_read_ahead"]);b=next(x for x in records if x["requested_read_ahead"])
-            assert a["actual_read_bytes"]==b["actual_read_bytes"]>0
-            assert a["wasted_read_bytes"]==b["wasted_read_bytes"]==0
-            assert a["exact_foreground_and_demand"] is b["exact_foreground_and_demand"] is True
-            assert a["packed_buffer_count"]==1 and b["packed_buffer_count"]==2
-            assert a["packed_buffer_bytes"]*2==b["packed_buffer_bytes"]==a["actual_read_bytes"]
-            assert not a["actual_worker_joined"] and a["worker_claim_bytes"]==a["actual_interval_overlap_ns"]==0
-            assert a["elapsed_ns"]>0 and b["elapsed_ns"]>0
+            direct_record=next(x for x in records if not x["requested_read_ahead"]);b=next(x for x in records if x["requested_read_ahead"])
+            assert direct_record["actual_read_bytes"]==b["actual_read_bytes"]>0
+            assert direct_record["wasted_read_bytes"]==b["wasted_read_bytes"]==0
+            assert direct_record["exact_foreground_and_demand"] is b["exact_foreground_and_demand"] is True
+            assert direct_record["packed_buffer_count"]==1 and b["packed_buffer_count"]==2
+            assert direct_record["packed_buffer_bytes"]*2==b["packed_buffer_bytes"]==direct_record["actual_read_bytes"]
+            assert not direct_record["actual_worker_joined"] and direct_record["worker_claim_bytes"]==direct_record["actual_interval_overlap_ns"]==0
+            assert direct_record["elapsed_ns"]>0 and b["elapsed_ns"]>0
             if b["actual_worker_joined"]:assert b["worker_claim_bytes"]==9*1024**2
-            direct.append(a);ahead.append(b)
+            direct.append(direct_record);ahead.append(b)
         dm=statistics.median(x["elapsed_ns"] for x in direct);am=statistics.median(x["elapsed_ns"] for x in ahead)
         wins=sum(b["elapsed_ns"]<a["elapsed_ns"] for a,b in zip(direct,ahead))
         # Conservative declared rule: at least 5% median reduction, >=4/5

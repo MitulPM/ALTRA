@@ -66,6 +66,14 @@ old_manifest=$(nix-store --query --references "$old_env" | grep -E '^/nix/store/
 [[ "$old_manifest" =~ ^/nix/store/[0-9a-df-np-sv-z]{{32}}-env-manifest[.]nix$ ]]
 test -f "$old_manifest"
 nix-store --query --references "$old_manifest" | grep -Fx "{out}"
+# Exact old profile derivation, obtained before uninstall invalidates any
+# output/deriver relationship. Never select arbitrary manifest referrers.
+old_drv=$(nix-store --query --deriver "$old_env")
+[[ "$old_drv" =~ ^/nix/store/[0-9a-df-np-sv-z]{{32}}-user-environment[.]drv$ ]]
+test -f "$old_drv"
+test "$(nix-store --query --outputs "$old_drv")" = "$old_env"
+nix-store --query --references "$old_drv" | grep -Fx "$old_manifest"
+echo "ALTRA_OLD_ENV_DERIVER=$old_drv"
 nix-env --profile "$profile" --uninstall altra-local-dev-proof
 test ! -e "$profile/bin/altra"
 nix-env --profile "$profile" --delete-generations old
@@ -73,14 +81,20 @@ new_env=$(readlink -f "$profile")
 [[ "$new_env" =~ ^/nix/store/[0-9a-df-np-sv-z]{{32}}-user-environment$ ]]
 test "$old_env" != "$new_env"
 test -d "$new_env"
+new_drv=$(nix-store --query --deriver "$new_env")
+[[ "$new_drv" =~ ^/nix/store/[0-9a-df-np-sv-z]{{32}}-user-environment[.]drv$ ]]
+test -f "$new_drv"
+test "$old_drv" != "$new_drv"
+test "$(nix-store --query --outputs "$new_drv")" = "$new_env"
+
 echo "ALTRA_CURRENT_ENV=$new_env"
 # Referrers must be checked after each individual deletion; batch delete has
 # no guaranteed reverse-reference ordering. Self refs are harmless. Any
 # other reference/root is a refusal, never a reason to force deletion.
 delete_exact() {{
     local path="$1" roots refs
-    test "$path" != "$new_env"
-    test "$path" = "$old_env" || test "$path" = "$old_manifest" || test "$path" = "{out}"
+    test "$path" != "$new_env" && test "$path" != "$new_drv"
+    test "$path" = "$old_env" || test "$path" = "$old_drv" || test "$path" = "$old_manifest" || test "$path" = "{out}"
     test -e "$path"
     roots=$(nix-store --query --roots "$path")
     refs=$(nix-store --query --referrers "$path")
@@ -96,9 +110,14 @@ delete_exact() {{
     echo "ALTRA_DELETED=$path"
 }}
 delete_exact "$old_env"
+# S69 observed the exact obsolete environment derivation still referenced
+# the manifest. Remove it only once its verified old output is absent.
+test ! -e "$old_env"
+delete_exact "$old_drv"
 delete_exact "$old_manifest"
 delete_exact "{out}"
 test -d "$new_env"
+test -f "$new_drv"
 test "$(readlink -f "$profile")" = "$new_env"
 test ! -e "$profile/bin/altra"
 '''
@@ -147,10 +166,10 @@ def verify(a):
                 failure={**result,"actual_nix_derivation":True,"actual_nix_install":True,"native_ids":ids,"actual_exact_store_output_deleted":False,"cleanup":cleanup_log,"passed":False}
                 with a.output.open("x") as f:json.dump(failure,f,indent=2);f.write("\n")
                 raise AssertionError(("exact cleanup refused",cleanup_log))
-            assert cleanup_log["stdout"].count("ALTRA_DELETED=")==3
+            assert cleanup_log["stdout"].count("ALTRA_DELETED=")==4
         finally:docker("rm","-f",container)
         assert sha(a.binary)==meta["binary_sha256"] and sha(a.tiny)==MODEL
-        result.update(cleanup=cleanup_log,actual_nix_derivation=True,actual_nix_install=True,actual_nix_uninstall=True,actual_exact_store_output_deleted=True,old_private_profile_environment_deleted=True,old_private_profile_manifest_deleted=True,
+        result.update(cleanup=cleanup_log,actual_nix_derivation=True,actual_nix_install=True,actual_nix_uninstall=True,actual_exact_store_output_deleted=True,old_private_profile_environment_deleted=True,old_private_profile_manifest_deleted=True,old_private_profile_derivation_deleted=True,
                       original_binary_sha256=meta["binary_sha256"],relocated_binary_sha256=new_sha,code_sections_unchanged=True,
                       native_ids=ids,image=NIX_IMAGE,image_id=NIX_IMAGE_ID,loader=vals["ALTRA_LOADER"],libc_runtime=vals["ALTRA_LIBC"],
                       no_nixpkgs=True,network_none=True,no_public_cache=True,no_owner_store_or_profile=True,

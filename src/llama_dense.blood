@@ -185,6 +185,7 @@ priv struct Graph {
     q8_only:bool
     qwen2:bool
     qwen_hf:bool
+    qwen_gptq:bool
     qwen_ud:bool
     qwen3:bool
     rope_factor:u64
@@ -265,7 +266,8 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
     // ignored (bias, rope factors, alternate norms, projectors, etc.).
     // Qwen's explicit Q/K/V F32 biases are required in every layer.
     // All other extra tensors remain rejected, including output bias.
-    if hf&&(!qwen||!tied||policy!=.Original||altra.gguf.metadata_string(data,h,"altra.import.scope")!=.Ok("full-pinned-hf-bf16-tied")||altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")!=.Ok("fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe")){fail .UnexpectedTensor}
+    let gptq=hf&&altra.gguf.metadata_string(data,h,"altra.import.scope")==.Ok("full-pinned-gptq-f32-tied")&&altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")==.Ok("44a35e86a46fe9735e3d8bc85a3c015a6d5d51dbf9917f907b18593dbe8bac3a")
+    if hf&&(!qwen||!tied||policy!=.Original||(!gptq&&(altra.gguf.metadata_string(data,h,"altra.import.scope")!=.Ok("full-pinned-hf-bf16-tied")||altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")!=.Ok("fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe")))){fail .UnexpectedTensor}
     if ud&&(!qwen3||!tied||hf||policy!=.Original||file_len!=405372608||h.tensor_count!=310||h.metadata_count!=32||
         altra.gguf.metadata_string(data,h,"general.quantized_by")!=.Ok("Unsloth")||
         altra.gguf.metadata_string(data,h,"quantize.imatrix.file")!=.Ok("Qwen3-0.6B-GGUF/imatrix_unsloth.dat")||
@@ -281,7 +283,7 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
     let final_norm=resolve(h,file_len,"output_norm.weight",emb,1,true,ud)?
     let output=if tied{embedding}else{resolve(h,file_len,"output.weight",emb,dims.vocab,false,ud)?}
     let q8=embedding.code==8 && output.code==8
-    if hf&&(embedding.code!=30||output.code!=30){fail .UnsupportedEncoding}
+    if hf&&(embedding.code!=(if gptq{1}else{30})||output.code!=(if gptq{1}else{30})){fail .UnsupportedEncoding}
     let layers=Vec.with_capacity<Layer>(dims.layers)
     for i in 0..dims.layers {
         let p="blk.$i"
@@ -301,13 +303,14 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
             q_norm:if qwen3{.Some(resolve(h,file_len,"$p.attn_q_norm.weight",dims.head_dim,1,true,ud)?)}else{.None},
             k_norm:if qwen3{.Some(resolve(h,file_len,"$p.attn_k_norm.weight",dims.head_dim,1,true,ud)?)}else{.None}
         }
-        if hf&&(layer.q.code!=30||layer.k.code!=30||layer.v.code!=30||layer.out.code!=30||layer.gate.code!=30||layer.up.code!=30||layer.down.code!=30){fail .UnsupportedEncoding}
+        let hc:u32=if gptq{0}else{30}
+        if hf&&(layer.q.code!=hc||layer.k.code!=hc||layer.v.code!=hc||layer.out.code!=hc||layer.gate.code!=hc||layer.up.code!=hc||layer.down.code!=hc){fail .UnsupportedEncoding}
         q8=q8 && layer.q.code==8 && layer.k.code==8 && layer.v.code==8 && layer.out.code==8 &&
             layer.gate.code==8 && layer.up.code==8 && layer.down.code==8
         layers.push(move layer)
     }
     if (qwen||qwen3) && !q8&&!hf&&!ud{fail .UnsupportedEncoding}
-    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,qwen2:qwen,qwen_hf:hf,qwen_ud:ud,qwen3:qwen3,rope_factor:rope.factor,rope_original_context:rope.original,layers:move layers}
+    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,qwen2:qwen,qwen_hf:hf,qwen_gptq:gptq,qwen_ud:ud,qwen3:qwen3,rope_factor:rope.factor,rope_original_context:rope.original,layers:move layers}
 }
 
 pub struct Fit { pub state_bytes:u64, pub scratch_bytes:u64, pub workspace_bytes:u64 }
@@ -434,7 +437,7 @@ pub fn close(move p:Program) needs {std.sys.Fs} fails {std.os.Errno,altra.policy
     altra.session.close(move model)?
 }
 pub fn shape(p:Program)->view Dimensions from {p} {p.graph.dims}
-pub fn architecture(p:Program)->str {if p.graph.qwen_ud{"qwen3-pinned-unsloth-ud-reference"}else if p.graph.qwen_hf{"qwen2-pinned-hf-derived-bf16-reference"}else if p.graph.qwen2{"qwen2-pinned-reference"}else if p.graph.qwen3{"qwen3-pinned-reference"}else{"llama-dense-reference"}}
+pub fn architecture(p:Program)->str {if p.graph.qwen_ud{"qwen3-pinned-unsloth-ud-reference"}else if p.graph.qwen_gptq{"qwen2-pinned-gptq-derived-f32-reference"}else if p.graph.qwen_hf{"qwen2-pinned-hf-derived-bf16-reference"}else if p.graph.qwen2{"qwen2-pinned-reference"}else if p.graph.qwen3{"qwen3-pinned-reference"}else{"llama-dense-reference"}}
 pub fn weight_tied(p:Program)->bool {p.graph.tied}
 pub fn q8_activation_eligible(p:Program)->bool {p.graph.q8_only}
 pub fn model_sha256(p:Program)->[u8;32] {p.identity}

@@ -1,9 +1,9 @@
-# Current development acceptance (S69)
+# Current development acceptance (S70)
 
-- Expansion: **126/180 accepted (70.0%)**, 38 partial, 16 open. Of the original 83-partial cohort, 35 remain.
-- Frozen v8: **56/112 scoped criteria**; 23 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
-- S69: 551 native tests plus 62 independent and 11 cleanup policy tests. Actual AWQ bounded projection, native Tiny/Qwen optional UI switching, protected tamper refusal and exact ordinary lookup/stochastic witnesses. S68 hosted actual GPTQ full-source selected projections, sandboxed single-model browser and CPU OCI passed.
-- Remaining: actual two-model sandboxed browser, full AWQ source projection, broader quantized inference and UD strict comparator, target-platform packaging, physical laptop GPU/driver/thermal and comparative performance, named agent compatibility. No release or universal speed claim.
+- Expansion: **127/180 accepted (70.6%)**, 37 partial, 16 open; original 83-partial cohort 35 remain (new closure was originally open).
+- Frozen v8: **58/112 scoped criteria**; 21 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
+- S70: 554 native tests, 62 independent and 13 independent package cleanup tests. Actual two-model optional UI and standalone preset plans; actual MoE route capacity replay with all baselines/oracle; real Tiny serial critical-path trace and bounded profiling. S69 hosted full-source AWQ selected projections and two-model sandboxed browser passed; actual macOS installed sparse APFS range proof passed with guarded backing and cleanup.
+- Whole official GPTQ conversion, Mac Accelerate and broader calibrated scheduler/agent workflow are not yet accepted; real physical laptop GPU/driver/thermal and comparative performance remain external. No release or universal speed claim.
 
 # Historical frozen v8 source-scope reconciliation
 

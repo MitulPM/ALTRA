@@ -1,0 +1,141 @@
+namespace altra.reference
+// Apple system Accelerate, explicit ARM64 CPU CBLAS output-head only.
+// Reuses the exact Tiny native scalar graph and matrix/audit helpers from
+// reference_blas_output; no change to Linux or default arithmetic.
+@repr(transparent) @derive(Copy)
+priv struct AccelerateHandle{priv raw:u64}
+pub extern service AccelerateIo{
+    @target(os:"macos") fn open(path:std.ffi.CStr,flags:i32)->Option<AccelerateHandle>="dlopen"
+    @target(os:"macos") fn symbol(handle:AccelerateHandle,name:std.ffi.CStr)->Option<AccelerateHandle>="dlsym"
+    @target(os:"macos") fn close(handle:AccelerateHandle)->i32="dlclose"
+    @target(os:"macos") fn address_info(symbol:u64,@ptr mut info:[u64])->i32="dladdr"
+    @target(os:"macos") fn path_equal(native:u64,expected:std.ffi.CStr)->i32="strcmp"
+    @target(os:"macos") fn copy_header(@ptr mut output:[u8],native:u64,n:std.ffi.CSize)->Option<AccelerateHandle>="memcpy"
+    @target(os:"macos") fn kernel_build(name:std.ffi.CStr,@ptr mut output:[u8],mut n:std.ffi.CSize,newp:Option<std.ffi.Ptr<u8>>,newlen:std.ffi.CSize)->i32="sysctlbyname"
+    @indirect fn gemv(fp:u64,layout:i32,trans:i32,m:i32,n:i32,alpha:f32,@ptr weights:[f32],lda:i32,@ptr input:[f32],incx:i32,beta:f32,@ptr mut output:[f32],incy:i32)
+}
+priv const ACCELERATE_EXTRA:u64=MATRIX_BYTES+64*1024*1024
+priv const ACCELERATE_FRAMEWORK:str="/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate"
+priv fn accel_refuse(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Explicit Tiny Accelerate output refused: $reason; no fallback.");2}
+priv fn accel_hex(s:str)->bool{if s.len()!=32{return false};for c in std.bytes.of_str(s){if !((c>=48&&c<=57)||(c>=97&&c<=102)){return false}};s!="00000000000000000000000000000000"}
+priv fn accel_build_valid(s:str)->bool{if s.len()<3||s.len()>32{return false};for c in std.bytes.of_str(s){if !((c>=48&&c<=57)||(c>=65&&c<=90)||(c>=97&&c<=122)){return false}};true}
+priv fn accel_ambient_safe()->bool needs {std.sys.Env}{
+    // Do not permit the known loader selection/insertion overrides or
+    // configurable vecLib thread magic. This is not process hardening
+    // against arbitrary code loaded before ALTRA's own entry point.
+    for key in ["DYLD_INSERT_LIBRARIES","DYLD_LIBRARY_PATH","DYLD_FRAMEWORK_PATH","DYLD_FALLBACK_LIBRARY_PATH","DYLD_FALLBACK_FRAMEWORK_PATH","DYLD_VERSIONED_LIBRARY_PATH","DYLD_VERSIONED_FRAMEWORK_PATH","DYLD_ROOT_PATH","DYLD_IMAGE_SUFFIX","DYLD_SHARED_CACHE_DIR","DYLD_SHARED_REGION","DYLD_FORCE_PLATFORM","DYLD_FORCE_FLAT_NAMESPACE","DYLD_BIND_AT_LAUNCH","DYLD_LIBRARY_PATH_64","DYLD_FRAMEWORK_PATH_64","VECLIB_MAXIMUM_THREADS","VECLIB_NUM_THREADS"]{if (std.sys.Env.var(key)??"")!=""{return false}}
+    true
+}
+priv fn accel_le32(b:[u8],at:u64)->u64{b[at].to_u64()+(b[at+1].to_u64()<<8)+(b[at+2].to_u64()<<16)+(b[at+3].to_u64()<<24)}
+priv fn accel_mach_commands(h:[u8])->Option<(u64,u64)>{
+    if h.len()!=32||accel_le32(h,0)!=0xfeedfacf||accel_le32(h,4)!=0x0100000c||accel_le32(h,12)!=6{return .None}
+    let n=accel_le32(h,16);let bytes=accel_le32(h,20)
+    if n==0||n>4096||bytes<24||bytes>1048576||n>bytes/8{return .None};.Some((n,bytes))
+}
+priv fn accel_uuid(commands:[u8],n:u64)->Option<str>{
+    let pos:u64=0;let found:Option<str>=.None
+    for _ in 0..n{
+        if commands.len()-pos<8{return .None}
+        let code=accel_le32(commands,pos);let size=accel_le32(commands,pos+4)
+        if size<8||size%4!=0||size>commands.len()-pos{return .None}
+        if code==0x1b{if size!=24||found.is_some(){return .None};let s=std.enc.hex_str(commands[pos+8..pos+24]);if !accel_hex(s){return .None};found=.Some(s)}
+        pos+=size
+    }
+    if pos!=commands.len(){return .None};found
+}
+priv fn accel_identity(function:u64)->Option<str> needs {AccelerateIo}{
+    if function==0{return .None}
+    let info=Vec.filled<u64>(4,0)
+    if AccelerateIo.address_info(function,mut info)==0||info[0]==0||info[1]==0{return .None}
+    // dyld may use the canonical versioned or system compatibility path.
+    // Accept only the actual Apple vecLib BLAS image; no arbitrary dylib.
+    let allowed=AccelerateIo.path_equal(info[0],c"/System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libBLAS.dylib")==0||AccelerateIo.path_equal(info[0],c"/System/Library/Frameworks/Accelerate.framework/Frameworks/vecLib.framework/Versions/A/libBLAS.dylib")==0||AccelerateIo.path_equal(info[0],c"/System/Library/Frameworks/vecLib.framework/Versions/A/libBLAS.dylib")==0
+    if !allowed{return .None}
+    // dladdr supplies the currently loaded Mach-O image base. Read only
+    // its fixed 64-bit ARM header and bounded validated load-command table.
+    let header=Vec.filled<u8>(32,0)
+    if AccelerateIo.copy_header(mut header,info[1],std.ffi.CSize.from_u64(32)).is_none(){return .None}
+    let .Some(pair)=accel_mach_commands(header) else{return .None}
+    if info[1]>18446744073709551615-32-pair.1{return .None}
+    let commands=Vec.filled<u8>(pair.1,0)
+    if AccelerateIo.copy_header(mut commands,info[1]+32,std.ffi.CSize.from_u64(pair.1)).is_none(){return .None}
+    accel_uuid(commands,pair.0)
+}
+priv fn accel_os_build()->Option<str> needs {AccelerateIo}{
+    let bytes=Vec.filled<u8>(64,0);let size=std.ffi.CSize.from_u64(64)
+    if AccelerateIo.kernel_build(c"kern.osversion",mut bytes,mut size,.None,std.ffi.CSize.from_u64(0))!=0{return .None}
+    let n=size.to_u64();if n<4||n>33||bytes[n-1]!=0{return .None}
+    let .Ok(s)=try std.text.from_utf8_slice(bytes[0..n-1]) else{return .None}
+    if !accel_build_valid(s){return .None};.Some(s.clone())
+}
+priv fn accel_open()->Option<AccelerateHandle> needs {AccelerateIo}{
+    provide {std.mem.Arena}{let .Some(path):Option<std.ffi.CStr>=try std.ffi.CStr.from_str(ACCELERATE_FRAMEWORK) else{return .None};AccelerateIo.open(path,6)} // RTLD_NOW|RTLD_LOCAL on Darwin.
+}
+priv fn accel_system_current(symbol:u64,uuid:str,build:str)->bool needs {AccelerateIo}{accel_identity(symbol)==.Some(uuid.clone())&&accel_os_build()==.Some(build.clone())}
+pub fn accelerate_info()->u8 needs {AccelerateIo,std.sys.Stdio,std.sys.Env} fails {std.sys.IoError}{
+    if std.os.target()!=.MacOs||std.os.host_cpu()!=.Aarch64{return accel_refuse("platform")}
+    if !accel_ambient_safe(){return accel_refuse("ambient-loader-or-thread-overrides")}
+    let .Some(h)=accel_open() else{return accel_refuse("system-framework")};defer{let _=AccelerateIo.close(h)}
+    let .Some(symbol)=AccelerateIo.symbol(h,c"cblas_sgemv") else{return accel_refuse("cblas-symbol")}
+    let .Some(uuid)=accel_identity(symbol.raw) else{return accel_refuse("apple-system-image-identity")};let .Some(build)=accel_os_build() else{return accel_refuse("os-build")}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"apple-system-accelerate-veclib-cblas-lp64\",\"macho_uuid\":${std.json.encode(uuid)},\"os_build\":${std.json.encode(build)},\"image_file_sha256\":null,\"system_path_admitted\":true,\"model_mapped\":false,\"blas_executed\":false,\"physical_gpu_claimed\":false}\n")?;0
+}
+priv fn accel_step(function:u64,matrix:[f32],x:[f32])->Vec<f32> needs {AccelerateIo} fails {ReferenceError}{
+    if function==0||matrix.len()!=32000*288||x.len()!=288{fail .UnsupportedShape}
+    let output=Vec.filled<f32>(32000,0.0)
+    AccelerateIo.gemv(function,101,111,32000,288,1.0,matrix,288,x,1,0.0,mut output,1)
+    for y in output{if !std.f32.is_finite(y){fail .NonFinite}};output
+}
+pub fn accelerate_run(args:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.sys.Env,altra.host.MemoryIo,AccelerateIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,ReferenceError,altra.cpu.CpuError}{
+    if std.os.target()!=.MacOs||std.os.host_cpu()!=.Aarch64||args.len()<8{return accel_refuse("platform-or-shape")}
+    if args[1]!=altra.openai_subset.official_sha()||!accel_hex(args[2])||!accel_build_valid(args[3]){return accel_refuse("exact-model-and-system-image-pin")}
+    if !accel_ambient_safe(){return accel_refuse("ambient-loader-or-thread-overrides")}
+    let ram=std.num.parse_u64(args[4])??0;let steps=std.num.parse_u64(args[5])??0;let audit=args[6]=="audit"
+    if steps==0||steps>8||(args[6]!="ids"&&!audit)||args.len()-7+steps>128||ram==0{return accel_refuse("bounded-raw-ids")}
+    let ids=Vec.new<u64>();for t in args[7..args.len()]{let n=std.num.parse_u64(t)??32000;if n>=32000{return accel_refuse("token-id")};ids.push(n)}
+    let .Some(h)=altra.unified.read_header(args[0]) else{return accel_refuse("header")}
+    if h.family!=.Tiny||!(try validate_sampling_header(h.bytes,h.model)).is_ok(){return accel_refuse("model-shape")}
+    let .Some(f)=altra.unified.fit(.Tiny,h.size,128) else{return accel_refuse("fit")}
+    let workspace=f.state_bytes+f.workspace_bytes+ACCELERATE_EXTRA;let total=h.size+workspace+f.headroom_bytes
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return accel_refuse("explicit-memory-admission")}
+    let .Some(lib)=accel_open() else{return accel_refuse("system-framework")};defer{let _=AccelerateIo.close(lib)}
+    let .Some(symbol)=AccelerateIo.symbol(lib,c"cblas_sgemv") else{return accel_refuse("cblas-symbol")}
+    if !accel_system_current(symbol.raw,args[2],args[3]){return accel_refuse("system-image-pin")}
+    let m=altra.session.open(args[0],h.size,workspace)?;defer{let _:Option<()>=try altra.session.close(move m)}
+    let .Some(md)=altra.session.digest(m) else{return 2};if std.enc.hex_str(md)!=args[1]{return accel_refuse("model-digest")}
+    let data=altra.session.view_of(m);let .Ok(header)=altra.gguf.inspect(data) else{return 2};validate_model(data,header)?
+    let matrix=blas_matrix(data,header)?;if matrix.len()*4!=MATRIX_BYTES{return 2}
+    let account=altra.session.accounting(m)?;if account.workspace_reserved!=workspace||account.ledger.ready.host+f.headroom_bytes!=total{return 2}
+    let state=state_new();let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)}
+    let start=std.sys.Clock.now();let logits=Vec.new<f32>();let rows=Vec.new<str>();let quality=true;let calls:u64=0
+    for id in ids{
+        if !altra.session.unchanged(m)||!accel_system_current(symbol.raw,args[2],args[3]){return accel_refuse("artifact-changed")}
+        if altra.cancel.inspect(watch,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"accelerate-prefill",0)}
+        let x=blas_activation(data,header,mut state,id)?;logits=accel_step(symbol.raw,matrix,x)?;calls+=1
+        if audit{let row=blas_audit(data,header,x,logits,state.position)?;if !row.pass{quality=false};rows.push(row.json)}
+    }
+    let out=Vec.new<u64>()
+    for i in 0..steps{
+        if !altra.session.unchanged(m)||!accel_system_current(symbol.raw,args[2],args[3]){return accel_refuse("artifact-changed")}
+        if altra.cancel.inspect(watch,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"accelerate-decode",0)}
+        let id=greedy(logits)?;out.push(id);if id==2||i+1==steps{break}
+        let x=blas_activation(data,header,mut state,id)?;logits=accel_step(symbol.raw,matrix,x)?;calls+=1
+        if audit{let row=blas_audit(data,header,x,logits,state.position)?;if !row.pass{quality=false};rows.push(row.json)}
+    }
+    if !altra.session.unchanged(m)||!accel_system_current(symbol.raw,args[2],args[3]){return accel_refuse("artifact-changed")}
+    if altra.cancel.inspect(watch,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"accelerate-decode",0)}
+    let payload="[";for i in 0..out.len(){if i>0{payload.push(",")};payload.push("${out[i]}")};payload.push("]")
+    let common="\"schema\":1,\"model_sha256\":${std.json.encode(args[1])},\"macho_uuid\":${std.json.encode(args[2])},\"os_build\":${std.json.encode(args[3])},\"image_file_sha256\":null,\"actual_accelerate_calls\":$calls,\"actual_f32_output_matrix_bytes\":$MATRIX_BYTES,\"extra_workspace_reserved_bytes\":$ACCELERATE_EXTRA,\"framework_workspace_reserve_estimate_bytes\":67108864,\"joint_admitted_bytes\":$total,\"physical_gpu_claimed\":false,\"speed_claimed\":false,\"fallback\":false"
+    if audit{
+        let trace="[";for i in 0..rows.len(){if i>0{trace.push(",")};trace.push(rows[i])};trace.push("]")
+        std.sys.Stdio.write_out("{$common,\"workspace_reserved_bytes\":$workspace,\"actual_ready_lease_bytes\":${account.ledger.ready.host},\"max_logit_tolerance\":$MAX_ABS_LOGIT_ERROR,\"quality_gate\":$quality,\"actual_audit_native_output_comparison\":true,\"token_ids\":$payload,\"trace\":$trace}\n")?;return if quality{0}else{2}
+    }
+    std.sys.Stdio.eprintln("ALTRA tiny-accelerate-output {$common,\"native_output_projection_executed\":false}")
+    let line="";for i in 0..out.len(){if i>0{line.push(" ")};line.push("${out[i]}")};line.push("\n");std.sys.Stdio.write_out(line)?;0
+}
+test "bounded Mach-O UUID identity cannot accept missing duplicate or invalid load commands"{
+    let cmd=Vec.filled<u8>(24,1);cmd[0]=27;cmd[1]=0;cmd[2]=0;cmd[3]=0;cmd[4]=24;cmd[5]=0;cmd[6]=0;cmd[7]=0
+    assert accel_uuid(cmd,1)==.Some("01010101010101010101010101010101")&&accel_uuid(cmd,2).is_none();cmd[4]=23;assert accel_uuid(cmd,1).is_none()
+}

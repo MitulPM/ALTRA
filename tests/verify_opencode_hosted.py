@@ -57,7 +57,7 @@ def actual_prompt_count(B,Q,flat,env):
     if flat is None:return {'available':False,'reason':'not_pure_admitted_text'}
     # Independent diagnostic only: no request rewriting, no inference/model
     # weight mapped. Count exact native metadata-rendered IDs if admissible.
-    try:r=subprocess.run([str(B),'qwen-chat-tokenize',str(Q),'generate',*flat],env=env,capture_output=True,timeout=20)
+    try:r=subprocess.run([str(B),'qwen-chat-tokenize',str(Q),'generate',*flat],env=env,capture_output=True,timeout=20,start_new_session=True)
     except Exception as e:return {'available':False,'reason':type(e).__name__}
     if r.returncode:return {'available':False,'reason':'native_template_refused','exit':r.returncode}
     ids=r.stdout.split()
@@ -152,14 +152,18 @@ def run():
     B,Q,A=map(Path,sys.argv[1:4]);assert sha(Q)==QSHA
     base.update(binary_sha256=sha(B),model_sha256=sha(Q),opencode_executable_sha256=sha(A))
     key=secrets.token_hex(32);baseenv={'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8','HOME':'/home/test','XDG_CONFIG_HOME':'/home/test/config','XDG_DATA_HOME':'/home/test/data','XDG_CACHE_HOME':'/home/test/cache','TMPDIR':'/tmp'}
-    version=subprocess.run([str(A),'--version'],env=baseenv,stdin=subprocess.DEVNULL,capture_output=True,timeout=30)
+    version=subprocess.run([str(A),'--version'],env=baseenv,stdin=subprocess.DEVNULL,capture_output=True,timeout=30,start_new_session=True)
     base['official_binary_version_exit']=version.returncode;base['official_binary_version_stdout_sha256']=digest(version.stdout)
     if version.returncode or b'2.7.0' not in version.stdout+version.stderr:return {**base,'status':'blocked_official_binary_version'}
     native_initial_cgroup=native_memory()
-    p=subprocess.Popen([str(B),'serve-local-qwen-api-context',str(Q),'0','24','768','736','32'],env={**baseenv,'ALTRA_HTTP_TOKEN':key},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    p=subprocess.Popen([str(B),'serve-local-qwen-api-context',str(Q),'0','24','768','736','32'],env={**baseenv,'ALTRA_HTTP_TOKEN':key},stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
     stderr=NativePipe(p.stderr,stderr=True);stdout=NativePipe(p.stdout)
     calls=[];answers=[];proxy=None;thread=None;result=None
     try:
+        # Scope independent native server and official agent process-group cleanup.
+        # Never share the harness group; no privilege/network/tool changes.
+        base['native_independent_process_session']=(os.getsid(p.pid)==p.pid and os.getpgid(p.pid)==p.pid and os.getpgid(p.pid)!=os.getpgrp())
+        assert base['native_independent_process_session']
         native=native_ready(p,stderr)
         if native is None:raise RuntimeError('native_listener_not_ready')
         class Guard(http.server.BaseHTTPRequestHandler):
@@ -180,6 +184,7 @@ def run():
                 if req.get('model')!=MODEL or req.get('tools'):
                     calls.append({**row,'guard_refusal':True,'reason':'model_or_tool_declarations'});self.send_error(422);return
                 c=http.client.HTTPConnection('127.0.0.1',native,timeout=130)
+                row['native_running_before_forward']=p.poll() is None
                 row['native_forward_attempted']=True;forward_started=time.monotonic()
                 try:
                     # Raw actual wrapper payload is forwarded unchanged.
@@ -226,7 +231,7 @@ def run():
         cfg={'model':'altra/'+MODEL,'default_agent':'localcheck','providers':{'altra':{'name':'ALTRA local','package':'@opencode/ai/providers/openai-compatible','settings':{'baseURL':f'http://127.0.0.1:{port}/v1','apiKey':'{env:ALTRA_LOCAL_KEY}','timeout':120000},'models':{MODEL:{'modelID':MODEL,'capabilities':{'tools':False,'input':['text'],'output':['text']},'limit':{'context':768,'output':32}}}}},'policies':policies,'permissions':[{'action':a,'resource':'*','effect':'deny'} for a in ['shell','read','edit','external_directory','subagent','webfetch','execute']],'agents':{'localcheck':{'mode':'primary','system':'Answer the supplied question concisely. Do not call tools or modify files.','model':'altra/'+MODEL}},'plugins':[],'mcp':{}}
         Path('/work/opencode.json').write_text(json.dumps(cfg));base['actual_agent_started']=True
         try:
-            res=subprocess.run([str(A),'run','--standalone','--format','json','--agent','localcheck','--model','altra/'+MODEL,'--file','example.txt','What is ALTRA_CANARY in the attached example? Reply only the number.'],cwd='/work',env={**baseenv,'ALTRA_LOCAL_KEY':key},stdin=subprocess.DEVNULL,capture_output=True,timeout=220)
+            res=subprocess.run([str(A),'run','--standalone','--format','json','--agent','localcheck','--model','altra/'+MODEL,'--file','example.txt','What is ALTRA_CANARY in the attached example? Reply only the number.'],cwd='/work',env={**baseenv,'ALTRA_LOCAL_KEY':key},stdin=subprocess.DEVNULL,capture_output=True,timeout=220,start_new_session=True)
             out,err,rc=res.stdout,res.stderr,res.returncode
         except subprocess.TimeoutExpired as e:out,err,rc=e.stdout or b'',e.stderr or b'',124
         events=[]

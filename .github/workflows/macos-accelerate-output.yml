@@ -1,0 +1,47 @@
+name: macOS native explicit Accelerate output qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: [.github/workflows/macos-accelerate-output.yml, src/reference_accelerate_output.blood, tests/verify_accelerate_output.py, tests/accelerate_output_oracle.c]
+permissions:
+  contents: read
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pin compiler and Tiny model; build independent Apple SDK consumer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          toolchain="$RUNNER_TEMP/blood-macos-accelerate"
+          mkdir "$toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz -o "$RUNNER_TEMP/blood-accelerate.tar.gz"
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  $RUNNER_TEMP/blood-accelerate.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood-accelerate.tar.gz" -C "$toolchain"
+          "$toolchain/blood" build -o "$RUNNER_TEMP/altra-accelerate"
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | shasum -a 256 -c -
+          xcrun clang --version
+          xcrun clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Werror=incompatible-function-pointer-types -Wno-deprecated-declarations tests/accelerate_output_oracle.c -framework Accelerate -o "$RUNNER_TEMP/accelerate-oracle"
+      - name: Actual native full-vocabulary numerical and admission gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_accelerate_output.py --binary "$RUNNER_TEMP/altra-accelerate" --model "$RUNNER_TEMP/stories15M-q8_0.gguf" --oracle "$RUNNER_TEMP/accelerate-oracle" --output "$RUNNER_TEMP/macos-accelerate.json"
+      - name: Retain actual gate including numerical or ABI failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-accelerate-receipt
+          path: ${{ runner.temp }}/macos-accelerate.json
+          if-no-files-found: warn
+          retention-days: 7
