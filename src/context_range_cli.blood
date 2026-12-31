@@ -5,13 +5,15 @@ pub fn run(path:str,sha:str,policy_raw:str,k:str,v:str,action:str,raw:[str])->u8
     let .Some(policy)=altra.llama_dense.rope_policy(policy_raw) else{return 2}
     let .Some(kt)=altra.kv.precision(k) else{return 2}
     let .Some(vt)=altra.kv.precision(v) else{return 2}
-    if !altra.local_artifact.valid_sha(sha)||(action!="lattice"&&action!="execute"&&action!="storage"&&action!="execute-compat"){return 2}
-    if action=="execute-compat"{
-        if policy!=.Original||kt!=.F32||vt!=.F32||sha!=altra.llama_dense.qwen_official_sha()||raw.len()<3||raw.len()>1026{return 2}
+    if !altra.local_artifact.valid_sha(sha)||(action!="lattice"&&action!="execute"&&action!="storage"&&action!="execute-compat"&&action!="execute-compat-full"){return 2}
+    if action=="execute-compat"||action=="execute-compat-full"{
+        let full=action=="execute-compat-full"
+        if policy!=.Original||kt!=.F32||vt!=.F32||sha!=altra.llama_dense.qwen_official_sha()||raw.len()<3{return 2}
+        if (full&&raw.len()!=8194)||(!full&&raw.len()>1026){return 2}
         let ram=std.num.parse_u64(raw[0])??0;let deadline=std.num.parse_u64(raw[1])??0
         let ids=Vec.new<u64>()
         for item in raw[2..raw.len()]{let .Some(id):Option<u64>=try std.num.parse_u64(item) else{return 2};ids.push(id)}
-        return altra.llama_dense.context_long_compat_run(path,sha,ram,deadline,ids)?
+        return altra.llama_dense.context_long_compat_run(path,sha,ram,deadline,ids,full)?
     }
     if action=="storage"{
         if policy!=.Original||kt!=.F32||vt!=.F32||sha!=altra.llama_dense.qwen_official_sha()||raw.len()<3||raw.len()>18{return 2}

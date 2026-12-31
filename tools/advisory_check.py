@@ -20,6 +20,10 @@ def targets(lock):
     for action in lock["actions"]:
         name,commit=action["pin"].rsplit("@",1);require(HEX40.fullmatch(commit),"floating action")
         out.append({"scope":"CI action commit; negative result does not establish ecosystem coverage","name":name,"version":commit,"query":{"commit":commit}})
+    for item in lock.get("git_sources",[]):
+        commit=item["git_commit"]
+        require(item["identity_kind"]=="git-commit" and HEX40.fullmatch(commit) and item["advisory_coordinate"]=={"commit":commit} and item["archive_sha256"] is None,"unreviewed Git source coordinate")
+        out.append({"scope":item["scope"]+"; exact Git commit query, negative result does not establish ecosystem coverage","name":item["name"],"version":commit,"query":{"commit":commit}})
     # BLOOD release asset and model/comparator metadata SHA identify exact
     # bytes but are not interchangeable with OSV-indexed package versions.
     for item in lock["artifacts"]:

@@ -2,7 +2,7 @@ name: Experimental Windows x64 native CPU qualification
 on:
   push:
     branches: [develop]
-    paths: [.github/workflows/windows-memory-probe.yml, src/host_platform_cpu.blood, src/host_windows_affinity.blood, tests/verify_desktop_cpu_topology.py, tests/verify_windows_affinity.py, tests/verify_installed_platform_smoke.py]
+    paths: [.github/workflows/windows-memory-probe.yml, src/host_platform_cpu.blood, src/host_windows_affinity.blood, tests/verify_desktop_cpu_topology.py, tests/verify_windows_affinity.py, tests/verify_installed_platform_smoke.py, tests/verify_scoop_local.py, src/windows_share.blood, tests/verify_windows_guarded_share.py]
   workflow_dispatch:
 permissions:
   contents: read
@@ -84,12 +84,32 @@ jobs:
           $tokens = @(& $bin run-ids $model 8 1 9038 2501)
           if ($LASTEXITCODE -ne 0) { throw "Native model generation failed" }
           if (($tokens -join ',') -ne '263,931,29892,727,471,263,2217,7826') { throw "Model tokens differ" }
+          python tests/verify_windows_guarded_share.py --binary $bin --tiny $model --output (Join-Path $env:RUNNER_TEMP "windows-guarded-share.json")
+          if ($LASTEXITCODE -ne 0) { throw "Windows retained file-share qualification failed" }
           python tests/verify_portable_package.py --packager scripts/package-portable.py --binary $bin --model $model --output (Join-Path $env:RUNNER_TEMP "portable.json")
           if ($LASTEXITCODE -ne 0) { throw "Portable archive check failed" }
           python tests/verify_portable_installer.py $bin $model
           if ($LASTEXITCODE -ne 0) { throw "Portable installation check failed" }
           python tests/verify_installed_platform_smoke.py --binary $bin --tiny $model --output (Join-Path $env:RUNNER_TEMP "installed-platform-smoke.json")
           if ($LASTEXITCODE -ne 0) { throw "Unicode/read-only/large-offset installed smoke failed" }
+          python tests/verify_scoop_local.py --packager scripts/package-portable.py --binary $bin --model $model --output (Join-Path $env:RUNNER_TEMP "scoop-local.json")
+          if ($LASTEXITCODE -ne 0) { throw "Private local Scoop install qualification failed" }
           & $blood test 'ordinary session refuses workspace beyond physical RAM and recovers' --engine native
           if ($LASTEXITCODE -ne 0) { throw "Native memory refusal/recovery test failed" }
-# CPU reference qualification only. No full platform matrix, package, GPU or release is claimed.
+      - name: Retain private Scoop qualification receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-scoop-local-qualification
+          path: ${{ runner.temp }}/scoop-local.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Retain Windows guarded-share observation
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-guarded-share-observation
+          path: ${{ runner.temp }}/windows-guarded-share.json
+          if-no-files-found: warn
+          retention-days: 7
+# CPU reference and private package qualification only. No full platform matrix, GPU or release is claimed.

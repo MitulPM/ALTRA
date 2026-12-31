@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Review-only ALTRA repository dependency/license inventory; no network or installation."""
-import argparse, hashlib, json, pathlib, re, sys, tomllib
+import argparse, ast, hashlib, json, pathlib, re, sys, tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -47,6 +47,38 @@ ACTIONS = {
     "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683":"MIT",
     "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02":"MIT",
 }
+
+# Hosted package-manager test-only Git source; never bundled or a runtime
+# dependency. Git object identity is not an archive SHA-256.
+SCOOP_GIT = {
+    "name":"ScoopInstaller/Scoop", "repository":"https://github.com/ScoopInstaller/Scoop.git",
+    "git_commit":"b588a06e41d920d2123ec70aee682bae14935939", "release_tag":"v0.5.3",
+    "license":"Unlicense OR MIT",
+    "license_source":"https://github.com/ScoopInstaller/Scoop/blob/b588a06e41d920d2123ec70aee682bae14935939/LICENSE",
+    "scope":"optional hosted Windows local package-manager qualification only; no bundled runtime or public bucket",
+    "identity_kind":"git-commit", "archive_sha256":None,
+    "advisory_coordinate":{"commit":"b588a06e41d920d2123ec70aee682bae14935939"},
+    "advisory_coverage_guaranteed":False,
+    "script":"tests/verify_scoop_local.py",
+    "workflows":[".github/workflows/windows-memory-probe.yml"],
+}
+def reviewed_git_sources(root):
+    path=root/SCOOP_GIT["script"]
+    source=ast.parse(path.read_text(encoding="utf-8"),filename=str(path))
+    constants={}
+    for node in source.body:
+        if isinstance(node,ast.Assign):
+            for target in node.targets:
+                if isinstance(target,ast.Name) and target.id in ("SCOOP_REPO","SCOOP_COMMIT"):
+                    if target.id in constants or not isinstance(node.value,ast.Constant) or not isinstance(node.value.value,str):
+                        raise ValueError("Review changed Scoop Git source pin")
+                    constants[target.id]=node.value.value
+    if constants!={"SCOOP_REPO":SCOOP_GIT["repository"],"SCOOP_COMMIT":SCOOP_GIT["git_commit"]} or not SHA1.fullmatch(SCOOP_GIT["git_commit"]):
+        raise ValueError("Review changed Scoop Git source pin")
+    for workflow in SCOOP_GIT["workflows"]:
+        if not re.search(r"(?m)^\s*python\s+tests/verify_scoop_local\.py\s+--packager\s", (root/workflow).read_text()):
+            raise ValueError("Review changed hosted Scoop qualification invocation")
+    return [SCOOP_GIT.copy()]
 
 def inventory(root):
     root = pathlib.Path(root)
@@ -157,6 +189,7 @@ def inventory(root):
                      "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},
             "licenses":licenses,
             "actions":[{"pin":a,"license":ACTIONS[a],"workflows":sorted(set(w))} for a,w in sorted(actions.items())],
+            "git_sources":reviewed_git_sources(root),
             "artifacts":[{"url":u,"sha256":ARTIFACTS[u][0],"license":ARTIFACTS[u][1],"scope":ARTIFACTS[u][2],"workflows":w} for u,w in sorted(artifacts.items())],
             "review":{"upstream_changes":"explicit developer review before any lock change; no auto-upgrades",
                       "model_weights_bundled":False,"comparator_runtime_required":False,"release_sbom_or_signing":False}}

@@ -1024,6 +1024,78 @@ pub fn runtime_new(program:Program,source:altra.transfer.Source,cache_bytes:u64,
     runtime
 }
 
+// Explicit actual repeated routed-layer warm demand, not predictive prefetch
+// or performance proof. The owner requests the same deterministic layer
+// input N times; measured costs and the exact selected router IDs authorize
+// at most one cached range. No guessed route, fabricated timings or fallback.
+pub fn run_cache_probe(path:str,layer:u64,repeats:u64,cache:u64,ram:u64)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process,std.os.Libc,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    fails {RunError,std.sys.IoError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError,
+           altra.expert_runtime.RuntimeError,altra.transfer.TransferError,altra.policy.AdmissionError,
+           altra.forecast.ForecastError,altra.gpu.KernelError} {
+    if layer<2||layer>=24||repeats<4||repeats>32||cache<4*1024*1024||cache>256*1024*1024{return 2}
+    let available=std.num.min(ram,altra.host.discover().available_ram_upper_bound_bytes??0)
+    if available<512*1024*1024+cache{return 2}
+    let p=open_verified(path,16*1024*1024)?
+    defer {close(move p)}
+    if layer>=p.graph.layers.len(){return 2}
+    let .M(ml)=p.graph.layers[layer].ffn else{return 2}
+    let src=open_runtime_source(p,path)?
+    defer {altra.transfer.close_source(move src)}
+    let rt=runtime_new(p,src,cache,available,true)?
+    let planner=altra.moe_placement.new(.Cpu,false,48)
+    let gpu=altra.gpu.new_q8_graph_runtime(altra.gpu.Q8GraphConfig{
+        model_id:runtime_scope(),generation:1,mode:.CpuOnly,fallback:.Refuse,
+        resident_tensor_a:.None,resident_tensor_b:.None,resident_budget_bytes:0,
+        stream_budget_bytes:32*1024*1024,forced_serial:true})?
+    defer {let _:Option<()>=try altra.gpu.close_q8_graph_runtime(move gpu)}
+    let x=Vec.filled<f32>(p.graph.profile.hidden,0.0)
+    for i in 0..x.len(){x[i]=((i%17).to_f32()-8.0)/8.0}
+    let first=altra.moe.forward_layer_runtime_planned(p.fd,ml,x,runtime_scope(),layer,0,.Decode,src,mut rt,mut gpu,mut planner,16*1024*1024,256*1024*1024)?
+    if first.gpu_pairs!=0||first.gpu_fallbacks!=0||first.route.ids.len()!=4{return 2}
+    let selected:u64=0
+    let moved:u64=0
+    let candidates:u64=0
+    let direct_ns:u64=0
+    let resident_ns:u64=0
+    let movement_ns:u64=0
+    for id in first.route.ids {
+        if moved>0{break}
+        let spans=altra.moe.selected_spans(ml,id)?
+        for j in 0..3{
+            if moved>0{break}
+            let t=spans[j]
+            let k=altra.moe.runtime_key(runtime_scope(),layer,id,j,t)
+            let profile=altra.expert_runtime.cost_profile(rt,k,.Decode)?
+            candidates+=1
+            direct_ns=profile.direct_ns??0
+            resident_ns=profile.resident_ns??0
+            movement_ns=profile.movement_ns??0
+            let now=std.sys.Clock.now()
+            if altra.expert_runtime.enqueue_known(mut rt,src,k,.Decode,repeats-1,now,now+5000000000)? is .Queued(_) {
+                let r=altra.expert_runtime.pump(mut rt,src,.Decode,false)?
+                if r.outcome is .Finished {cached:true,report,..} {
+                    if report.status==.Exact&&report.actual_bytes==t.bytes{moved=report.actual_bytes;selected=id}
+                }
+            }
+        }
+    }
+    let checked:u64=0
+    for i in 1..repeats{
+        let r=altra.moe.forward_layer_runtime_planned(p.fd,ml,x,runtime_scope(),layer,i,.Decode,src,mut rt,mut gpu,mut planner,16*1024*1024,256*1024*1024)?
+        if r.route.ids!=first.route.ids||r.output.len()!=first.output.len()||r.gpu_pairs!=0||r.gpu_fallbacks!=0{return 2}
+        for j in 0..r.output.len(){if std.f32.to_bits(r.output[j])!=std.f32.to_bits(first.output[j]){return 2};checked+=1}
+    }
+    let c=altra.expert_runtime.counters(rt)
+    let q=altra.expert_runtime.queue_stats(rt)
+    let resident=altra.expert_runtime.cache_bytes(rt)?
+    if resident>cache||!program_unchanged(p,path){return 2}
+    let success=moved>0&&c.cache_reads>=repeats-1&&resident>=moved
+    let routed="[";for i in 0..first.route.ids.len(){if i>0{routed.push(",")};routed.push("${first.route.ids[i]}")};routed.push("]")
+    std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":${std.json.encode(official_sha())},\"actual_routed_layer\":$layer,\"actual_router_experts\":$routed,\"actual_repeated_demands\":$repeats,\"candidate_parts_examined\":$candidates,\"selected_expert\":${if moved>0{"$selected"}else{"null"}},\"last_candidate_direct_ns\":$direct_ns,\"last_candidate_resident_ns\":$resident_ns,\"last_candidate_movement_ns\":$movement_ns,\"verified_warm_bytes\":$moved,\"actual_cache_reads\":${c.cache_reads},\"actual_direct_reads\":${c.direct_reads},\"queue_moved_bytes\":${q.moved_bytes},\"resident_bytes\":$resident,\"cache_limit_bytes\":$cache,\"exact_repeated_output_values\":$checked,\"full_generation\":false,\"predictive_prefetch\":false,\"speed_claimed\":false,\"positive_cache_witness\":$success}\n")?
+    if success{0}else{2}
+}
+
 pub fn step_runtime_planned(program:Program,mut state:State,token:u64,max_range:u64,max_total:u64,
     workers:u64,need_logits:bool,source:altra.transfer.Source,
     mut runtime:altra.expert_runtime.Runtime,mut gpu:altra.gpu.Q8GraphRuntime,

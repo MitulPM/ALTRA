@@ -96,10 +96,11 @@ priv fn dynamic_finish(l:DynamicLane,ledger:std.sync.Mutex<JobState>) needs {std
     }
 }
 priv fn dynamic_phase(l:Option<DynamicLane>)->Option<bool>{if l is .Some(x){return .Some(x.input_at<x.work.ids.len())};.None}
-priv fn dynamic_run(r:Resident,p:Pinned,listener:std.os.Fd,port:u64,auth:JobAuth,models:[Pinned],sources:[std.sys.Stat],capacities:[u64],wait:u64,maximum:u64,ledger:std.sync.Mutex<JobState>,watch:std.sys.SignalWatcher)->u8
+priv fn dynamic_run(r:Resident,p:Pinned,listener:std.os.Fd,port:u64,auth:JobAuth,models:[Pinned],sources:[std.sys.Stat],capacities:[u64],wait:u64,maximum:u64,ledger:std.sync.Mutex<JobState>,watch:std.sys.SignalWatcher,idle_ms:u64)->u8
  needs {std.sys.Fs,std.sys.Clock,std.sys.Signals,std.sys.Net,std.sys.Poll,std.sys.Stdio,altra.host.MemoryIo}{
     let lane_a:Option<DynamicLane>=.None;let lane_b:Option<DynamicLane>=.None
     let turn:u64=0;let last=std.perf.now_ns()
+    let idle_obs=IdlePollObservation{calls:0,no_request:0,elapsed_ns:0}
     let cancel=std.sync.WaitFlag.new();defer{std.sync.WaitFlag.close(move cancel)}
     while true{
         let drained=queue_signal(watch,ledger)
@@ -113,7 +114,9 @@ priv fn dynamic_run(r:Resident,p:Pinned,listener:std.os.Fd,port:u64,auth:JobAuth
         // Bound intake to one request per token quantum. Work is never
         // admitted from a submit whose reply failed transport publication.
         let idle=lane_a.is_none()&&lane_b.is_none()
-        let got=serve_job(listener,port,auth,models,sources,capacities,wait,maximum,ledger,cancel,std.perf.now_ns()+if idle{25000000}else{1000000},false)
+        let begin=std.perf.now_ns()
+        let got=serve_job(listener,port,auth,models,sources,capacities,wait,maximum,ledger,cancel,begin+if idle{idle_ms*1000000}else{1000000},false)
+        if idle{idle_poll_note(mut idle_obs,got,std.perf.now_ns()-begin)}
         if (ledger.with {mut s=>s.faulted}){return 2}
         if got{last=std.perf.now_ns()}
         if !drained{
@@ -130,6 +133,7 @@ priv fn dynamic_run(r:Resident,p:Pinned,listener:std.os.Fd,port:u64,auth:JobAuth
         }
         last=std.perf.now_ns()
     }
+    std.sys.Stdio.eprintln(idle_poll_summary(idle_obs,idle_ms))
     ledger.with {mut s=>s.signal_code}
 }
 

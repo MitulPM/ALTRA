@@ -415,6 +415,30 @@ priv fn job_generate(r:Resident,p:Pinned,work:Work,cancel:std.sync.WaitFlag,mut 
         }
     }
 }
+// Process-local bounded listener maintenance interval; the kernel poll
+// still wakes immediately for a readable connection. Never changes active
+// intake/token-quantum budgets or global OS scheduling/power state.
+priv fn queue_idle_poll_ms(raw:Option<str>)->Option<u64>{
+    match raw{
+        .None=>.Some(25)
+        .Some(v)=>match v{"5"=>.Some(5),"25"=>.Some(25),"100"=>.Some(100),_=>.None}
+    }
+}
+priv struct IdlePollObservation{calls:u64,no_request:u64,elapsed_ns:u64}
+priv fn idle_poll_note(mut s:IdlePollObservation,got:bool,elapsed:u64){
+    s.calls+=1;if !got{s.no_request+=1};s.elapsed_ns+=elapsed
+}
+priv fn idle_poll_summary(s:IdlePollObservation,ms:u64)->str{
+    "ALTRA queue idle-poll {\"schema\":1,\"idle_poll_ms\":$ms,\"idle_poll_calls\":${s.calls},\"no_request_returns\":${s.no_request},\"idle_poll_elapsed_ns\":${s.elapsed_ns},\"active_policy_changed\":false,\"os_power_changed\":false}"
+}
+test "queue idle polling has exact strict modes and truthful counters"{
+    assert queue_idle_poll_ms(.None)==.Some(25)&&queue_idle_poll_ms(.Some("5"))==.Some(5)&&queue_idle_poll_ms(.Some("100"))==.Some(100)
+    assert queue_idle_poll_ms(.Some("0")).is_none()&&queue_idle_poll_ms(.Some("025")).is_none()&&queue_idle_poll_ms(.Some("1000")).is_none()
+    let s=IdlePollObservation{calls:0,no_request:0,elapsed_ns:0}
+    idle_poll_note(mut s,true,100);idle_poll_note(mut s,false,200)
+    assert s.calls==2&&s.no_request==1&&s.elapsed_ns==300
+}
+
 priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other_sha:Option<str>,port_arg:u64,maximum:u64,capacity:u64,other_capacity:u64,wait:u64,journal_dir:Option<str>,dynamic:bool)->u8
  needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Signals,std.tasks.Tasks,altra.host.MemoryIo}
  fails {std.sys.IoError}{
@@ -424,6 +448,7 @@ priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other
     let .Some(a)=std.sys.Env.var("ALTRA_QUEUE_USER_A_TOKEN") else{return 2}
     let .Some(b)=std.sys.Env.var("ALTRA_QUEUE_USER_B_TOKEN") else{return 2}
     if !altra.local_http.valid_token(admin)||!altra.local_http.valid_token(a)||!altra.local_http.valid_token(b)||a==b||a==admin||b==admin{return 2}
+    let .Some(idle_ms)=queue_idle_poll_ms(std.sys.Env.var("ALTRA_QUEUE_IDLE_POLL_MS")) else{return 2}
     let auth=JobAuth{admin:admin,a:a,b:b}
     let dispatch_limit=std.u64.MAX
     if std.sys.Env.var("ALTRA_QUEUE_DISPATCH_RAM_LIMIT") is .Some(cap){let .Some(n):Option<u64>=try std.num.parse_u64(cap) else{return 2};if n==0{return 2};dispatch_limit=n}
@@ -480,7 +505,8 @@ priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other
     let now=std.perf.now_ns()
     let state=std.sync.Mutex.new(JobState{rows:[],next_owner:0,dispatches:0,connections:0,accepted:0,rejected:0,expired:0,cancelled:0,stop:false,rate_start:[now,now,now],rate_used:[0u64,0,0],faulted:false,started_at:started,loaded_at:loaded,listener_at:now,mapped:mapped,workspace_bytes:reserved,slot_workspaces:slot_workspaces,journal:journal,draining:false,drain_due:0,signal_code:0,dynamic:dynamic,dynamic_quanta:0,dynamic_overlap:0,dynamic_mixed:0,dynamic_turns:[0u64,0],dispatch_limit:dispatch_limit,admission_samples:0,admission_refusals:0,admission_available:.None,admission_required:.None,admission_effective:.None})
     defer{let _=std.sync.Mutex.into_inner(move state)}
-    if dynamic{return dynamic_run(r,p,listener,port,auth,models,sources,capacities,wait,maximum,state,watch)}
+    if dynamic{return dynamic_run(r,p,listener,port,auth,models,sources,capacities,wait,maximum,state,watch,idle_ms)}
+    let idle_obs=IdlePollObservation{calls:0,no_request:0,elapsed_ns:0}
     let last=std.perf.now_ns()
     while true{
         let drain_expired=queue_signal(watch,state)
@@ -529,11 +555,14 @@ priv fn run_queue_models(dir:str,alias:str,sha:str,other_alias:Option<str>,other
             }
             std.sync.WaitFlag.close(move cancel)
         }else{
-            let got=serve_job(listener,port,auth,models,sources,capacities,wait,maximum,state,cancel,std.perf.now_ns()+25000000,false)
+            let begin=std.perf.now_ns()
+            let got=serve_job(listener,port,auth,models,sources,capacities,wait,maximum,state,cancel,begin+idle_ms*1000000,false)
+            idle_poll_note(mut idle_obs,got,std.perf.now_ns()-begin)
             std.sync.WaitFlag.close(move cancel)
             if got{last=std.perf.now_ns()}else if std.perf.now_ns()-last>=IDLE_NS{break}
         }
     }
+    std.sys.Stdio.eprintln(idle_poll_summary(idle_obs,idle_ms))
     let code=state.with {mut s=>s.signal_code}
     let pending_count=state.with {mut s=>pending(s)}
     std.sys.Stdio.eprintln("ALTRA job queue shutdown=${if pending_count==0{"drained"}else{"deadline"}} code=$code uncommitted_jobs=$pending_count")

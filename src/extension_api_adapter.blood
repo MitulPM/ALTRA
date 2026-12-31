@@ -1,0 +1,62 @@
+namespace altra.extension_adapter
+// Explicit declarative API field adapter, fixed native policy and worker.
+// No URL, command, arbitrary code, provider selection or model execution.
+priv const API_MAGIC:str="ALTRA_API_ADAPTER_V1:tiny-raw-completion"
+priv struct ApiAdapter{id:str,names:Vec<str>}
+priv fn api_parse(s:str)->Option<ApiAdapter>{
+    let lines=s.split("\n");if lines.len()!=7||lines[0]!=API_MAGIC||!lines[1].starts_with("id=")||lines[6]!=""{return .None}
+    let id=lines[1][3..lines[1].len()].clone();if !label(id,32){return .None}
+    let names=Vec.new<str>();let fields=["model=","prompt=","max_tokens=","stream="]
+    for i in 0..4{let line=lines[i+2];let prefix=fields[i];if !line.starts_with(prefix){return .None};let name=line[prefix.len()..line.len()].clone();if !label(name,32)||names.contains(name){return .None};names.push(name)}
+    .Some(ApiAdapter{id:id,names:names})
+}
+priv fn api_file(path:str,sha:str,limit:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(path)||!altra.local_artifact.valid_sha(sha){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None};defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>limit||st.mode&18!=0||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=sha||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None};.Some(raw)
+}
+priv fn api_translate(m:ApiAdapter,raw:[u8])->Option<str>{
+    let stream=std.json.Cursor.new(raw);let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None))||(try doc.kind())!=.Ok(.Object){return .None}
+    let seen=Vec.new<str>();let values:Vec<str>=["","","",""]
+    while true{let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None};let .Some(f)=n else{break}
+        let .Ok(k)=try std.json.Field.key_str(f) else{return .None};if seen.contains(k)||!m.names.contains(k){return .None};seen.push(k.clone())
+        for i in 0..4{if m.names[i]==k{let .Ok(v)=try f.value.raw() else{return .None};let .Ok(s)=try std.text.from_utf8_slice(v) else{return .None};values[i]=s.clone()}}
+    }
+    if seen.len()!=4{return .None}
+    let output="{\"model\":${values[0]},\"prompt\":${values[1]},\"max_tokens\":${values[2]},\"stream\":${values[3]}}"
+    let .Ok(p)=try altra.openai_subset.parse(std.bytes.of_str(output)) else{return .None}
+    // Re-emit only typed normalized primitive values; the existing policy,
+    // model ID, raw token bound, output bound and stream flag remain intact.
+    let ids="[";for i in 0..p.prompt.len(){if i>0{ids.push(",")};ids.push("${p.prompt[i]}")};ids.push("]")
+    .Some("{\"model\":${std.json.encode(altra.openai_subset.model_id())},\"prompt\":$ids,\"max_tokens\":${p.steps},\"stream\":${p.stream}}")
+}
+priv fn api_receipt(args:[str])->Option<str> needs {std.sys.Fs}{
+    if args.len()!=4{return .None}
+    let .Some(mraw)=api_file(args[0],args[1],4096) else{return .None};let .Ok(s)=try std.bytes.to_str(mraw) else{return .None}
+    let .Some(m)=api_parse(s) else{return .None};let .Some(raw)=api_file(args[2],args[3],altra.local_http.BODY_LIMIT) else{return .None}
+    let .Some(out)=api_translate(m,raw) else{return .None}
+    .Some("{\"schema\":1,\"adapter_abi\":1,\"adapter_id\":${std.json.encode(m.id)},\"adapter_sha256\":${std.json.encode(args[1])},\"request_sha256\":${std.json.encode(args[3])},\"target\":\"tiny-openai-raw-completion-v1\",\"inference_run\":false,\"network_dispatch\":false,\"normalized_request\":$out}\n")
+}
+pub fn api_worker(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(out)=api_receipt(args) else{return 2};std.sys.Stdio.write_out(out)?;0
+}
+pub fn api_run(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    if args.len()!=5||!(std.os.target() is .Linux){return 2}
+    let .Some(ms):Option<u64>=try std.num.parse_u64(args[4]) else{return 2};if ms<1||ms>30000{return 2}
+    let .Some(expected)=api_receipt(args[0..4]) else{return 2}
+    let cmd=std.sys.command("/proc/self/exe");cmd.env=.Some(["LC_ALL=C","PATH="]);std.sys.arg(mut cmd,"extension-api-worker")
+    for arg in args[0..4]{std.sys.arg(mut cmd,arg)};std.sys.timeout(mut cmd,ms*1000000)
+    let .Ok(r)=try std.sys.run_bytes(cmd,CAP) else{return 2}
+    if r.timed_out||r.truncated||r.spawn.is_some()||r.status!=(.Code{code:0})||r.stdout!=std.bytes.of_str(expected){return 2}
+    if api_receipt(args[0..4])!=.Some(expected){return 2};std.sys.Stdio.write_out(r.stdout)?;0
+}
+test "declarative API field aliases preserve existing native raw request policy"{
+    let .Some(m)=api_parse("$API_MAGIC\nid=private\nmodel=engine\nprompt=tokens\nmax_tokens=budget\nstream=live\n") else{assert false;return}
+    assert api_translate(m,std.bytes.of_str("{\"engine\":\"tinystories-llama-reference\",\"tokens\":[1,2],\"budget\":3,\"live\":false}"))==.Some("{\"model\":\"tinystories-llama-reference\",\"prompt\":[1,2],\"max_tokens\":3,\"stream\":false}")
+    assert api_translate(m,std.bytes.of_str("{\"engine\":\"wrong\",\"tokens\":[1],\"budget\":3,\"live\":false}")).is_none()
+    assert api_parse("$API_MAGIC\nid=x\nmodel=a\nprompt=a\nmax_tokens=b\nstream=c\n").is_none()
+}

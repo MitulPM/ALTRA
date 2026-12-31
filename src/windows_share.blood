@@ -1,0 +1,98 @@
+namespace altra.session
+
+// Explicit owner-selected Windows read-share retained guard. Win32 APIs:
+// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew
+// https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info
+// https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex
+// The actual guard handle persists until ordinary mapping teardown. Never
+// infer the native handle from an i32 BLOOD descriptor: use its pinned API.
+pub extern service WinShare {
+    @target(os:"windows")
+    fn create(@ptr wide:[u16],access:u32,share:u32,security:Option<std.ffi.Ptr<u8>>,creation:u32,flags:u32,template:u64)->u64="CreateFileW"
+    @target(os:"windows")
+    fn close(h:u64)->i32="CloseHandle"
+    @target(os:"windows")
+    fn file_type(h:u64)->u32="GetFileType"
+    @target(os:"windows")
+    fn info(h:u64,@ptr mut out:[u32])->i32="GetFileInformationByHandle"
+    @target(os:"windows")
+    fn id_info(h:u64,kind:i32,@ptr mut out:[u64],size:u32)->i32="GetFileInformationByHandleEx"
+    @target(os:"windows")
+    fn final_path(h:u64,@ptr mut out:[u16],capacity:u32,flags:u32)->u32="GetFinalPathNameByHandleW"
+    @target(os:"windows")
+    fn drive_type(@ptr root:[u16])->u32="GetDriveTypeW"
+}
+@derive(Copy,Eq)
+priv struct WinIdentity {id:[u64;3],bytes:u64}
+pub linear struct GuardedShare {priv handle:u64,priv identity:WinIdentity}
+priv fn alpha(b:u8)->bool{(b>=65&&b<=90)||(b>=97&&b<=122)}
+priv fn valid_guard_path(p:str)->bool{
+    if p.len()<8||p.len()>4000||!alpha(p.byte(0))||p.byte(1)!=58||(p.byte(2)!=47&&p.byte(2)!=92)||!p.ends_with(".gguf"){return false}
+    let start:u64=3
+    for i in 3..p.len()+1{
+        if i<p.len(){let c=p.byte(i);if c<32||c==127||c==58||c==34||c==42||c==63||c==60||c==62||c==124{return false}}
+        if i==p.len()||p.byte(i)==47||p.byte(i)==92{
+            if i==start||p[start..i]=="."||p[start..i]==".."||p.byte(i-1)==32||p.byte(i-1)==46{return false}
+            start=i+1
+        }
+    }
+    true
+}
+priv fn win_identity(h:u64)->Option<WinIdentity> needs {WinShare}{
+    if std.os.target() is .Windows {
+        if h==0||h==std.u64.MAX||WinShare.file_type(h)!=1{return .None}
+        let info:[u32;13]=[0,0,0,0,0,0,0,0,0,0,0,0,0]
+        if WinShare.info(h,mut info)==0||info[0]&(16|64|1024)!=0{return .None}
+        let size=info[8].to_u64()*4294967296+info[9].to_u64()
+        let id:[u64;3]=[0,0,0]
+        if size==0||WinShare.id_info(h,18,mut id,24)==0||(id[1]==0&&id[2]==0){return .None}
+        return .Some(WinIdentity{id,bytes:size})
+    }
+    .None
+}
+priv fn local_fixed(h:u64)->bool needs {WinShare}{
+    if std.os.target() is .Windows {
+        let w=Vec.filled<u16>(32768,0)
+        let n=WinShare.final_path(h,mut w,32768,0).to_u64()
+        // Exact normalized DOS path: \\?\C:\...; no UNC/device names, no
+        // unqualified network or removable-volume semantics.
+        if n<8||n>=w.len()||w[0..4]!=[92u16,92,63,92]||w[4]>127||!alpha(w[4].to_u8())||w[5]!=58||w[6]!=92{return false}
+        let root:[u16;4]=[w[4],58,92,0]
+        return WinShare.drive_type(root)==3
+    }
+    false
+}
+pub fn open_guarded_share(path:str,limit:u64)->Option<GuardedShare> needs {WinShare}{
+    if std.os.target() is .Windows {
+        if !valid_guard_path(path)||limit==0||limit>64*1024*1024{return .None}
+        let .Ok(w)=try std.path.OsPath.to_win32_wide(std.path.OsPath.from_str(path)) else{return .None}
+        // GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING,
+        // FILE_FLAG_OPEN_REPARSE_POINT. Security attrs NULL => noninherited.
+        let h=WinShare.create(w,2147483648,1,.None,3,2097280,0)
+        if h==0||h==std.u64.MAX{return .None}
+        let id=win_identity(h)
+        if id.is_none()||!local_fixed(h){let _=WinShare.close(h);return .None}
+        let .Some(actual)=id else{let _=WinShare.close(h);return .None}
+        if actual.bytes>limit{let _=WinShare.close(h);return .None}
+        return .Some(GuardedShare{handle:h,identity:actual})
+    }
+    .None
+}
+pub fn close_guarded_share(move g:GuardedShare)->bool needs {WinShare}{
+    let GuardedShare{handle,identity:_}=move g
+    if std.os.target() is .Windows {return WinShare.close(handle)!=0}
+    false
+}
+pub fn guarded_share_matches(g:GuardedShare,m:MappedModel)->bool needs {WinShare,std.sys.Fs}{
+    if std.os.target() is .Windows{
+        if win_identity(g.handle)!=.Some(g.identity)||!local_fixed(g.handle)||!unchanged(m){return false}
+        let got=std.os.with_win32_handle(m.fd.borrow(),{h=>win_identity(h)})
+        if got!=.Some(.Some(g.identity)){return false}
+        return m.map.len()==g.identity.bytes
+    }
+    false
+}
+test "Windows guarded model path refuses device UNC relative ADS and traversal"{
+    assert valid_guard_path("C:/Users/test/model.gguf")&&valid_guard_path("D:\\models\\model.gguf")
+    for p in ["model.gguf","C:model.gguf","\\\\server\\share\\model.gguf","C:/models/../model.gguf","C:/model.gguf:stream","C:/x./model.gguf","C:/x /model.gguf","C:/x//model.gguf"]{assert !valid_guard_path(p)}
+}

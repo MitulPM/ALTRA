@@ -207,8 +207,9 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     let f=altra.expert_runtime.forecast_outcome(rt)
     if control.start!=0 {
         let resident=altra.expert_runtime.cache_bytes(rt)?
+        let q=altra.expert_runtime.queue_stats(rt)
         if resident>control.cache || (!control.prefetch && (r.prefetch_bytes!=0 || c.prefetch_queued!=0)) || r.gpu_pairs!=0 || r.gpu_fallbacks!=0 || !altra.moerun.program_unchanged(p,path){return 2}
-        std.sys.Stdio.eprintln("ALTRA expert-observed resident_cache_bytes=${resident}; cache_limit_bytes=${control.cache}; direct_reads=${c.direct_reads}; cache_reads=${c.cache_reads}; prefetch_queued=${c.prefetch_queued}; prefetch_bytes=${r.prefetch_bytes}; gpu_pairs=${r.gpu_pairs}; cpu_share_percent=100")
+        std.sys.Stdio.eprintln("ALTRA expert-observed resident_cache_bytes=${resident}; cache_limit_bytes=${control.cache}; direct_reads=${c.direct_reads}; cache_reads=${c.cache_reads}; prefetch_queued=${c.prefetch_queued}; prefetch_bytes=${r.prefetch_bytes}; gpu_pairs=${r.gpu_pairs}; cpu_share_percent=100; forecast_windows=${c.forecast_windows}; forecast_experts=${c.forecast_experts}; forecast_eligible_parts=${c.forecast_eligible_parts}; forecast_unprofiled=${c.forecast_unprofiled}; forecast_nonpositive_read_savings=${c.forecast_nonpositive_read_savings}; forecast_policy_denied=${c.forecast_policy_denied}; forecast_already_ready=${c.forecast_already_ready}; prefetch_refused=${c.prefetch_refused}; wrong_loaded_bytes=${f.loaded_not_needed_bytes}; queue_completed=${q.completed}; queue_expired=${q.expired_pending}; queue_cancelled=${q.cancelled_pending}; queue_moved_bytes=${q.moved_bytes}")
     }
     std.sys.Stdio.eprintln("Mode=${mode}; committed=${r.committed}; actual bytes=${r.actual_bytes}; logical bytes=${r.logical_bytes}; prefetched bytes=${r.prefetch_bytes}; GPU pairs=${r.gpu_pairs}; fallback pairs=${r.gpu_fallbacks}; cache hits=${c.cache_reads}; predictions queued=${c.prefetch_queued}; matched parts=${f.matched_parts}; wrong loaded bytes=${f.loaded_not_needed_bytes}")
     for id in r.emitted {std.sys.Stdio.write_out("${id}\n")?}

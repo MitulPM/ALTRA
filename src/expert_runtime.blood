@@ -45,6 +45,13 @@ pub struct Counters {
     pub logical_cache_bytes:u64
     pub prefetch_queued:u64
     pub prefetch_refused:u64
+    pub forecast_windows:u64
+    pub forecast_experts:u64
+    pub forecast_eligible_parts:u64
+    pub forecast_unprofiled:u64
+    pub forecast_nonpositive_read_savings:u64
+    pub forecast_policy_denied:u64
+    pub forecast_already_ready:u64
 }
 @derive(Copy,Eq)
 pub struct ForecastOutcome {
@@ -120,7 +127,7 @@ pub fn new(config:altra.forecast.Config,move options:Options,move budget:altra.p
     Runtime {options:move options,forecast_config:config,forecast:move predictor,executor:move exec,
         registry:[],mandatory_bytes:claim,predictions_enabled:true,pressure_refused:false,
         counters:Counters {direct_reads:0,cache_reads:0,direct_actual_bytes:0,logical_cache_bytes:0,
-                           prefetch_queued:0,prefetch_refused:0},
+                           prefetch_queued:0,prefetch_refused:0,forecast_windows:0,forecast_experts:0,forecast_eligible_parts:0,forecast_unprofiled:0,forecast_nonpositive_read_savings:0,forecast_policy_denied:0,forecast_already_ready:0},
         forecast_outcome:ForecastOutcome {matched_parts:0,cancelled_wrong_parts:0,loaded_not_needed_bytes:0},
         predictions:[]}
 }
@@ -319,10 +326,21 @@ priv fn attempt_enqueue(mut r:Runtime,source:altra.transfer.Source,i:u64,
                        priority:altra.policy.TransferPriority,now:u64,deadline:u64,margin:u64)
     ->altra.transfer.EnqueueDecision fails {altra.policy.AdmissionError,altra.transfer.TransferError} {
     let profile=if phase==.Prefill {r.registry[i].prefill}else{r.registry[i].decode}
-    let .Some(direct)=profile.direct_ns else{return .OnDemand}
-    let .Some(resident)=profile.resident_ns else{return .OnDemand}
-    let .Some(movement)=profile.movement_ns else{return .OnDemand}
-    if direct<=resident || r.pressure_refused{return .OnDemand}
+    let speculative=priority==.Speculative
+    if profile.direct_ns.is_none()||profile.resident_ns.is_none()||profile.movement_ns.is_none(){
+        if speculative{r.counters.forecast_unprofiled=altra.policy.add_checked(r.counters.forecast_unprofiled,1)?}
+        return .OnDemand
+    }
+    let direct=profile.direct_ns??0
+    let resident=profile.resident_ns??0
+    let movement=profile.movement_ns??0
+    if direct<=resident || r.pressure_refused{
+        if speculative{
+            if direct<=resident{r.counters.forecast_nonpositive_read_savings=altra.policy.add_checked(r.counters.forecast_nonpositive_read_savings,1)?}
+            else{r.counters.forecast_policy_denied=altra.policy.add_checked(r.counters.forecast_policy_denied,1)?}
+        }
+        return .OnDemand
+    }
     let benefit=altra.policy.mul_checked(reuses,direct-resident)?
     let finish=altra.policy.add_checked(now,altra.policy.add_checked(upper_backlog(r),movement)?)?
     let hint=altra.transfer.TransferHint {priority,deadline_ns:deadline,finish_upper_ns:finish,
@@ -330,7 +348,12 @@ priv fn attempt_enqueue(mut r:Runtime,source:altra.transfer.Source,i:u64,
     let cost=altra.transfer.CostHint {reuses,uncached_ns:direct,resident_ns:resident,
         movement_ns:movement,disruption_ns:0,hysteresis_ns:margin}
     let range=copy_range(r.registry[i].range)
-    altra.transfer.enqueue(mut r.executor,source,move range,hint,cost,now,margin,r.predictions_enabled)?
+    let decision=altra.transfer.enqueue(mut r.executor,source,move range,hint,cost,now,margin,r.predictions_enabled)?
+    if speculative{
+        if decision==.OnDemand{r.counters.forecast_policy_denied=altra.policy.add_checked(r.counters.forecast_policy_denied,1)?}
+        if decision==.AlreadyReady{r.counters.forecast_already_ready=altra.policy.add_checked(r.counters.forecast_already_ready,1)?}
+    }
+    decision
 }
 /// Optional measured warm selection for a currently requested exact key.
 pub fn enqueue_known(mut r:Runtime,source:altra.transfer.Source,key:altra.policy.ExpertKey,
@@ -344,8 +367,10 @@ pub fn schedule_predictions(mut r:Runtime,source:altra.transfer.Source,window:Pr
     ->ScheduleReport fails {altra.forecast.ForecastError,altra.policy.AdmissionError,altra.transfer.TransferError} {
     let report=ScheduleReport {predicted_experts:0,eligible_parts:0,queued_parts:0,refused_parts:0}
     if !r.predictions_enabled || r.pressure_refused || window.now_ns>=window.deadline_ns{return report}
+    r.counters.forecast_windows=altra.policy.add_checked(r.counters.forecast_windows,1)?
     let predictions=forecast_next(r,window.token,window.layer,window.phase,window.expert_limit)?
     report.predicted_experts=predictions.len()
+    r.counters.forecast_experts=altra.policy.add_checked(r.counters.forecast_experts,predictions.len())?
     for prediction in predictions {
         for i in 0..r.registry.len() {
             let key=r.registry[i].range.key
@@ -355,6 +380,7 @@ pub fn schedule_predictions(mut r:Runtime,source:altra.transfer.Source,window:Pr
             for previous in r.predictions {if previous.key==key{tracked=true}}
             if tracked{continue}
             report.eligible_parts+=1
+            r.counters.forecast_eligible_parts=altra.policy.add_checked(r.counters.forecast_eligible_parts,1)?
             let reuses=std.num.min(r.options.max_reuses,std.num.max(1,prediction.sample_count))
             let result=attempt_enqueue(mut r,source,i,window.phase,reuses,prediction.probability_ppm,
                 .Speculative,window.now_ns,window.deadline_ns,window.margin_ns)?

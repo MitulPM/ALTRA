@@ -75,6 +75,8 @@ Usage:
   altra extension-catalog-install <catalog> <manifest> <trusted SHA>
   altra extension-catalog-list <catalog>
   altra extension-catalog-run <catalog> <id> <trusted module SHA> <model> <trusted model SHA> <timeout-ms>
+  altra extension-api-run <manifest> <SHA> <request> <SHA> <timeout-ms>
+  altra extension-api-worker <manifest> <SHA> <request> <SHA> # internal worker
   altra extension-adapter-register <absolute manifest> <trusted SHA>
   altra extension-adapter-run <manifest> <trusted SHA> <model> <trusted model SHA> <timeout-ms>
   altra extension-adapter-worker <manifest> <SHA> <model> <model SHA>  # internal declarative worker
@@ -330,6 +332,7 @@ Usage:
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
   altra llama-score-ids <model.gguf> <context> <mode> <IDs...>
+  altra moe-cache-probe <verified-official-Q8_0-model> <layer 2..23> <repeats 4..32> <cache-bytes> <ram-cap-bytes>
   altra moe-run-mode <verified-official-Q8_0-model> <steps> <grouped|grouped-auto|cache|hybrid|hybrid-strict|hybrid-auto> <IDs...>
   altra moe-run-mode <verified-official-Q8_0-model> <steps> cache [--expert-cache 0|4194304..268435456] [--expert-cpu-share 100] [--prefetch 0|1] [--ram-limit <bytes>] [--fit true] [--load-mode read] [--vram-limit 0] [--placement fixed] [--overlap false] [--fallback cpu|refuse] --ids <IDs...>
   altra moe-run-ids <verified-official-Q8_0-model> <steps> <IDs...>
@@ -342,6 +345,7 @@ Usage:
   altra run-ids-cancellable <model> <steps> <scalar|fast> <deadline-ms> <IDs...>
   altra lfm-run-ids-cancellable <model> <steps> <scalar|fast> <deadline-ms> <IDs...>
   altra sealed-qwen-run <exact Qwen2 model> <trusted SHA> <context> <steps> <IDs...>  # explicit Linux 1 GiB cap
+  altra windows-guarded-run <absolute local Tiny GGUF> <trusted SHA> <steps> <verification-hold-ms 0..5000> <IDs...>
   altra sealed-run <TinyStories model> <trusted SHA> <steps> <IDs...>  # Linux explicit <=64 MiB anonymous immutable snapshot
   altra run-ids <TinyStories Q8_0.gguf> <steps> <prompt token IDs...>
   altra run <TinyStories Q8_0.gguf> <steps> <prompt>
@@ -354,6 +358,7 @@ Usage:
   altra llama-context-range <model> <sha> <original|linear:2|linear:4> <K> <V> <lattice|execute> [IDs...]
   altra llama-context-range <exact Qwen2> <sha> original f32 f32 storage <capacity> <RAM-cap-bytes> <seed IDs...>
   altra llama-context-range <exact Qwen2> <sha> original f32 f32 execute-compat <RAM-cap-bytes> <deadline-ms> <IDs 1..1024>
+  altra llama-context-range <exact Qwen2> <sha> original f32 f32 execute-compat-full <RAM-cap-bytes> <deadline-ms> <exactly 8192 IDs>
   altra llama-stochastic <exact-Tiny> <sha> <context> <steps 1..8> <seed> <greedy|normal|speculative> <summary|trace> <IDs...>
   altra llama-rope-run <derived-model> <trusted-sha> <linear:2|linear:4> <context> <steps> <IDs...>
   altra llama-rope-score <derived-model> <trusted-sha> <linear:2|linear:4> <context> <positions-csv> <IDs...>
@@ -490,6 +495,36 @@ priv fn reference_run(path: str, steps: u64, ids: [str], arithmetic: altra.refer
     }
     print_ids(generate_mode(bytes, header, tokens, steps, arithmetic)?)?
     0
+}
+
+// Windows explicit owner-selected share guard around ordinary native mapper.
+priv fn windows_guarded_run(path:str,sha:str,steps:u64,hold:u64,raw:[str])->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo,altra.session.WinShare}
+    fails {std.sys.IoError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if std.os.target()!=.Windows||sha!=altra.openai_subset.official_sha()||steps==0||steps>128||hold>5000||raw.len()==0||raw.len()+steps>129{return 2}
+    let tokens=Vec.with_capacity<u64>(raw.len())
+    for id in raw{let n=std.num.parse_u64(id)??std.u64.MAX;if n>=32000{return 2};tokens.push(n)}
+    let .Some(g)=altra.session.open_guarded_share(path,64*1024*1024) else{return 2}
+    defer{if !altra.session.close_guarded_share(move g){std.sys.Stdio.eprintln("Windows file-share guard close failed.")}}
+    let m=altra.session.open(path,64*1024*1024,16*1024*1024)?
+    defer{let _:Option<()>=try altra.session.close(move m)}
+    // Compare the retained ordinary map's actual Win32 FILE_ID_INFO with
+    // the still-live deny-write/delete handle before model content access.
+    if !altra.session.guarded_share_matches(g,m){return 2}
+    let .Some(d)=altra.session.digest(m) else{return 2}
+    if std.enc.hex_str(d)!=sha{return 2}
+    let bytes=altra.session.view_of(m)
+    let .Ok(h)=altra.gguf.inspect(bytes) else{return 2}
+    altra.reference.validate_model(bytes,h)?
+    std.sys.Stdio.eprintln("ALTRA Windows guarded mapping ready; exact SHA and actual retained file identity; share read only.")
+    if hold>0{std.sys.Clock.sleep(std.time.nanos(hold*1000000))}
+    if !altra.session.guarded_share_matches(g,m){return 2}
+    let ids=generate_mode(bytes,h,tokens,steps,.F32Scalar)?
+    let .Some(after)=altra.session.digest(m) else{return 2}
+    if std.enc.hex_str(after)!=sha||!altra.session.guarded_share_matches(g,m){return 2}
+    let out="{\"schema\":1,\"sha256\":${std.json.encode(sha)},\"artifact_bytes\":${bytes.len()},\"share_read_only\":true,\"deny_write_delete_handle_live\":true,\"mapped_file_identity_exact\":true,\"immutable_snapshot\":false,\"source_modified_by_engine\":false,\"token_ids\":["
+    for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")}
+    out.push("]}\n");std.sys.Stdio.write_out(out)?;0
 }
 
 priv fn sealed_reference_run(path:str,sha:str,steps:u64,raw:[str])->u8
@@ -976,6 +1011,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="extension-catalog-install"{return altra.extension_adapter.catalog_install(args[1..args.len()])?}
         if args[0]=="extension-catalog-list"{return altra.extension_adapter.catalog_list(args[1..args.len()])?}
         if args[0]=="extension-catalog-run"{return altra.extension_adapter.catalog_run(args[1..args.len()])?}
+        if args[0]=="extension-api-run"{return altra.extension_adapter.api_run(args[1..args.len()])?}
+        if args[0]=="extension-api-worker"{return altra.extension_adapter.api_worker(args[1..args.len()])?}
         if args[0]=="extension-adapter-register"{return altra.extension_adapter.register(args[1..args.len()])?}
         if args[0]=="extension-adapter-run"{return altra.extension_adapter.run(args[1..args.len()])?}
         if args[0]=="extension-adapter-worker"{return altra.extension_adapter.worker(args[1..args.len()])?}
@@ -1210,6 +1247,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             if args[3]!="scalar" && args[3]!="fast" {return 2}
             return altra.phase.run_tiny(args[1],std.num.parse_u64(args[2]) ?? 0,args[4..args.len()],args[3]=="fast")?
         }
+        if args[0]=="moe-cache-probe"&&args.len()==6{
+            provide {std.os.Libc}{return altra.moerun.run_cache_probe(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0)?}
+        }
         if args[0]=="moe-run-mode" && args.len()>=5 {
             provide {std.os.Libc} {return altra.moerun_cli.run_mode(args[1],std.num.parse_u64(args[2]) ?? 0,args[3],args[4..args.len()])?}
         }
@@ -1375,6 +1415,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return inspect_model(args[1])?
         }
         if args[0]=="sealed-qwen-run"&&args.len()>=6{return provide {altra.session.Seals,std.os.Libc}{altra.llama_dense_cli.sealed_qwen(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5..args.len()])?}}
+        if args[0]=="windows-guarded-run"&&args.len()>=6{
+            return provide {altra.session.WinShare}{windows_guarded_run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??99999,args[5..args.len()])?}
+        }
         if args[0]=="sealed-run"&&args.len()>=5{
             return provide {altra.session.Seals,std.os.Libc}{sealed_reference_run(args[1],args[2],std.num.parse_u64(args[3])??0,args[4..args.len()])?}
         }

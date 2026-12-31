@@ -88,6 +88,12 @@ jobs:
           set -euo pipefail
           python3 tests/verify_moe_expert_controls.py --altra "$RUNNER_TEMP/altra" \
             --model "$RUNNER_TEMP/LFM2-8B-A1B-Q8_0.gguf" --output "$RUNNER_TEMP/moe-expert-controls.json"
+      - name: Actual positive predictive and explicitly planned cache gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_moe_positive_cache.py --altra "$RUNNER_TEMP/altra" \
+            --model "$RUNNER_TEMP/LFM2-8B-A1B-Q8_0.gguf" --output "$RUNNER_TEMP/moe-positive-cache.json"
       - name: Retain only qualification observations
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -97,6 +103,7 @@ jobs:
             ${{ runner.temp }}/moe-tokens.txt
             ${{ runner.temp }}/moe-comparator.json
             ${{ runner.temp }}/moe-expert-controls.json
+            ${{ runner.temp }}/moe-positive-cache.json
             ${{ runner.temp }}/moe-role-audit.json
           if-no-files-found: warn
           retention-days: 7

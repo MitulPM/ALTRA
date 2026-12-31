@@ -36,5 +36,12 @@ class AdvisoryCheck(unittest.TestCase):
     def test_declared_coordinate_only(self):
         o,u=a.targets({'build':{'test':[{'requirement':'numpy==2.3.5'}]},'actions':[{'pin':'actions/checkout@'+'a'*40}],'artifacts':[{'scope':'compiler','sha256':'0'*64,'url':'official'}]})
         self.assertEqual(o[0]['query']['version'],'2.3.5');self.assertEqual(o[1]['query'],{'commit':'a'*40});self.assertEqual(u[0]['status'],'no-reviewed-exact-advisory-coordinate')
+        scoop={"identity_kind":"git-commit","name":"ScoopInstaller/Scoop","git_commit":"b588a06e41d920d2123ec70aee682bae14935939","archive_sha256":None,"scope":"hosted test only","advisory_coordinate":{"commit":"b588a06e41d920d2123ec70aee682bae14935939"}}
+        base={"build":{},"actions":[],"artifacts":[],"git_sources":[scoop]}
+        mapped,held=a.targets(base)
+        self.assertEqual(mapped[0]["query"],scoop["advisory_coordinate"])
+        self.assertEqual(held,[])
+        for change in [{"git_commit":"master"},{"advisory_coordinate":{"commit":"0"*40}},{"archive_sha256":"0"*64}]:
+            with self.assertRaises(ValueError):a.targets({**base,"git_sources":[{**scoop,**change}]})
         with self.assertRaises(ValueError):a.targets({'build':{'test':[{'requirement':'numpy>=2'}]},'actions':[],'artifacts':[]})
 if __name__=='__main__':unittest.main()

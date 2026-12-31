@@ -12,12 +12,31 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(dep.inventory(ROOT),expected)
         self.assertEqual(expected["runtime"]["sdk_runtime_dependencies"],[])
         self.assertFalse(expected["review"]["model_weights_bundled"])
+    def test_reviewed_scoop_git_source(self):
+        src=dep.reviewed_git_sources(ROOT)[0]
+        self.assertEqual(src["git_commit"],"b588a06e41d920d2123ec70aee682bae14935939")
+        self.assertEqual(src["license"],"Unlicense OR MIT")
+        self.assertIsNone(src["archive_sha256"])
+        self.assertFalse(src["advisory_coverage_guaranteed"])
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            for name in [src["script"],*src["workflows"]]:
+                p=root/name;p.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,p)
+            self.assertEqual(dep.reviewed_git_sources(root),[src])
+            p=root/src["script"];original=p.read_text()
+            p.write_text(original.replace(src["git_commit"],"0"*40))
+            with self.assertRaises(ValueError):dep.reviewed_git_sources(root)
+            p.write_text(original)
+            p=root/src["workflows"][0];p.write_text(p.read_text().replace("python tests/verify_scoop_local.py --packager","python tests/other.py --packager"))
+            with self.assertRaises(ValueError):dep.reviewed_git_sources(root)
     def test_mutations(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td)
             for file in [*dep.LICENSES,"package.blood","sdk/python/pyproject.toml","sdk/python/build-requirements.lock","tests/reference-oracle-requirements.lock","tests/unigram-reference-requirements.lock","tests/jsonschema-requirements.lock","tests/upstream-sdk-requirements.lock","docs/upstream-sdk-wheel-lock.json"]:
                 f=p/file;f.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/file,f)
             shutil.copytree(ROOT/".github/workflows",p/".github/workflows")
+            for name in [dep.SCOOP_GIT["script"]]:
+                dst=p/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
             f=p/".github/workflows/native-ci.yml"
             old=f.read_text()
             for changed in [old.replace("actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683","actions/checkout@v4"),

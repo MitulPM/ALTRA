@@ -26,6 +26,22 @@ priv fn expert_index(role:str)->Option<u64>{
     if role=="expert-up-projection"{return .Some(2)}
     .None
 }
+// Exact official expert names are blk.<layer>.<tensor-stem>.weight.
+// Keep the parser shared by the runtime audit and its regression witness.
+priv fn expert_layer(name:str,role:str)->Option<u64>{
+    let parts=name.split(".")
+    if parts.len()!=4||parts[0]!="blk"||parts[3]!="weight"{return .None}
+    let stem=match role{
+        "expert-gate-projection"=>"ffn_gate_exps",
+        "expert-down-projection"=>"ffn_down_exps",
+        "expert-up-projection"=>"ffn_up_exps",
+        _=>return .None
+    }
+    if parts[2]!=stem{return .None}
+    let .Some(layer):Option<u64>=try std.num.parse_u64(parts[1]) else{return .None}
+    if "$layer"!=parts[1]||layer<2||layer>=24{return .None}
+    .Some(layer)
+}
 priv fn decoded_sha(values:[f32])->Option<str>{
     let wire=std.bytes.Bytes.with_capacity(values.len()*4)
     for x in values{if !std.f32.is_finite(x){return .None};wire.push_u32_le(if x==0.0{0}else{std.f32.to_bits(x)})}
@@ -72,9 +88,7 @@ pub fn role_audit(path:str,sha:str)->u8 needs {std.sys.Fs,std.sys.Stdio}
         for e in 0..experts{
             let offset=t.offset+e*plane
             if expert_role is .Some(index){
-                let parts=t.name.split(".")
-                if parts.len()!=3||parts[0]!="blk"{return 2}
-                let layer=std.num.parse_u64(parts[1])??99
+                let .Some(layer)=expert_layer(t.name,role) else{return 2}
                 if layer>=p.graph.layers.len(){return 2}
                 let .M(m)=p.graph.layers[layer].ffn else{return 2}
                 let s=altra.moe.selected_spans(m,e)?[index]
@@ -110,4 +124,21 @@ test "MoE role audit Q8 row scale and signed payload reconstruct exactly"{
     let expected=Vec.filled<f32>(32,0.0);expected[0]=-1.0;expected[31]=3.0
     assert cpu_row_proof(8,bytes,32)?==decoded_sha(expected)
     assert cpu_row_proof(8,bytes[0..33],32)?.is_none()
+}
+
+test "Official four-segment expert names bind the exact routed layer and role"{
+    for l in 2..24{
+        for stem in ["ffn_gate_exps","ffn_down_exps","ffn_up_exps"]{
+            let name="blk.$l.$stem.weight"
+            let role=audit_role(name)
+            assert expert_layer(name,role)==.Some(l)
+        }
+    }
+    assert expert_layer("blk.2.ffn_gate_exps","expert-gate-projection").is_none()
+    assert expert_layer("blk.02.ffn_gate_exps.weight","expert-gate-projection").is_none()
+    assert expert_layer("blk.1.ffn_gate_exps.weight","expert-gate-projection").is_none()
+    assert expert_layer("blk.24.ffn_gate_exps.weight","expert-gate-projection").is_none()
+    assert expert_layer("blk.9.ffn_down_exps.weight","expert-gate-projection").is_none()
+    assert expert_layer("blk.9.ffn_gate_exps.weight","expert-router-matrix").is_none()
+    assert expert_layer("blk.9.ffn_gate_exps.weight.extra","expert-gate-projection").is_none()
 }
