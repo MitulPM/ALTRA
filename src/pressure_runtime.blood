@@ -1,0 +1,53 @@
+namespace altra.llama_dense
+// The selected context never changes committed prompt or output limits.
+// Same arithmetic, same positional semantics; no host configuration writes.
+priv fn pressure_temp(limit:u64)->bool needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    if limit==0{return true}
+    let h=altra.host.discover();if !h.thermal_listing_read||h.thermal_zones.len()==0{return false}
+    for z in h.thermal_zones{let .Some(t)=z.temperature_millideg_c else{return false};if t<0||t.to_u64()>limit{return false}};true
+}
+priv fn pressure_energy(before:[altra.power.Domain],limit:u64)->Option<u64> needs {std.sys.Fs,std.sys.Clock}{
+    if limit==0{return .Some(0)}
+    if before.len()!=1{return .None}
+    let after=altra.power.sample();if after.len()!=1{return .None};let .Some(used)=altra.power.delta(before[0],after[0],false) else{return .None}
+    if used>limit{return .None};.Some(used)
+}
+pub fn pressure_generate(path:str,sha:str,context:u64,steps:u64,prompt:[u64],ram:u64,free:u64,deadline:u64,temp:u64,energy:u64)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if sha!=qwen_official_sha()||prompt.len()==0||prompt.len()+steps>context||steps==0||steps>3||context>1024{return 2}
+    for id in prompt{if id>=151936{return 2}}
+    if !pressure_temp(temp){std.sys.Stdio.eprintln("Pressure run refused: thermal sensors unavailable or limit exceeded.");return 2}
+    let before=altra.power.sample()
+    if energy>0{
+        if before.len()!=1||before[0].energy_uj.is_none()||before[0].range_uj.is_none()||before[0].max_power_uw.is_none(){std.sys.Stdio.eprintln("Pressure run refused: energy domain unavailable; no model mapped.");return 2}
+    }
+    let h=altra.unified.read_header(path);let .Some(header)=h else{return 2}
+    let f=preflight(path,context)?;let claim=header.size+f.workspace_bytes+256*1024*1024
+    let available=altra.host.discover().available_ram_upper_bound_bytes??0
+    if claim>ram||claim>available||free>available-claim{return 2}
+    let map=altra.session.open(path,header.size,f.workspace_bytes)?;let p=compile(move map,context)?;defer{let _:Option<()>=try close(move p)}
+    if std.enc.hex_32(p.identity)!=sha||!p.graph.qwen2{return 2}
+    let a=altra.session.accounting(p.model)?
+    if a.ledger.ready.host+256*1024*1024!=claim{return 2}
+    let state=state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?
+    let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)};let start=std.sys.Clock.now()
+    let logits=Vec.new<f32>()
+    for id in prompt{
+        if altra.cancel.inspect(watch,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"pressure-prefill",0)}
+        if !pressure_temp(temp)||pressure_energy(before,energy).is_none()||(altra.host.discover().available_ram_upper_bound_bytes??0)<free{std.sys.Stdio.eprintln("Pressure run stopped: sensor, thermal or energy bound.");return 2}
+        logits=kv_step_checked(p,mut state,id)?
+    }
+    let output=Vec.new<u64>()
+    for i in 0..steps{
+        if altra.cancel.inspect(watch,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"pressure-decode",output.len())}
+        if !pressure_temp(temp)||pressure_energy(before,energy).is_none()||(altra.host.discover().available_ram_upper_bound_bytes??0)<free{return 2}
+        let id=kv_argmax(logits)?;output.push(id);if id==p.graph.dims.eos||i+1==steps{break}
+        logits=kv_step_checked(p,mut state,id)?
+    }
+    let .Some(used)=pressure_energy(before,energy) else{return 2}
+    if !altra.session.unchanged(p.model)||!pressure_temp(temp)||(altra.host.discover().available_ram_upper_bound_bytes??0)<free{return 2}
+    if altra.cancel.inspect(watch,start,deadline)? is .Some(stop){return altra.cancel.cancelled(stop,"pressure-finish",output.len())}
+    let energy_json=if energy==0{"null"}else{"$used"}
+    std.sys.Stdio.write_out("{\"type\":\"pressure_finish\",\"schema\":1,\"token_ids\":${kv_ids_json(output)},\"context\":$context,\"max_tokens\":$steps,\"prompt_tokens\":${prompt.len()},\"actual_ready_lease_bytes\":${a.ledger.ready.host},\"workspace_reserved_bytes\":${a.workspace_reserved},\"mapped_weights_bytes\":${a.mapped_bytes},\"reserved_kv_bytes\":${altra.kv.reserved_bytes(state.kv)},\"actual_allocated_kv_bytes\":${altra.kv.allocated_payload_bytes(state.kv)},\"gpu_allocated_bytes\":0,\"rss_measured\":false,\"energy_domain_delta_uj\":$energy_json,\"energy_scope\":\"observed-single-package-domain-not-process\",\"thermal_limit_millideg_c\":$temp,\"deadline_scope\":\"native-inference-safe-boundaries\",\"arithmetic\":\"q8zen4\",\"context_truncated\":false,\"os_power_changed\":false}\n")?;0
+}

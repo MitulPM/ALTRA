@@ -143,6 +143,7 @@ Usage:
   altra plan-check <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
   altra unigram-tokenize <tokenizer.json> <SHA> <plain|single> <text>
+  altra minilm-embed <official-bundle-dir> <model-SHA> <mean|mean-l2> <text>
   altra wordpiece-tokenize <vocab> <vocab-SHA> <tokenizer.json> <config-SHA> <plain|single> <text>
   altra tokenizer-special-policy <model.gguf> <tokenizer-revision> <describe|encode|decode> [policy data...]
   altra tokenizer-info <model.gguf>
@@ -254,6 +255,7 @@ Usage:
   altra tune-memory-cache-select <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
   altra tune-memory-cache-requalify <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
   altra generate [profile] --load-mode mmap|read --ram-limit <bytes> --fit true [--vram-limit <bytes>] [--expert-cache 0] [--expert-cpu-share 0] [--prefetch 0] [--placement fixed|auto] [--overlap false] [--fallback refuse|cpu] ... --ids <IDs...>  # exact Tiny scalar only; unsupported controls fail closed
+  altra pressure-run <cert> <cert-sha> <model> <registry> <name> <base-revision> <interactive|batch> <ram-cap-bytes> <min-free-bytes> <deadline-ms> <thermal-mC-or-0> <energy-domain-uJ-or-0> <IDs...>
   altra tune-memory-plan <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3
   altra tune-memory-run <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3 <new.altra-memory-tune.json>
   altra tune-memory-compare <certificate> <certificate-sha> <Qwen model>
@@ -1051,6 +1053,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="token-count-model" && args.len()==3{return altra.token_api.count(args[1],args[2])?}
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
         if args[0]=="unigram-tokenize"&&args.len()==5{return altra.unigram.run(args[1],args[2],args[3],args[4])?}
+        if args[0]=="minilm-embed"&&args.len()==5{return altra.minilm_encoder.run(args[1],args[2],args[3],args[4])?}
         if args[0]=="wordpiece-tokenize"&&args.len()==7{return altra.wordpiece.run(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="tokenizer-special-policy"&&args.len()>=4{return altra.token_api.special_policy(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="tokenize-model" && args.len()==3{return altra.unified.tokenize(args[1],args[2])?}
@@ -1210,6 +1213,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="power-profile" && args.len()==1 {std.sys.Stdio.write_out(altra.power.format_sample(altra.power.sample()))?; return 0}
         if args[0]=="tune-memory-cache-select"||args[0]=="tune-memory-cache-requalify"{return altra.tune.memory_cache_run(args[0],args[1..args.len()])?}
+        if args[0]=="pressure-run"{return altra.tune.pressure_run(args[1..args.len()])?}
         if args[0]=="tune-memory-plan"||args[0]=="tune-memory-run"||args[0]=="tune-memory-compare"||args[0]=="tune-memory-apply"||args[0]=="tune-memory-rollback"{return altra.tune.memory_run(args[0],args[1..args.len()])?}
         if args[0]=="tune-plan"||args[0]=="tune-run"||args[0]=="tune-compare"||args[0]=="tune-apply"||args[0]=="tune-rollback"{return altra.tune.run(args[0],args[1..args.len()])?}
         if args[0]=="calibrate-cpu-matrix"{return altra.calibration_matrix.create(args[1..args.len()])?}

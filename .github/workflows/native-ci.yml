@@ -190,6 +190,23 @@ jobs:
           echo "ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98  $wp/tokenizer.json" | sha256sum -c -
           echo "576f8e709eaa59c999a8aed3f32c581487d59ab47079fe64b3d3fa457bc7fb34  $wp/google-tokenization.py" | sha256sum -c -
           python3 tests/verify_wordpiece.py "$bin" "$wp/vocab.txt" "$wp/tokenizer.json" "$wp/google-tokenization.py"
+          mini="$RUNNER_TEMP/minilm"
+          mkdir -p "$mini/1_Pooling"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/model.safetensors -o "$mini/model.safetensors"
+          echo "cf1e4e2d420c664973037c3c73125d7a8fc69952495093ef8f50596f8943a433  $mini/model.safetensors" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/config.json -o "$mini/config.json"
+          echo "fc00f0ca1c3380f17937a4050908dd2cf743c36bebe437cf448b8aa4e7ddfe4d  $mini/config.json" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/vocab.txt -o "$mini/vocab.txt"
+          echo "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3  $mini/vocab.txt" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/tokenizer.json -o "$mini/tokenizer.json"
+          echo "a9576e4dadfe7f78f071a1c00ba6902cc83ec6ed7e9b590ee974950bd4d54393  $mini/tokenizer.json" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/1_Pooling/config.json -o "$mini/1_Pooling/config.json"
+          echo "4be450dde3b0273bb9787637cfbd28fe04a7ba6ab9d36ac48e92b11e350ffc23  $mini/1_Pooling/config.json" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/sentence_bert_config.json -o "$mini/sentence_bert_config.json"
+          echo "70f4448f31320443fe3557cacea5abf2dcc4915dda8c80646bec9f3bb0aa5a1f  $mini/sentence_bert_config.json" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/modules.json -o "$mini/modules.json"
+          echo "8f4b264b80206c830bebbdcae377e137925650a433b689343a63bdc9b3145460  $mini/modules.json" | sha256sum -c -
+          "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_encoder.py --altra "$bin" --bundle "$mini" --google-tokenization "$wp/google-tokenization.py" --output "$RUNNER_TEMP/minilm-encoder.json"
           uni="$RUNNER_TEMP/unigram"
           mkdir "$uni"
           curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/google-t5/t5-small/resolve/3479082dc36f8a4730936ef1c9b88cd8b0835c53/tokenizer.json -o "$uni/tokenizer.json"

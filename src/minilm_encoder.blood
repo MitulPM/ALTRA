@@ -1,0 +1,189 @@
+namespace altra.minilm_encoder
+
+// Exact author-published Sentence-Transformers paraphrase-MiniLM-L3-v2.
+// Native encoder-only, F32 masked-free single sequence (unpadded).
+// No arbitrary model import, remote code, causal cache, or semantic claim.
+priv const MODEL:str="cf1e4e2d420c664973037c3c73125d7a8fc69952495093ef8f50596f8943a433"
+priv const CONFIG:str="fc00f0ca1c3380f17937a4050908dd2cf743c36bebe437cf448b8aa4e7ddfe4d"
+priv const VOCAB:str="07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
+priv const TOKENIZER:str="a9576e4dadfe7f78f071a1c00ba6902cc83ec6ed7e9b590ee974950bd4d54393"
+priv const POOL:str="4be450dde3b0273bb9787637cfbd28fe04a7ba6ab9d36ac48e92b11e350ffc23"
+priv const SBERT:str="70f4448f31320443fe3557cacea5abf2dcc4915dda8c80646bec9f3bb0aa5a1f"
+priv const MODULES:str="8f4b264b80206c830bebbdcae377e137925650a433b689343a63bdc9b3145460"
+priv const REV:str="4ca70771034acceecb2e72475f72050fcdde4ddc"
+priv const D:u64=384
+priv const FF:u64=1536
+priv const MAX:u64=128
+@derive(Copy,Eq)
+priv enum Error{Artifact,Roles,Shape,Numeric,Input,Cancelled}
+@derive(Copy)
+priv struct Span {start:u64,end:u64}
+priv struct Layer {
+    q:Span,qb:Span,k:Span,kb:Span,v:Span,vb:Span,o:Span,ob:Span,an:Span,ab:Span,
+    up:Span,ub:Span,down:Span,db:Span,fnorm:Span,fb:Span
+}
+priv struct Graph {word:Span,pos:Span,typ:Span,ln:Span,lb:Span,layers:Vec<Layer>}
+
+priv fn read_pin(path:str,expected:str,max:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>max{return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=expected||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(move raw)
+}
+
+priv fn role(m:altra.safetensors.ModelInfo,name:str,shape:[u64],mut seen:Map<str,bool>)->Span fails {Error}{
+    for t in m.tensors {
+        if t.name!=name{continue}
+        if seen.contains(name)||t.dtype!="F32"||t.shape.len()!=shape.len(){fail .Shape}
+        for i in 0..shape.len(){if t.shape[i]!=shape[i]{fail .Shape}}
+        seen.insert(name.clone(),true)
+        return Span{start:m.data_offset+t.begin,end:m.data_offset+t.end}
+    }
+    fail .Roles
+}
+priv fn graph(m:altra.safetensors.ModelInfo,data:[u8])->Graph fails {Error}{
+    let seen=Map.new<str,bool>()
+    let word=role(m,"embeddings.word_embeddings.weight",[30522,D],mut seen)?
+    let pos=role(m,"embeddings.position_embeddings.weight",[512,D],mut seen)?
+    let typ=role(m,"embeddings.token_type_embeddings.weight",[2,D],mut seen)?
+    let ln=role(m,"embeddings.LayerNorm.weight",[D],mut seen)?
+    let lb=role(m,"embeddings.LayerNorm.bias",[D],mut seen)?
+    let layers=Vec.new<Layer>()
+    for l in 0..3 {
+        let p="encoder.layer.$l."
+        layers.push(Layer{
+            q:role(m,"${p}attention.self.query.weight",[D,D],mut seen)?,qb:role(m,"${p}attention.self.query.bias",[D],mut seen)?,
+            k:role(m,"${p}attention.self.key.weight",[D,D],mut seen)?,kb:role(m,"${p}attention.self.key.bias",[D],mut seen)?,
+            v:role(m,"${p}attention.self.value.weight",[D,D],mut seen)?,vb:role(m,"${p}attention.self.value.bias",[D],mut seen)?,
+            o:role(m,"${p}attention.output.dense.weight",[D,D],mut seen)?,ob:role(m,"${p}attention.output.dense.bias",[D],mut seen)?,
+            an:role(m,"${p}attention.output.LayerNorm.weight",[D],mut seen)?,ab:role(m,"${p}attention.output.LayerNorm.bias",[D],mut seen)?,
+            up:role(m,"${p}intermediate.dense.weight",[FF,D],mut seen)?,ub:role(m,"${p}intermediate.dense.bias",[FF],mut seen)?,
+            down:role(m,"${p}output.dense.weight",[D,FF],mut seen)?,db:role(m,"${p}output.dense.bias",[D],mut seen)?,
+            fnorm:role(m,"${p}output.LayerNorm.weight",[D],mut seen)?,fb:role(m,"${p}output.LayerNorm.bias",[D],mut seen)?
+        })
+    }
+    // Exact checkpoint includes unused trained pooled CLS projection. Validate
+    // shape separately; sentence-transformer's published mean pool never uses it.
+    let _=role(m,"pooler.dense.weight",[D,D],mut seen)?
+    let _=role(m,"pooler.dense.bias",[D],mut seen)?
+    let found=false
+    for t in m.tensors{if t.name=="embeddings.position_ids"{
+        if t.dtype!="I64"||t.shape.len()!=2||t.shape[0]!=1||t.shape[1]!=512{fail .Shape}
+        for i in 0..512{let off=m.data_offset+t.begin+i*8
+            for j in 0..8{if data[off+j]!=((i>>(j*8))&255).to_u8(){fail .Shape}}
+        }
+        seen.insert(t.name.clone(),true);found=true
+    }}
+    if !found||seen.len()!=m.tensors.len(){fail .Roles}
+    Graph{word,pos,typ,ln,lb,layers:move layers}
+}
+priv fn row(data:[u8],s:Span,id:u64,width:u64)->Vec<f32> fails {altra.cpu.CpuError}{
+    let offset=s.start+id*width*4
+    let vec=Vec.filled<f32>(width,0.0)
+    altra.cpu.decode_f32_row(data[offset..offset+width*4],mut vec)?
+    vec
+}
+priv fn norm(data:[u8],w:Span,b:Span,mut x:[f32]) fails {altra.cpu.CpuError,Error}{
+    let weight=row(data,w,0,D)?;let bias=row(data,b,0,D)?
+    let mean:f64=0.0;for a in x{mean+=a.to_f64()};mean/=D.to_f64()
+    let var:f64=0.0;for a in x{let delta=a.to_f64()-mean;var+=delta*delta};var/=D.to_f64()
+    let inv=1.0/std.f64.sqrt(var+0.000000000001)
+    for i in 0..D{let val=((x[i].to_f64()-mean)*inv).to_f32()*weight[i]+bias[i];if !std.f32.is_finite(val){fail .Numeric};x[i]=val}
+}
+priv fn affine(data:[u8],w:Span,b:Span,x:[f32],cols:u64,rows:u64,n:u64)->Vec<f32> fails {altra.cpu.CpuError}{
+    let bias=row(data,b,0,rows)?
+    let out=Vec.filled<f32>(n*rows,0.0)
+    for i in 0..n{
+        altra.cpu.matvec_gguf(0,data[w.start..w.end],x[i*cols..(i+1)*cols],mut out[i*rows..(i+1)*rows])?
+        for j in 0..rows{out[i*rows+j]+=bias[j]}
+    }
+    out
+}
+// Abramowitz-Stegun 7.1.26 erf approximation; max error <1.5e-7.
+// GELU exact-form reference (not tanh GELU). Independent oracle checks output.
+priv fn gelu(x:f32)->f32{
+    let z=x.to_f64()*0.7071067811865475
+    let a=std.f64.abs(z);let t=1.0/(1.0+0.3275911*a)
+    let err=1.0-(((((1.061405429*t-1.453152027)*t+1.421413741)*t-0.284496736)*t+0.254829592)*t)*std.f64.exp(-a*a)
+    (x.to_f64()*0.5*(1.0+(if z<0.0{-err}else{err}))).to_f32()
+}
+priv fn attention(q:[f32],k:[f32],v:[f32],n:u64)->Vec<f32> fails {Error}{
+    let out=Vec.filled<f32>(n*D,0.0)
+    for i in 0..n{for h in 0..12{
+        if std.tasks.scope_cancelled(){fail Error.Cancelled}
+        let scores=Vec.filled<f64>(n,0.0)
+        let hi:f64=-1.0e30
+        for j in 0..n{
+            let sum:f64=0.0
+            for p in 0..32{sum+=q[i*D+h*32+p].to_f64()*k[j*D+h*32+p].to_f64()}
+            scores[j]=sum*0.1767766952966369
+            hi=std.num.max(hi,scores[j])
+        }
+        let denom:f64=0.0
+        for j in 0..n{scores[j]=std.f64.exp(scores[j]-hi);denom+=scores[j]}
+        if !std.f64.is_finite(denom)||denom<=0.0{fail .Numeric}
+        for p in 0..32{
+            let sum:f64=0.0;for j in 0..n{sum+=(scores[j]/denom)*v[j*D+h*32+p].to_f64()}
+            let val=sum.to_f32();if !std.f32.is_finite(val){fail .Numeric};out[i*D+h*32+p]=val
+        }
+    }}
+    out
+}
+priv fn execute(data:[u8],g:Graph,ids:[u64],l2:bool)->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    let n=ids.len();let x=Vec.filled<f32>(n*D,0.0)
+    let typ=row(data,g.typ,0,D)?
+    for i in 0..n{
+        let w=row(data,g.word,ids[i],D)?;let pos=row(data,g.pos,i,D)?
+        for j in 0..D{x[i*D+j]=w[j]+typ[j]+pos[j]}
+        norm(data,g.ln,g.lb,mut x[i*D..(i+1)*D])?
+    }
+    for layer in g.layers{
+        if std.tasks.scope_cancelled(){fail Error.Cancelled}
+        let q=affine(data,layer.q,layer.qb,x,D,D,n)?
+        let k=affine(data,layer.k,layer.kb,x,D,D,n)?
+        let v=affine(data,layer.v,layer.vb,x,D,D,n)?
+        let a=attention(q,k,v,n)?
+        let y=affine(data,layer.o,layer.ob,a,D,D,n)?
+        for i in 0..n{
+            for j in 0..D{x[i*D+j]+=y[i*D+j]}
+            norm(data,layer.an,layer.ab,mut x[i*D..(i+1)*D])?
+        }
+        let up=affine(data,layer.up,layer.ub,x,D,FF,n)?
+        for i in 0..up.len(){up[i]=gelu(up[i])}
+        let down=affine(data,layer.down,layer.db,up,FF,D,n)?
+        for i in 0..n{
+            for j in 0..D{x[i*D+j]+=down[i*D+j]}
+            norm(data,layer.fnorm,layer.fb,mut x[i*D..(i+1)*D])?
+        }
+    }
+    let out=Vec.filled<f32>(D,0.0);let mass:f64=0.0
+    for j in 0..D{
+        let sum:f64=0.0;for i in 0..n{sum+=x[i*D+j].to_f64()}
+        out[j]=(sum/n.to_f64()).to_f32();mass+=out[j].to_f64()*out[j].to_f64()
+    }
+    if !std.f64.is_finite(mass)||mass<=0.0{fail .Numeric}
+    if l2{let denom=std.f64.sqrt(mass).to_f32();for i in 0..D{out[i]/=denom}}
+    out
+}
+pub fn run(folder:str,sha:str,pool:str,text:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if sha!=MODEL||(pool!="mean"&&pool!="mean-l2"){return 2}
+    if read_pin("${folder}/config.json",CONFIG,1024*1024).is_none()||read_pin("${folder}/1_Pooling/config.json",POOL,1024*1024).is_none()||read_pin("${folder}/sentence_bert_config.json",SBERT,1024*1024).is_none()||read_pin("${folder}/modules.json",MODULES,1024*1024).is_none(){return 2}
+    let .Some(ids)=altra.wordpiece.encode_pinned("${folder}/vocab.txt",VOCAB,"${folder}/tokenizer.json",TOKENIZER,"single",text) else{return 2}
+    if ids.len()<2||ids.len()>MAX{return 2}
+    for id in ids{if id>=30522||id==0{return 2}}
+    let .Some(raw)=read_pin("${folder}/model.safetensors",MODEL,69569488) else{return 2}
+    if raw.len()!=69569488{return 2}
+    let .Ok(meta)=altra.safetensors.inspect_header(raw,raw.len()) else{return 2}
+    let .Ok(g)=try graph(meta,raw) else{return 2}
+    let result:Option<Vec<f32>>=try execute(raw,g,ids,pool=="mean-l2")
+    let .Some(out)=result else{return 2}
+    let idstr="["
+    for i in 0..ids.len(){if i>0{idstr.push(",")};idstr.push("${ids[i]}")};idstr.push("]")
+    let values="["
+    for i in 0..out.len(){if i>0{values.push(",")};values.push("${out[i]}")};values.push("]")
+    std.sys.Stdio.write_out("{\"schema\":1,\"model\":\"sentence-transformers/paraphrase-MiniLM-L3-v2\",\"revision\":\"$REV\",\"model_sha256\":\"$MODEL\",\"config_sha256\":\"$CONFIG\",\"tokenizer_sha256\":\"$TOKENIZER\",\"pooling_config_sha256\":\"$POOL\",\"architecture\":\"bert-encoder-only\",\"device\":\"cpu\",\"position\":\"learned-absolute\",\"attention\":\"bidirectional-mha-unpadded\",\"dtype\":\"F32\",\"pooling\":${std.json.encode(pool)},\"tokens\":$idstr,\"embedding\":$values,\"truncated\":false,\"semantic_quality_qualified\":false}\n")?
+    0
+}

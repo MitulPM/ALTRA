@@ -1,0 +1,30 @@
+namespace altra.tune
+pub fn pressure_run(args:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    // Certificate, SHA, model, registry, name, revision, intent, RAM cap,
+    // reserve-free, deadline ms, max temperature mC, energy domain cap µJ, IDs.
+    if args.len()<13{return 2}
+    let .Some(c)=mem_load(args[0],args[1]) else{return 2}
+    let intent=args[6];let ram=std.num.parse_u64(args[7])??0;let free=std.num.parse_u64(args[8])??std.u64.MAX;let deadline=std.num.parse_u64(args[9])??0;let thermal=std.num.parse_u64(args[10])??150001;let energy=std.num.parse_u64(args[11])??std.u64.MAX
+    if (intent!="interactive"&&intent!="batch")||ram==0||free>1099511627776||deadline==0||deadline>120000||thermal>150000||energy>1000000000000{return 2}
+    if !mem_benefit(c)||!mem_identity(c,args[2])||args[4]!=c.plan.name||args[5]!=c.plan.revision{return 2}
+    let .Some(p)=mem_make(args[3],args[4],args[5],args[2],c.plan.model,c.plan.target,c.plan.trials) else{return 2}
+    if mem_plan_json(p)!=mem_plan_json(c.plan){return 2}
+    let prompt=Vec.new<u64>();for x in args[12..args.len()]{let id=std.num.parse_u64(x)??151936;if id>=151936{return 2};prompt.push(id)}
+    if prompt.len()+p.steps>p.target{std.sys.Stdio.eprintln("Pressure run refused: requested prompt plus output exceeds declared smaller semantic envelope; no context truncation.");return 2}
+    let a=altra.llama_dense.preflight(args[2],p.base)?;let b=altra.llama_dense.preflight(args[2],p.target)?
+    if a.workspace_bytes!=c.baseline.workspace||b.workspace_bytes!=c.candidate.workspace||a.state_bytes!=c.baseline.kv_reserved||b.state_bytes!=c.candidate.kv_reserved{return 2}
+    let .Some(h)=altra.unified.read_header(args[2]) else{return 2};if h.size!=c.baseline.mapped||h.size!=c.candidate.mapped{return 2}
+    let base_total=c.baseline.lease_ready+256*1024*1024;let candidate_total=c.candidate.lease_ready+256*1024*1024
+    let base_reason=if base_total>ram{"explicit-ram-cap"}else{cache_guard(free,thermal,base_total)}
+    let candidate_reason=if candidate_total>ram{"explicit-ram-cap"}else{cache_guard(free,thermal,candidate_total)}
+    // Interactive voluntarily selects smaller certified reservation; batch
+    // retains base context unless the explicit cap/live pressure rules it out.
+    let down=intent=="interactive"||base_reason!=""
+    if down&&candidate_reason!=""{std.sys.Stdio.eprintln("Pressure run refused: base=$base_reason candidate=$candidate_reason");return 2}
+    let selected=if down{p.target}else{p.base}
+    let selected_total=if down{candidate_total}else{base_total}
+    std.sys.Stdio.write_out("{\"type\":\"pressure_plan\",\"schema\":1,\"intent\":${std.json.encode(intent)},\"base_context\":${p.base},\"required_total_context\":${p.target},\"selected_context\":$selected,\"downshift\":$down,\"base_rejected_reason\":${std.json.encode(base_reason)},\"candidate_rejected_reason\":${std.json.encode(candidate_reason)},\"selected_admitted_total_bytes\":$selected_total,\"explicit_ram_cap_bytes\":$ram,\"min_free_bytes\":$free,\"same_arithmetic\":\"q8zen4\",\"calibration_bound\":true,\"quality_scope\":\"same-arithmetic-context-reservation; bounded public suite parity\",\"profile_mutated\":false,\"os_power_changed\":false,\"speed_claimed\":false}\n")?
+    altra.llama_dense.pressure_generate(args[2],p.model,selected,p.steps,prompt,ram,free,deadline*1000000,thermal,energy)?
+}
