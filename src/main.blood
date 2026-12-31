@@ -138,7 +138,7 @@ Usage:
   altra sandbox-generate --model <absolute path> --sha256 <digest> --max-tokens <N> --threads 1 --ids <IDs>
   altra sandbox-probe <absolute disposable readable file>
   altra cpu-topology
-  altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit> <backend:cpu> <device:cpu> <generate raw-ID options...>
+  altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19> <backend:cpu> <device:cpu> <generate raw-ID options...>
   altra host-memory-probe
   altra host-session-proof
   altra plan <model.gguf> <context>
@@ -199,6 +199,7 @@ Usage:
   altra qwen3-template <official Qwen3 Q8_0.gguf> <sha256> <request.json>
   altra qwen3-reasoning <official Qwen3 Q8_0.gguf> <sha256> <request.json> <context> <max-tokens>
   altra qwen3-reasoning-avx2 <exact Qwen3 Q8_0.gguf> <sha256> <request.json> 512 <max-tokens>  # explicit comparator arithmetic candidate
+  altra qwen3-avx2-distinct-trace <exact Qwen3 Q8_0.gguf> <sha256>  # fixed synthetic decisive prefix only
   altra qwen-tool-constrained <model.gguf> <sha256> <finite-request.json> <context> <scalar|fast|q8a|q8zen4>
   altra qwen-tool-result <model.gguf> <sha256> <finite-request.json> <call-receipt.json> <receipt-sha256> <client-result.json> <context> <scalar|fast|q8a|q8zen4> <steps>
   altra smol-chat-tokenize <model.gguf> <generate|complete> <role> <text>...
@@ -1016,7 +1017,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="sandbox-generate"&&args.len()>1{provide {altra.process_sandbox.Filter}{return altra.process_sandbox.generate(args[1..args.len()])?}}
         if args[0]=="sandbox-probe"&&args.len()==2{provide {altra.process_sandbox.Filter,std.os.Libc}{return altra.process_sandbox.probe(args[1])?}}
         if args[0]=="cpu-topology"&&args.len()==1{return altra.cpu_topology.run_observe()?}
-        if args[0]=="cpu-policy-run"&&args.len()>=8{return altra.cpu_topology.run_policy(args[1..args.len()])?}
+        if args[0]=="cpu-policy-run"&&args.len()>=8{provide {altra.cpu_priority.PriorityIo}{return altra.cpu_topology.run_policy(args[1..args.len()])?}}
         if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
         if args[0]=="host-session-proof" && args.len()==1{
             let r:Option<u8>=try altra.session_proof.run()
@@ -1070,6 +1071,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="qwen-tool-batch-result"&&args.len()==11{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,"","","")?}
         if args[0]=="qwen-tool-batch-retry-result"&&args.len()==14{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,args[11],args[12],args[13])?}
         if args[0]=="qwen3-template"&&args.len()==4{return altra.lfmtokenizer.qwen3_template_command(args[1],args[2],args[3])?}
+        if args[0]=="qwen3-avx2-distinct-trace"&&args.len()==3{return altra.llama_dense.qwen3_avx2_distinct_trace(args[1],args[2])?}
         if args[0]=="qwen3-reasoning-avx2"&&args.len()==6{return altra.lfmtokenizer.qwen3_reasoning_avx2_command(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0)?}
         if args[0]=="qwen3-reasoning"&&args.len()==6{return altra.lfmtokenizer.qwen3_reasoning_command(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0)?}
         if args[0]=="qwen-tool-constrained"&&args.len()==6{return altra.lfmtokenizer.qwen_tool_constrained(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5])?}

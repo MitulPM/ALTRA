@@ -97,7 +97,7 @@ priv fn enum_values(c:Control)->str{
         "--output"=>["ids","text","json","jsonl"],
         "mode"=>{if c.command=="context-budget"{["scalar","fast","fused","q8a","compat","q8zen4","moe-compat"]}else{[]}},
         "--rope"|"rope"=>["none","original","linear:2","linear:4"],
-        "numa"=>["inherit"],"priority"=>["inherit"],
+        "numa"=>["inherit"],"priority"=>{let options:Vec<str>=["inherit"];for i in 1..20{options.push("nice+$i")};options},
         "backend"=>["cpu"],"device"=>["cpu"],
         "--k-precision"|"k-precision"=>["f32","f16","bf16"],"--v-precision"|"v-precision"=>["f32","f16","bf16"],
         "preset"=>["balanced","max-performance","quiet","battery","exact","low-memory","manual","fast"],
@@ -301,7 +301,8 @@ priv fn ordinary_routes()->Vec<Control>{
     let cpu="CPU policy stderr validation + ordinary generation feature-state; inherited OS policy, no tuning"
     rows.push(route("cpu-policy-run","affinity-list","inherit|exact process allowed CPU list","required","Linux inherited actual mask equality","validate existing mask, never set affinity",native,cpu))
     rows.push(route("cpu-policy-run","prefill-threads","1..64","required","fit inherited mask, known quota and pool; independent counts only exact Dense fast","actual phase-specific Q8 row partitions (Dense fast); otherwise shared worker cap",native,cpu))
-    for key in ["numa","priority"]{rows.push(route("cpu-policy-run",key,"inherit","required","all other values refused","preserve existing OS policy",native,cpu))}
+    rows.push(route("cpu-policy-run","numa","inherit","required","all other values refused","preserve existing OS policy",native,cpu))
+    rows.push(route("cpu-policy-run","priority","inherit|nice+1..nice+19","required","positive delta only; exact Tiny scalar one worker Linux; target <=19 and exact readback","inherit or lower calling-thread scheduling priority only",native,"ALTRA cpu-priority-applied and complete; independent proc observation"))
     for key in ["backend","device"]{rows.push(route("cpu-policy-run",key,"cpu","required","all other values refused","CPU-only admitted generation",native,cpu))}
     let prof="profiles-effective requested sources; feature-state on completed generate"
     rows.push(route("profiles-create","preset","balanced|max-performance|quiet|battery|exact|low-memory|manual|fast","required","strict V1 defaults; not hardware certification","saved defaults only",native,prof))

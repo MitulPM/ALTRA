@@ -85,12 +85,12 @@ def verify(binary,tiny,qwen):
                     data+=chunk
                 captured.append(data.split(b"\r\n",1)[0])
                 self.request.sendall(self.server.wire)
-        def negative(body,duplicate_header=False):
+        def negative(body,duplicate_header=False,profile="catalog",alias="tiny",sha=TINY,role="owner",auth=env):
             with socketserver.TCPServer(("127.0.0.1",0),Handler) as f:
                 extra=(b"Content-Length: "+str(len(body)).encode()+b"\r\n") if duplicate_header else b""
                 f.wire=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+str(len(body)).encode()+b"\r\n"+extra+b"Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n"+body
                 t=threading.Thread(target=f.handle_request);t.start()
-                monitor("catalog",f.server_address[1],"tiny",TINY,"owner",env,False)
+                monitor(profile,f.server_address[1],alias,sha,role,auth,False)
                 t.join(5);assert not t.is_alive()
         negative(json.dumps({**raw,"injected_secret":env["ALTRA_HTTP_TOKEN"]}).encode())
         negative((json.dumps(raw)[:-1]+',"ready":true}').encode())
@@ -105,7 +105,24 @@ def verify(binary,tiny,qwen):
             assert initial["mapped_model_bytes"]==675710816 and initial["metrics_scope"]=="admin-aggregate" and initial["accepted"]==0
             assert monitor("queue",q.port,"qwen",QWEN,"owner-a",qenv)["metrics_scope"]=="owner-only"
             assert monitor("queue",q.port,"qwen",QWEN,"owner-b",qenv)["published_output_tokens"]==0
-            assert q.req("/altra/v1/queue/status","ALTRA_QUEUE_ADMIN_TOKEN")[1]["accepted"]==0
+            initial_wire=q.req("/altra/v1/queue/status","ALTRA_QUEUE_ADMIN_TOKEN")[1]
+            assert initial_wire["accepted"]==0 and initial["dispatch_admission"]==initial_wire["dispatch_admission"]
+            assert initial["dispatch_admission"]["dispatch_samples"]==0
+            owner_wire=q.req("/altra/v1/queue/status","ALTRA_QUEUE_USER_A_TOKEN")[1]
+            assert monitor("queue",q.port,"qwen",QWEN,"owner-a",qenv)["dispatch_admission"]==owner_wire["dispatch_admission"]
+            # Strict nested admission contract and authority; no raw echo.
+            def queue_negative(wire,role="admin"):
+                negative(json.dumps(wire).encode(),profile="queue",alias="qwen",sha=QWEN,role=role,auth=qenv)
+            def changed(wire,**kwargs):
+                return {**wire,"dispatch_admission":{**wire["dispatch_admission"],**kwargs}}
+            queue_negative({k:v for k,v in initial_wire.items() if k!="dispatch_admission"})
+            queue_negative(changed(initial_wire,injected_secret=qenv["ALTRA_QUEUE_ADMIN_TOKEN"]))
+            queue_negative(changed(initial_wire,gpu_placement_allowed=True))
+            queue_negative(changed(initial_wire,dispatch_samples=1))
+            queue_negative(changed(owner_wire,dispatch_samples=0),"owner-a")
+            queue_negative(changed(owner_wire,configured_ram_cap_bytes=1),"owner-a")
+            negative(json.dumps(initial_wire).replace('"dispatch_samples": 0','"dispatch_samples": 0, "dispatch_samples": 0').encode(),profile="queue",alias="qwen",sha=QWEN,role="admin",auth=qenv)
+
             rid="1"*64
             assert q.req("/altra/v1/queue/submit","ALTRA_QUEUE_USER_A_TOKEN",{"request_id":rid,"alias":"qwen","sha256":QWEN,"input_ids":[9707],"max_tokens":3})[0]==200
             deadline=time.monotonic()+40
@@ -121,7 +138,14 @@ def verify(binary,tiny,qwen):
             assert a["completed_jobs"]==1 and b["completed_jobs"]==0 and mt["completed_jobs"]==1
             assert a["mean_time_to_first_sample_ns"] is not None and mt["successful_output_millitokens_per_second"]>0
             assert a["generation_dispatches"]==b["generation_dispatches"]==mt["generation_dispatches"]==1
-            assert q.req("/altra/v1/queue/status","ALTRA_QUEUE_ADMIN_TOKEN")[1]["accepted"]==1
+            final_wire=q.req("/altra/v1/queue/status","ALTRA_QUEUE_ADMIN_TOKEN")[1]
+            assert final_wire["accepted"]==1 and mt["dispatch_admission"]==final_wire["dispatch_admission"]
+            assert mt["dispatch_admission"]["dispatch_samples"]==1 and mt["dispatch_admission"]["dispatch_refusals"]==0
+            assert a["dispatch_admission"]["dispatch_samples"] is None and b["dispatch_admission"]["last_required_bytes"] is None
+            queue_negative(changed(final_wire,last_effective_available_bytes=0))
+            queue_negative(changed(final_wire,last_required_bytes=1))
+            assert len(captured)==14 and all(x==b"GET /altra/v1/queue/status HTTP/1.1" for x in captured[5:])
+
             monitor("queue",q.port,"qwen",QWEN,"owner",qenv,False)
             monitor("queue",q.port,"tiny",TINY,"admin",qenv,False)
         finally:q.close()

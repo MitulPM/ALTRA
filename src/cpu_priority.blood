@@ -1,0 +1,83 @@
+namespace altra.cpu_priority
+// Linux nice is per-thread. Lower only the current CLI calling thread,
+// restricted to synchronous exact Tiny scalar execution. No OS-wide tuning,
+// other PID writes, elevation, automatic clipping or restoration by elevation.
+pub extern service PriorityIo{
+    @target(os:"linux")
+    fn get(which:i32,who:u32)->i32="getpriority"
+    @target(os:"linux")
+    fn set(which:i32,who:u32,nice:i32)->i32="setpriority"
+}
+pub struct Observation{pub tid:u64,pub nice:i64}
+pub fn delta(raw:str)->Option<u64>{
+    if !raw.starts_with("nice+")||raw.len()<6||raw.len()>7{return .None}
+    let part=raw[5..raw.len()]
+    let n=std.num.parse_u64(part)??0
+    if n==0||n>19||part!="$n"{return .None}
+    .Some(n)
+}
+pub fn parse_stat(raw:str)->Option<Observation>{
+    if raw.len()==0||raw.len()>4096{return .None}
+    let close:u64=0
+    for i in 0..raw.len(){if raw.byte(i)==41{close=i}}
+    if close==0||close+2>=raw.len()||raw.byte(close+1)!=32{return .None}
+    let prefix=raw[0..close].clone();let head=prefix.split(" ")
+    if head.len()<2||!head[1].starts_with("("){return .None}
+    let tid=std.num.parse_u64(head[0])??0
+    if tid==0{return .None}
+    // /proc/[tid]/stat field 2 (comm) can contain spaces and parentheses.
+    // After its final ')' field 3 is state, field 19 is nice (index 16).
+    let tail=raw[close+2..raw.len()].trim().clone();let fields=tail.split(" ")
+    if fields.len()<17{return .None}
+    let .Some(n):Option<i64>=try std.num.parse_i64(fields[16]) else{return .None}
+    if n< -20||n>19{return .None}
+    .Some(Observation{tid,nice:n})
+}
+priv fn observe()->Option<Observation> needs {std.sys.Fs,PriorityIo}{
+    if !std.os.linux(){return .None}
+    let .Some(raw):Option<str>=try std.sys.Fs.read_text("/proc/thread-self/stat") else{return .None}
+    let .Some(v)=parse_stat(raw) else{return .None}
+    let got=PriorityIo.get(0,0)
+    // libc getpriority returns -1 both on error and a legitimate nice=-1.
+    // Refuse ambiguous -1 rather than infer errno or quietly elevate.
+    if got== -1||got.to_i64()!=v.nice{return .None}
+    .Some(v)
+}
+pub fn target(current:i64,add:u64)->Option<i64>{
+    if current< -20||current>19||current== -1||add==0||add>19{return .None}
+    let next=current+add.to_i64()
+    if next>19||next== -1||next<=current{return .None}
+    .Some(next)
+}
+pub fn run(c:altra.unified.Config,add:u64)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo,PriorityIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if !std.os.linux()||c.expected_sha!=.Some(altra.openai_subset.official_sha())||c.mode!=.Scalar||c.workers!=1||altra.unified.alternate_policy(c)||c.context>128{return 2}
+    for id in c.ids{if id>=32000{return 2}}
+    // Independently validate actual pinned model before changing even local
+    // thread scheduling; ordinary generate rechecks its own retained mapping.
+    let .Some(h)=altra.unified.read_header(c.model) else{return 2}
+    if h.family!=.Tiny||h.size>64*1024*1024||!(try altra.reference.validate_sampling_header(h.bytes,h.model)).is_ok(){return 2}
+    let .Some(f)=altra.local_artifact.fingerprint(c.model) else{return 2}
+    if f.sha256!=altra.openai_subset.official_sha()||f.bytes!=h.size{return 2}
+    let .Some(before)=observe() else{return 2}
+    let .Some(next)=target(before.nice,add) else{return 2}
+    if PriorityIo.set(0,0,next.to_i32())!=0{return 2}
+    let .Some(after)=observe() else{return 2}
+    if after.tid!=before.tid||after.nice!=next{return 2}
+    std.sys.Stdio.eprintln("ALTRA cpu-priority-applied {\"schema\":1,\"scope\":\"calling-thread-linux-tiny-scalar\",\"tid\":${before.tid},\"requested_nice_increase\":$add,\"before_nice\":${before.nice},\"effective_nice\":${after.nice},\"getpriority_and_proc_verified\":true,\"other_threads_or_processes_changed\":false,\"host_settings_changed\":false,\"fallback\":false}")
+    let status=altra.unified.generate(c)?
+    if status!=0{return status}
+    let .Some(end)=observe() else{return 2}
+    if end.tid!=before.tid||end.nice!=next{return 2}
+    std.sys.Stdio.eprintln("ALTRA cpu-priority-complete {\"schema\":1,\"tid\":${end.tid},\"effective_nice\":${end.nice},\"verified_after_generation\":true,\"restore_attempted\":false,\"expires_with_cli_process\":true}")
+    0
+}
+test "priority syntax, exact bounded monotonic lowering and proc comm parsing"{
+    assert delta("nice+1")==.Some(1)&&delta("nice+19")==.Some(19)
+    assert delta("nice+0").is_none()&&delta("nice+-1").is_none()&&delta("nice+01").is_none()&&delta("nice+20").is_none()
+    assert delta("inherit").is_none()&&delta("nice-5").is_none()
+    assert target(0,5)==.Some(5)&&target(18,1)==.Some(19)&&target(18,2).is_none()&&target(-2,1).is_none()&&target(-1,2).is_none()
+    let .Some(v)=parse_stat("123 (a name) with ) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 20 7 0") else{assert false;return}
+    assert v.tid==123&&v.nice==7
+}

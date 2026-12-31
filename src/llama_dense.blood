@@ -703,11 +703,23 @@ priv fn attention_zen4(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensio
 
 // Exact admitted Qwen3 head width, explicit AVX2/FMA operation order.
 // Native cache remains F32 and all visible positions are preserved.
-priv fn attention_avx2(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions,mut fault:u64)->Vec<f32> fails {Error,altra.kv.Error}{
+// Trace is enabled only for the fixed synthetic diagnostic's decisive
+// step, never on ordinary chat or serving paths.
+priv fn avx2_trace_tensor(mut rows:Vec<str>,layer:u64,stage:str,values:[f32]){
+    let bytes=std.bytes.Bytes.with_capacity(values.len()*4)
+    let sample=std.bytes.Bytes.with_capacity(std.num.min(values.len(),64)*4)
+    for i in 0..values.len(){
+        let bits=std.f32.to_bits(values[i]);bytes.push_u32_le(bits)
+        if i<64{sample.push_u32_le(bits)}
+    }
+    rows.push("{\"layer\":$layer,\"stage\":${std.json.encode(stage)},\"count\":${values.len()},\"sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(bytes.view_of())))},\"sample_hex\":${std.json.encode(std.enc.hex_str(sample.view_of()))}}")
+}
+priv fn attention_avx2(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions,mut fault:u64,mut trace:Vec<str>,trace_on:bool)->Vec<f32> fails {Error,altra.kv.Error}{
     fault=layer*100+2
     if !qwen3_dimensions(d)||q.len()!=d.heads*d.head_dim||pos>=512||altra.kv.key_precision(store)!=.F32||altra.kv.value_precision(store)!=.F32{fail Error.Shape}
     let out=Vec.filled<f32>(q.len(),0.0)
     let scale=1.0/std.f32.sqrt(d.head_dim.to_f32())
+    let dots=Vec.new<f32>();let probabilities=Vec.new<f32>()
     for h in 0..d.heads{
         let q0=h*d.head_dim;let k0=(h/(d.heads/d.kv_heads))*d.head_dim
         let scores=Vec.filled<f32>(pos+1,0.0)
@@ -716,10 +728,12 @@ priv fn attention_avx2(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensio
             if key.len()!=d.kv_heads*d.head_dim{fail Error.Shape}
             fault=layer*100+3
             let .Some(dot)=altra.avx2_ref_math.dot(q[q0..q0+d.head_dim],key[k0..k0+d.head_dim]) else{fail Error.NonFinite}
+            if trace_on{dots.push(dot)}
             scores[at]=dot*scale
         }
         fault=layer*100+4
         let .Some(prob)=altra.avx2_ref_math.softmax_contract(scores) else{fail Error.NonFinite}
+        if trace_on{for v in prob{probabilities.push(v)}}
         let row=Vec.filled<f32>(pos+1,0.0)
         for j in 0..d.head_dim{
             for at in 0..pos+1{
@@ -732,6 +746,7 @@ priv fn attention_avx2(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensio
             out[q0+j]=v
         }
     }
+    if trace_on{avx2_trace_tensor(mut trace,layer,"kq-visible",dots);avx2_trace_tensor(mut trace,layer,"softmax-visible",probabilities);avx2_trace_tensor(mut trace,layer,"attention-values",out)}
     out
 }
 
@@ -772,7 +787,7 @@ priv fn norm_heads(data:[u8],weights:Option<Span>,mut values:[f32],head:u64,epsi
         for j in 0..head{values[h*head+j]=normalized[j]}
     }
 }
-priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64],need_logits:bool)->Vec<f32>
+priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64],need_logits:bool,mut trace:Vec<str>,trace_on:bool)->Vec<f32>
     fails {Error,altra.cpu.CpuError,altra.kv.Error} {
     if !state.valid || state.identity!=identity||state.rope_factor!=g.rope_factor{fail Error.StateIdentity}
     if moments.len()!=0&&moments.len()!=g.layers.len()*g.dims.feed_forward{fail Error.Shape}
@@ -784,9 +799,11 @@ priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token
     for i in 0..g.layers.len(){
         if state.comparator_avx2{state.avx2_fault_stage=i*100+1}
         let z=norm(data,g.layers[i].attn_norm,x,g.dims.epsilon,state.mode)?
+        if trace_on{avx2_trace_tensor(mut trace,i,"attn-norm",z)}
         let q=multiply(data,g.layers[i].q,z,state.mode)?
         let k=multiply(data,g.layers[i].k,z,state.mode)?
         let v=multiply(data,g.layers[i].v,z,state.mode)?
+        if trace_on{avx2_trace_tensor(mut trace,i,"q-proj",q);avx2_trace_tensor(mut trace,i,"k-proj",k);avx2_trace_tensor(mut trace,i,"v-proj",v)}
         if g.qwen2 {
             add_bias(data,g.layers[i].q_bias,mut q)?
             add_bias(data,g.layers[i].k_bias,mut k)?
@@ -795,16 +812,22 @@ priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token
         if g.qwen3 {
             norm_heads(data,g.layers[i].q_norm,mut q,g.dims.head_dim,g.dims.epsilon,state.mode)?
             norm_heads(data,g.layers[i].k_norm,mut k,g.dims.head_dim,g.dims.epsilon,state.mode)?
+            if trace_on{avx2_trace_tensor(mut trace,i,"q-norm",q);avx2_trace_tensor(mut trace,i,"k-norm",k)}
         }
         if g.rope_factor!=1{rotate_linear(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if state.mode==.Q8Zen4 {rotate_zen4(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut q,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
         if g.rope_factor!=1{rotate_linear(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if state.mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3)?}
+        if trace_on{avx2_trace_tensor(mut trace,i,"q-rope",q);avx2_trace_tensor(mut trace,i,"k-rope",k)}
         altra.kv.write(mut state.kv,i,pos,k,v)?
-        let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention(q,state.kv,i,pos,g.dims)?}
+        let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage,mut trace,trace_on)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention(q,state.kv,i,pos,g.dims)?}
         let ao=multiply(data,g.layers[i].out,a,state.mode)?
+        if trace_on{avx2_trace_tensor(mut trace,i,"attn-out",ao)}
         for j in 0..x.len(){x[j]+=ao[j]}
+        if trace_on{avx2_trace_tensor(mut trace,i,"ffn-inp",x)}
         let zz=norm(data,g.layers[i].ffn_norm,x,g.dims.epsilon,state.mode)?
+        if trace_on{avx2_trace_tensor(mut trace,i,"ffn-norm",zz)}
         let gate=multiply(data,g.layers[i].gate,zz,state.mode)?
         let up=multiply(data,g.layers[i].up,zz,state.mode)?
+        if trace_on{avx2_trace_tensor(mut trace,i,"ffn-gate",gate);avx2_trace_tensor(mut trace,i,"ffn-up",up)}
         // Match the original frozen scalar order for the historical witness.
         for j in 0..gate.len(){
             if state.comparator_avx2{
@@ -824,8 +847,11 @@ priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token
                 if !std.f64.is_finite(moments[at]){fail Error.NonFinite}
             }
         }
+        if trace_on{avx2_trace_tensor(mut trace,i,"ffn-swiglu",gate)}
         let down=multiply(data,g.layers[i].down,gate,state.mode)?
+        if trace_on{avx2_trace_tensor(mut trace,i,"ffn-down",down)}
         for j in 0..x.len(){x[j]+=down[j]}
+        if trace_on{avx2_trace_tensor(mut trace,i,"layer-out",x)}
     }
     // Teacher-forced nonterminal prefill does not sample logits. K/V,
     // every transformer layer, and the committed position are still full.
@@ -835,6 +861,7 @@ priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token
     }
     if state.comparator_avx2{state.avx2_fault_stage=g.layers.len()*100+7}
     let final=norm(data,g.final_norm,x,g.dims.epsilon,state.mode)?
+    if trace_on{avx2_trace_tensor(mut trace,g.layers.len(),"final-norm",final)}
     let logits=multiply(data,g.output,final,state.mode)?
     for x in logits{if !std.f32.is_finite(x){fail Error.NonFinite}}
     // Only this position is tentative; retries overwrite every current
@@ -842,6 +869,11 @@ priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token
     state.position+=1
     if state.comparator_avx2{state.avx2_fault_stage=0}
     logits
+}
+priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64],need_logits:bool)->Vec<f32>
+    fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    let trace=Vec.new<str>()
+    graph_step_impl_trace(data,g,identity,mut state,token,mut moments,need_logits,mut trace,false)?
 }
 priv fn graph_step_collect(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64])->Vec<f32>
     fails {Error,altra.cpu.CpuError,altra.kv.Error} {
@@ -894,6 +926,35 @@ pub fn qwen_prefill_state_digest(r:Runtime)->Option<str> needs {std.sys.Fs}{
     if !qwen_program_unchanged(r.program)||r.state.capacity>384||(r.state.mode!=.Q8Zen4&&r.state.mode!=.Q8Compat)||r.state.comparator_swiglu||r.state.comparator_avx2{return .None}
     .Some(altra.kv.raw_payload_digest(r.state.kv))
 }
+// Fixed public synthetic task, exact teacher-forced decisive prefix, no
+// arbitrary prompt tracing, no generated content or persistent state.
+pub fn qwen3_avx2_distinct_trace(path:str,expected:str)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo}
+    fails {Error,altra.cpu.CpuError,altra.kv.Error,altra.policy.AdmissionError,std.sys.IoError}{
+    if expected!=qwen3_official_sha(){return 2}
+    let f=preflight(path,512)?
+    let model=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes+256*1024*1024)?
+    let p=compile(move model,512)?
+    let r=start_qwen3_avx2(move p)?
+    defer{let _:Option<()>=try runtime_close(move r)}
+    let ids=[151644u64,872,198,3838,374,220,17,10,18,30,21806,26753,13,151645,198,151644,77091,198,151667,198,32313,11,279,1196,374,10161,1128,220,17,5519,220,18,374,13,6771,752,1744,13,8325,11]
+    let trace=Vec.new<str>();let empty=Vec.new<f64>()
+    let logits=Vec.new<f32>()
+    for i in 0..ids.len(){
+        if !qwen3_program_unchanged(r.program){return 2}
+        logits=graph_step_impl_trace(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,ids[i],mut empty,true,mut trace,i+1==ids.len())?
+        if !qwen3_program_unchanged(r.program){return 2}
+    }
+    if logits.len()!=151936||trace.len()==0||runtime_position(r)!=40{return 2}
+    let raw=std.bytes.Bytes.with_capacity(logits.len()*4)
+    for a in logits{raw.push_u32_le(std.f32.to_bits(a))}
+    let .Ok(best)=altra.model.greedy_argmax(logits) else{return 2}
+    let text="{\"schema\":1,\"mode\":\"q8avx2-ref-fixed-teacher-trace\",\"model_sha256\":\"$expected\",\"position\":40,\"greedy\":$best,\"logit_220_raw\":${logits[220]},\"logit_5256_raw\":${logits[5256]},\"logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(raw.view_of())))},\"logits_f32le_hex\":${std.json.encode(std.enc.hex_str(raw.view_of()))},\"trace\":["
+    for i in 0..trace.len(){if i>0{text.push(",")};text.push(trace[i])};text.push("]}\n")
+    std.sys.Stdio.write_out(text)?
+    0
+}
+
 // Metadata-only preflight uses the authoritative ordinary single-file parser.
 // Mapping identity is established later with exact digest+snapshot and all
 // shape/role checks are repeated against that retained mapping.

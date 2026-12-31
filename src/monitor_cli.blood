@@ -61,8 +61,46 @@ priv fn monitor_catalog(n:std.json.DocNode,alias:str,sha:str,code:u64)->Option<s
     if !monitor_keys(limits,["max_prompt_tokens","max_output_tokens","context","inference_boundary_deadline_ms"])||mn(limits,"max_prompt_tokens")!=.Some(64)||mn(limits,"max_output_tokens")!=.Some(16)||mn(limits,"context")!=.Some(128)||mn(limits,"inference_boundary_deadline_ms")!=.Some(30000){return .None}
     .Some("{\"schema\":1,\"profile\":\"catalog-resident\",\"read_only\":true,\"http_status\":$code,\"alias\":${std.json.encode(alias)},\"model_sha256\":${std.json.encode(sha)},\"state\":${std.json.encode(state)},\"ready\":$ready,\"admission_open\":$ready,\"mapped_model_bytes\":${mj(n,"mapped_model_bytes")},\"workspace_reserved_bytes\":${mj(n,"workspace_reserved_bytes")},\"loads\":$loads,\"releases\":$releases,\"generation_dispatches\":$dispatches,\"last_transition\":${std.json.encode(reason)},\"idle_ttl_ms\":$ttl,\"active_slots\":null,\"queued\":null,\"backend\":\"cpu\",\"hardware_acceleration_measured\":false,\"gpu_bytes\":null,\"resident_rss_bytes\":null,\"working_set_bytes\":null,\"memory_pressure\":null,\"battery_percent\":null,\"temperature_celsius\":null,\"network_fallback\":false}")
 }
+// Validate the exact current ordinary single-model CPU dispatch policy.
+// Never pass through unknown fields or admin observations to owners.
+priv fn monitor_dispatch(n:std.json.DocNode,role:str,accepted:u64,dispatches:u64,queued:u64,slots:u64,mapped:u64,workspace:u64)->Option<str>{
+    if !monitor_keys(n,["policy","max_context_tokens","max_prompt_tokens","max_output_tokens","owner_outstanding_request_limit","outstanding_requests","cpu_headroom_bytes","gpu_placement_allowed","shared_igpu_reserve_bytes","configured_ram_cap_bytes","last_observed_available_bytes","last_effective_available_bytes","last_required_bytes","dispatch_samples","dispatch_refusals"]){return .None}
+    if ms(n,"policy")!=.Some("resident-cpu-live-dispatch-v1")||mn(n,"max_context_tokens")!=.Some(128)||mn(n,"max_prompt_tokens")!=.Some(64)||mn(n,"max_output_tokens")!=.Some(16)||mn(n,"owner_outstanding_request_limit")!=.Some(8)||mn(n,"cpu_headroom_bytes")!=.Some(268435456)||mb(n,"gpu_placement_allowed")!=.Some(false)||!mnull(n,"shared_igpu_reserve_bytes"){return .None}
+    let .Some(outstanding)=mn(n,"outstanding_requests") else{return .None}
+    if outstanding>accepted||outstanding>queued+slots{return .None}
+    let names=["configured_ram_cap_bytes","last_observed_available_bytes","last_effective_available_bytes","last_required_bytes","dispatch_samples","dispatch_refusals"]
+    if role!="admin"{
+        if outstanding>8{return .None}
+        for k in names{if !mnull(n,k){return .None}}
+    }else{
+        if outstanding!=queued+slots{return .None}
+        for k in names{if !mnullable(n,k){return .None}}
+        let .Some(samples)=mn(n,"dispatch_samples") else{return .None}
+        let .Some(refusals)=mn(n,"dispatch_refusals") else{return .None}
+        if samples>dispatches||refusals>samples{return .None}
+        let cap=mn(n,"configured_ram_cap_bytes")
+        if cap==.Some(0)||cap==.Some(std.u64.MAX){return .None}
+        let available=mn(n,"last_observed_available_bytes")
+        let effective=mn(n,"last_effective_available_bytes")
+        let required=mn(n,"last_required_bytes")
+        if samples==0{
+            if available.is_some()||effective.is_some()||required.is_some(){return .None}
+        }else{
+            if available is .Some(v){if effective!=.Some(std.num.min(v,cap??std.u64.MAX)){return .None}}
+            else if effective.is_some(){return .None}
+            if required is .Some(v){
+                // Subtractive bounds avoid overflow from hostile workspace fields.
+                if v<mapped+268435456||v-mapped-268435456<workspace{return .None}
+                let remainder=v-mapped-268435456-workspace
+                if remainder<32||remainder>1280||remainder%16!=0{return .None}
+            }
+            if (required.is_none()||effective.is_none()||(effective??0)<(required??std.u64.MAX))&&refusals==0{return .None}
+        }
+    }
+    .Some("{\"policy\":\"resident-cpu-live-dispatch-v1\",\"max_context_tokens\":128,\"max_prompt_tokens\":64,\"max_output_tokens\":16,\"owner_outstanding_request_limit\":8,\"outstanding_requests\":$outstanding,\"cpu_headroom_bytes\":268435456,\"gpu_placement_allowed\":false,\"shared_igpu_reserve_bytes\":null,\"configured_ram_cap_bytes\":${mj(n,"configured_ram_cap_bytes")},\"last_observed_available_bytes\":${mj(n,"last_observed_available_bytes")},\"last_effective_available_bytes\":${mj(n,"last_effective_available_bytes")},\"last_required_bytes\":${mj(n,"last_required_bytes")},\"dispatch_samples\":${mj(n,"dispatch_samples")},\"dispatch_refusals\":${mj(n,"dispatch_refusals")}}")
+}
 priv fn monitor_queue(n:std.json.DocNode,alias:str,sha:str,role:str,code:u64)->Option<str>{
-    if !monitor_keys(n,["schema","alias","sha256","queued","active","queue_capacity","queue_wait_ms","dispatches","accepted","backpressure_refusals","expired","cancelled","resident_models","concurrent_inference","continuous_batching","serial_fallback","record_limit","per_key_requests_per_second","service","metrics"]){return .None}
+    if !monitor_keys(n,["schema","alias","sha256","queued","active","queue_capacity","queue_wait_ms","dispatches","accepted","backpressure_refusals","expired","cancelled","resident_models","concurrent_inference","continuous_batching","serial_fallback","record_limit","per_key_requests_per_second","service","metrics","dispatch_admission"]){return .None}
     if mn(n,"schema")!=.Some(1)||ms(n,"alias")!=.Some(alias.clone())||ms(n,"sha256")!=.Some(sha.clone())||
        mn(n,"resident_models")!=.Some(1)||mn(n,"concurrent_inference")!=.Some(1)||mb(n,"continuous_batching")!=.Some(false)||mb(n,"serial_fallback")!=.Some(true)||mn(n,"record_limit")!=.Some(64)||mn(n,"per_key_requests_per_second")!=.Some(64){return .None}
     let .Some(cap)=mn(n,"queue_capacity") else{return .None}
@@ -87,6 +125,8 @@ priv fn monitor_queue(n:std.json.DocNode,alias:str,sha:str,role:str,code:u64)->O
     let .Some(uptime)=mn(s,"uptime_ns") else{return .None}
     let slots:u64=if active{1}else{0}
     if loaded>listen||listen>uptime||mn(s,"active_slots")!=.Some(slots)||mn(s,"available_slots")!=.Some(if health=="ready"{1-slots}else{0}){return .None}
+    let .Some(a)=n.get("dispatch_admission") else{return .None}
+    let .Some(admission)=monitor_dispatch(a,role,accepted,dispatches,queued,slots,mapped,mn(s,"workspace_reserved_bytes")??0) else{return .None}
     let .Some(m)=n.get("metrics") else{return .None}
     if !monitor_keys(m,["scope","sampled_records","completed_jobs","terminal_jobs","queue_wait_samples","queue_wait_ns_sum","mean_queue_wait_ns","terminal_latency_ns_sum","mean_terminal_latency_ns","first_sample_count","time_to_first_sample_ns_sum","mean_time_to_first_sample_ns","compute_samples","compute_ns_sum","published_output_tokens","successful_compute_ns_sum","successful_output_millitokens_per_second","service_output_millitokens_per_second","active_requested_prompt_tokens","active_context_position"]){return .None}
     let scope=if role=="admin"{"admin-aggregate"}else{"owner-only"}
@@ -113,7 +153,7 @@ priv fn monitor_queue(n:std.json.DocNode,alias:str,sha:str,role:str,code:u64)->O
     else if mn(m,"successful_output_millitokens_per_second")!=.Some(tokens*1000000000000/compute){return .None}
     if uptime==0{if !mnull(m,"service_output_millitokens_per_second"){return .None}}
     else if mn(m,"service_output_millitokens_per_second")!=.Some(tokens*1000000000000/uptime){return .None}
-    .Some("{\"schema\":1,\"profile\":\"bounded-job-queue\",\"read_only\":true,\"http_status\":$code,\"alias\":${std.json.encode(alias)},\"model_sha256\":${std.json.encode(sha)},\"state\":${std.json.encode(health)},\"ready\":${health=="ready"},\"admission_open\":${health=="ready"},\"mapped_model_bytes\":$mapped,\"workspace_reserved_bytes\":${mj(s,"workspace_reserved_bytes")},\"queued\":$queued,\"queue_capacity\":$cap,\"active_slots\":$slots,\"generation_dispatches\":$dispatches,\"accepted\":$accepted,\"backpressure_refusals\":$refused,\"expired\":$expired,\"cancelled\":$cancelled,\"metrics_scope\":${std.json.encode(scope)},\"completed_jobs\":$completed,\"published_output_tokens\":$tokens,\"mean_queue_wait_ns\":${mj(m,"mean_queue_wait_ns")},\"mean_time_to_first_sample_ns\":${mj(m,"mean_time_to_first_sample_ns")},\"mean_terminal_latency_ns\":${mj(m,"mean_terminal_latency_ns")},\"successful_output_millitokens_per_second\":${mj(m,"successful_output_millitokens_per_second")},\"uptime_ns\":$uptime,\"backend\":\"cpu\",\"hardware_acceleration_measured\":false,\"gpu_bytes\":null,\"resident_rss_bytes\":null,\"working_set_bytes\":null,\"memory_pressure\":null,\"battery_percent\":null,\"temperature_celsius\":null,\"continuous_batching\":false,\"network_fallback\":false}")
+    .Some("{\"schema\":1,\"profile\":\"bounded-job-queue\",\"read_only\":true,\"http_status\":$code,\"alias\":${std.json.encode(alias)},\"model_sha256\":${std.json.encode(sha)},\"state\":${std.json.encode(health)},\"ready\":${health=="ready"},\"admission_open\":${health=="ready"},\"mapped_model_bytes\":$mapped,\"workspace_reserved_bytes\":${mj(s,"workspace_reserved_bytes")},\"queued\":$queued,\"queue_capacity\":$cap,\"active_slots\":$slots,\"generation_dispatches\":$dispatches,\"accepted\":$accepted,\"backpressure_refusals\":$refused,\"expired\":$expired,\"cancelled\":$cancelled,\"metrics_scope\":${std.json.encode(scope)},\"completed_jobs\":$completed,\"published_output_tokens\":$tokens,\"mean_queue_wait_ns\":${mj(m,"mean_queue_wait_ns")},\"mean_time_to_first_sample_ns\":${mj(m,"mean_time_to_first_sample_ns")},\"mean_terminal_latency_ns\":${mj(m,"mean_terminal_latency_ns")},\"successful_output_millitokens_per_second\":${mj(m,"successful_output_millitokens_per_second")},\"uptime_ns\":$uptime,\"backend\":\"cpu\",\"hardware_acceleration_measured\":false,\"gpu_bytes\":null,\"resident_rss_bytes\":null,\"working_set_bytes\":null,\"memory_pressure\":null,\"battery_percent\":null,\"temperature_celsius\":null,\"continuous_batching\":false,\"network_fallback\":false,\"dispatch_admission\":$admission}")
 }
 priv fn monitor_response(raw:[u8],profile:str,alias:str,sha:str,role:str)->Option<str>{
     if raw.len()<4||raw.len()>65536{return .None}
