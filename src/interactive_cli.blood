@@ -1,21 +1,23 @@
 namespace altra.interactive_cli
 
 // Native streaming terminal shell for the qualified Tiny raw completion and
-// exact dense LFM typed chat template. No external shell or files for history.
+// exact dense LFM / pinned Qwen2 typed chat templates. No external shell or files for history.
 pub fn usage()->str{
-    "altra interactive <tiny|lfm-chat> <model.gguf> <sha256> <1..64 max-new-tokens> <exact|fast> [--history] [--system TEXT]"
+    "altra interactive <tiny|lfm-chat|qwen-chat> <model.gguf> <sha256> <1..64 max-new-tokens> <exact|fast|q8zen4> [--history] [--system TEXT]"
 }
 priv struct Options{kind:str,path:str,sha:str,steps:u64,fast:bool,history:bool,system:str}
 priv fn parse(raw:[str])->Option<Options>{
-    if raw.len()<5||raw.len()>8||!(raw[0]=="tiny"||raw[0]=="lfm-chat")||!altra.local_artifact.valid_sha(raw[2])||raw[1].len()==0||raw[1].starts_with("-"){return .None}
+    if raw.len()<5||raw.len()>8||!(raw[0]=="tiny"||raw[0]=="lfm-chat"||raw[0]=="qwen-chat")||!altra.local_artifact.valid_sha(raw[2])||raw[1].len()==0||raw[1].starts_with("-"){return .None}
     let .Some(n):Option<u64>=try std.num.parse_u64(raw[3]) else{return .None}
-    if n==0||n>64||!(raw[4]=="exact"||raw[4]=="fast"){return .None}
+    if n==0||n>64{return .None}
+    if raw[0]=="qwen-chat"{if n>16||raw[4]!="q8zen4"||raw[2]!=altra.llama_dense.qwen_official_sha(){return .None}}
+    else if !(raw[4]=="exact"||raw[4]=="fast"){return .None}
     let o=Options{kind:raw[0].clone(),path:raw[1].clone(),sha:raw[2].clone(),steps:n,fast:raw[4]=="fast",history:false,system:""}
     let seen_system=false
     let i:u64=5
     while i<raw.len(){
         if raw[i]=="--history"&&!o.history{o.history=true;i+=1}
-        else if raw[i]=="--system"&&!seen_system&&i+1<raw.len()&&o.kind=="lfm-chat"&&raw[i+1].len()<=1024{
+        else if raw[i]=="--system"&&!seen_system&&i+1<raw.len()&&o.kind!="tiny"&&raw[i+1].len()<=1024{
             seen_system=true;o.system=raw[i+1].clone();i+=2
         }else{return .None}
     }
@@ -142,26 +144,85 @@ priv fn lfm(o:Options,prompt:str,history:[altra.lfmtokenizer.ChatMessage])->Turn
     if altra.cancel.inspect(watch,start,0)? is .Some(stop){return failed(altra.cancel.cancelled(stop,"decode",out.len()))}
     finish(stream,move out,prepared.ids.len())?
 }
+// Explicit pinned Qwen2 CPU stream using the exact same incremental graph as
+// the native chat SSE route. No request is buffered or sent to a server.
+priv fn qwen(o:Options,prompt:str,history:[altra.lfmtokenizer.ChatMessage])->Turn
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError}{
+    let messages=Vec.new<altra.lfmtokenizer.ChatMessage>()
+    if o.system.len()>0{messages.push(altra.lfmtokenizer.ChatMessage{role:.System,content:o.system.clone()})}
+    for m in history{messages.push(altra.lfmtokenizer.ChatMessage{role:m.role,content:m.content.clone()})}
+    messages.push(altra.lfmtokenizer.ChatMessage{role:.User,content:prompt.clone()})
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watch)}
+    let started=std.perf.now_ns();let start=std.sys.Clock.now()
+    let deadline=started+120000000000
+    let fit=altra.llama_dense.preflight(o.path,128)?
+    if altra.cancel.inspect(watch,start,0)? is .Some(stop){return failed(altra.cancel.cancelled(stop,"loading",0))}
+    let map=altra.session.open(o.path,675710816,fit.workspace_bytes+256*1024*1024)?
+    let p=altra.llama_dense.compile(move map,128)?
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=o.sha||!altra.llama_dense.qwen_program_unchanged(p){return failed(2)}
+    if altra.cancel.inspect(watch,start,0)? is .Some(stop){return failed(altra.cancel.cancelled(stop,"loading",0))}
+    let .Some(tok)=altra.llama_dense.qwen_chat_adapter(p) else{return failed(2)}
+    if altra.cancel.inspect(watch,start,0)? is .Some(stop){return failed(altra.cancel.cancelled(stop,"loading",0))}
+    let .Ok(ids)=altra.lfmtokenizer.encode_qwen_chat(tok,messages,true) else{std.sys.Stdio.eprintln("ALTRA turn-refused reason=template-or-role");return failed(2)}
+    if ids.len()==0||ids.len()>64||ids.len()+o.steps>128{std.sys.Stdio.eprintln("ALTRA turn-refused reason=context; :reset or shorter prompt; no truncation");return failed(2)}
+    let .Some(cursor):Option<altra.llama_dense.QwenStream>=try altra.llama_dense.qwen_stream_open(p,ids.len(),o.steps) else{return failed(2)}
+    std.sys.Stdio.eprintln("ALTRA context input=${ids.len()} max_output=${o.steps} capacity=128 input_limit=64 mode=q8zen4")
+    for id in ids{
+        if altra.cancel.inspect(watch,start,0)? is .Some(stop){return failed(altra.cancel.cancelled(stop,"prefill",0))}
+        let result:Option<()>=try altra.llama_dense.qwen_stream_prefill(p,mut cursor,id,deadline)
+        if altra.cancel.inspect(watch,start,0)? is .Some(stop){return failed(altra.cancel.cancelled(stop,"prefill",0))}
+        if result.is_none(){return failed(2)}
+    }
+    let stream=stream_new();let out=Vec.new<u64>();let first:u64=0
+    for _ in 0..o.steps{
+        if altra.cancel.inspect(watch,start,0)? is .Some(stop){return failed(altra.cancel.cancelled(stop,"decode",out.len()))}
+        let result:Option<u64>=try altra.llama_dense.qwen_stream_next(p,mut cursor,deadline)
+        if altra.cancel.inspect(watch,start,0)? is .Some(stop){return failed(altra.cancel.cancelled(stop,"decode",out.len()))}
+        let .Some(id)=result else{return failed(2)}
+        if !altra.llama_dense.qwen_program_unchanged(p)||!altra.lfmtokenizer.qwen_chat_output_allowed(tok,id){return failed(2)}
+        if first==0{first=std.perf.now_ns()-started}
+        let .Ok(piece)=altra.lfmtokenizer.decode_qwen_chat(tok,[id]) else{return failed(2)}
+        if !stream_piece(mut stream,piece)?{return failed(2)}
+        out.push(id)
+        if id==altra.lfmtokenizer.qwen_chat_eos(tok){break}
+    }
+    if altra.cancel.inspect(watch,start,0)? is .Some(stop){return failed(altra.cancel.cancelled(stop,"decode",out.len()))}
+    if !altra.llama_dense.qwen_program_unchanged(p){return failed(2)}
+    let elapsed=std.perf.now_ns()-started
+    let generated=out.len();let eos=out[generated-1]==altra.lfmtokenizer.qwen_chat_eos(tok)
+    let result=finish(stream,move out,ids.len())?
+    if result.code==0{std.sys.Stdio.eprintln("ALTRA timing first_token_ns=$first elapsed_ns=$elapsed total_tokens=${ids.len()+generated} capacity=128 finish=${if eos{"eos"}else{"length"}}")}
+    result
+}
 priv struct Shell{ids:Vec<u64>,previous_ids:Vec<u64>,messages:Vec<altra.lfmtokenizer.ChatMessage>,previous_messages:Vec<altra.lfmtokenizer.ChatMessage>,last:str}
 priv fn shell_new()->Shell{Shell{ids:Vec.new<u64>(),previous_ids:Vec.new<u64>(),messages:Vec.new<altra.lfmtokenizer.ChatMessage>(),previous_messages:Vec.new<altra.lfmtokenizer.ChatMessage>(),last:""}}
 priv fn copy_messages(raw:[altra.lfmtokenizer.ChatMessage])->Vec<altra.lfmtokenizer.ChatMessage>{let out=Vec.new<altra.lfmtokenizer.ChatMessage>();for m in raw{out.push(altra.lfmtokenizer.ChatMessage{role:m.role,content:m.content.clone()})};out}
-priv fn shell_help() needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Commands: :help :quit :reset :regenerate :preset exact|fast :user TEXT; lfm-chat also :system TEXT and :assistant TEXT (edit previous replayed assistant, --history only). History is memory-only and opt-in; Ctrl-C cancels and exits 130.")}
+priv fn shell_help() needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Commands: :help :quit :reset :regenerate :status :tokens N :preset exact|fast :user TEXT; chat also :system TEXT and :assistant TEXT (edit previous replayed assistant, --history only). History is memory-only and opt-in; Ctrl-C cancels: Qwen returns to prompt; Tiny/LFM exit 130.")}
 priv fn line(mut o:Options,mut sh:Shell,raw:str)->Option<u8>
     needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
-    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.lfm.LfmError}{
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
     let text=if raw.ends_with("\r"){raw[0..raw.len()-1].clone()}else{raw.clone()}
     if text==":quit"{return .Some(0)}
     if text==":help"{shell_help();return .None}
     if text==":reset"{sh=shell_new();std.sys.Stdio.eprintln("ALTRA history-cleared");return .None}
-    if text==":preset exact"||text==":preset fast"{o.fast=text==":preset fast";std.sys.Stdio.eprintln("ALTRA preset=${if o.fast{"fast"}else{"exact"}}");return .None}
+    if text==":status"{status(o);return .None}
+    if text.starts_with(":tokens "){
+        let n=std.num.parse_u64(text[8..text.len()])??0
+        if n==0||n>(if o.kind=="qwen-chat"{16}else{64}){std.sys.Stdio.eprintln("ALTRA settings-refused reason=token-bound");return .None}
+        o.steps=n;status(o);return .None
+    }
+    if text==":preset exact"||text==":preset fast"{if o.kind=="qwen-chat"{std.sys.Stdio.eprintln("ALTRA settings-refused reason=pinned-q8zen4-mode");return .None};o.fast=text==":preset fast";std.sys.Stdio.eprintln("ALTRA preset=${if o.fast{"fast"}else{"exact"}}");return .None}
     if text.starts_with(":system ")||text==":system"{
-        if o.kind!="lfm-chat"||sh.last.len()>0{std.sys.Stdio.eprintln("ALTRA system unavailable: lfm-chat and :reset required");return .Some(2)}
+        if o.kind=="tiny"||sh.last.len()>0{std.sys.Stdio.eprintln("ALTRA system unavailable: chat and :reset required");return .Some(2)}
         let value=if text==":system"{""}else{text[8..text.len()].clone()}
         if value.len()>1024{return .Some(2)}
         o.system=value;std.sys.Stdio.eprintln("ALTRA system-updated");return .None
     }
     if text.starts_with(":assistant "){
-        if o.kind!="lfm-chat"||!o.history||sh.messages.len()<2{return .Some(2)}
+        if o.kind=="tiny"||!o.history||sh.messages.len()<2{return .Some(2)}
         let value=text[11..text.len()].clone();if value.len()>1024{return .Some(2)}
         sh.messages[sh.messages.len()-1].content=value;std.sys.Stdio.eprintln("ALTRA previous-assistant-edited; applies to next turn");return .None
     }
@@ -171,8 +232,12 @@ priv fn line(mut o:Options,mut sh:Shell,raw:str)->Option<u8>
     if prompt.len()==0{if regenerate{return .Some(2)};return .None}
     if prompt.len()>4096{return .Some(2)}
     if !regenerate{sh.previous_ids=sh.ids.clone();sh.previous_messages=copy_messages(sh.messages)}
-    let result=if o.kind=="tiny"{tiny(o,prompt,sh.previous_ids)?}else{lfm(o,prompt,sh.previous_messages)?}
-    if result.code!=0{std.sys.Stdio.eprintln("ALTRA turn-incomplete; discard partial stdout; no history commit");return .Some(result.code)}
+    let result=if o.kind=="tiny"{tiny(o,prompt,sh.previous_ids)?}else if o.kind=="qwen-chat"{qwen(o,prompt,sh.previous_messages)?}else{lfm(o,prompt,sh.previous_messages)?}
+    if result.code!=0{
+        std.sys.Stdio.eprintln("ALTRA turn-incomplete; discard partial stdout; no history commit")
+        if o.kind=="qwen-chat"&&result.code==130{sh.last=prompt.clone();std.sys.Stdio.write_out("\n")?;std.sys.Stdio.eprintln("ALTRA stopped; :regenerate retries uncommitted turn");return .None}
+        return .Some(result.code)
+    }
     sh.last=prompt.clone()
     if o.history{
         if o.kind=="tiny"{sh.ids=result.ids.clone()}
@@ -184,13 +249,18 @@ priv fn line(mut o:Options,mut sh:Shell,raw:str)->Option<u8>
     }
     .None
 }
+priv fn status(o:Options) needs {std.sys.Stdio}{
+    let mode=if o.kind=="qwen-chat"{"q8zen4"}else if o.fast{"fast"}else{"exact"}
+    std.sys.Stdio.eprintln("ALTRA model=${o.kind} requested_sha256=${o.sha} capacity=128 max_output=${o.steps} mode=$mode history=${if o.history{"memory-only"}else{"off"}}")
+}
 pub fn run(raw:[str])->u8
     needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
-    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.lfm.LfmError}{
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
     let .Some(o)=parse(raw) else{std.sys.Stdio.eprintln(usage());return 2}
     let .Some(header)=altra.unified.read_header(o.path) else{return 2}
-    if (o.kind=="tiny"&&header.family!=.Tiny)||(o.kind=="lfm-chat"&&header.family!=.Dense){return 2}
-    std.sys.Stdio.eprintln("ALTRA native interactive; history=${if o.history{"memory-only"}else{"off"}}; preset=${if o.fast{"fast"}else{"exact"}}")
+    if (o.kind=="tiny"&&header.family!=.Tiny)||(o.kind=="lfm-chat"&&header.family!=.Dense)||(o.kind=="qwen-chat"&&header.family!=.Qwen2Experimental){return 2}
+    std.sys.Stdio.eprintln("ALTRA native interactive")
+    status(o)
     shell_help()
     let sh=shell_new();let pending=Vec.new<u8>()
     std.sys.Stdio.eprintln("altra>")
@@ -218,4 +288,9 @@ test "native interactive options refuse unqualified role controls and ambiguous 
     assert parse(["tiny","model",sha.clone(),"3","exact","--history","--history"]).is_none()
     assert parse(["lfm-chat","model",sha.clone(),"4","fast","--history","--system","text"]).is_some()
     assert parse(["tiny","model",sha.clone(),"65","exact"]).is_none()
+    let q=altra.llama_dense.qwen_official_sha()
+    assert parse(["qwen-chat","model",q.clone(),"16","q8zen4","--history","--system","text"]).is_some()
+    assert parse(["qwen-chat","model",q.clone(),"17","q8zen4"]).is_none()
+    assert parse(["qwen-chat","model",q.clone(),"4","exact"]).is_none()
+    assert parse(["qwen-chat","model",sha.clone(),"4","q8zen4"]).is_none()
 }

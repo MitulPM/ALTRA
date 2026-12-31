@@ -36,7 +36,28 @@ _Static_assert(sizeof(altra_c_abi_v2_ContextConfig) == 16, "altra_c_abi_v2_Conte
 _Static_assert(_Alignof(altra_c_abi_v2_ContextConfig) == 4, "altra_c_abi_v2_ContextConfig alignment mismatch");
 #endif
 
+typedef struct altra_c_abi_v2_SamplerConfig {
+    uint32_t size;
+    uint32_t version;
+    uint64_t seed;
+    uint64_t top_k;
+    double temperature;
+    double top_p;
+    double min_p;
+    double repetition_penalty;
+    uint32_t repeat_last_n;
+    uint32_t reserved;
+} altra_c_abi_v2_SamplerConfig;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(altra_c_abi_v2_SamplerConfig) == 64, "altra_c_abi_v2_SamplerConfig size mismatch");
+static_assert(alignof(altra_c_abi_v2_SamplerConfig) == 8, "altra_c_abi_v2_SamplerConfig alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(altra_c_abi_v2_SamplerConfig) == 64, "altra_c_abi_v2_SamplerConfig size mismatch");
+_Static_assert(_Alignof(altra_c_abi_v2_SamplerConfig) == 8, "altra_c_abi_v2_SamplerConfig alignment mismatch");
+#endif
+
 extern uint32_t altra_abi_version_v2(void);
+extern uint64_t altra_capabilities_v2(void);
 extern uint32_t altra_context_close_v2(uint64_t h);
 extern uint32_t altra_context_open_v2(uint64_t model, const altra_c_abi_v2_ContextConfig *c, uint64_t *out);
 extern uint32_t altra_context_position_v2(uint64_t h, uint64_t *out);
@@ -45,6 +66,17 @@ extern uint32_t altra_detokenize_v2(uint64_t h, const uint64_t *ids_ptr, size_t 
 extern uint32_t altra_generate_v2(uint64_t h, const uint64_t *prompt_ptr, size_t prompt_len, uint32_t n, uint64_t *output_ptr, size_t output_len, uint64_t *count);
 extern uint32_t altra_model_close_v2(uint64_t h);
 extern uint32_t altra_model_open_v2(const uint8_t *data_ptr, size_t data_len, uint64_t *out);
+extern uint32_t altra_sampler_close_v2(uint64_t h);
+extern uint32_t altra_sampler_config_v2(uint64_t h, altra_c_abi_v2_SamplerConfig *c);
+extern uint32_t altra_sampler_open_v2(const altra_c_abi_v2_SamplerConfig *c, uint64_t *out);
+extern uint32_t altra_sampler_reset_v2(uint64_t h);
+extern uint32_t altra_sequence_cancel_v2(uint64_t h);
+extern uint32_t altra_sequence_close_v2(uint64_t h);
+extern uint32_t altra_sequence_config_v2(uint64_t h, altra_c_abi_v2_ContextConfig *c);
+extern uint32_t altra_sequence_generate_v2(uint64_t h, uint64_t sampler, const uint64_t *prompt_ptr, size_t prompt_len, uint32_t n, uint64_t *output_ptr, size_t output_len, uint64_t *count);
+extern uint32_t altra_sequence_open_v2(uint64_t model, const altra_c_abi_v2_ContextConfig *c, uint64_t *out);
+extern uint32_t altra_sequence_position_v2(uint64_t h, uint64_t *out);
+extern uint32_t altra_sequence_reset_v2(uint64_t h);
 extern uint32_t altra_token_count_v2(uint64_t h, const uint8_t *text_ptr, size_t text_len, uint32_t bos, uint64_t *count);
 extern uint32_t altra_tokenize_v2(uint64_t h, const uint8_t *text_ptr, size_t text_len, uint32_t bos, uint64_t *output_ptr, size_t output_len, uint64_t *count);
 

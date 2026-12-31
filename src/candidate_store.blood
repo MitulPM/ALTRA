@@ -1,0 +1,207 @@
+namespace altra.candidate_store
+
+// Owner-reviewed local unsigned archive lifecycle, no release authority.
+// Every state change is one durable no-replace journal record. Staged
+// archive/receipt/log are exact content-addressed blobs, never installed
+// over application or model data. No implicit process execution.
+priv const ZERO:str="0000000000000000000000000000000000000000000000000000000000000000"
+priv const MARKER:str="ALTRA-CANDIDATES-V1\n"
+priv const MAX:u64=64
+priv const ARCHIVE_MAX:u64=128*1024*1024
+priv const EVIDENCE_MAX:u64=1024*1024
+priv struct Anchor {root:std.sys.Stat,blobs:std.sys.Stat,staging:std.sys.Stat}
+priv struct Receipt {archive:str,bytes:u64,binary:str,source:str,log:str,log_bytes:u64,baseline:str}
+priv struct Row {seq:u64,parent:str,action:str,receipt:str,archive:str}
+priv struct State {a:Anchor, rows:Vec<Row>}
+priv fn stg(d:str)->str{std.path.join(d,"staging")}
+priv fn blobs(d:str)->str{std.path.join(d,"blobs")}
+priv fn marker(d:str)->str{std.path.join(d,"ALTRA-CANDIDATES")}
+priv fn blob(d:str,h:str)->str{std.path.join(blobs(d),h)}
+priv fn row(d:str,n:u64)->str{std.path.join(d,"revision-${n}.json")}
+priv fn anchor(d:str)->Option<Anchor> needs {std.sys.Fs}{
+    if std.os.target() is .Windows{return .None}
+    let .Some(root)=altra.model_catalog.private_dir(d) else{return .None}
+    let .Some(bs)=altra.model_catalog.private_dir(blobs(d)) else{return .None}
+    let .Some(s)=altra.model_catalog.private_dir(stg(d)) else{return .None}
+    let .Some(m)=altra.model_catalog.read_private_file(marker(d),64) else{return .None}
+    if m!=std.bytes.of_str(MARKER){return .None}
+    .Some(Anchor{root:root,blobs:bs,staging:s})
+}
+priv fn same(a:Anchor,b:Anchor)->bool{
+    altra.model_catalog.same_dir(a.root,b.root)&&altra.model_catalog.same_dir(a.blobs,b.blobs)&&altra.model_catalog.same_dir(a.staging,b.staging)
+}
+priv fn init(d:str)->bool needs {std.sys.Fs}{
+    if std.os.target() is .Windows||!altra.model_catalog.plain_ancestors(d){return false}
+    let .Some(p)=std.path.parent_view(d) else{return false}
+    let .Some(before)=altra.model_catalog.private_dir(p) else{return false}
+    match (try std.sys.Fs.lstat(d)){.Ok(_)=>return false,.Err(e)=>{if e.kind!=.NotFound{return false}}}
+    if (try std.sys.Fs.create_dir_mode(d,448)).is_err()||(try std.sys.Fs.create_dir_mode(blobs(d),448)).is_err()||(try std.sys.Fs.create_dir_mode(stg(d),448)).is_err(){return false}
+    let .Ok(fd)=try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(marker(d)),.CreateNew,384) else{return false}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    if (try std.sys.Fs.write_all(fd,std.bytes.of_str(MARKER))).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return false}
+    let .Some(after)=altra.model_catalog.private_dir(p) else{return false}
+    if !altra.model_catalog.same_dir(before,after)||anchor(d).is_none(){return false}
+    (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))).is_ok()&&(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p))).is_ok()
+}
+priv fn get(v:std.json.Value,k:str)->Option<str>{let .Ok(f)=try v.get(k) else{return .None};f.as_str()}
+priv fn num(v:std.json.Value,k:str)->Option<u64>{let .Ok(f)=try v.get(k) else{return .None};f.as_u64()}
+priv fn render_receipt(r:Receipt)->str{
+    "{\"schema\":1,\"archive_sha256\":\"${r.archive}\",\"archive_bytes\":${r.bytes},\"binary_sha256\":\"${r.binary}\",\"source_manifest_sha256\":\"${r.source}\",\"qualification_log_sha256\":\"${r.log}\",\"qualification_log_bytes\":${r.log_bytes},\"baseline_archive_sha256\":\"${r.baseline}\",\"installed_comparison\":\"passed-owner-reviewed\",\"signed\":false,\"published\":false}\n"
+}
+priv fn parse_receipt(raw:[u8])->Option<Receipt>{
+    let .Ok(v)=try std.json.Value.parse_bytes(raw) else{return .None}
+    let .Some(a)=get(v,"archive_sha256") else{return .None}
+    let .Some(n)=num(v,"archive_bytes") else{return .None}
+    let .Some(b)=get(v,"binary_sha256") else{return .None}
+    let .Some(s)=get(v,"source_manifest_sha256") else{return .None}
+    let .Some(l)=get(v,"qualification_log_sha256") else{return .None}
+    let .Some(m)=num(v,"qualification_log_bytes") else{return .None}
+    let .Some(base)=get(v,"baseline_archive_sha256") else{return .None}
+    if !altra.local_artifact.valid_sha(a)||!altra.local_artifact.valid_sha(b)||!altra.local_artifact.valid_sha(s)||!altra.local_artifact.valid_sha(l)||!altra.local_artifact.valid_sha(base)||a==base||n==0||n>ARCHIVE_MAX||m==0||m>EVIDENCE_MAX{return .None}
+    let r=Receipt{archive:move a,bytes:n,binary:move b,source:move s,log:move l,log_bytes:m,baseline:move base}
+    if raw!=std.bytes.of_str(render_receipt(r)){return .None}
+    .Some(move r)
+}
+priv fn render(r:Row)->str{
+    "{\"schema\":1,\"sequence\":${r.seq},\"parent_sha256\":\"${r.parent}\",\"action\":\"${r.action}\",\"receipt_sha256\":\"${r.receipt}\",\"archive_sha256\":\"${r.archive}\"}\n"
+}
+priv fn digest(r:Row)->str{std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(render(r))))}
+priv fn parse_row(raw:[u8])->Option<Row>{
+    let .Ok(v)=try std.json.Value.parse_bytes(raw) else{return .None}
+    let .Some(seq)=num(v,"sequence") else{return .None}
+    let .Some(p)=get(v,"parent_sha256") else{return .None}
+    let .Some(a)=get(v,"action") else{return .None}
+    let .Some(r)=get(v,"receipt_sha256") else{return .None}
+    let .Some(h)=get(v,"archive_sha256") else{return .None}
+    if seq<1||seq>MAX||!altra.local_artifact.valid_sha(p)||!altra.local_artifact.valid_sha(r)||!altra.local_artifact.valid_sha(h)||(a!="stage"&&a!="promote"&&a!="rollback"){return .None}
+    let x=Row{seq:seq,parent:move p,action:move a,receipt:move r,archive:move h}
+    if raw!=std.bytes.of_str(render(x)){return .None}
+    .Some(move x)
+}
+priv fn head(rows:[Row])->str{if rows.len()==0{ZERO}else{digest(rows[rows.len()-1])}}
+priv fn active(rows:[Row])->str{
+    let a=ZERO
+    for r in rows{if r.action!="stage"{a=r.archive.clone()}}
+    a
+}
+priv fn prior(rows:[Row],receipt:str,archive:str,kind:str)->bool{
+    for r in rows{if r.receipt==receipt&&r.archive==archive&&r.action==kind{return true}}
+    false
+}
+priv fn valid_next(rows:[Row],r:Row)->bool{
+    if r.seq!=rows.len()+1||r.parent!=head(rows){return false}
+    if r.action=="stage"{return !prior(rows,r.receipt,r.archive,"stage")}
+    if r.archive==active(rows)||!prior(rows,r.receipt,r.archive,"stage"){return false}
+    if r.action=="rollback"{return prior(rows,r.receipt,r.archive,"promote")}
+    true
+}
+priv fn load(d:str)->Option<State> needs {std.sys.Fs}{
+    let .Some(a)=anchor(d) else{return .None}
+    let .Ok(entries)=try std.sys.Fs.list(d) else{return .None}
+    if entries.len()<3||entries.len()>MAX+3{return .None}
+    let rows=Vec.new<Row>()
+    for i in 1..entries.len()-2{
+        let .Some(raw)=altra.model_catalog.read_private_file(row(d,i),4096) else{return .None}
+        let .Some(r)=parse_row(raw) else{return .None}
+        if !valid_next(rows,r){return .None}
+        rows.push(move r)
+    }
+    let .Some(now)=anchor(d) else{return .None}
+    if !same(a,now){return .None}
+    let .Ok(end)=try std.sys.Fs.list(d) else{return .None}
+    if end.len()!=entries.len(){return .None}
+    .Some(State{a:a,rows:move rows})
+}
+priv fn fingerprint(p:str,h:str,n:u64,limit:u64)->bool needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(p)||!altra.local_artifact.valid_sha(h)||n==0||n>limit{return false}
+    let .Ok(s)=try std.sys.Fs.lstat(p) else{return false}
+    if s.kind!=.File||s.len!=n{return false}
+    let .Some(f)=altra.local_artifact.fingerprint(p) else{return false}
+    f.sha256==h&&f.bytes==n&&(try std.sys.Fs.lstat(p))==.Ok(s)
+}
+priv fn exact_blob(d:str,h:str,n:u64,limit:u64)->bool needs {std.sys.Fs}{
+    let p=blob(d,h)
+    let .Ok(s)=try std.sys.Fs.lstat(p) else{return false}
+    if (s.mode&63)!=0{return false}
+    fingerprint(p,h,n,limit)
+}
+priv fn keep_blob(d:str,p:str,h:str,n:u64,limit:u64)->bool needs {std.sys.Fs}{
+    if !fingerprint(p,h,n,limit){return false}
+    if (try std.sys.Fs.lstat(blob(d,h))).is_ok(){return exact_blob(d,h,n,limit)}
+    altra.managed_catalog.copy_new(p,h,n,blob(d,h),std.path.join(stg(d),"artifact"))&&exact_blob(d,h,n,limit)
+}
+priv fn receipt_file(p:str,h:str)->Option<Receipt> needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(p){return .None}
+    let .Some(raw)=altra.model_catalog.read_private_file(p,4096) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=h{return .None}
+    parse_receipt(raw)
+}
+priv fn stored(d:str,h:str)->Option<Receipt> needs {std.sys.Fs}{
+    let .Some(r)=receipt_file(blob(d,h),h) else{return .None}
+    if !exact_blob(d,r.archive,r.bytes,ARCHIVE_MAX)||!exact_blob(d,r.log,r.log_bytes,EVIDENCE_MAX){return .None}
+    .Some(move r)
+}
+priv fn publish(d:str,s:State,r:Row)->bool needs {std.sys.Fs}{
+    let .Some(now)=load(d) else{return false}
+    if !same(s.a,now.a)||head(now.rows)!=head(s.rows)||!valid_next(now.rows,r){return false}
+    let wire=std.bytes.of_str(render(r))
+    let .Ok(temp)=try std.sys.AtomicFile.create(std.path.join(stg(d),"revision"),384) else{return false}
+    let (tmp,fd)=std.sys.AtomicFile.into_parts(move temp)
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let cleanup=true
+    defer{if cleanup{let _:Option<()>=try std.sys.Fs.remove_os(tmp)}}
+    if (try std.sys.Fs.write_all(fd,wire)).is_err()||(try std.sys.Fs.sync(fd,.Stable)).is_err(){return false}
+    let .Ok(stat)=try std.sys.Fs.stat_fd(fd) else{return false}
+    if stat.kind!=.File||stat.len!=wire.len()||(try std.sys.Fs.stat_os(tmp))!=.Ok(stat){return false}
+    let .Ok(check)=try std.sys.Fs.open_os(tmp,.ReadNonBlockNoFollow) else{return false}
+    defer{std.sys.Fs.close_quiet(move check)}
+    let .Some(h)=altra.local_artifact.digest_fd(check,stat) else{return false}
+    if h!=std.crypto.sha256(wire){return false}
+    let .Some(final)=anchor(d) else{return false}
+    if !same(s.a,final){return false}
+    if (try std.sys.Fs.link_os(tmp,std.path.OsPath.from_str(row(d,r.seq)))).is_err(){return false}
+    let removed:Option<()>=try std.sys.Fs.remove_os(tmp)
+    cleanup=false
+    let synced:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))
+    removed.is_some()&&synced.is_some()
+}
+priv fn stage(d:str,s:State,args:[str])->Option<Row> needs {std.sys.Fs}{
+    if args.len()!=6||args[1]!=head(s.rows)||!altra.local_artifact.valid_sha(args[5]){return .None}
+    let .Some(r)=receipt_file(args[3],args[5]) else{return .None}
+    let .Ok(rs)=try std.sys.Fs.lstat(args[3]) else{return .None}
+    let x=Row{seq:s.rows.len()+1,parent:head(s.rows),action:"stage",receipt:args[5].clone(),archive:r.archive.clone()}
+    if !valid_next(s.rows,x)||r.baseline!=active(s.rows)||!fingerprint(args[2],r.archive,r.bytes,ARCHIVE_MAX)||!fingerprint(args[4],r.log,r.log_bytes,EVIDENCE_MAX){return .None}
+    if !keep_blob(d,args[2],r.archive,r.bytes,ARCHIVE_MAX)||!keep_blob(d,args[3],args[5],rs.len,4096)||!keep_blob(d,args[4],r.log,r.log_bytes,EVIDENCE_MAX){return .None}
+    if stored(d,args[5]).is_none()||!fingerprint(args[2],r.archive,r.bytes,ARCHIVE_MAX)||!fingerprint(args[3],args[5],rs.len,4096)||!fingerprint(args[4],r.log,r.log_bytes,EVIDENCE_MAX){return .None}
+    .Some(move x)
+}
+pub fn run(k:str,args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()==0{return 2}
+    let d=args[0]
+    if k=="candidate-init"{if args.len()!=1||!init(d){return 2};std.sys.Stdio.write_out("{\"schema\":1,\"head_sha256\":\"$ZERO\",\"active_archive_sha256\":\"$ZERO\"}\n")?;return 0}
+    let .Some(a)=anchor(d) else{return 2}
+    let .Some(lock)=std.sys.Fs.try_lock_path(std.path.join(stg(d),"mutation"))? else{return 2}
+    defer{std.sys.Fs.Lock.release(move lock)}
+    let .Some(s)=load(d) else{return 2}
+    if !same(a,s.a){return 2}
+    if k=="candidate-status"{
+        if args.len()!=1{return 2}
+        let h=active(s.rows)
+        for i in 0..s.rows.len(){let x=s.rows[i];if x.action!="stage"&&x.archive==h{if stored(d,x.receipt).is_none(){return 2}}}
+        std.sys.Stdio.write_out("{\"schema\":1,\"head_sha256\":\"${head(s.rows)}\",\"active_archive_sha256\":\"$h\",\"revisions\":${s.rows.len()},\"local_unsigned\":true,\"model_cache_preserved\":true}\n")?;return 0
+    }
+    if s.rows.len()>=MAX{return 2}
+    let candidate:Option<Row>=.None
+    if k=="candidate-stage"{candidate=stage(d,s,args)}
+    else if k=="candidate-promote"||k=="candidate-rollback"{
+        if args.len()!=3||args[1]!=head(s.rows)||!altra.local_artifact.valid_sha(args[2]){return 2}
+        let .Some(r)=stored(d,args[2]) else{return 2}
+        if k=="candidate-promote"&&r.baseline!=active(s.rows){return 2}
+        let x=Row{seq:s.rows.len()+1,parent:head(s.rows),action:if k=="candidate-promote"{"promote"}else{"rollback"},receipt:args[2].clone(),archive:r.archive.clone()}
+        if valid_next(s.rows,x){candidate=.Some(move x)}
+    }else{return 2}
+    let .Some(r)=candidate else{std.sys.Stdio.eprintln("Candidate refused: stale head, missing or failed reviewed receipt, or changed archive/evidence.");return 2}
+    if !publish(d,s,r){std.sys.Stdio.eprintln("Candidate journal publication failed; inspect status and retain staged blobs.");return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"head_sha256\":\"${digest(r)}\",\"action\":\"${r.action}\",\"receipt_sha256\":\"${r.receipt}\",\"archive_sha256\":\"${r.archive}\",\"published_release\":false,\"signed\":false,\"model_cache_preserved\":true}\n")?
+    0
+}

@@ -184,3 +184,182 @@ pub fn generate(h:u64,prompt:[u64],n:u32,mut output:[u64],mut count:u64)->u32 {
     for i in 0..tokens.len(){output[i]=tokens[i]}
     count=tokens.len();OK
 }
+
+// Additive development-v2 lifecycle. Old exported context/generate semantics
+// remain unchanged. Independent sequences retain their own history; sampler
+// RNG state advances only in a successful transaction.
+priv const CANCELLED:u32=10
+
+@repr(C)
+pub struct SamplerConfig {
+    pub size:u32
+    pub version:u32
+    pub seed:u64
+    pub top_k:u64
+    pub temperature:f64
+    pub top_p:f64
+    pub min_p:f64
+    pub repetition_penalty:f64
+    pub repeat_last_n:u32
+    pub reserved:u32
+}
+priv struct Sampler {
+    config:SamplerConfig
+    rng:altra.sampling.Random
+}
+priv struct Sequence {
+    core:Context
+    history:Vec<u64>
+    cancelled:bool
+}
+priv struct SampledPending {
+    pending:Pending
+    history:Vec<u64>
+    rng:altra.sampling.Random
+}
+
+priv fn sampler_options(c:SamplerConfig)->altra.sampling.Config{
+    let o=altra.sampling.defaults()
+    o.temperature=c.temperature;o.top_k=c.top_k;o.top_p=c.top_p;o.min_p=c.min_p
+    o.repetition_penalty=c.repetition_penalty;o.repeat_last_n=c.repeat_last_n.to_u64()
+    o
+}
+priv fn sampler_config_status(c:SamplerConfig)->u32{
+    if c.size!=64||c.version!=VERSION||c.reserved!=0{return SHAPE}
+    if c.repeat_last_n>128{return LIMIT}
+    if (try altra.sampling.validate(sampler_options(c),32000,[],[])).is_err(){return INVALID}
+    OK
+}
+priv fn context_config(c:Context)->ContextConfig{
+    ContextConfig{size:16,version:VERSION,max_context:c.limit.to_u32(),
+        arithmetic:if c.arithmetic is .F32Scalar{0}else{1}}
+}
+
+@export("altra_capabilities_v2")
+pub fn capabilities()->u64{31}
+// Bit 0 core model/context; bit 1 tokenize/decode; bit 2 sequence/sampler;
+// bit 3 pull stream with synchronous cancel; bit 4 config introspection.
+
+@export("altra_sampler_open_v2")
+pub fn sampler_open(c:SamplerConfig,mut out:u64)->u32{
+    let status=sampler_config_status(c)
+    if status!=OK{return status}
+    let seed=c.seed
+    let .Ok(raw)=std.hot.try_box_new(Sampler{config:c.clone(),rng:altra.sampling.seeded(seed)}) else{return RESOURCE}
+    out=raw;OK
+}
+@export("altra_sampler_close_v2")
+pub fn sampler_close(h:u64)->u32{if std.hot.try_box_drop<Sampler>(h){OK}else{STALE}}
+@export("altra_sampler_reset_v2")
+pub fn sampler_reset(h:u64)->u32{
+    let .Some(status)=std.hot.try_with_box_mut<Sampler,u32>(h,|mut s|->u32{
+        s.rng=altra.sampling.seeded(s.config.seed);OK
+    }) else{return STALE}
+    status
+}
+@export("altra_sampler_config_v2")
+pub fn sampler_config(h:u64,mut c:SamplerConfig)->u32{
+    if c.size!=64||c.version!=VERSION{return SHAPE}
+    let .Some(v)=std.hot.try_with_box<Sampler,SamplerConfig>(h,|s|->SamplerConfig{
+        SamplerConfig{size:s.config.size,version:s.config.version,seed:s.config.seed,top_k:s.config.top_k,
+          temperature:s.config.temperature,top_p:s.config.top_p,min_p:s.config.min_p,
+          repetition_penalty:s.config.repetition_penalty,repeat_last_n:s.config.repeat_last_n,reserved:0}
+    }) else{return STALE}
+    c=v;OK
+}
+@export("altra_sequence_open_v2")
+pub fn sequence_open(model:u64,c:ContextConfig,mut out:u64)->u32{
+    if c.size!=16||c.version!=VERSION{return SHAPE}
+    if c.max_context==0||c.max_context>128{return LIMIT}
+    if c.arithmetic>1{return UNSUPPORTED}
+    if std.hot.try_with_box<Model,bool>(model,|m|->bool{m.bytes.len()==MODEL_SIZE}).is_none(){return STALE}
+    let ar=if c.arithmetic==0{altra.reference.Arithmetic.F32Scalar}else{altra.reference.Arithmetic.F32Simd}
+    let core=Context{model:model,limit:c.max_context.to_u64(),arithmetic:ar,state:altra.reference.state_new(),logits:Vec.new<f32>()}
+    let .Ok(raw)=std.hot.try_box_new(Sequence{core:move core,history:Vec.new<u64>(),cancelled:false}) else{return RESOURCE}
+    out=raw;OK
+}
+@export("altra_sequence_close_v2")
+pub fn sequence_close(h:u64)->u32{if std.hot.try_box_drop<Sequence>(h){OK}else{STALE}}
+@export("altra_sequence_reset_v2")
+pub fn sequence_reset(h:u64)->u32{
+    let .Some(status)=std.hot.try_with_box_mut<Sequence,u32>(h,|mut s|->u32{
+        if std.hot.try_with_box<Model,bool>(s.core.model,|m|->bool{m.bytes.len()==MODEL_SIZE}).is_none(){return STALE}
+        s.core.state=altra.reference.state_new();s.core.logits=Vec.new<f32>()
+        s.history=Vec.new<u64>();s.cancelled=false;OK
+    }) else{return STALE}
+    status
+}
+@export("altra_sequence_cancel_v2")
+pub fn sequence_cancel(h:u64)->u32{
+    let .Some(status)=std.hot.try_with_box_mut<Sequence,u32>(h,|mut s|->u32{s.cancelled=true;OK}) else{return STALE}
+    status
+}
+@export("altra_sequence_position_v2")
+pub fn sequence_position(h:u64,mut out:u64)->u32{
+    let .Some(pos)=std.hot.try_with_box<Sequence,u64>(h,|s|->u64{s.core.state.position}) else{return STALE}
+    out=pos;OK
+}
+@export("altra_sequence_config_v2")
+pub fn sequence_config(h:u64,mut c:ContextConfig)->u32{
+    if c.size!=16||c.version!=VERSION{return SHAPE}
+    let .Some(v)=std.hot.try_with_box<Sequence,ContextConfig>(h,|s|->ContextConfig{context_config(s.core)}) else{return STALE}
+    c=v;OK
+}
+priv fn stage_sampled(m:Model,c:Context,history:[u64],s:Sampler,prompt:[u64],n:u64)->Option<SampledPending>{
+    let state=altra.reference.State{position:c.state.position,keys:c.state.keys.clone(),values:c.state.values.clone()}
+    let logits=c.logits.clone()
+    let h=Vec.with_capacity<u64>(history.len()+prompt.len()+n)
+    for t in history{h.push(t)}
+    let rng=altra.sampling.snapshot_random(s.rng)
+    let o=sampler_options(s.config)
+    for t in prompt{
+        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(m.bytes,m.header,mut state,t,c.arithmetic) else{return .None}
+        logits=move next;h.push(t)
+    }
+    let tokens=Vec.with_capacity<u64>(n)
+    for i in 0..n{
+        let .Ok(candidate)=try altra.sampling.sample(mut rng,logits,h,o,[],[]) else{return .None}
+        let t=candidate.token
+        let .Some(next):Option<Vec<f32>>=try altra.reference.step_mode(m.bytes,m.header,mut state,t,c.arithmetic) else{return .None}
+        logits=move next;tokens.push(t);h.push(t)
+        if t==2{break}
+    }
+    .Some(SampledPending{pending:Pending{state:move state,logits:move logits,tokens:move tokens},history:move h,rng:move rng})
+}
+
+// n=1 is the native pull-stream boundary. Returning to the caller before
+// requesting another token makes stop deterministic with no future compute.
+// A cancel between calls marks sequence terminal until reset. No asynchronous
+// callback or cancellation is claimed; handles remain thread pinned.
+@export("altra_sequence_generate_v2")
+pub fn sequence_generate(h:u64,sampler:u64,prompt:[u64],n:u32,mut output:[u64],mut count:u64)->u32{
+    if prompt.len()>128||n>128||output.len()>128{return LIMIT}
+    if n==0{return SHAPE}
+    if output.len()<n.to_u64(){return BUFFER}
+    for t in prompt{if t>=32000{return INVALID}}
+    let .Some(result)=std.hot.try_with_box_mut<Sequence,Result<Vec<u64>,u32>>(h,|mut c|->Result<Vec<u64>,u32>{
+        if c.cancelled{return .Err(CANCELLED)}
+        if c.core.state.position==0&&prompt.len()==0{return .Err(SHAPE)}
+        if prompt.len()+n.to_u64()>c.core.limit-c.core.state.position{return .Err(LIMIT)}
+        let snapshot=Context{model:c.core.model,limit:c.core.limit,arithmetic:c.core.arithmetic,
+          state:altra.reference.State{position:c.core.state.position,keys:c.core.state.keys.clone(),values:c.core.state.values.clone()},logits:c.core.logits.clone()}
+        let hist=c.history.clone()
+        let .Some(v)=std.hot.try_with_box_mut<Sampler,Result<SampledPending,u32>>(sampler,|mut s|->Result<SampledPending,u32>{
+            let sampler_snapshot=Sampler{config:s.config.clone(),rng:altra.sampling.snapshot_random(s.rng)}
+            let .Some(p)=std.hot.try_with_box<Model,Option<SampledPending>>(snapshot.model,|m|->Option<SampledPending>{
+                stage_sampled(m,snapshot,hist,sampler_snapshot,prompt,n.to_u64())
+            }) else{return .Err(STALE)}
+            let .Some(pending)=p else{return .Err(COMPUTE)}
+            s.rng=altra.sampling.snapshot_random(pending.rng)
+            .Ok(move pending)
+        }) else{return .Err(STALE)}
+        if v is .Err(e){return .Err(e)}
+        let .Ok(p)=v else{return .Err(COMPUTE)}
+        c.core.state=move p.pending.state;c.core.logits=move p.pending.logits;c.history=move p.history
+        .Ok(move p.pending.tokens)
+    }) else{return STALE}
+    if result is .Err(e){return e}
+    let .Ok(tokens)=result else{return COMPUTE}
+    for i in 0..tokens.len(){output[i]=tokens[i]}
+    count=tokens.len();OK
+}

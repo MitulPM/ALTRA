@@ -7,11 +7,18 @@ U8,U32,U64,SZ=C.c_uint8,C.c_uint32,C.c_uint64,C.c_size_t
 SHA="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
 class Config(C.Structure):
     _fields_=[("size",U32),("version",U32),("max_context",U32),("arithmetic",U32)]
+class SamplerConfig(C.Structure):
+    _fields_=[("size",U32),("version",U32),("seed",U64),("top_k",U64),
+              ("temperature",C.c_double),("top_p",C.c_double),("min_p",C.c_double),
+              ("repetition_penalty",C.c_double),("repeat_last_n",U32),("reserved",U32)]
 def verify(libpath,model,cli):
     raw=model.read_bytes();assert hashlib.sha256(raw).hexdigest()==SHA
     lib=C.CDLL(str(libpath.resolve()))
     names={"abi_version","model_open","model_close","context_open","context_close","context_position",
-           "context_reset","token_count","tokenize","detokenize","generate"}
+           "context_reset","token_count","tokenize","detokenize","generate","capabilities",
+           "sampler_open","sampler_close","sampler_reset","sampler_config",
+           "sequence_open","sequence_close","sequence_reset","sequence_cancel",
+           "sequence_position","sequence_config","sequence_generate"}
     export={line.split()[-1] for line in subprocess.check_output(["nm","-D","--defined-only",str(libpath)],text=True).splitlines() if len(line.split())==3}
     assert export=={"altra_"+s+"_v2" for s in names}|{"altra_v2_"+s for s in
         ("thread_enter","thread_leave","last_trap_code","last_trap_msg","cdylib_last_trap")}
@@ -25,6 +32,10 @@ def verify(libpath,model,cli):
     count=bind("token_count",[U64,p8,SZ,U32,p64]);tok=bind("tokenize",[U64,p8,SZ,U32,p64,SZ,p64])
     detok=bind("detokenize",[U64,p64,SZ,p8,SZ,p64])
     gen=bind("generate",[U64,p64,SZ,U32,p64,SZ,p64])
+    cap=bind("capabilities",[]);cap.restype=U64
+    so=bind("sampler_open",[C.POINTER(SamplerConfig),p64]);sc=bind("sampler_close",[U64]);sr=bind("sampler_reset",[U64]);sf=bind("sampler_config",[U64,C.POINTER(SamplerConfig)])
+    qo=bind("sequence_open",[U64,C.POINTER(Config),p64]);qc=bind("sequence_close",[U64]);qr=bind("sequence_reset",[U64]);qx=bind("sequence_cancel",[U64]);qp=bind("sequence_position",[U64,p64]);qf=bind("sequence_config",[U64,C.POINTER(Config)])
+    qg=bind("sequence_generate",[U64,U64,p64,SZ,U32,p64,SZ,p64])
     enter=lib.altra_v2_thread_enter;enter.argtypes=[];enter.restype=C.c_int32
     leave=lib.altra_v2_thread_leave;leave.argtypes=[];leave.restype=None
     trap=lib.altra_v2_last_trap_code;trap.argtypes=[];trap.restype=C.c_int32
@@ -92,7 +103,67 @@ def verify(libpath,model,cli):
         stale=h.value;assert cc(h)==1 and cc(h)==6
         assert co(m,B(cfg),B(h))==1 and h.value!=stale
         assert cp(stale,B(n))==6
+        # Additive independent sequence/sampler lifecycle and pull streaming.
+        assert cap()==31 and C.sizeof(SamplerConfig)==64
+        sequence=U64(987);sequence2=U64(987);sampler=U64(987);sampler2=U64(987)
+        gcfg=SamplerConfig(64,0x20000,42,0,0.,1.,0.,1.,64,0)
+        bad=SamplerConfig(64,0x20000,42,0,float("nan"),1.,0.,1.,64,0)
+        assert so(B(bad),B(sampler))==4 and sampler.value==987
+        assert qo(m,B(cfg),B(sequence))==1 and qo(m,B(cfg),B(sequence2))==1
+        assert so(B(gcfg),B(sampler))==1 and so(B(gcfg),B(sampler2))==1
+        assert len({sequence.value,sequence2.value,sampler.value,sampler2.value,h.value,m.value})==6
+        cfg_out=Config(16,0x20000,0,99);assert qf(sequence,B(cfg_out))==1 and cfg_out.max_context==16 and cfg_out.arithmetic==0
+        s_out=SamplerConfig();s_out.size=64;s_out.version=0x20000
+        assert sf(sampler,B(s_out))==1 and bytes(s_out)==bytes(gcfg)
+        def qpos(handle):
+            p=U64(987);assert qp(handle,B(p))==1;return p.value
+        def qids(handle,samp,prompt,steps,size=6):
+            x=output(size);n=U64(987);status=qg(handle,samp,ids(prompt) if prompt else None,len(prompt),steps,x,size,B(n))
+            return status,n.value,list(x)
+        assert qids(sequence,sampler,[1,32000],3)==(4,987,[999999]*6)
+        assert qids(sequence,h,[1,9038],3)==(6,987,[999999]*6)
+        assert qpos(sequence)==qpos(sequence2)==0
+        s,nv,x=qids(sequence,sampler,[1,9038],3);assert s==1 and nv==3 and x[:nv]==observed
+        assert qpos(sequence)==5 and qpos(sequence2)==0
+        # Pull one real token and stop explicitly; no further state advance.
+        s,nv,x=qids(sequence2,sampler2,[1,9038],1);assert s==1 and x[0]==observed[0] and qpos(sequence2)==3
+        assert qx(sequence2)==1 and qids(sequence2,sampler2,[],1)==(10,987,[999999]*6)
+        assert qpos(sequence2)==3 and qr(sequence2)==1 and qpos(sequence2)==0
+        assert qids(sequence2,sampler2,[1,9038],3)[2][:3]==observed
+        # Native seeded sampling uses the same real logits and RNG as CLI;
+        # reset reproduces output, a rejected call modifies neither RNG nor KV.
+        assert sc(sampler)==1 and sc(sampler)==6
+        assert sc(sampler2)==1
+        stoch=SamplerConfig(64,0x20000,42,40,2.5,.98,.01,1.1,64,0)
+        assert so(B(stoch),B(sampler))==1 and so(B(stoch),B(sampler2))==1
+        assert qr(sequence)==1 and qr(sequence2)==1
+        assert qids(sequence,sampler,[1,9038],3,2)==(8,987,[999999]*2)
+        s,nv,x=qids(sequence,sampler,[1,9038],3);assert s==1;sampled=x[:nv]
+        cli_rows=[json.loads(row) for row in subprocess.check_output([str(cli),"sample-ids","tiny",str(model),"3","--seed","42","--temperature","2.5","--top-k","40","--top-p","0.98","--min-p","0.01","--repeat-penalty","1.1","--repeat-last-n","64","--","1","9038"],text=True,stderr=subprocess.DEVNULL).splitlines()]
+        expected_sampled=[row["id"] for row in cli_rows if row.get("type")=="token"]
+        assert sampled==expected_sampled and len(sampled)>0, (sampled,cli_rows)
+        assert qids(sequence2,sampler2,[1,9038],3)[2][:nv]==sampled
+        assert sampled!=observed
+        assert qr(sequence)==1 and sr(sampler)==1 and qids(sequence,sampler,[1,9038],3)[2][:nv]==sampled
+        assert qr(sequence2)==1 and sr(sampler2)==1
+        pulled=[]
+        for i in range(len(sampled)):
+            st,nn,xx=qids(sequence2,sampler2,[1,9038] if i==0 else [],1)
+            assert st==1 and nn==1
+            pulled.append(xx[0])
+        assert pulled==sampled and qpos(sequence2)==len(sampled)+2
+        foreign2=[]
+        def worker2():
+            assert enter()==0
+            try:
+                p=U64(987);foreign2.append((qp(sequence,B(p)),p.value,sc(sampler),trap()))
+            finally:leave()
+        t=threading.Thread(target=worker2);t.start();t.join()
+        assert foreign2==[(6,987,6,0)]
+        assert qc(sequence)==1 and qc(sequence)==6 and qc(sampler)==6
+        assert sc(sampler)==1 and sc(sampler2)==1
         assert mc(m)==1 and mc(m)==6
+        assert qr(sequence2)==6 and qc(sequence2)==1
         n.value=987;assert gen(h2,ids([1]),1,1,out,6,B(n))==6 and n.value==987
         assert pos(h2)==0 and cr(h2)==6
         assert cc(h)==1 and cc(h2)==1
@@ -103,7 +174,9 @@ def verify(libpath,model,cli):
             "exports":sorted(export),"actual_cli_generation_parity":observed,"continued_token":first_extra,
             "transactional_error_and_buffer_refusal":True,"ownership_after_caller_buffer_release":True,
             "thread_pinned_refusal":True,"wrong_type_and_stale_handle_refusal":True,"independent_contexts":True,
-            "close_invalidates_dependent_context":True,"exact_token_count_decode":True,"native_trap_recovery":True}
+            "close_invalidates_dependent_context":True,"exact_token_count_decode":True,"native_trap_recovery":True,"sequence_sampler_lifecycle":True,
+            "seeded_sampling_cli_parity":sampled,"pull_stream_cancel_reset":True,
+            "sampled_pull_matches_batch":True,"sampler_and_sequence_transaction_refusal":True,"config_introspection_capabilities":True}
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("library",type=Path);p.add_argument("model",type=Path);p.add_argument("cli",type=Path)
     a=p.parse_args();print(json.dumps(verify(a.library,a.model,a.cli),sort_keys=True))

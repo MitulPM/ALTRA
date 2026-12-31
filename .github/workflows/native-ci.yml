@@ -72,13 +72,13 @@ jobs:
           python3 tests/verify_token_api.py --binary "$bin" --tiny "$model"
           python3 tests/verify_artifact_roles.py "$bin" "$model"
           python3 tests/verify_hf_import.py --altra "$bin"
-          python3 tests/verify_indexed_template_conversion.py --altra "$bin" --tiny "$model"
+          python3.12 -m venv "$RUNNER_TEMP/numeric-oracle"
+          "$RUNNER_TEMP/numeric-oracle/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/reference-oracle-requirements.lock
+          "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_indexed_template_conversion.py --altra "$bin" --tiny "$model"
           python3 tests/verify_cpu_presets.py --altra "$bin" --tiny "$model"
           python3 tests/verify_resource_estimate.py --binary "$bin" --tiny "$model"
           python3 tests/verify_debug_snapshot.py "$bin" "$model"
           python3 tests/verify_decision_score.py "$bin" "$model"
-          python3.12 -m venv "$RUNNER_TEMP/numeric-oracle"
-          "$RUNNER_TEMP/numeric-oracle/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/reference-oracle-requirements.lock
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_reference_score.py "$bin" "$model"
           python3 tests/verify_local_logging.py "$bin" "$model" --expect-empty-env
           python3 tests/verify_generate_input.py --altra "$bin" --tiny "$model"
@@ -109,6 +109,8 @@ jobs:
           python3 tests/verify_user_cli.py "$bin" "$model"
           python3 tests/verify_operational_restart.py "$bin" "$model"
           python3 tests/verify_native_prefix.py "$bin" "$model"
+          python3 tests/verify_conversation_transfer.py --binary "$bin" --model "$model"
+          python3 tests/verify_tuning.py "$bin" "$model"
           python3 tests/verify_structured_grammar.py "$bin" "$model"
           python3 tests/verify_context_budget.py "$bin" --tiny "$model"
           python3 tests/verify_interactive.py "$bin" "$model"

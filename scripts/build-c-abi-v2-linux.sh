@@ -21,7 +21,13 @@ from pathlib import Path
 source, output, module = map(Path, sys.argv[1:])
 old = source.read_text()
 names = re.findall(r'@export\("([a-z0-9_]+)"\)', module.read_text())
-assert len(names)==11 and len(set(names))==len(names)
+expected = {
+  "abi_version", "model_open", "model_close", "context_open", "context_close",
+  "context_position", "context_reset", "token_count", "tokenize", "detokenize",
+  "generate", "capabilities", "sampler_open", "sampler_close", "sampler_reset",
+  "sampler_config", "sequence_open", "sequence_close", "sequence_reset",
+  "sequence_cancel", "sequence_position", "sequence_config", "sequence_generate"}
+assert set(names)=={"altra_"+n+"_v2" for n in expected} and len(names)==len(expected)
 new, count = re.subn(r', "altra_abi_version_v1".*?"altra_gguf_preflight_v1"', 
                      ', '+', '.join('"'+x+'"' for x in names), old)
 assert count==1, "v1 package contract changed: explicit review required"

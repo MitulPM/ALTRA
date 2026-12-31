@@ -55,7 +55,7 @@ expected={"help","version","status","completion","cli-contract","capabilities","
           "feature-flags","catalog-official","model-info","inspect-gguf","verify-model","plan",
           "tokenizer-info","token-count-model","tokenize-model","detokenize",
           "detokenize-stream","prompt-inspect","generate","serve-local","doctor",
-          "run","tokenize","chat","serve","check","list","pull","import","show","remove","ps","load","unload","pause","resume","drain","stop","cache-clear","restart-plan","convert","quantize"}
+          "run","tokenize","chat","serve","check","list","pull","import","show","remove","ps","load","unload","pause","resume","drain","stop","cache-clear","restart-plan","convert","quantize","candidate-init","candidate-stage","candidate-promote","candidate-rollback","candidate-status"}
 assert stable==expected
 assert b"not qualified" in run("status")
 for verb,args in {

@@ -1,0 +1,58 @@
+name: Exact installed candidate lifecycle qualification
+on:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/candidate-lifecycle-qualification.yml
+      - src/candidate_store.blood
+      - src/managed_catalog.blood
+      - scripts/package-portable.py
+      - tests/verify_candidate_lifecycle.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 04e809c210a315cb7151aac108273faffaa2e86e
+          path: candidate-baseline
+          persist-credentials: false
+      - name: Pinned compiler and exact previous/current builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          toolchain="$RUNNER_TEMP/altra-blood"
+          mkdir "$toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$toolchain"
+          export PATH="$toolchain:$PATH"
+          blood --version
+          (cd candidate-baseline; blood build -o "$RUNNER_TEMP/previous")
+          blood build -o "$RUNNER_TEMP/candidate"
+      - name: Actual offline archive staging and rollback witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | sha256sum -c -
+          python3 tests/verify_candidate_lifecycle.py \
+            --old-source candidate-baseline --new-source . --old-binary "$RUNNER_TEMP/previous" \
+            --new-binary "$RUNNER_TEMP/candidate" --tiny "$model"

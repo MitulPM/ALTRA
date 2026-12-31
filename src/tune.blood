@@ -1,0 +1,217 @@
+namespace altra.tune
+// Fixed public Tiny CPU tuning suite. No user prompt, environment setting,
+// executable command or raw machine identity is retained. Timing is measured
+// on existing native inference paths; exact bitwise state/logit and output
+// evidence is required on EVERY paired trial, not merely same output text.
+priv const MODEL:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+priv const SUITE:str="tiny-public-ids-v1:1,9038,2501;1,315,28059"
+priv const LIMIT_NS:u64=120000000000
+priv struct Plan{name:str,revision:str,config_sha:str,model:str,binary:str,hardware:str,usage:str,context:u64,steps:u64,candidate:str,trials:u64}
+priv struct Certificate{plan:Plan,scalar_ns:Vec<u64>,candidate_ns:Vec<u64>,scalar_state:str,candidate_state:str,scalar_output:str,candidate_output:str,scalar_stable:bool,candidate_stable:bool}
+priv struct Trial{ns:u64,state:str,output:str}
+priv fn sha(s:str)->str{std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s)))}
+priv fn arith(mode:str)->altra.reference.Arithmetic{match mode{"fast"=>.F32Simd,"q8a"=>.X86Q8Activation,_=>.F32Scalar}}
+priv fn valid_plan(p:Plan)->bool{
+    altra.profile_registry.valid_name(p.name)&&p.model==MODEL&&altra.local_artifact.valid_sha(p.revision)&&altra.local_artifact.valid_sha(p.config_sha)&&altra.local_artifact.valid_sha(p.binary)&&altra.local_artifact.valid_sha(p.hardware)&&altra.config_file.valid_usage(p.usage)&&p.steps>=1&&p.steps<=8&&p.context>=3+p.steps&&p.context<=128&&(p.candidate=="fast"||p.candidate=="q8a")&&(p.trials==3||p.trials==5)
+}
+priv fn plan_json(p:Plan)->str{
+    "{\"name\":${std.json.encode(p.name)},\"base_revision_sha256\":${std.json.encode(p.revision)},\"base_config_sha256\":${std.json.encode(p.config_sha)},\"model_sha256\":${std.json.encode(p.model)},\"binary_sha256\":${std.json.encode(p.binary)},\"hardware_sha256\":${std.json.encode(p.hardware)},\"usage\":${std.json.encode(p.usage)},\"context\":${p.context},\"steps\":${p.steps},\"threads\":1,\"baseline\":\"scalar\",\"candidate\":${std.json.encode(p.candidate)},\"paired_trials\":${p.trials},\"public_suite_sha256\":${std.json.encode(sha(SUITE))},\"prompts_per_trial\":2,\"trial_wall_budget_ns\":$LIMIT_NS,\"auto_apply\":false}"
+}
+priv fn make_plan(dir:str,name:str,revision:str,path:str,expected:str,candidate:str,trials:u64)->Option<Plan>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo}{
+    if expected!=MODEL||(candidate!="fast"&&candidate!="q8a")||(trials!=3&&trials!=5){return .None}
+    if candidate=="q8a"&&std.os.host_cpu()!=.X86_64{return .None}
+    let .Some(base)=altra.profile_registry.resolve(dir,name,revision) else{return .None}
+    if base.mode!=.Some("scalar")||base.threads!=.Some(1)||base.scope_model!=.Some(expected.clone()){return .None}
+    let .Some(context)=base.context else{return .None};let .Some(steps)=base.steps else{return .None};let .Some(usage)=base.scope_usage else{return .None}
+    let .Some(hardware)=altra.profile_scope.observed(path,expected) else{return .None}
+    if base.scope_hardware!=.Some(hardware.clone()){return .None}
+    let .Some(binary)=altra.calibration_certificate.self_digest() else{return .None}
+    let p=Plan{name:name.clone(),revision:revision.clone(),config_sha:sha(altra.profile_store.canonical(base)),model:expected.clone(),binary:binary,hardware:hardware,usage:usage.clone(),context:context,steps:steps,candidate:candidate.clone(),trials:trials}
+    if !valid_plan(p)||altra.profile_registry.resolve(dir,name,revision).is_none(){return .None}
+    .Some(p)
+}
+priv fn state_step(s:altra.reference.State,logits:[f32])->[u8;32]{
+    let b=std.bytes.Bytes.with_capacity((s.keys.len()+s.values.len()+logits.len())*4+128)
+    b.push_str("ALTRA-TINY-TUNE-STEP-F32-LE-V1");b.push_u64_le(s.position);b.push_u64_le(s.keys.len())
+    for x in s.keys{b.push_u32_le(std.f32.to_bits(x))}
+    b.push_u64_le(s.values.len());for x in s.values{b.push_u32_le(std.f32.to_bits(x))}
+    b.push_u64_le(logits.len());for x in logits{b.push_u32_le(std.f32.to_bits(x))}
+    std.crypto.sha256(b.view_of())
+}
+priv fn observe(bytes:[u8],h:altra.gguf.ModelHeader,mode:altra.reference.Arithmetic,steps:u64,watch:std.sys.SignalWatcher,start:u64)->Option<Trial>
+    needs {std.sys.Clock,std.sys.Signals} fails {std.sys.IoError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    let suite:Vec<Vec<u64>>=[[1,9038,2501],[1,315,28059]]
+    let state=std.bytes.Bytes.new();state.push_str("ALTRA-TINY-TUNE-ALL-STEPS-V1")
+    let output=std.bytes.Bytes.new();output.push_str("ALTRA-TINY-TUNE-ALL-OUTPUT-V1")
+    let duration:u64=0
+    for ids in suite{
+        let s=altra.reference.state_new();let logits=Vec.new<f32>();let generated=Vec.new<u64>()
+        state.push_u64_le(ids.len());for id in ids{state.push_u64_le(id)}
+        for id in ids{
+            if (altra.cancel.inspect(watch,start,LIMIT_NS)?).is_some(){return .None}
+            let begin=std.sys.Clock.now();logits=altra.reference.step_mode(bytes,h,mut s,id,mode)?;let end=std.sys.Clock.now()
+            if end<=begin{return .None};duration+=end-begin;state.push_bytes(state_step(s,logits))
+        }
+        for j in 0..steps{
+            if (altra.cancel.inspect(watch,start,LIMIT_NS)?).is_some(){return .None}
+            let begin=std.sys.Clock.now();let id=altra.reference.greedy(logits)?;let end=std.sys.Clock.now()
+            if end<begin{return .None};duration+=end-begin;generated.push(id)
+            if id==2||j+1==steps{break}
+            let before=std.sys.Clock.now();logits=altra.reference.step_mode(bytes,h,mut s,id,mode)?;let after=std.sys.Clock.now()
+            if after<=before{return .None};duration+=after-before;state.push_bytes(state_step(s,logits))
+        }
+        output.push_u64_le(generated.len());for id in generated{output.push_u64_le(id)}
+    }
+    if duration==0||duration>LIMIT_NS{return .None}
+    .Some(Trial{ns:duration,state:std.enc.hex_str(std.crypto.sha256(state.view_of())),output:std.enc.hex_str(std.crypto.sha256(output.view_of()))})
+}
+priv fn median(values:[u64])->u64{let sorted=values.to_vec();sorted.sort();sorted[sorted.len()/2]}
+priv fn exact(c:Certificate)->bool{c.scalar_stable&&c.candidate_stable&&c.scalar_state==c.candidate_state&&c.scalar_output==c.candidate_output}
+priv fn wins(c:Certificate)->u64{let n:u64=0;for i in 0..c.scalar_ns.len(){if c.candidate_ns[i]*100<c.scalar_ns[i]*95{n+=1}};n}
+priv fn benefit(c:Certificate)->bool{exact(c)&&median(c.candidate_ns)*100<median(c.scalar_ns)*95&&wins(c)>c.plan.trials/2}
+priv fn status(c:Certificate)->str{if !exact(c){"quality-mismatch"}else if !benefit(c){"no-verified-benefit"}else{"verified-benefit"}}
+priv fn nums(a:[u64])->str{let out="[";for i in 0..a.len(){if i>0{out.push(",")};out.push("${a[i]}")};out.push("]");out}
+priv fn valid(c:Certificate)->bool{
+    if !valid_plan(c.plan)||c.scalar_ns.len()!=c.plan.trials||c.candidate_ns.len()!=c.plan.trials{return false}
+    for n in c.scalar_ns{if n==0||n>LIMIT_NS{return false}}
+    for n in c.candidate_ns{if n==0||n>LIMIT_NS{return false}}
+    for text in [c.scalar_state.clone(),c.candidate_state.clone(),c.scalar_output.clone(),c.candidate_output.clone()]{if !altra.local_artifact.valid_sha(text){return false}}
+    true
+}
+priv fn certificate_json(c:Certificate)->str{
+    "{\"schema\":1,\"kind\":\"altra-tiny-cpu-tuning-certificate\",\"plan\":${plan_json(c.plan)},\"scalar_compute_ns\":${nums(c.scalar_ns)},\"candidate_compute_ns\":${nums(c.candidate_ns)},\"scalar_median_ns\":${median(c.scalar_ns)},\"candidate_median_ns\":${median(c.candidate_ns)},\"paired_wins_over_five_percent\":${wins(c)},\"scalar_all_step_state_logits_sha256\":${std.json.encode(c.scalar_state)},\"candidate_all_step_state_logits_sha256\":${std.json.encode(c.candidate_state)},\"scalar_output_sha256\":${std.json.encode(c.scalar_output)},\"candidate_output_sha256\":${std.json.encode(c.candidate_output)},\"scalar_repeatable\":${c.scalar_stable},\"candidate_repeatable\":${c.candidate_stable},\"exact_state_logits_and_output\":${exact(c)},\"decision\":${std.json.encode(status(c))},\"recommendation\":${std.json.encode(if benefit(c){c.plan.candidate}else{"scalar"})},\"auto_apply\":false,\"input_values_stored\":false,\"raw_state_stored\":false,\"whole_model_quality_certified\":false}\n"
+}
+priv fn measure(path:str,p:Plan)->Option<Certificate>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Signals,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watch)}
+    let start=std.sys.Clock.now()
+    let m=altra.session.open(path,64*1024*1024,32*1024*1024)?
+    defer{let _:Option<()>=try altra.session.close(move m)}
+    let .Some(digest)=altra.session.digest(m) else{return .None}
+    if std.enc.hex_str(digest)!=p.model{return .None}
+    let bytes=altra.session.view_of(m);let .Ok(h)=altra.gguf.inspect(bytes) else{return .None};altra.reference.validate_model(bytes,h)?
+    let scalar=Vec.new<u64>();let candidate=Vec.new<u64>()
+    let ss="";let cs="";let so="";let co="";let stable_s=true;let stable_c=true
+    for i in 0..p.trials{
+        let first:altra.reference.Arithmetic=if i%2==0{.F32Scalar}else{arith(p.candidate)}
+        let second:altra.reference.Arithmetic=if i%2==0{arith(p.candidate)}else{.F32Scalar}
+        let .Some(a)=observe(bytes,h,first,p.steps,watch,start)? else{return .None}
+        let .Some(b)=observe(bytes,h,second,p.steps,watch,start)? else{return .None}
+        let x=if i%2==0{a.clone()}else{b.clone()};let y=if i%2==0{b.clone()}else{a.clone()}
+        scalar.push(x.ns);candidate.push(y.ns)
+        if i==0{ss=x.state.clone();so=x.output.clone();cs=y.state.clone();co=y.output.clone()}
+        else{if x.state!=ss||x.output!=so{stable_s=false};if y.state!=cs||y.output!=co{stable_c=false}}
+        if !altra.session.unchanged(m)||(altra.cancel.inspect(watch,start,LIMIT_NS)?).is_some(){return .None}
+    }
+    if altra.calibration_certificate.current_identity()!=.Some(p.hardware.clone())||altra.calibration_certificate.self_digest()!=.Some(p.binary.clone()){return .None}
+    let c=Certificate{plan:p.clone(),scalar_ns:move scalar,candidate_ns:move candidate,scalar_state:ss,candidate_state:cs,scalar_output:so,candidate_output:co,scalar_stable:stable_s,candidate_stable:stable_c}
+    if !valid(c){return .None};.Some(c)
+}
+priv fn text(c:std.json.Cursor,k:str)->Option<str>{let .Ok(f)=try c.field(k) else{return .None};let .Ok(v)=try f.as_str() else{return .None};.Some(v)}
+priv fn number(c:std.json.Cursor,k:str)->Option<u64>{let .Ok(f)=try c.field(k) else{return .None};let .Ok(v)=try f.as_u64() else{return .None};.Some(v)}
+priv fn flag(c:std.json.Cursor,k:str)->Option<bool>{let .Ok(f)=try c.field(k) else{return .None};let .Ok(v)=try f.as_bool() else{return .None};.Some(v)}
+priv fn numbers(c:std.json.Cursor,k:str)->Option<Vec<u64>>{
+    let .Ok(arr)=try c.field(k) else{return .None}
+    if (try std.json.Cursor.kind(arr))!=.Ok(.Array){return .None}
+    let out=Vec.new<u64>();while true{let .Ok(v)=try std.json.Cursor.next_elem(mut arr) else{return .None};let .Some(x)=v else{break};let .Ok(n)=try x.as_u64() else{return .None};if out.len()>=5{return .None};out.push(n)};.Some(out)
+}
+priv fn parse(raw:[u8])->Option<Certificate>{
+    if raw.len()==0||raw.len()>8192{return .None}
+    let v=std.json.Cursor.new(raw);let .Ok(p)=try v.field("plan") else{return .None}
+    let .Some(name)=text(p,"name") else{return .None};let .Some(revision)=text(p,"base_revision_sha256") else{return .None};let .Some(config)=text(p,"base_config_sha256") else{return .None}
+    let .Some(model)=text(p,"model_sha256") else{return .None};let .Some(binary)=text(p,"binary_sha256") else{return .None};let .Some(hardware)=text(p,"hardware_sha256") else{return .None};let .Some(usage)=text(p,"usage") else{return .None}
+    let .Some(context)=number(p,"context") else{return .None};let .Some(steps)=number(p,"steps") else{return .None};let .Some(candidate)=text(p,"candidate") else{return .None};let .Some(trials)=number(p,"paired_trials") else{return .None}
+    let .Some(s)=numbers(v,"scalar_compute_ns") else{return .None};let .Some(c)=numbers(v,"candidate_compute_ns") else{return .None}
+    let .Some(ss)=text(v,"scalar_all_step_state_logits_sha256") else{return .None};let .Some(cs)=text(v,"candidate_all_step_state_logits_sha256") else{return .None};let .Some(so)=text(v,"scalar_output_sha256") else{return .None};let .Some(co)=text(v,"candidate_output_sha256") else{return .None}
+    let .Some(stable_s)=flag(v,"scalar_repeatable") else{return .None};let .Some(stable_c)=flag(v,"candidate_repeatable") else{return .None}
+    let plan=Plan{name:name,revision:revision,config_sha:config,model:model,binary:binary,hardware:hardware,usage:usage.clone(),context:context,steps:steps,candidate:candidate,trials:trials}
+    let cert=Certificate{plan:plan,scalar_ns:s,candidate_ns:c,scalar_state:ss,candidate_state:cs,scalar_output:so,candidate_output:co,scalar_stable:stable_s,candidate_stable:stable_c}
+    if !valid(cert)||raw!=std.bytes.of_str(certificate_json(cert)){return .None};.Some(cert)
+}
+priv fn load(path:str,expected:str)->Option<Certificate> needs {std.sys.Fs}{
+    if !altra.local_artifact.valid_sha(expected)||!path.ends_with(".altra-tune.json")||!altra.profile_registry.external_private_path(path){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>8192||st.mode&63!=0{return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st)||std.enc.hex_str(std.crypto.sha256(raw))!=expected{return .None}
+    parse(raw)
+}
+priv fn publish(path:str,c:Certificate)->bool needs {std.sys.Fs} fails {std.sys.IoError}{
+    if !path.ends_with(".altra-tune.json")||!altra.profile_registry.external_private_path(path)||(try std.sys.Fs.lstat(path)).is_ok(){return false}
+    let .Some(parent)=std.path.parent_view(path) else{return false};let before=std.sys.Fs.lstat(parent)?
+    let raw=certificate_json(c);if parse(std.bytes.of_str(raw)).is_none(){return false}
+    let t=std.sys.AtomicFile.create(path,384)?;let (name,fd)=std.sys.AtomicFile.into_parts(move t)
+    defer{let _:Option<()>=try std.sys.Fs.remove_os(name)};defer{std.sys.Fs.close_quiet(move fd)}
+    std.sys.Fs.write_all(fd,std.bytes.of_str(raw))?;std.sys.Fs.sync(fd,.Stable)?
+    let after=std.sys.Fs.lstat(parent)?;let st=std.sys.Fs.stat_fd(fd)?
+    if before.dev!=after.dev||before.inode!=after.inode||before.inode_hi!=after.inode_hi||after.kind!=.Dir||after.mode&63!=0||st.kind!=.File||std.sys.Fs.stat_os(name)?!=st{return false}
+    std.sys.Fs.link_os(name,std.path.OsPath.from_str(path))?;std.sys.Fs.remove_os(name)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    true
+}
+priv fn identity_matches(c:Certificate,model:str)->bool needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo}{
+    altra.calibration_certificate.self_digest()==.Some(c.plan.binary.clone())&&altra.profile_scope.observed(model,c.plan.model)==.Some(c.plan.hardware.clone())
+}
+priv fn receipt_ok(raw:str)->bool{
+    let c=std.json.Cursor.new(std.bytes.of_str(raw));flag(c,"durable")==.Some(true)&&flag(c,"temporary_clean")==.Some(true)
+}
+pub fn run(command:str,args:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Signals,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
+    if (command=="tune-plan"&&args.len()==7)||(command=="tune-run"&&args.len()==8){
+        let .Some(n):Option<u64>=try std.num.parse_u64(args[6]) else{return 2}
+        let .Some(p)=make_plan(args[0],args[1],args[2],args[3],args[4],args[5],n) else{std.sys.Stdio.eprintln("Tune plan refused: require exact active scalar, threads=1, context/steps and bound Tiny model, hardware and usage.");return 2}
+        if command=="tune-plan"{std.sys.Stdio.write_out("{\"schema\":1,\"plan\":${plan_json(p)},\"inference_run\":false,\"profile_mutated\":false}\n")?;return 0}
+        if !args[7].ends_with(".altra-tune.json")||!altra.profile_registry.external_private_path(args[7])||(try std.sys.Fs.lstat(args[7])).is_ok(){return 2}
+        let .Some(c)=measure(args[3],p)? else{return 2}
+        if altra.profile_registry.resolve(args[0],args[1],args[2]).is_none()||!publish(args[7],c)?{return 2}
+        std.sys.Stdio.write_out(certificate_json(c))?;return 0
+    }
+    if command=="tune-compare"&&args.len()==3{
+        let .Some(c)=load(args[0],args[1]) else{return 2}
+        if !identity_matches(c,args[2]){return 2}
+        std.sys.Stdio.write_out(certificate_json(c))?;return 0
+    }
+    if command=="tune-apply"&&args.len()==6{
+        let .Some(c)=load(args[3],args[4]) else{return 2}
+        if c.plan.name!=args[1]||c.plan.revision!=args[2]||!identity_matches(c,args[5]){return 2}
+        let .Some(fresh_plan)=make_plan(args[0],args[1],args[2],args[5],c.plan.model,c.plan.candidate,c.plan.trials) else{return 2}
+        if plan_json(fresh_plan)!=plan_json(c.plan){return 2}
+        if !benefit(c){std.sys.Stdio.eprintln("Tune apply refused: ${status(c)}; registry unchanged.");return 2}
+        let .Some(fresh)=measure(args[5],fresh_plan)? else{return 2}
+        if !benefit(fresh)||fresh.scalar_state!=c.scalar_state||fresh.candidate_state!=c.candidate_state||fresh.scalar_output!=c.scalar_output||fresh.candidate_output!=c.candidate_output{std.sys.Stdio.eprintln("Tune apply refused: fresh exact quality/benefit not reproduced; registry unchanged.");return 2}
+        let .Some(receipt)=altra.profile_registry.tune_replace(args[0],args[1],args[2],c.plan.candidate) else{return 2}
+        std.sys.Stdio.write_out(receipt)?;return if receipt_ok(receipt){0}else{2}
+    }
+    if command=="tune-rollback"&&args.len()==5{
+        // Recovery must stay possible even if the tuned model is now missing
+        // or current hardware/binary changed. Exact current+parent CAS is
+        // required; the old scoped configuration is restored, not activated.
+        let .Some(c)=load(args[3],args[4]) else{return 2}
+        if c.plan.name!=args[1]||!benefit(c){return 2}
+        let .Some(receipt)=altra.profile_registry.tune_restore_parent(args[0],args[1],args[2],c.plan.revision,c.plan.candidate,c.plan.config_sha) else{return 2}
+        std.sys.Stdio.write_out(receipt)?;return if receipt_ok(receipt){0}else{2}
+    }
+    2
+}
+
+test "tune decision requires exact all-step quality, repeatability and majority paired benefit"{
+    // Pure predicate fixture; explicitly not measured performance or a runtime
+    // certificate. Actual native tune-run supplies the only product evidence.
+    let h="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let z="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let p=Plan{name:"work",revision:h.clone(),config_sha:h.clone(),model:MODEL,binary:h.clone(),hardware:h.clone(),usage:"batch",context:128,steps:3,candidate:"fast",trials:3}
+    let c=Certificate{plan:p,scalar_ns:[100,100,100],candidate_ns:[90,80,100],scalar_state:h.clone(),candidate_state:h.clone(),scalar_output:h.clone(),candidate_output:h.clone(),scalar_stable:true,candidate_stable:true}
+    assert valid(c)&&exact(c)&&benefit(c)&&status(c)=="verified-benefit"
+    let raw=certificate_json(c);assert parse(std.bytes.of_str(raw)).is_some()
+    c.candidate_state=z.clone();assert !benefit(c)&&status(c)=="quality-mismatch"
+    let wrong=certificate_json(c).replace("\"decision\":\"quality-mismatch\"","\"decision\":\"verified-benefit\"")
+    assert parse(std.bytes.of_str(wrong)).is_none()
+    c.candidate_state=h.clone();c.candidate_ns=[95,95,95];assert !benefit(c)&&status(c)=="no-verified-benefit"
+    c.candidate_ns=[90,90,90];c.candidate_stable=false;assert !benefit(c)
+    c.candidate_stable=true;c.candidate_output=z;assert !benefit(c)
+}

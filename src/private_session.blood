@@ -78,7 +78,7 @@ priv fn read(path:str,dir:str,identity:str)->Option<str> needs {std.sys.Fs}{
     .Some(text)
 }
 priv fn publish(dir:str,identity:str,path:str,text:str)->bool needs {std.sys.Fs}{
-    if !posix_path(path)||std.path.parent_view(path)!=.Some(dir)||!path.ends_with(".altra-session")||text.len()>MAX_FILE{return false}
+    if !posix_path(path)||std.path.parent_view(path)!=.Some(dir)||(!path.ends_with(".altra-session")&&!path.ends_with(".altra-conversation"))||text.len()>MAX_FILE{return false}
     if !(directory(dir) is .Some(st)&&owner(st)==identity){return false}
     match (try std.sys.Fs.lstat(path)){.Ok(_)=>return false,.Err(e)=>{if e.kind!=.NotFound{return false}}}
     let .Ok(tmp)=try std.sys.AtomicFile.create(path,384) else{return false}
@@ -181,4 +181,103 @@ test "private session canonical token history rejects altered identity and nonca
     assert parse(render(r)).is_some()
     assert parse(render(r).replace("1,2,3","01,2,3")).is_none()
     assert parse(render(r).replace("1,2,3","1,32000")).is_none()
+}
+
+// Single bounded token-history transfer. Destination authority is fixed at
+// export; no arbitrary text, attachment, instructions, filesystem or network
+// execution. Import retains source revision SHA as provenance and rebinds
+// owner only to the explicit pre-authorized destination directory.
+priv struct Transfer{destination:str,source_sha:str,revision:Revision}
+priv fn sha_text(s:str)->str{std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s)))}
+priv fn wire(t:Transfer)->str{
+    "ALTRA-PRIVATE-CONVERSATION-1\n${t.destination}\n${t.source_sha}\n${render(t.revision)}"
+}
+priv fn parse_transfer(s:str)->Option<Transfer>{
+    if s.len()>MAX_FILE{return .None}
+    let fields=s.split("\n")
+    if fields.len()!=11||fields[0]!="ALTRA-PRIVATE-CONVERSATION-1"||!altra.local_artifact.valid_sha(fields[1])||!altra.local_artifact.valid_sha(fields[2]){return .None}
+    let offset=fields[0].len()+fields[1].len()+fields[2].len()+3
+    let raw=s[offset..s.len()].clone()
+    if sha_text(raw)!=fields[2]{return .None}
+    let .Some(r)=parse(raw) else{return .None}
+    let t=Transfer{destination:fields[1].clone(),source_sha:fields[2].clone(),revision:move r}
+    if wire(t)!=s{return .None}
+    .Some(t)
+}
+priv fn dir_of(path:str)->Option<str>{
+    let .Some(p)=std.path.parent_view(path) else{return .None}
+    .Some(p.to_owned())
+}
+pub fn export_history(input:str,expected:str,output:str)->u8
+ needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !input.ends_with(".altra-session")||!output.ends_with(".altra-conversation")||!altra.local_artifact.valid_sha(expected){return 2}
+    let .Some(src)=dir_of(input) else{return 2}
+    let .Some(dst)=dir_of(output) else{return 2}
+    let .Some(a)=directory(src) else{return 2}
+    let .Some(b)=directory(dst) else{return 2}
+    let identity=owner(a)
+    let destination=owner(b)
+    let .Some(text)=read(input,src,identity) else{return 2}
+    if sha_text(text)!=expected{return 2}
+    let .Some(r)=parse(text) else{return 2}
+    if r.owner!=identity{return 2}
+    let count=r.ids.len()
+    let t=Transfer{destination:destination.clone(),source_sha:expected.clone(),revision:move r}
+    let data=wire(t)
+    if parse_transfer(data).is_none()||read(input,src,identity)!=.Some(text)||!publish(dst,destination,output,data){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"export_sha256\":${std.json.encode(sha_text(data))},\"source_revision_sha256\":${std.json.encode(expected)},\"stored_tokens\":${count},\"durable\":true,\"network\":false}\n")?
+    0
+}
+pub fn import_history(input:str,expected:str,output:str)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if !input.ends_with(".altra-conversation")||!output.ends_with(".altra-session")||!altra.local_artifact.valid_sha(expected){return 2}
+    let .Some(dir)=dir_of(input) else{return 2}
+    if dir_of(output)!=.Some(dir.clone()){return 2}
+    let .Some(st)=directory(dir) else{return 2}
+    let identity=owner(st)
+    let .Some(text)=read(input,dir,identity) else{return 2}
+    if sha_text(text)!=expected{return 2}
+    let .Some(t)=parse_transfer(text) else{return 2}
+    if t.destination!=identity{return 2}
+    let .Some(binary)=altra.calibration_certificate.self_digest() else{return 2}
+    let .Some(hardware)=altra.calibration_certificate.current_identity() else{return 2}
+    if t.revision.binary!=binary||t.revision.hardware!=hardware{return 2}
+    let r=Revision{model:t.revision.model.clone(),binary:binary,hardware:hardware,owner:identity.clone(),parent:t.source_sha.clone(),ids:t.revision.ids[0..t.revision.ids.len()].to_vec()}
+    let data=render(r)
+    if parse(data).is_none()||read(input,dir,identity)!=.Some(text)||!publish(dir,identity,output,data){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"revision_sha256\":${std.json.encode(sha_text(data))},\"source_revision_sha256\":${std.json.encode(r.parent)},\"stored_tokens\":${r.ids.len()},\"durable\":true,\"network\":false}\n")?
+    0
+}
+// Explicit digest-bound logical unlink of one owner-private history/export.
+// Owner controls directory and must exclude concurrent external file writers.
+// No claim to securely erase blocks, copies, backups or prior revisions.
+pub fn erase_history(path:str,expected:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !altra.local_artifact.valid_sha(expected)||(!path.ends_with(".altra-session")&&!path.ends_with(".altra-conversation")){return 2}
+    let .Some(dir)=dir_of(path) else{return 2}
+    let .Some(st)=directory(dir) else{return 2}
+    let identity=owner(st)
+    let .Ok(before)=try std.sys.Fs.lstat(path) else{return 2}
+    let .Some(raw)=read(path,dir,identity) else{return 2}
+    if sha_text(raw)!=expected{return 2}
+    if path.ends_with(".altra-session"){
+        let .Some(r)=parse(raw) else{return 2}
+        if r.owner!=identity{return 2}
+    }else{
+        let .Some(t)=parse_transfer(raw) else{return 2}
+        if t.destination!=identity{return 2}
+    }
+    if (try std.sys.Fs.lstat(path))!=.Ok(before)||!(directory(dir) is .Some(after)&&owner(after)==identity){return 2}
+    if (try std.sys.Fs.remove_os(std.path.OsPath.from_str(path))).is_err(){return 2}
+    let durable=(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_ok()
+    std.sys.Stdio.write_out("{\"schema\":1,\"logical_unlink\":true,\"directory_synced\":${durable},\"secure_physical_erase\":false,\"other_copies_removed\":false}\n")?
+    if durable{0}else{2}
+}
+test "conversation transfer canonical manifest binds destination and full source revision"{
+    let r=Revision{model:TINY.clone(),binary:ZERO.clone(),hardware:ZERO.clone(),owner:ZERO.clone(),parent:ZERO.clone(),ids:[1u64,2,3]}
+    let h=sha_text(render(r))
+    let t=Transfer{destination:ZERO.clone(),source_sha:h,revision:move r}
+    let data=wire(t)
+    assert parse_transfer(data).is_some()
+    assert parse_transfer(data.replace("1,2,3","1,2,4")).is_none()
+    assert parse_transfer(data.replace("ALTRA-PRIVATE-CONVERSATION-1","ALTRA-PRIVATE-CONVERSATION-2")).is_none()
 }

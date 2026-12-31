@@ -237,6 +237,41 @@ pub fn resolve(dir:str,name:str,expected:str)->Option<altra.config_file.Profile>
     if !unsealed(dir)&&!sealed(dir,s){return .None}
     latest_active(s,name,expected)
 }
+// Dedicated tune publication uses the same atomic registry CAS. It cannot
+// change scope/threads/limits, manufacture a name, or overwrite history.
+pub fn tune_replace(dir:str,name:str,expected:str,candidate:str)->Option<str> needs {std.sys.Fs}{
+    if candidate!="fast"&&candidate!="q8a"{return .None}
+    let .Some(s)=load(dir) else{return .None}
+    if !unsealed(dir){return .None}
+    let .Some(old)=latest_active(s,name,expected) else{return .None}
+    if old.mode!=.Some("scalar")||old.threads!=.Some(1)||old.scope_model.is_none(){return .None}
+    old.mode=.Some(candidate.clone())
+    receipt(dir,s,name,.Some(expected.clone()),altra.profile_store.canonical(old),"active")
+}
+pub fn tune_restore_parent(dir:str,name:str,expected:str,parent:str,candidate:str,base_config_sha:str)->Option<str> needs {std.sys.Fs}{
+    let .Some(s)=load(dir) else{return .None}
+    if !unsealed(dir){return .None}
+    let .Some(i)=latest(s.rows,name) else{return .None}
+    let r=s.rows[i]
+    if r.status!="active"||digest(r)!=expected||r.name_parent!=parent{return .None}
+    let .Some(current)=altra.config_file.parse(r.config) else{return .None}
+    if current.mode!=.Some(candidate.clone()){return .None}
+    for old in s.rows{
+        if old.name!=name||old.status!="active"||digest(old)!=parent{continue}
+        if std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(old.config)))!=base_config_sha{return .None}
+        let .Some(p)=altra.config_file.parse(old.config) else{return .None}
+        if p.mode!=.Some("scalar")||p.threads!=.Some(1)||!altra.config_file.same_scope(p,current){return .None}
+        p.mode=.Some(candidate.clone())
+        if altra.profile_store.canonical(p)!=r.config{return .None}
+        return receipt(dir,s,name,.Some(expected.clone()),old.config,"active")
+    }
+    .None
+}
+pub fn external_private_path(path:str)->bool needs {std.sys.Fs}{
+    if !outside_registry_tree(path){return false}
+    let .Some(parent)=std.path.parent_view(path) else{return false}
+    private_dir(parent).is_some()
+}
 pub fn expand(args:[str])->Option<Vec<str>> needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
     if args.len()>=4&&args[0]=="--named-profile"{
         let .Some(p)=resolve(args[1],args[2],args[3]) else{return .None}
@@ -493,4 +528,33 @@ test "named registry record rejects tampered contents or noncanonical profile"{
     r.config="ALTRA_PROFILE_V1\nsecret=42\n"
     assert parse(std.bytes.of_str(render(r))).is_none()
     assert !valid_name("../bad")&&!valid_name("Bad")&&!valid_name(".")
+}
+
+test "tune registry CAS only changes mode and restores exact active parent"{
+    // Internal CAS fixture, not an assertion of measured tuning eligibility.
+    provide {std.sys.Host}{
+        let d=std.test.TempDir.new()?;defer{std.test.TempDir.close_quiet(move d)}
+        let dir=d.join("registry")?;assert initialize(dir)
+        let model="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let hardware="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let config="ALTRA_PROFILE_V1\nmode=scalar\nthreads=1\ncontext=128\nmax-tokens=3\nmodel-sha256=$model\nhardware-sha256=$hardware\nusage=batch\n"
+        let .Some(s)=load(dir) else{assert false;return}
+        let .Some(r)=new_record(s,"work",.None,config,"active") else{assert false;return}
+        let .Some(first)=publish(dir,s,r) else{assert false;return}
+        assert first.durable&&first.clean
+        let parent=first.digest.clone();let cfg=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(config)))
+        assert tune_replace(dir,"work",ZERO,"fast").is_none()
+        let .Some(out)=tune_replace(dir,"work",parent,"fast") else{assert false;return}
+        assert !out.is_empty()&&tune_replace(dir,"work",parent,"fast").is_none()
+        let .Some(s2)=load(dir) else{assert false;return}
+        let current=digest(s2.rows[1]);let .Some(p)=resolve(dir,"work",current) else{assert false;return}
+        assert p.mode==.Some("fast")&&p.threads==.Some(1)&&p.scope_model==.Some(model.clone())&&p.scope_hardware==.Some(hardware.clone())
+        assert tune_restore_parent(dir,"work",ZERO,parent,"fast",cfg).is_none()
+        assert tune_restore_parent(dir,"work",current,parent,"q8a",cfg).is_none()
+        assert tune_restore_parent(dir,"work",current,parent,"fast",ZERO).is_none()
+        assert tune_restore_parent(dir,"work",current,parent,"fast",cfg).is_some()
+        assert tune_restore_parent(dir,"work",current,parent,"fast",cfg).is_none()
+        let .Some(final)=load(dir) else{assert false;return}
+        assert final.rows.len()==3&&final.rows[2].config==config&&final.rows[2].name_parent==current
+    }
 }

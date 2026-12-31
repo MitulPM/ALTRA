@@ -70,6 +70,11 @@ Usage:
   altra catalog-copy <dir> <source-alias> <source-revision-sha> <new-alias>
   altra catalog-export <dir> <alias> <current-revision-sha> <new absolute output>
   altra catalog-remove <dir> <alias> <current-revision-sha>
+  altra candidate-init <new private dir>
+  altra candidate-stage <dir> <head SHA> <archive> <private reviewed receipt> <qualification log> <receipt SHA>
+  altra candidate-promote <dir> <head SHA> <receipt SHA>
+  altra candidate-rollback <dir> <head SHA> <historical receipt SHA>
+  altra candidate-status <dir>
   altra catalog-release-history <dir> <blob-sha> <catalog-head-sha> RELEASE-HISTORY
   altra catalog-reclaim <dir> <blob-sha> <catalog-head-sha> RECLAIM-BLOB
   altra catalog-history <dir> <alias>
@@ -134,7 +139,7 @@ Usage:
   altra reference-score <exact Tiny model> <trusted SHA> <top-k 1..32> <summary|full> <IDs 2..9>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
   altra decision-score <official TinyStories GGUF> <trusted SHA> <prefix IDs...> --choices <candidate IDs...>
-  altra interactive <tiny|lfm-chat> <model.gguf> <sha256> <max-new-tokens> <exact|fast> [--history] [--system TEXT]
+  altra interactive <tiny|lfm-chat|qwen-chat> <model.gguf> <sha256> <max-new-tokens> <exact|fast|q8zen4> [--history] [--system TEXT]
   altra sample-ids-help
   altra sample-ids <tiny|lfm> <model> <steps> <options and IDs...> (see sample-ids-help)
   altra profiles-init <new private registry dir>
@@ -154,6 +159,9 @@ Usage:
   altra profiles-bind <dir> <name> <current-revision-sha> <model> <model-sha> <usage>
   altra profiles-select <dir> <usage> <model> <model-sha> <refuse|defaults>
   altra profiles-run <dir> <usage> <model> <model-sha> <refuse|defaults> <generate options, excluding --model/--sha256>
+  altra private-session-export <prior .altra-session> <revision-sha> <new .altra-conversation>
+  altra private-session-import <transfer .altra-conversation> <export-sha> <new .altra-session>
+  altra private-session-erase <session or conversation path> <exact SHA>
   altra private-session-start <new .altra-session> <exact-model> <model-sha> <private-ids-file> <steps>
   altra private-session-continue <prior .altra-session> <revision-sha> <new .altra-session> <exact-model> <model-sha> <private-ids-file> <steps>
   altra profile-preset-approve <dir> <name> <current-revision-sha> <model> <model-sha>
@@ -181,6 +189,11 @@ Usage:
   altra power-profile
   altra calibrate
   altra calibrate-certificate <model> <expected SHA> <new absolute .altra-calibration.json>
+  altra tune-plan <registry> <name> <revision-sha> <Tiny model> <model-sha> <fast|q8a> <3|5 paired trials>
+  altra tune-run <registry> <name> <revision-sha> <Tiny model> <model-sha> <fast|q8a> <3|5 paired trials> <new absolute .altra-tune.json>
+  altra tune-compare <certificate> <certificate-sha> <Tiny model>
+  altra tune-apply <registry> <name> <current-revision-sha> <certificate> <certificate-sha> <Tiny model>
+  altra tune-rollback <registry> <name> <current-revision-sha> <certificate> <certificate-sha>
   altra check-calibration <certificate> <model>
   altra gpu-probe
   altra gpu-qualify
@@ -843,6 +856,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             let .Some(cfg)=altra.unified.parse(flags) else{return 2}
             return altra.unified.generate(cfg)?
         }
+        if args[0]=="candidate-init"||args[0]=="candidate-stage"||args[0]=="candidate-promote"||args[0]=="candidate-rollback"||args[0]=="candidate-status"{return altra.candidate_store.run(args[0],args[1..args.len()])?}
         if args[0]=="catalog-managed-init"||args[0]=="catalog-import"||args[0]=="catalog-copy"||args[0]=="catalog-export"||args[0]=="catalog-remove"||args[0]=="catalog-release-history"||args[0]=="catalog-reclaim"||args[0]=="catalog-history"||args[0]=="catalog-rollback"{return altra.managed_catalog.run(args[0],args[1..args.len()])?}
         if (args[0]=="catalog-list"||args[0]=="catalog-show")&&args.len()>=2&&altra.managed_catalog.selected(args[1]){return altra.managed_catalog.run(args[0],args[1..args.len()])?}
         if args[0]=="catalog-fetch"&&args.len()==4{return provide {std.os.Libc}{altra.model_fetch.official(args[1],args[2],args[3])?}}
@@ -914,6 +928,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="decision-score"&&args.len()>=7{return altra.decision_score.run(args[1],args[2],args[3..args.len()])?}
         if args[0]=="reference-score"&&args.len()>=7{return altra.reference_score.run(args[1],args[2],args[3],args[4],args[5..args.len()])?}
         if args[0]=="score" && args.len()>=4{return altra.scoring.run(args[1],args[2..args.len()])?}
+        if args[0]=="private-session-export"&&args.len()==4{return altra.private_session.export_history(args[1],args[2],args[3])?}
+        if args[0]=="private-session-import"&&args.len()==4{return altra.private_session.import_history(args[1],args[2],args[3])?}
+        if args[0]=="private-session-erase"&&args.len()==3{return altra.private_session.erase_history(args[1],args[2])?}
         if args[0]=="private-session-start"&&args.len()==6{return altra.private_session.run(args[1],args[2],args[3],args[4],std.num.parse_u64(args[5])??0,.None,.None)?}
         if args[0]=="private-session-continue"&&args.len()==8{return altra.private_session.run(args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,.Some(args[1].clone()),.Some(args[2].clone()))?}
         if args[0]=="profile-preset-approve"&&args.len()==6{return altra.approved_preset.approve(args[1],args[2],args[3],args[4],args[5])?}
@@ -1036,6 +1053,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return altra.batch_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[5..args.len()],args[4]=="fast")?
         }
         if args[0]=="power-profile" && args.len()==1 {std.sys.Stdio.write_out(altra.power.format_sample(altra.power.sample()))?; return 0}
+        if args[0]=="tune-plan"||args[0]=="tune-run"||args[0]=="tune-compare"||args[0]=="tune-apply"||args[0]=="tune-rollback"{return altra.tune.run(args[0],args[1..args.len()])?}
         if args[0]=="calibrate-certificate"&&args.len()==4{return altra.calibration_certificate.create(args[1],args[2],args[3])?}
         if args[0]=="check-calibration"&&args.len()==3{return altra.calibration_certificate.check(args[1],args[2])?}
         if args[0] == "calibrate" && args.len() == 1 {

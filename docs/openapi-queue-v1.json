@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ALTRA local bounded serial inference queue",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "One pinned CPU model, two independent authenticated owners, bounded in-memory queue, serial fallback."
   },
   "servers": [
@@ -30,7 +30,7 @@
     "/health": {
       "get": {
         "operationId": "health",
-        "description": "Authenticated admitted model and aggregate scheduler status.",
+        "description": "Authenticated admitted model and aggregate scheduler status. Real monotonic service/slot and caller-scoped metrics; stale source status faulted/503 before release.",
         "security": [
           {
             "adminBearer": []
@@ -48,7 +48,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Status"
+                  "$ref": "#/components/schemas/StatusReady"
                 }
               }
             }
@@ -128,7 +128,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Pending"
+                  "$ref": "#/components/schemas/StatusFaulted"
                 }
               }
             }
@@ -149,7 +149,7 @@
     "/altra/v1/queue/status": {
       "get": {
         "operationId": "status",
-        "description": "Aggregate metrics only, no other owner request identities or outputs.",
+        "description": "Aggregate metrics only, no other owner request identities or outputs. Real monotonic service/slot and caller-scoped metrics; stale source status faulted/503 before release.",
         "security": [
           {
             "adminBearer": []
@@ -167,7 +167,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Status"
+                  "$ref": "#/components/schemas/StatusReady"
                 }
               }
             }
@@ -247,7 +247,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Pending"
+                  "$ref": "#/components/schemas/StatusFaulted"
                 }
               }
             }
@@ -403,7 +403,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Pending"
+                  "$ref": "#/components/schemas/FaultError"
                 }
               }
             }
@@ -434,7 +434,7 @@
     "/altra/v1/queue/result": {
       "post": {
         "operationId": "result",
-        "description": "Owner-scoped receipt, result or terminal state; other owners receive not found.",
+        "description": "Owner-scoped receipt, result or terminal state; other owners receive not found. Includes actual scheduler-relative timestamps, sample-boundary TTFT and finish reason; no network-first-byte claim.",
         "security": [
           {
             "ownerABearer": []
@@ -569,7 +569,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Pending"
+                  "$ref": "#/components/schemas/FaultError"
                 }
               }
             }
@@ -735,7 +735,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Pending"
+                  "$ref": "#/components/schemas/FaultError"
                 }
               }
             }
@@ -778,7 +778,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Status"
+                  "$ref": "#/components/schemas/StatusStopping"
                 }
               }
             }
@@ -898,7 +898,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Pending"
+                  "$ref": "#/components/schemas/QueueUnavailable"
                 }
               }
             }
@@ -1160,6 +1160,25 @@
           },
           "serial_fallback": {
             "const": true
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "requested_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "published_output_tokens": {
+            "const": 0
+          },
+          "finish_reason": {
+            "const": null
+          },
+          "timing": {
+            "$ref": "#/components/schemas/JobQueuedTiming"
           }
         },
         "required": [
@@ -1170,7 +1189,12 @@
           "state",
           "dispatch_sequence",
           "token_ids",
-          "serial_fallback"
+          "serial_fallback",
+          "prompt_tokens",
+          "requested_output_tokens",
+          "published_output_tokens",
+          "finish_reason",
+          "timing"
         ],
         "additionalProperties": false
       },
@@ -1213,6 +1237,25 @@
           },
           "serial_fallback": {
             "const": true
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "requested_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "published_output_tokens": {
+            "const": 0
+          },
+          "finish_reason": {
+            "const": null
+          },
+          "timing": {
+            "$ref": "#/components/schemas/JobActiveTiming"
           }
         },
         "required": [
@@ -1223,7 +1266,12 @@
           "state",
           "dispatch_sequence",
           "token_ids",
-          "serial_fallback"
+          "serial_fallback",
+          "prompt_tokens",
+          "requested_output_tokens",
+          "published_output_tokens",
+          "finish_reason",
+          "timing"
         ],
         "additionalProperties": false
       },
@@ -1266,6 +1314,25 @@
           },
           "serial_fallback": {
             "const": true
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "requested_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "published_output_tokens": {
+            "const": 0
+          },
+          "finish_reason": {
+            "const": null
+          },
+          "timing": {
+            "$ref": "#/components/schemas/JobCancelRequestedTiming"
           }
         },
         "required": [
@@ -1276,7 +1343,12 @@
           "state",
           "dispatch_sequence",
           "token_ids",
-          "serial_fallback"
+          "serial_fallback",
+          "prompt_tokens",
+          "requested_output_tokens",
+          "published_output_tokens",
+          "finish_reason",
+          "timing"
         ],
         "additionalProperties": false
       },
@@ -1319,6 +1391,30 @@
           },
           "serial_fallback": {
             "const": true
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "requested_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "published_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "finish_reason": {
+            "enum": [
+              "eos",
+              "length"
+            ]
+          },
+          "timing": {
+            "$ref": "#/components/schemas/JobCompleteTiming"
           }
         },
         "required": [
@@ -1329,7 +1425,12 @@
           "state",
           "dispatch_sequence",
           "token_ids",
-          "serial_fallback"
+          "serial_fallback",
+          "prompt_tokens",
+          "requested_output_tokens",
+          "published_output_tokens",
+          "finish_reason",
+          "timing"
         ],
         "additionalProperties": false
       },
@@ -1372,6 +1473,28 @@
           },
           "serial_fallback": {
             "const": true
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "requested_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "published_output_tokens": {
+            "const": 0
+          },
+          "finish_reason": {
+            "enum": [
+              "owner-cancelled",
+              "submission-response-failed"
+            ]
+          },
+          "timing": {
+            "$ref": "#/components/schemas/JobCancelledTiming"
           }
         },
         "required": [
@@ -1382,7 +1505,12 @@
           "state",
           "dispatch_sequence",
           "token_ids",
-          "serial_fallback"
+          "serial_fallback",
+          "prompt_tokens",
+          "requested_output_tokens",
+          "published_output_tokens",
+          "finish_reason",
+          "timing"
         ],
         "additionalProperties": false
       },
@@ -1424,6 +1552,25 @@
           },
           "serial_fallback": {
             "const": true
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "requested_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "published_output_tokens": {
+            "const": 0
+          },
+          "finish_reason": {
+            "const": "queue-expired"
+          },
+          "timing": {
+            "$ref": "#/components/schemas/JobExpiredTiming"
           }
         },
         "required": [
@@ -1434,7 +1581,12 @@
           "state",
           "dispatch_sequence",
           "token_ids",
-          "serial_fallback"
+          "serial_fallback",
+          "prompt_tokens",
+          "requested_output_tokens",
+          "published_output_tokens",
+          "finish_reason",
+          "timing"
         ],
         "additionalProperties": false
       },
@@ -1477,6 +1629,30 @@
           },
           "serial_fallback": {
             "const": true
+          },
+          "prompt_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "requested_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "published_output_tokens": {
+            "const": 0
+          },
+          "finish_reason": {
+            "enum": [
+              "inference-failed",
+              "inference-deadline",
+              "stale-model",
+              "memory-admission"
+            ]
+          },
+          "timing": {
+            "$ref": "#/components/schemas/JobFailedTiming"
           }
         },
         "required": [
@@ -1487,7 +1663,12 @@
           "state",
           "dispatch_sequence",
           "token_ids",
-          "serial_fallback"
+          "serial_fallback",
+          "prompt_tokens",
+          "requested_output_tokens",
+          "published_output_tokens",
+          "finish_reason",
+          "timing"
         ],
         "additionalProperties": false
       },
@@ -1587,6 +1768,12 @@
           },
           "per_key_requests_per_second": {
             "const": 64
+          },
+          "service": {
+            "$ref": "#/components/schemas/ServiceMetrics"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/RequestMetrics"
           }
         },
         "required": [
@@ -1607,7 +1794,1314 @@
           "continuous_batching",
           "serial_fallback",
           "record_limit",
-          "per_key_requests_per_second"
+          "per_key_requests_per_second",
+          "service",
+          "metrics"
+        ],
+        "additionalProperties": false
+      },
+      "JobQueuedTiming": {
+        "type": "object",
+        "properties": {
+          "enqueued_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "started_at_ns": {
+            "const": null
+          },
+          "prefill_completed_at_ns": {
+            "const": null
+          },
+          "first_sample_at_ns": {
+            "const": null
+          },
+          "compute_completed_at_ns": {
+            "const": null
+          },
+          "finished_at_ns": {
+            "const": null
+          },
+          "queue_wait_ns": {
+            "const": null
+          },
+          "time_to_first_sample_ns": {
+            "const": null
+          },
+          "end_to_end_first_sample_ns": {
+            "const": null
+          },
+          "compute_ns": {
+            "const": null
+          },
+          "total_latency_ns": {
+            "const": null
+          }
+        },
+        "required": [
+          "enqueued_at_ns",
+          "started_at_ns",
+          "prefill_completed_at_ns",
+          "first_sample_at_ns",
+          "compute_completed_at_ns",
+          "finished_at_ns",
+          "queue_wait_ns",
+          "time_to_first_sample_ns",
+          "end_to_end_first_sample_ns",
+          "compute_ns",
+          "total_latency_ns"
+        ],
+        "additionalProperties": false
+      },
+      "JobActiveTiming": {
+        "type": "object",
+        "properties": {
+          "enqueued_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "started_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "prefill_completed_at_ns": {
+            "const": null
+          },
+          "first_sample_at_ns": {
+            "const": null
+          },
+          "compute_completed_at_ns": {
+            "const": null
+          },
+          "finished_at_ns": {
+            "const": null
+          },
+          "queue_wait_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "time_to_first_sample_ns": {
+            "const": null
+          },
+          "end_to_end_first_sample_ns": {
+            "const": null
+          },
+          "compute_ns": {
+            "const": null
+          },
+          "total_latency_ns": {
+            "const": null
+          }
+        },
+        "required": [
+          "enqueued_at_ns",
+          "started_at_ns",
+          "prefill_completed_at_ns",
+          "first_sample_at_ns",
+          "compute_completed_at_ns",
+          "finished_at_ns",
+          "queue_wait_ns",
+          "time_to_first_sample_ns",
+          "end_to_end_first_sample_ns",
+          "compute_ns",
+          "total_latency_ns"
+        ],
+        "additionalProperties": false
+      },
+      "JobCancelRequestedTiming": {
+        "type": "object",
+        "properties": {
+          "enqueued_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "started_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "prefill_completed_at_ns": {
+            "const": null
+          },
+          "first_sample_at_ns": {
+            "const": null
+          },
+          "compute_completed_at_ns": {
+            "const": null
+          },
+          "finished_at_ns": {
+            "const": null
+          },
+          "queue_wait_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "time_to_first_sample_ns": {
+            "const": null
+          },
+          "end_to_end_first_sample_ns": {
+            "const": null
+          },
+          "compute_ns": {
+            "const": null
+          },
+          "total_latency_ns": {
+            "const": null
+          }
+        },
+        "required": [
+          "enqueued_at_ns",
+          "started_at_ns",
+          "prefill_completed_at_ns",
+          "first_sample_at_ns",
+          "compute_completed_at_ns",
+          "finished_at_ns",
+          "queue_wait_ns",
+          "time_to_first_sample_ns",
+          "end_to_end_first_sample_ns",
+          "compute_ns",
+          "total_latency_ns"
+        ],
+        "additionalProperties": false
+      },
+      "JobCompleteTiming": {
+        "type": "object",
+        "properties": {
+          "enqueued_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "started_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "prefill_completed_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "first_sample_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "compute_completed_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "finished_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queue_wait_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "time_to_first_sample_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end_to_end_first_sample_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "compute_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_latency_ns": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "enqueued_at_ns",
+          "started_at_ns",
+          "prefill_completed_at_ns",
+          "first_sample_at_ns",
+          "compute_completed_at_ns",
+          "finished_at_ns",
+          "queue_wait_ns",
+          "time_to_first_sample_ns",
+          "end_to_end_first_sample_ns",
+          "compute_ns",
+          "total_latency_ns"
+        ],
+        "additionalProperties": false
+      },
+      "JobCancelledTiming": {
+        "type": "object",
+        "properties": {
+          "enqueued_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "started_at_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "prefill_completed_at_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "first_sample_at_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "compute_completed_at_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "finished_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queue_wait_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "time_to_first_sample_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "end_to_end_first_sample_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "compute_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "total_latency_ns": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "enqueued_at_ns",
+          "started_at_ns",
+          "prefill_completed_at_ns",
+          "first_sample_at_ns",
+          "compute_completed_at_ns",
+          "finished_at_ns",
+          "queue_wait_ns",
+          "time_to_first_sample_ns",
+          "end_to_end_first_sample_ns",
+          "compute_ns",
+          "total_latency_ns"
+        ],
+        "additionalProperties": false
+      },
+      "JobExpiredTiming": {
+        "type": "object",
+        "properties": {
+          "enqueued_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "started_at_ns": {
+            "const": null
+          },
+          "prefill_completed_at_ns": {
+            "const": null
+          },
+          "first_sample_at_ns": {
+            "const": null
+          },
+          "compute_completed_at_ns": {
+            "const": null
+          },
+          "finished_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queue_wait_ns": {
+            "const": null
+          },
+          "time_to_first_sample_ns": {
+            "const": null
+          },
+          "end_to_end_first_sample_ns": {
+            "const": null
+          },
+          "compute_ns": {
+            "const": null
+          },
+          "total_latency_ns": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "enqueued_at_ns",
+          "started_at_ns",
+          "prefill_completed_at_ns",
+          "first_sample_at_ns",
+          "compute_completed_at_ns",
+          "finished_at_ns",
+          "queue_wait_ns",
+          "time_to_first_sample_ns",
+          "end_to_end_first_sample_ns",
+          "compute_ns",
+          "total_latency_ns"
+        ],
+        "additionalProperties": false
+      },
+      "JobFailedTiming": {
+        "type": "object",
+        "properties": {
+          "enqueued_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "started_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "prefill_completed_at_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "first_sample_at_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "compute_completed_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "finished_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queue_wait_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "time_to_first_sample_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "end_to_end_first_sample_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "compute_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_latency_ns": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "enqueued_at_ns",
+          "started_at_ns",
+          "prefill_completed_at_ns",
+          "first_sample_at_ns",
+          "compute_completed_at_ns",
+          "finished_at_ns",
+          "queue_wait_ns",
+          "time_to_first_sample_ns",
+          "end_to_end_first_sample_ns",
+          "compute_ns",
+          "total_latency_ns"
+        ],
+        "additionalProperties": false
+      },
+      "RequestMetrics": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "enum": [
+              "admin-aggregate",
+              "owner-only"
+            ]
+          },
+          "sampled_records": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 64
+          },
+          "completed_jobs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "terminal_jobs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queue_wait_samples": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queue_wait_ns_sum": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mean_queue_wait_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "terminal_latency_ns_sum": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mean_terminal_latency_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "first_sample_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "time_to_first_sample_ns_sum": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mean_time_to_first_sample_ns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "compute_samples": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "compute_ns_sum": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "published_output_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "successful_compute_ns_sum": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "successful_output_millitokens_per_second": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "service_output_millitokens_per_second": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "active_requested_prompt_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 64
+          },
+          "active_context_position": {
+            "const": null
+          }
+        },
+        "required": [
+          "scope",
+          "sampled_records",
+          "completed_jobs",
+          "terminal_jobs",
+          "queue_wait_samples",
+          "queue_wait_ns_sum",
+          "mean_queue_wait_ns",
+          "terminal_latency_ns_sum",
+          "mean_terminal_latency_ns",
+          "first_sample_count",
+          "time_to_first_sample_ns_sum",
+          "mean_time_to_first_sample_ns",
+          "compute_samples",
+          "compute_ns_sum",
+          "published_output_tokens",
+          "successful_compute_ns_sum",
+          "successful_output_millitokens_per_second",
+          "service_output_millitokens_per_second",
+          "active_requested_prompt_tokens",
+          "active_context_position"
+        ],
+        "additionalProperties": false
+      },
+      "ServiceMetrics": {
+        "type": "object",
+        "properties": {
+          "health": {
+            "enum": [
+              "ready",
+              "stopping",
+              "faulted"
+            ]
+          },
+          "started_at_ns": {
+            "const": 0
+          },
+          "loaded_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "listener_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uptime_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "active_slots": {
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "available_slots": {
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "admission_open": {
+            "type": "boolean"
+          },
+          "mapped_model_bytes": {
+            "enum": [
+              26671328,
+              675710816
+            ]
+          },
+          "workspace_reserved_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "resident_rss_bytes": {
+            "const": null
+          },
+          "working_set_bytes": {
+            "const": null
+          },
+          "gpu_transfer_bytes": {
+            "const": 0
+          },
+          "host_storage_read_bytes": {
+            "const": null
+          },
+          "persistent_kv": {
+            "const": false
+          },
+          "cache_hits": {
+            "const": null
+          },
+          "cache_evictions": {
+            "const": null
+          },
+          "memory_pressure": {
+            "const": null
+          },
+          "battery_percent": {
+            "const": null
+          },
+          "temperature_celsius": {
+            "const": null
+          }
+        },
+        "required": [
+          "health",
+          "started_at_ns",
+          "loaded_at_ns",
+          "listener_at_ns",
+          "uptime_ns",
+          "active_slots",
+          "available_slots",
+          "admission_open",
+          "mapped_model_bytes",
+          "workspace_reserved_bytes",
+          "resident_rss_bytes",
+          "working_set_bytes",
+          "gpu_transfer_bytes",
+          "host_storage_read_bytes",
+          "persistent_kv",
+          "cache_hits",
+          "cache_evictions",
+          "memory_pressure",
+          "battery_percent",
+          "temperature_celsius"
+        ],
+        "additionalProperties": false
+      },
+      "QueueUnavailable": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Pending"
+          },
+          {
+            "$ref": "#/components/schemas/FaultError"
+          }
+        ]
+      },
+      "ServiceReady": {
+        "type": "object",
+        "properties": {
+          "health": {
+            "const": "ready"
+          },
+          "started_at_ns": {
+            "const": 0
+          },
+          "loaded_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "listener_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uptime_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "active_slots": {
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "available_slots": {
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "admission_open": {
+            "const": true
+          },
+          "mapped_model_bytes": {
+            "enum": [
+              26671328,
+              675710816
+            ]
+          },
+          "workspace_reserved_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "resident_rss_bytes": {
+            "const": null
+          },
+          "working_set_bytes": {
+            "const": null
+          },
+          "gpu_transfer_bytes": {
+            "const": 0
+          },
+          "host_storage_read_bytes": {
+            "const": null
+          },
+          "persistent_kv": {
+            "const": false
+          },
+          "cache_hits": {
+            "const": null
+          },
+          "cache_evictions": {
+            "const": null
+          },
+          "memory_pressure": {
+            "const": null
+          },
+          "battery_percent": {
+            "const": null
+          },
+          "temperature_celsius": {
+            "const": null
+          }
+        },
+        "required": [
+          "health",
+          "started_at_ns",
+          "loaded_at_ns",
+          "listener_at_ns",
+          "uptime_ns",
+          "active_slots",
+          "available_slots",
+          "admission_open",
+          "mapped_model_bytes",
+          "workspace_reserved_bytes",
+          "resident_rss_bytes",
+          "working_set_bytes",
+          "gpu_transfer_bytes",
+          "host_storage_read_bytes",
+          "persistent_kv",
+          "cache_hits",
+          "cache_evictions",
+          "memory_pressure",
+          "battery_percent",
+          "temperature_celsius"
+        ],
+        "additionalProperties": false
+      },
+      "StatusReady": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "queued": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 8
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "queue_capacity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          },
+          "queue_wait_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 30000
+          },
+          "dispatches": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "backpressure_refusals": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expired": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cancelled": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "resident_models": {
+            "const": 1
+          },
+          "concurrent_inference": {
+            "const": 1
+          },
+          "continuous_batching": {
+            "const": false
+          },
+          "serial_fallback": {
+            "const": true
+          },
+          "record_limit": {
+            "const": 64
+          },
+          "per_key_requests_per_second": {
+            "const": 64
+          },
+          "service": {
+            "$ref": "#/components/schemas/ServiceReady"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/RequestMetrics"
+          }
+        },
+        "required": [
+          "schema",
+          "alias",
+          "sha256",
+          "queued",
+          "active",
+          "queue_capacity",
+          "queue_wait_ms",
+          "dispatches",
+          "accepted",
+          "backpressure_refusals",
+          "expired",
+          "cancelled",
+          "resident_models",
+          "concurrent_inference",
+          "continuous_batching",
+          "serial_fallback",
+          "record_limit",
+          "per_key_requests_per_second",
+          "service",
+          "metrics"
+        ],
+        "additionalProperties": false
+      },
+      "ServiceStopping": {
+        "type": "object",
+        "properties": {
+          "health": {
+            "const": "stopping"
+          },
+          "started_at_ns": {
+            "const": 0
+          },
+          "loaded_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "listener_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uptime_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "active_slots": {
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "available_slots": {
+            "const": 0
+          },
+          "admission_open": {
+            "const": false
+          },
+          "mapped_model_bytes": {
+            "enum": [
+              26671328,
+              675710816
+            ]
+          },
+          "workspace_reserved_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "resident_rss_bytes": {
+            "const": null
+          },
+          "working_set_bytes": {
+            "const": null
+          },
+          "gpu_transfer_bytes": {
+            "const": 0
+          },
+          "host_storage_read_bytes": {
+            "const": null
+          },
+          "persistent_kv": {
+            "const": false
+          },
+          "cache_hits": {
+            "const": null
+          },
+          "cache_evictions": {
+            "const": null
+          },
+          "memory_pressure": {
+            "const": null
+          },
+          "battery_percent": {
+            "const": null
+          },
+          "temperature_celsius": {
+            "const": null
+          }
+        },
+        "required": [
+          "health",
+          "started_at_ns",
+          "loaded_at_ns",
+          "listener_at_ns",
+          "uptime_ns",
+          "active_slots",
+          "available_slots",
+          "admission_open",
+          "mapped_model_bytes",
+          "workspace_reserved_bytes",
+          "resident_rss_bytes",
+          "working_set_bytes",
+          "gpu_transfer_bytes",
+          "host_storage_read_bytes",
+          "persistent_kv",
+          "cache_hits",
+          "cache_evictions",
+          "memory_pressure",
+          "battery_percent",
+          "temperature_celsius"
+        ],
+        "additionalProperties": false
+      },
+      "StatusStopping": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "queued": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 8
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "queue_capacity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          },
+          "queue_wait_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 30000
+          },
+          "dispatches": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "backpressure_refusals": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expired": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cancelled": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "resident_models": {
+            "const": 1
+          },
+          "concurrent_inference": {
+            "const": 1
+          },
+          "continuous_batching": {
+            "const": false
+          },
+          "serial_fallback": {
+            "const": true
+          },
+          "record_limit": {
+            "const": 64
+          },
+          "per_key_requests_per_second": {
+            "const": 64
+          },
+          "service": {
+            "$ref": "#/components/schemas/ServiceStopping"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/RequestMetrics"
+          }
+        },
+        "required": [
+          "schema",
+          "alias",
+          "sha256",
+          "queued",
+          "active",
+          "queue_capacity",
+          "queue_wait_ms",
+          "dispatches",
+          "accepted",
+          "backpressure_refusals",
+          "expired",
+          "cancelled",
+          "resident_models",
+          "concurrent_inference",
+          "continuous_batching",
+          "serial_fallback",
+          "record_limit",
+          "per_key_requests_per_second",
+          "service",
+          "metrics"
+        ],
+        "additionalProperties": false
+      },
+      "ServiceFaulted": {
+        "type": "object",
+        "properties": {
+          "health": {
+            "const": "faulted"
+          },
+          "started_at_ns": {
+            "const": 0
+          },
+          "loaded_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "listener_at_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uptime_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "active_slots": {
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "available_slots": {
+            "const": 0
+          },
+          "admission_open": {
+            "const": false
+          },
+          "mapped_model_bytes": {
+            "enum": [
+              26671328,
+              675710816
+            ]
+          },
+          "workspace_reserved_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "resident_rss_bytes": {
+            "const": null
+          },
+          "working_set_bytes": {
+            "const": null
+          },
+          "gpu_transfer_bytes": {
+            "const": 0
+          },
+          "host_storage_read_bytes": {
+            "const": null
+          },
+          "persistent_kv": {
+            "const": false
+          },
+          "cache_hits": {
+            "const": null
+          },
+          "cache_evictions": {
+            "const": null
+          },
+          "memory_pressure": {
+            "const": null
+          },
+          "battery_percent": {
+            "const": null
+          },
+          "temperature_celsius": {
+            "const": null
+          }
+        },
+        "required": [
+          "health",
+          "started_at_ns",
+          "loaded_at_ns",
+          "listener_at_ns",
+          "uptime_ns",
+          "active_slots",
+          "available_slots",
+          "admission_open",
+          "mapped_model_bytes",
+          "workspace_reserved_bytes",
+          "resident_rss_bytes",
+          "working_set_bytes",
+          "gpu_transfer_bytes",
+          "host_storage_read_bytes",
+          "persistent_kv",
+          "cache_hits",
+          "cache_evictions",
+          "memory_pressure",
+          "battery_percent",
+          "temperature_celsius"
+        ],
+        "additionalProperties": false
+      },
+      "StatusFaulted": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "const": 1
+          },
+          "alias": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "sha256": {
+            "enum": [
+              "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+              "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            ]
+          },
+          "queued": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 8
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "queue_capacity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          },
+          "queue_wait_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 30000
+          },
+          "dispatches": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "accepted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "backpressure_refusals": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expired": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cancelled": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "resident_models": {
+            "const": 1
+          },
+          "concurrent_inference": {
+            "const": 1
+          },
+          "continuous_batching": {
+            "const": false
+          },
+          "serial_fallback": {
+            "const": true
+          },
+          "record_limit": {
+            "const": 64
+          },
+          "per_key_requests_per_second": {
+            "const": 64
+          },
+          "service": {
+            "$ref": "#/components/schemas/ServiceFaulted"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/RequestMetrics"
+          }
+        },
+        "required": [
+          "schema",
+          "alias",
+          "sha256",
+          "queued",
+          "active",
+          "queue_capacity",
+          "queue_wait_ms",
+          "dispatches",
+          "accepted",
+          "backpressure_refusals",
+          "expired",
+          "cancelled",
+          "resident_models",
+          "concurrent_inference",
+          "continuous_batching",
+          "serial_fallback",
+          "record_limit",
+          "per_key_requests_per_second",
+          "service",
+          "metrics"
+        ],
+        "additionalProperties": false
+      },
+      "FaultError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "const": "model_unavailable"
+          }
+        },
+        "required": [
+          "error"
         ],
         "additionalProperties": false
       }
