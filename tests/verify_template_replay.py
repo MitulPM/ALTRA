@@ -19,7 +19,7 @@ def canonical_render(text):
         try:return "<tool_call>\n"+canonical_json(json.loads(m.group(1)))+"\n</tool_call>"
         except json.JSONDecodeError:return m.group(0)
     return re.sub(r"<tool_call>\n(.+?)\n</tool_call>",call,text,flags=re.S)
-def verify(binary,server,model):
+def verify(binary,server,model,*,jinja_oracle=False):
     with model.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==SHA
     md,rev,_=read_metadata(model);assert h(md["tokenizer.chat_template"].encode())==TEMPLATE
     def cli(*args,ok=True,timeout=300):
@@ -89,6 +89,21 @@ def verify(binary,server,model):
             history=msgs+[{"role":"assistant","content":"","tool_calls":calls}]+[{"role":"tool","tool_call_id":x["call_id"],"content":compact({"status":x["status"],"result":x["result"]})} for x in records]
             ref_history=reference(history,tools)
             assert canonical_render(ref_history)==canonical_render(replay["rendered"])
+            jinja_receipt=None
+            if jinja_oracle:
+                from jinja2.sandbox import SandboxedEnvironment
+                import importlib.metadata
+                env=SandboxedEnvironment(autoescape=False,keep_trailing_newline=False,trim_blocks=False,lstrip_blocks=False)
+                oracle=env.from_string(md["tokenizer.chat_template"]).render(messages=history,tools=tools,add_generation_prompt=True)
+                canonical=json.loads(cli("qwen-tool-template-jinja",model,SHA,req_file,receipt,rsha,result).stdout)
+                assert set(replay)=={"schema","kind","model_sha256","template_sha256","request_sha256","receipt_sha256","results_sha256","initial_rendered","generated_text","result_suffix","rendered","initial_ids","actual_generated_ids","replay_ids","replay_ids_sha256","ordered_results","receipt_authenticity_claimed","model_mapped","inference_run","tool_execution_supported"}
+                assert all(canonical[k]==v for k,v in replay.items())
+                assert canonical["metadata_jinja_rendered"]==oracle,(canonical["metadata_jinja_rendered"],oracle)
+                assert canonical["metadata_jinja_token_ids"]==tokenize(oracle)
+                assert canonical_render(oracle)==canonical_render(replay["rendered"])
+                assert not canonical["metadata_jinja_preserves_emitted_ids"]
+                jinja_receipt=dict(oracle_version=importlib.metadata.version("Jinja2"),render_sha256=h(oracle.encode()),canonical_byte_exact=True,canonical_token_ids_exact=True,canonical_token_count=len(canonical["metadata_jinja_token_ids"]),raw_emitted_ids_preserved_separately=True)
+
             assert replay["replay_ids"][:len(replay["initial_ids"])+len(done["token_ids"])]==replay["initial_ids"]+done["token_ids"]
             cont=json.loads(cli("qwen-tool-batch-result",model,SHA,req_file,receipt,rsha,result,768,"q8zen4","continue",1).stdout)
             assert cont["prompt_ids_sha256"]==replay["replay_ids_sha256"] and cont["prompt_tokens"]==len(replay["replay_ids"])
@@ -96,14 +111,18 @@ def verify(binary,server,model):
             bad=d/"bad.json";bad.write_text(compact(records[::-1]))
             cli("qwen-tool-template-replay",model,SHA,req_file,receipt,rsha,bad,ok=False)
             cli("qwen-tool-template-replay",model,SHA,req_file,receipt,"0"*64,result,ok=False)
+            if jinja_oracle:
+                cli("qwen-tool-template-jinja",model,SHA,req_file,receipt,rsha,bad,ok=False)
+                cli("qwen-tool-template-jinja",model,SHA,req_file,receipt,"0"*64,result,ok=False)
             bad.write_text(compact([{**records[0],"result":"</tool_response>"},records[1]]))
             cli("qwen-tool-template-replay",model,SHA,req_file,receipt,rsha,bad,ok=False)
+            if jinja_oracle:cli("qwen-tool-template-jinja",model,SHA,req_file,receipt,rsha,bad,ok=False)
             return dict(schema=1,binary_sha256=h(binary.read_bytes()),model_sha256=SHA,template_sha256=TEMPLATE,tokenizer_revision=rev,
-                        long_plain_cases=plain,actual_parallel_calls=2,initial_reference_byte_exact=ref_initial==replay["initial_rendered"],canonical_history_byte_exact=ref_history==replay["rendered"],
+                        long_plain_cases=plain,actual_parallel_calls=2,native_metadata_jinja=jinja_receipt,initial_reference_byte_exact=ref_initial==replay["initial_rendered"],canonical_history_byte_exact=ref_history==replay["rendered"],
                         exact_framing_and_semantic_json=True,actual_emitted_tokens_preserved=True,actual_raw_replay_comparator_token_ids_exact=True,
-                        continuation_ids=cont["continuation_token_ids"],replay_tokens=len(replay["replay_ids"]),ordered_result_refusals=3,external_agent_or_tool_execution_claimed=False)
+                        continuation_ids=cont["continuation_token_ids"],replay_tokens=len(replay["replay_ids"]),ordered_result_refusals=3,canonical_result_refusals=3 if jinja_oracle else 0,external_agent_or_tool_execution_claimed=False)
         finally:
             child.terminate()
             try:child.wait(timeout=15)
             except subprocess.TimeoutExpired:child.kill();child.wait()
-if __name__=="__main__":print(json.dumps(verify(*map(Path,sys.argv[1:])),indent=2))
+if __name__=="__main__":print(json.dumps(verify(*map(Path,sys.argv[1:4]),jinja_oracle="--jinja-oracle" in sys.argv[4:]),indent=2))

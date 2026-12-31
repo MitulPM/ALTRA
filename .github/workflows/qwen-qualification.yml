@@ -181,6 +181,7 @@ jobs:
           python3 tests/verify_context_budget.py "$bin" --tiny "$tiny" --qwen "$model"
           python3 tests/verify_context_range.py "$bin" "$tiny" "$model"
           python3 tests/verify_context_coverage.py "$bin" "$tiny" "$model"
+          python3 tests/verify_qwen_context_storage.py "$bin" "$model"
           python3 tests/verify_memory_tuning.py "$bin" "$model"
           python3 tests/verify_memory_calibration_cache.py "$bin" "$model"
           python3 tests/verify_pressure_run.py "$bin" "$model"
@@ -191,7 +192,6 @@ jobs:
           python3 tests/verify_durable_queue_failures.py "$bin" "$tiny" "$model"
           python3 tests/verify_sealed_qwen.py --binary "$bin" --qwen "$model"
           python3 tests/verify_queue_memory.py "$bin" "$tiny" "$model"
-          python3 tests/verify_template_replay.py "$bin" "$server" "$model"
           python3.12 -m venv "$RUNNER_TEMP/sdk-build"
           "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r sdk/python/build-requirements.lock -r tests/jsonschema-requirements.lock
           "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/jinja-oracle-requirements.lock
@@ -199,6 +199,8 @@ jobs:
           curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/HuggingFaceTB/smollm-135M-instruct-v0.2-Q8_0-GGUF/resolve/53066c72a815622e28d006aefbe32df6dd4b1835/smollm-135m-instruct-add-basics-q8_0.gguf' -o "$smol"
           echo "a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220  $smol" | sha256sum -c -
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_native_jinja_subset.py "$bin" "$model" "$smol" "$tiny"
+          "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_assistant_prefix.py "$bin" "$model" "$smol"
+          "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_template_replay.py "$bin" "$server" "$model" --jinja-oracle
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_qwen_http_tools.py "$bin" "$model"
           "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_qwen_tool_errors.py "$bin" "$model"
           python3 tests/verify_operator_contract.py --altra "$bin" --tiny "$tiny" --qwen "$model" --output "$RUNNER_TEMP/operator-qwen.json"

@@ -2,7 +2,7 @@ namespace altra.lfmtokenizer
 // Read-only exact native agent replay audit. Requires the actual original
 // request, validated batch receipt and complete ordered client results.
 // No external tool execution or claim that a receipt authenticates a host.
-pub fn qwen_template_replay(path:str,sha:str,request:str,receipt:str,receipt_sha:str,results_path:str)->u8
+priv fn qwen_template_replay_mode(path:str,sha:str,request:str,receipt:str,receipt_sha:str,results_path:str,canonical:bool)->u8
  needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     if sha!=altra.llama_dense.qwen_official_sha()||!altra.local_artifact.valid_sha(receipt_sha){return 2}
     let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
@@ -28,6 +28,20 @@ pub fn qwen_template_replay(path:str,sha:str,request:str,receipt:str,receipt_sha
     let .Ok(generated_text)=try std.text.from_utf8_slice(generated) else{return 2}
     let rendered=initial_text.clone();rendered.push(generated_text);rendered.push(results.suffix)
     if (try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
-    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"qwen-template-agent-replay\",\"model_sha256\":${std.json.encode(sha)},\"template_sha256\":${std.json.encode(TOOL_QWEN_SHA)},\"request_sha256\":${std.json.encode(req.request_sha)},\"receipt_sha256\":${std.json.encode(receipt_sha)},\"results_sha256\":${std.json.encode(results.sha)},\"initial_rendered\":${std.json.encode(initial_text)},\"generated_text\":${std.json.encode(generated_text)},\"result_suffix\":${std.json.encode(results.suffix)},\"rendered\":${std.json.encode(rendered)},\"initial_ids\":${finite_ids(initial)},\"actual_generated_ids\":${finite_ids(r.ids)},\"replay_ids\":${finite_ids(replay)},\"replay_ids_sha256\":${std.json.encode(finite_sha(std.bytes.of_str(finite_ids(replay))))},\"ordered_results\":true,\"receipt_authenticity_claimed\":false,\"model_mapped\":false,\"inference_run\":false,\"tool_execution_supported\":false}\n")?
+    let baseline="{\"schema\":1,\"kind\":\"qwen-template-agent-replay\",\"model_sha256\":${std.json.encode(sha)},\"template_sha256\":${std.json.encode(TOOL_QWEN_SHA)},\"request_sha256\":${std.json.encode(req.request_sha)},\"receipt_sha256\":${std.json.encode(receipt_sha)},\"results_sha256\":${std.json.encode(results.sha)},\"initial_rendered\":${std.json.encode(initial_text)},\"generated_text\":${std.json.encode(generated_text)},\"result_suffix\":${std.json.encode(results.suffix)},\"rendered\":${std.json.encode(rendered)},\"initial_ids\":${finite_ids(initial)},\"actual_generated_ids\":${finite_ids(r.ids)},\"replay_ids\":${finite_ids(replay)},\"replay_ids_sha256\":${std.json.encode(finite_sha(std.bytes.of_str(finite_ids(replay))))},\"ordered_results\":true,\"receipt_authenticity_claimed\":false,\"model_mapped\":false,\"inference_run\":false,\"tool_execution_supported\":false}\n"
+    if !canonical{std.sys.Stdio.write_out(baseline)?;return 0}
+    let .Some(view)=jt_render(t,req,r,result_raw,true) else{return 2}
+    let .Ok(ids)=try tool_tokens(t,view) else{return 2}
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    std.sys.Stdio.write_out("${baseline[0..baseline.len()-2]},\"metadata_jinja_rendered\":${std.json.encode(view)},\"metadata_jinja_token_ids\":${finite_ids(ids)},\"metadata_jinja_preserves_emitted_ids\":false}\n")?
     0
+}
+
+pub fn qwen_template_replay(path:str,sha:str,request:str,receipt:str,receipt_sha:str,results_path:str)->u8
+ needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    qwen_template_replay_mode(path,sha,request,receipt,receipt_sha,results_path,false)?
+}
+pub fn qwen_template_jinja(path:str,sha:str,request:str,receipt:str,receipt_sha:str,results_path:str)->u8
+ needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    qwen_template_replay_mode(path,sha,request,receipt,receipt_sha,results_path,true)?
 }

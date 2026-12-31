@@ -195,7 +195,8 @@ priv fn j_messages(raw:[str])->Option<Vec<ChatMessage>>{
 pub fn jinja_command(path:str,sha:str,variant:str,manifest:str,msha:str,mode:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     let qwen=sha==altra.llama_dense.qwen_official_sha()
     if !qwen&&sha!="a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220"{return 2}
-    if mode!="generate"&&mode!="complete"{return 2};let generation=mode=="generate";let .Some(msgs)=j_messages(raw) else{return 2}
+    if mode!="generate"&&mode!="complete"&&mode!="prefix"{return 2};let generation=mode=="generate";let .Some(msgs)=j_messages(raw) else{return 2}
+    if mode=="prefix"&&(variant!="metadata"||msgs[msgs.len()-1].role!=.Assistant||msgs[msgs.len()-1].content.len()==0){return 2}
     let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2};let .Some(fp)=altra.local_artifact.fingerprint(path) else{return 2}
     if fp.sha256!=sha||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
     let .Some(h)=altra.unified.read_header(path) else{return 2}
@@ -208,7 +209,9 @@ pub fn jinja_command(path:str,sha:str,variant:str,manifest:str,msha:str,mode:str
         let .Some(selected)=j_variant(data,variant) else{return 2};template=selected;known_qwen=false
     }
     let .Some(rendered)=jinja_render(template,msgs,generation,known_qwen) else{return 2}
-    if (try std.sys.Fs.lstat(path))!=.Ok(st){return 2};std.sys.Stdio.write_out(rendered)?;0
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    if mode=="prefix"{let suffix="<|im_end|>\n";if !rendered.ends_with(suffix){return 2};std.sys.Stdio.write_out(rendered[0..rendered.len()-suffix.len()])?}
+    else{std.sys.Stdio.write_out(rendered)?};0
 }
 
 test "bounded Jinja subset executes actual loops conditions trim and escaped interpolation"{

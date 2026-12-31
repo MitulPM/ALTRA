@@ -1,0 +1,153 @@
+namespace altra.llama_dense
+
+// Full actual allocator coverage, not full graph inference. Exact Qwen2
+// graph creates a small seed cache, then a separate Store is filled with
+// repeated real seed K/V rows. Its full raw payload is compared both with
+// an independently streamed expected layout and a second actual copy.
+priv fn storage_count(mut sha:std.crypto.Sha256,n:u64){
+    let b=std.bytes.Bytes.with_capacity(8);b.push_u64_le(n);sha.update(b.view_of())
+}
+priv fn storage_expected(cap:u64,seed:u64,keys:[Vec<f32>],values:[Vec<f32>],watch:std.sys.SignalWatcher,start:u64)->Option<str>
+ needs {std.sys.Clock,std.sys.Signals} fails {std.sys.IoError}{
+    let pages=(cap+15)/16
+    let h=std.crypto.Sha256.new()
+    let head=std.bytes.Bytes.with_capacity(128)
+    head.push_str("ALTRA-KV-RAW-ALLOCATED-PAGES-V1")
+    head.push_u64_le(24);head.push_u64_le(128);head.push_u64_le(cap);head.push_u64_le(pages)
+    head.push_u64_le(3);head.push_str("f32");head.push_u64_le(3);head.push_str("f32")
+    h.update(head.view_of())
+    for page in 0..pages{
+        if altra.cancel.inspect(watch,start,120000000000)? is .Some(_){return .None}
+        // Independent expected layer-major plane stream, with actual seed
+        // bits reused by absolute slot modulo seed count; unfilled final
+        // page tail is initialized positive zero, never a real graph result.
+        for which in 0..2{
+            storage_count(mut h,24*16*128)
+            for layer in 0..24{
+                let b=std.bytes.Bytes.with_capacity(16*128*4)
+                for j in 0..16{
+                    let pos=page*16+j
+                    if pos>=cap{for d in 0..128{b.push_u32_le(0u32)}}
+                    else{
+                        let at=layer*seed+pos%seed
+                        let row=if which==0{keys[at]}else{values[at]}
+                        if row.len()!=128{return .None}
+                        for x in row{b.push_u32_le(std.f32.to_bits(x))}
+                    }
+                };h.update(b.view_of())
+            }
+        }
+        // Empty K16/V16, packed K/V and scale K/V vectors: exact lengths.
+        for plane in 0..6{storage_count(mut h,0)}
+    }
+    .Some(std.enc.hex_str(h.finish()))
+}
+priv fn storage_row_equal(a:[f32],b:[f32])->bool{
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){if std.f32.to_bits(a[i])!=std.f32.to_bits(b[i]){return false}}
+    true
+}
+priv fn storage_refuse(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Context storage refused: $reason; no fallback.");2}
+pub fn context_storage_run(path:str,sha:str,cap:u64,ram:u64,ids:[u64])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if sha!=qwen_official_sha()||cap<17||cap>altra.kv.MAX_CONTEXT||ids.len()==0||ids.len()>16||ids.len()>=cap{return storage_refuse("exact-Qwen-F32-storage-scope")}
+    for id in ids{if id>=151936{return storage_refuse("seed-token-id")}}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return storage_refuse("source-stat")}
+    if st.kind!=.File||st.len!=675710816{return storage_refuse("exact-Qwen-size")}
+    let dims=Dimensions{embedding:896,feed_forward:4864,layers:24,heads:14,kv_heads:2,head_dim:64,rotary_dim:64,context:32768,vocab:151936,eos:151645,theta:1000000.0,epsilon:0.000001}
+    let f=fit(dims,cap)?
+    let pages=(cap+15)/16
+    let each=pages*24*16*128*8
+    if f.state_bytes!=each{return storage_refuse("payload-geometry")}
+    // Conservative ordinary graph reserve includes one full state and
+    // scratch; add two more full-state bounds for the independent storage
+    // probe and its clone, plus bounded diagnostic workspace. Seed graph
+    // actually retains at most one page.
+    let workspace=f.workspace_bytes+2*each+16*1024*1024
+    let total=st.len+workspace+256*1024*1024
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return storage_refuse("RAM-cap-before-model-content-io")}
+    let map=altra.session.open(path,st.len,workspace)?
+    let p=compile(move map,cap)?;defer{let _:Option<()>=try close(move p)}
+    if std.enc.hex_32(p.identity)!=sha||!p.graph.qwen2||p.capacity!=cap{return storage_refuse("model-identity")}
+    let acc=altra.session.accounting(p.model)?
+    if acc.workspace_reserved!=workspace||acc.mapped_bytes!=st.len||acc.ledger.ready.host+256*1024*1024!=total{return storage_refuse("lease-accounting")}
+    let w=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move w)};let start=std.sys.Clock.now()
+    let before=altra.telemetry.memory()
+    let seed=state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?
+    let logits=Vec.new<f32>()
+    for id in ids{
+        if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"context-storage-graph-seed",0)}
+        logits=kv_step_checked(p,mut seed,id)?
+    }
+    let seed_count=seed.position;if seed_count!=ids.len(){return storage_refuse("seed-position")}
+    let seed_raw=altra.kv.raw_payload_digest(seed.kv)
+    let keys=Vec.new<Vec<f32>>();let values=Vec.new<Vec<f32>>()
+    for layer in 0..24{
+        for j in 0..seed_count{
+            keys.push(altra.kv.key_decoded(seed.kv,layer,j)?)
+            values.push(altra.kv.value_decoded(seed.kv,layer,j)?)
+        }
+    }
+    let filled=altra.kv.copy_prefix(seed.kv,seed_count,cap)?
+    let boundaries=Vec.new<u64>()
+    if seed_count==16{boundaries.push(altra.kv.allocated_payload_bytes(seed.kv))}
+    // Every position receives repeated *real seed* rows, not graph
+    // positions. No mutation of seed graph position/identity.
+    for pos in seed_count..cap{
+        if pos%16==0{
+            if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"context-storage-fill",0)}
+            if !altra.session.unchanged(p.model){return storage_refuse("source-changed")}
+        }
+        altra.kv.ensure(mut filled,pos)?
+        for layer in 0..24{
+            let i=layer*seed_count+pos%seed_count
+            altra.kv.write(mut filled,layer,pos,keys[i],values[i])?
+        }
+        if (pos+1)%16==0||pos+1==cap{
+            let n=(pos+16)/16*24*16*128*8
+            if altra.kv.allocated_payload_bytes(filled)!=n||altra.kv.resident_bytes(filled)!=n{return storage_refuse("actual-page-payload")}
+            boundaries.push(n)
+        }
+    }
+    // If seed filled exactly one first page, account its real payload as
+    // the first boundary before the loop. No synthetic plan-only row.
+    if boundaries.len()!=pages||altra.kv.page_count(filled)!=pages||altra.kv.allocated_payload_bytes(filled)!=each||altra.kv.reserved_bytes(filled)!=each{return storage_refuse("full-allocation")}
+    if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"context-storage-expected-stream",0)}
+    let .Some(expected)=storage_expected(cap,seed_count,keys,values,w,start)? else{
+        if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"context-storage-expected-stream",0)}
+        return storage_refuse("expected-stream")
+    }
+    let actual=altra.kv.raw_payload_digest(filled)
+    if expected!=actual{return storage_refuse("raw-payload-oracle")}
+    if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"context-storage-copy",0)}
+    let clone=altra.kv.copy_prefix(filled,cap,cap)?
+    let both=altra.telemetry.memory()
+    let copied=altra.kv.raw_payload_digest(clone)
+    if copied!=actual||altra.kv.allocated_payload_bytes(clone)!=each{return storage_refuse("raw-full-copy")}
+    let poslist=Vec.new<u64>()
+    for pos in [0u64,seed_count-1,15,16,cap-2,cap-1]{
+        if poslist.contains(pos){continue};poslist.push(pos)
+        for layer in 0..24{
+            let at=layer*seed_count+pos%seed_count
+            if !storage_row_equal(altra.kv.key_decoded(filled,layer,pos)?,keys[at])||
+                !storage_row_equal(altra.kv.value_decoded(filled,layer,pos)?,values[at])||
+                !storage_row_equal(altra.kv.key_decoded(clone,layer,pos)?,keys[at])||
+                !storage_row_equal(altra.kv.value_decoded(clone,layer,pos)?,values[at]){return storage_refuse("high-boundary-row")}
+        }
+    }
+    let over=(try altra.kv.ensure(mut clone,cap)).is_err()
+    let mismatch=(try altra.kv.copy_prefix_as(filled,cap,cap,.F16,.F32)).is_err()&&(try altra.kv.copy_prefix_as(filled,cap,cap,.F32,.BF16)).is_err()
+    if !over||!mismatch||altra.kv.raw_payload_digest(clone)!=copied||altra.kv.raw_payload_digest(filled)!=actual||
+        seed.position!=seed_count||altra.kv.raw_payload_digest(seed.kv)!=seed_raw||!altra.session.unchanged(p.model){return storage_refuse("storage-state-invariant")}
+    let pair=altra.kv.allocated_payload_bytes(filled)+altra.kv.allocated_payload_bytes(clone)
+    let seed_bytes=altra.kv.allocated_payload_bytes(seed.kv)
+    if pair!=2*each||seed_bytes!=24*16*128*8||pair+seed_bytes>workspace{return storage_refuse("two-live-reservation")}
+    if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"context-storage-finish",0)}
+    let after=altra.telemetry.memory()
+    std.sys.Stdio.write_out("{\"schema\":1,\"kind\":\"Qwen-context-storage-only\",\"model_sha256\":${std.json.encode(sha)},\"requested_storage_capacity\":$cap,\"actual_seed_graph_positions\":$seed_count,\"seed_graph_last_argmax\":${kv_argmax(logits)?},\"seed_raw_payload_sha256\":${std.json.encode(seed_raw)},\"actual_storage_positions_written\":$cap,\"actual_page_count\":$pages,\"actual_page_payload_boundaries\":${storage_numbers(boundaries)},\"expected_raw_payload_sha256\":${std.json.encode(expected)},\"actual_raw_payload_sha256\":${std.json.encode(actual)},\"copied_raw_payload_sha256\":${std.json.encode(copied)},\"high_boundary_positions_verified_all_layers\":${storage_numbers(poslist)},\"seed_graph_unchanged\":true,\"actual_single_store_payload_bytes\":$each,\"actual_two_stores_payload_bytes\":$pair,\"actual_seed_payload_bytes\":$seed_bytes,\"workspace_reserved_bytes\":$workspace,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"admitted_total_bytes\":$total,\"wrong_dtype_and_overcapacity_refused_without_mutation\":true,\"observed_process_memory\":{\"scope\":\"whole-process-not-KV-attribution\",\"before_seed\":${range_memory(before)},\"two_full_stores\":${range_memory(both)},\"after_checks\":${range_memory(after)}},\"data_source\":\"actual-seed-graph-rows-repeated-into-storage\",\"full_context_graph_executed\":false,\"semantic_long_context_quality_claimed\":false,\"disk_cache_written\":false,\"fallback\":false}\n")?
+    0
+}
+priv fn storage_numbers(values:[u64])->str{
+    let out="[";for i in 0..values.len(){if i>0{out.push(",")};out.push("${values[i]}")};out.push("]");out
+}

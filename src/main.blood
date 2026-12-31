@@ -180,7 +180,7 @@ Usage:
   altra smol-detokenize <model.gguf> <skip|include> <IDs...>
   altra qwen-detokenize <model.gguf> <skip|include> <IDs...>
   altra smol-chat-help
-  altra template-render <model.gguf> <SHA> <metadata|variant> <manifest|-> <manifest-SHA|-> <generate|complete> <role> <text>...
+  altra template-render <model.gguf> <SHA> <metadata|variant> <manifest|-> <manifest-SHA|-> <generate|complete|prefix> <role> <text>...
   altra smol-chat-render <model.gguf> <generate|complete> <role> <text>...
   altra qwen-classify <absolute qwen.gguf> <trusted SHA> <context> <prompt> <label> <label> [label...]
   altra qwen-fim-inspect <absolute coder.gguf> <trusted SHA> <context> <prefix-file> <suffix-file>
@@ -193,6 +193,7 @@ Usage:
   altra qwen-tool-batch-capabilities <model>
   altra qwen-tool-batch <model> <sha> <request> <context> <mode> <min> <max> <parallel|serial>
   altra qwen-tool-template-replay <model> <SHA> <request> <receipt> <receipt-SHA> <results>
+  altra qwen-tool-template-jinja <model> <SHA> <request> <receipt> <receipt-SHA> <results>
   altra qwen-tool-batch-result <model> <sha> <request> <receipt> <receipt-sha> <results> <context> <mode> <continue|retry:call_id> <steps>
   altra qwen-tool-batch-retry-result <model> <sha> <request> <receipt> <receipt-sha> <results> <context> <mode> <retry:call_id> <steps> <retry-receipt> <retry-sha> <retry-results>
   altra qwen3-template <official Qwen3 Q8_0.gguf> <sha256> <request.json>
@@ -347,6 +348,7 @@ Usage:
   altra lfm-run-ids <LFM2.5-2.6B Q8_0.gguf> <steps> <prompt token IDs...>
   altra lfm-stochastic-trial <model> <steps 1..8> <seed 1..2147483646> <target|lookup|point> <point-id (0 unless point)> <prompt IDs...>
   altra llama-context-range <model> <sha> <original|linear:2|linear:4> <K> <V> <lattice|execute> [IDs...]
+  altra llama-context-range <exact Qwen2> <sha> original f32 f32 storage <capacity> <RAM-cap-bytes> <seed IDs...>
   altra llama-stochastic <exact-Tiny> <sha> <context> <steps 1..8> <seed> <greedy|normal|speculative> <summary|trace> <IDs...>
   altra llama-rope-run <derived-model> <trusted-sha> <linear:2|linear:4> <context> <steps> <IDs...>
   altra llama-rope-score <derived-model> <trusted-sha> <linear:2|linear:4> <context> <positions-csv> <IDs...>
@@ -1059,6 +1061,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return altra.lfmtokenizer.qwen_tool_batch(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5],std.num.parse_u64(args[6])??100,std.num.parse_u64(args[7])??100,args[8]=="parallel")?
         }
         if args[0]=="qwen-tool-template-replay"&&args.len()==7{return altra.lfmtokenizer.qwen_template_replay(args[1],args[2],args[3],args[4],args[5],args[6])?}
+        if args[0]=="qwen-tool-template-jinja"&&args.len()==7{return altra.lfmtokenizer.qwen_template_jinja(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="qwen-tool-batch-result"&&args.len()==11{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,"","","")?}
         if args[0]=="qwen-tool-batch-retry-result"&&args.len()==14{return altra.lfmtokenizer.qwen_tool_batch_result(args[1],args[2],args[3],args[4],args[5],args[6],std.num.parse_u64(args[7])??0,args[8],args[9],std.num.parse_u64(args[10])??100,args[11],args[12],args[13])?}
         if args[0]=="qwen3-template"&&args.len()==4{return altra.lfmtokenizer.qwen3_template_command(args[1],args[2],args[3])?}

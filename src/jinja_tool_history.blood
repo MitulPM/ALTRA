@@ -1,0 +1,134 @@
+namespace altra.lfmtokenizer
+
+// Exact, pinned Qwen2 metadata tool branch. This typed evaluator only admits
+// the variables, comparisons, loops and set-alias in that verified template.
+// It does not execute arbitrary Jinja or invoke any tool.
+priv struct JTMessage{role:str,content:str,calls:Vec<JTCall>}
+priv struct JTCall{name:str,args:str}
+priv struct JTEnv{message:Option<u64>,tool:Option<u64>,call:Option<u64>,generation:bool}
+priv struct JTField{key:str,value:str}
+priv fn jt_quote(s:str)->Option<str>{
+    // The bounded JSON canonical profile admits ASCII data. Unicode plain
+    // message content remains supported; Unicode JSON strings are refused
+    // instead of claiming parity with Python's ensure_ascii serializer.
+    for b in std.bytes.of_str(s){if b>=127{return .None}}
+    .Some(std.json.encode(s).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026").replace("'","\\u0027"))
+}
+priv fn jt_json(c:std.json.Cursor,depth:u64)->Option<str>{
+    if depth>8{return .None}
+    if (try c.kind())==.Ok(.Object){
+        let obj=c;let fields=Vec.new<JTField>();let names=Vec.new<str>()
+        while true{let .Ok(n)=try std.json.Cursor.next_field(mut obj) else{return .None};let .Some(f)=n else{break}
+            let .Ok(k)=try std.json.Field.key_str(f) else{return .None};if names.contains(k)||names.len()>=32{return .None}
+            let .Some(v)=jt_json(f.value,depth+1) else{return .None};names.push(k.clone());fields.push(JTField{key:k,value:v})
+        }
+        fields.sort_by {a,b=>std.text.cmp(a.key,b.key)}
+        let out="{"
+        for i in 0..fields.len(){let f=fields[i];let .Some(key)=jt_quote(f.key) else{return .None};if i>0{out.push(", ")};out.push(key);out.push(": ");out.push(f.value)}
+        out.push("}");return .Some(out)
+    }
+    if (try c.kind())==.Ok(.Array){
+        let arr=c;let out="[";let n:u64=0
+        while true{let .Ok(next)=try std.json.Cursor.next_elem(mut arr) else{return .None};let .Some(v)=next else{break};if n>=32{return .None};let .Some(s)=jt_json(v,depth+1) else{return .None};if n>0{out.push(", ")};out.push(s);n+=1}
+        out.push("]");return .Some(out)
+    }
+    if (try c.as_str()) is .Ok(s){return jt_quote(s)}
+    if (try c.as_bool()) is .Ok(b){return .Some(if b{"true"}else{"false"})}
+    if (try c.as_i64()) is .Ok(i){return .Some("$i")}
+    if (try c.raw())==.Ok(std.bytes.of_str("null")){return .Some("null")}
+    .None
+}
+priv fn jt_expr(raw:str,msgs:[JTMessage],tools:[str],env:JTEnv,depth:u64)->Option<str>{
+    if depth>32{return .None};let s=raw.trim()
+    if j_outer(s) is .Some(inner){return jt_expr(inner,msgs,tools,env,depth+1)}
+    if j_top(s,"+") is .Some(i){let .Some(a)=jt_expr(s[0..i],msgs,tools,env,depth+1) else{return .None};let .Some(b)=jt_expr(s[i+1..s.len()],msgs,tools,env,depth+1) else{return .None};if a.len()+b.len()>MAX_TEXT{return .None};a.push(b);return .Some(a)}
+    if s.starts_with("'")||s.starts_with("\""){return j_literal(s)}
+    if s=="tool | tojson"{let .Some(i)=env.tool else{return .None};if i>=tools.len(){return .None};return .Some(tools[i].clone())}
+    let i=if s.starts_with("messages[0]"){0u64}else{let .Some(n)=env.message else{return .None};n}
+    if i>=msgs.len(){return .None};let m=msgs[i]
+    if s=="message.role"||s=="messages[0]['role']"{return .Some(m.role.clone())}
+    if s=="message.content"||s=="messages[0]['content']"{return .Some(m.content.clone())}
+    if s=="messages[loop.index0 - 1].role"&&i>0{return .Some(msgs[i-1].role.clone())}
+    if s=="messages[loop.index0 + 1].role"&&i+1<msgs.len(){return .Some(msgs[i+1].role.clone())}
+    if s=="loop.index0"{return .Some("$i")};if s=="0"{return .Some("0")}
+    let .Some(j)=env.call else{return .None};if j>=m.calls.len(){return .None};let c=m.calls[j]
+    if s=="tool_call.name"{return .Some(c.name.clone())}
+    if s=="tool_call.arguments | tojson"{return .Some(c.args.clone())}
+    .None
+}
+priv fn jt_bool(raw:str,msgs:[JTMessage],tools:[str],env:JTEnv,depth:u64)->Option<bool>{
+    if depth>32{return .None};let s=raw.trim()
+    if j_outer(s) is .Some(inner){return jt_bool(inner,msgs,tools,env,depth+1)}
+    if j_top(s," or ") is .Some(i){let .Some(a)=jt_bool(s[0..i],msgs,tools,env,depth+1) else{return .None};if a{return .Some(true)};return jt_bool(s[i+4..s.len()],msgs,tools,env,depth+1)}
+    if j_top(s," and ") is .Some(i){let .Some(a)=jt_bool(s[0..i],msgs,tools,env,depth+1) else{return .None};if !a{return .Some(false)};return jt_bool(s[i+5..s.len()],msgs,tools,env,depth+1)}
+    if s.starts_with("not "){let .Some(a)=jt_bool(s[4..s.len()],msgs,tools,env,depth+1) else{return .None};return .Some(!a)}
+    for op in ["==","!="]{if j_top(s,op) is .Some(i){
+        let a=s[0..i].trim();let b=s[i+2..s.len()].trim()
+        if a=="loop.index0"&&b=="0"{let .Some(n)=env.message else{return .None};return .Some(if op=="=="{n==0}else{n!=0})}
+        let .Some(x)=jt_expr(a,msgs,tools,env,depth+1) else{return .None};let .Some(y)=jt_expr(b,msgs,tools,env,depth+1) else{return .None};return .Some(if op=="=="{x==y}else{x!=y})
+    }}
+    if s=="tools"{return .Some(tools.len()>0)}
+    if s=="add_generation_prompt"{return .Some(env.generation)}
+    let .Some(i)=env.message else{return .None};if i>=msgs.len(){return .None}
+    if s=="loop.first"{return .Some(i==0)}
+    if s=="loop.last"{return .Some(i+1==msgs.len())}
+    if s=="message.tool_calls"{return .Some(msgs[i].calls.len()>0)}
+    if s=="tool_call.function is defined"{return .Some(env.call.is_some())}
+    let .Some(v)=jt_expr(s,msgs,tools,env,depth+1) else{return .None};.Some(v.len()!=0)
+}
+priv fn jt_run(tokens:[JToken],start:u64,end:u64,msgs:[JTMessage],tools:[str],env:JTEnv,mut out:str,mut fuel:u64,depth:u64)->bool{
+    if depth>16{return false};let i=start
+    while i<end{
+        if fuel==0{return false};fuel-=1;let t=tokens[i]
+        if t.kind==.Text{if out.len()+t.text.len()>MAX_TEXT{return false};out.push(t.text);i+=1;continue}
+        if t.kind==.Output{let .Some(v)=jt_expr(t.text,msgs,tools,env,0) else{return false};if out.len()+v.len()>MAX_TEXT{return false};out.push(v);i+=1;continue}
+        if t.text.starts_with("for "){
+            let .Some(close)=j_boundary(tokens,i+1,end) else{return false};if tokens[close].text!="endfor"{return false}
+            if t.text=="for message in messages"{for m in 0..msgs.len(){if !jt_run(tokens,i+1,close,msgs,tools,JTEnv{message:.Some(m),tool:.None,call:.None,generation:env.generation},mut out,mut fuel,depth+1){return false}}}
+            else if t.text=="for tool in tools"{for j in 0..tools.len(){if !jt_run(tokens,i+1,close,msgs,tools,JTEnv{message:env.message,tool:.Some(j),call:.None,generation:env.generation},mut out,mut fuel,depth+1){return false}}}
+            else if t.text=="for tool_call in message.tool_calls"{let .Some(m)=env.message else{return false};if m>=msgs.len(){return false};for j in 0..msgs[m].calls.len(){if !jt_run(tokens,i+1,close,msgs,tools,JTEnv{message:env.message,tool:.None,call:.Some(j),generation:env.generation},mut out,mut fuel,depth+1){return false}}}
+            else{return false};i=close+1;continue
+        }
+        if t.text.starts_with("if "){
+            let branch=i;let chosen=false
+            while true{
+                let tag=tokens[branch].text;let .Some(close)=j_boundary(tokens,branch+1,end) else{return false}
+                if !chosen{let cond=true;if tag!="else"{let prefix=if tag.starts_with("if "){3u64}else{5u64};let .Some(v)=jt_bool(tag[prefix..tag.len()],msgs,tools,env,0) else{return false};cond=v};if cond{if !jt_run(tokens,branch+1,close,msgs,tools,env,mut out,mut fuel,depth+1){return false};chosen=true}}
+                if tokens[close].text=="endif"{i=close+1;break};if tokens[close].text!="else"&&!tokens[close].text.starts_with("elif "){return false};branch=close
+            };continue
+        }
+        // Input calls are always validated wrapped function objects; the
+        // exact template's set aliases their already-normalized typed data.
+        if t.text=="set tool_call = tool_call.function"&&env.call.is_some(){i+=1;continue};return false
+    };true
+}
+priv fn jt_render(t:QwenChat,req:FiniteRequest,r:BatchReceipt,result_raw:[u8],generation:bool)->Option<str>{
+    if finite_sha(std.bytes.of_str(t.template))!=TOOL_QWEN_SHA{return .None}
+    let .Some(tokens)=j_lex(t.template) else{return .None};if !j_structure(tokens,true){return .None}
+    let tools=Vec.new<str>()
+    for tool in req.tools{
+        if req.choice!="required"&&req.choice!="auto"&&req.choice!="named:${tool.name}"{continue}
+        let raw="{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(tool.name)},\"description\":${std.json.encode(tool.description)},\"parameters\":${tool.schema_text}}}"
+        let .Some(s)=jt_json(std.json.Cursor.new(std.bytes.of_str(raw)),0) else{return .None};tools.push(s)
+    }
+    let msgs=Vec.new<JTMessage>();for m in req.messages{msgs.push(JTMessage{role:role_name(m.role),content:m.content.clone(),calls:Vec.new<JTCall>()})}
+    let calls=Vec.new<JTCall>()
+    for body in r.bodies{let c=std.json.Cursor.new(std.bytes.of_str(body));let .Some(name)=finite_name(body) else{return .None};let .Ok(a)=try c.field("arguments") else{return .None};let .Some(args)=jt_json(a,0) else{return .None};calls.push(JTCall{name:name,args:args})}
+    msgs.push(JTMessage{role:"assistant",content:"",calls:calls})
+    let stream=std.json.Cursor.new(result_raw);let .Ok(.Some(arr))=try std.json.Cursor.next_doc(mut stream) else{return .None};let i:u64=0
+    // batch_results has already enforced exact receipt bindings, ordering
+    // and delimiter safety; keep the exact client result text here.
+    while true{let .Ok(n)=try std.json.Cursor.next_elem(mut arr) else{return .None};let .Some(item)=n else{break};if i>=r.bodies.len(){return .None}
+        let .Ok(st)=try item.field("status") else{return .None};let .Ok(status)=try st.as_str() else{return .None};let .Ok(v)=try item.field("result") else{return .None};let .Ok(raw)=try v.raw() else{return .None};let .Ok(data)=try std.text.from_utf8_slice(raw) else{return .None}
+        msgs.push(JTMessage{role:"tool",content:"{\"status\":${std.json.encode(status)},\"result\":$data}",calls:Vec.new<JTCall>()});i+=1
+    }
+    if i!=r.bodies.len(){return .None};let out="";let fuel=JINJA_FUEL
+    if !jt_run(tokens,0,tokens.len(),msgs,tools,JTEnv{message:.None,tool:.None,call:.None,generation:generation},mut out,mut fuel,0){return .None};.Some(out)
+}
+
+test "typed Jinja tool JSON canonical formatting and finite refusal"{
+    let c=std.json.Cursor.new(std.bytes.of_str("{\"z\":true,\"a\":{\"y\":2,\"x\":\"<&'\"}}"))
+    assert jt_json(c,0)==.Some("{\"a\": {\"x\": \"\\u003c\\u0026\\u0027\", \"y\": 2}, \"z\": true}")
+    assert jt_json(std.json.Cursor.new(std.bytes.of_str("{\"a\":1,\"a\":2}")),0).is_none()
+    assert jt_json(std.json.Cursor.new(std.bytes.of_str("\"世\"")),0).is_none()
+}
