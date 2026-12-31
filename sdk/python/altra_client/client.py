@@ -2,6 +2,7 @@
 from pathlib import Path
 import http.client
 import json
+import math
 import re
 import subprocess
 import time
@@ -71,6 +72,34 @@ def _messages(messages,add_generation_prompt):
         if len(content.encode("utf-8"))>1024: raise ValueError("Message too large")
         out.append({"role":msg["role"],"content":content})
     return out
+
+_MINILM_MODEL = "sentence-transformers/paraphrase-MiniLM-L3-v2"
+_MINILM_SHA = "cf1e4e2d420c664973037c3c73125d7a8fc69952495093ef8f50596f8943a433"
+
+def _minilm_text(value):
+    value = _text(value)
+    if len(value.encode("utf-8")) > 2048:
+        raise ValueError("MiniLM input text too large")
+    return value
+
+def _minilm_inputs(values):
+    if isinstance(values, str):
+        return [_minilm_text(values)]
+    if not isinstance(values, (list, tuple)) or not 1 <= len(values) <= 4:
+        raise ValueError("MiniLM requires 1..4 bounded text inputs")
+    return [_minilm_text(v) for v in values]
+
+def _mini_bundle(folder):
+    path = Path(folder).expanduser().resolve(strict=True)
+    if not path.is_dir():
+        raise ValueError("Need the exact local MiniLM bundle directory")
+    return str(path)
+
+def _mini_vector(v):
+    if (not isinstance(v, list) or len(v) != 384
+            or any(type(x) not in (int, float) or not math.isfinite(x) for x in v)):
+        raise AltraError("Unexpected native embedding dimensions or values")
+    return v
 
 class LocalEngine:
     """Run a specific locally installed ALTRA executable with explicit model files."""
@@ -174,6 +203,24 @@ class LocalEngine:
         for row in rows: args.extend([row["role"],row["content"]])
         raw=self._call(args)
         return [int(v) for v in raw.splitlines()] if token_ids else raw.decode("utf-8")
+
+    def minilm_embed(self,bundle,texts):
+        """Exact local official MiniLM normalized pooled embeddings; no remote fallback."""
+        rows=_minilm_inputs(texts)
+        result=json.loads(self._call(["minilm-embed-batch",_mini_bundle(bundle),_MINILM_SHA,"mean-l2",*rows]))
+        if result.get("model_sha256")!=_MINILM_SHA or result.get("batch_size")!=len(rows) or result.get("l2_normalized") is not True:
+            raise AltraError("Unexpected native MiniLM response")
+        for row in result["results"]:
+            _mini_vector(row["embedding"])
+        return result
+
+    def minilm_rerank(self,bundle,query,documents):
+        """Exact local MiniLM bi-encoder cosine ranking, not calibrated relevance."""
+        docs=_minilm_inputs(documents)
+        result=json.loads(self._call(["minilm-rerank",_mini_bundle(bundle),_MINILM_SHA,_minilm_text(query),*docs]))
+        if result.get("model_sha256")!=_MINILM_SHA or result.get("candidate_count")!=len(docs) or result.get("ranking")!="bi-encoder-cosine":
+            raise AltraError("Unexpected native MiniLM rerank response")
+        return result
 
     def generation_config_schema(self):
         """Read the installed native contract, without loading a model."""
@@ -283,6 +330,32 @@ class LoopbackClient:
 
     def health(self):
         return self._json("GET","/health")
+
+    def embeddings(self,texts,*,model=_MINILM_MODEL):
+        """Bounded pinned float384, normalized, local embeddings profile."""
+        if model != _MINILM_MODEL:
+            raise ValueError("Only the explicit pinned MiniLM model is supported")
+        rows=_minilm_inputs(texts)
+        result=self._json("POST","/v1/embeddings",{"model":model,"input":rows,"encoding_format":"float","dimensions":384})
+        if result.get("model")!=model or result.get("altra",{}).get("model_sha256")!=_MINILM_SHA or len(result.get("data",[]))!=len(rows):
+            raise AltraError("Unexpected native embedding response")
+        for i,row in enumerate(result["data"]):
+            if row.get("index")!=i:raise AltraError("Unexpected native embedding index")
+            _mini_vector(row.get("embedding"))
+        return result
+
+    def rerank(self,query,documents,*,top_n=None,model=_MINILM_MODEL):
+        """Bounded native MiniLM cosine rerank endpoint; no external model."""
+        if model != _MINILM_MODEL:
+            raise ValueError("Only the explicit pinned MiniLM model is supported")
+        docs=_minilm_inputs(documents)
+        data={"model":model,"query":_minilm_text(query),"documents":docs}
+        if top_n is not None:data["top_n"]=_integer(top_n,1,len(docs),"top_n")
+        result=self._json("POST","/altra/v1/rerank",data)
+        if (result.get("model_sha256")!=_MINILM_SHA or result.get("ranking")!="bi-encoder-cosine"
+                or result.get("candidate_count")!=len(docs)):
+            raise AltraError("Unexpected native rerank response")
+        return result
 
     @staticmethod
     def _token_text(text,bos):

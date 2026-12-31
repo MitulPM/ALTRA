@@ -60,10 +60,10 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S03-AC06 | A | evidence/sprint-05.md; PORTABILITY; C01-R6 | Actual CPU parse/hash measurements and independent tensor identity qualified; no laptop claim. |
 | S04-AC01 | A | C03-R1/R6; MOE-RESIDENT-WITNESS; QWEN2-PINNED-WITNESS | Exact selected architecture roles and full pinned CPU runs; unknown architectures refused. |
 | S04-AC02 | A | evidence/sprint-05.md; SPECIAL-TOKEN-POLICY; sprint-36-special-tokens.json | 127 reference Unicode/template comparisons plus current pinned token policy witness. |
-| S04-AC03 | Q | DENSE-REFERENCE-DIAGNOSTIC; sprint-36-dense-reference.json; sprint-13-moe-five-pair.json | Full MoE exact frozen tokens and independent selected layer; dense fast LP/greedy divergence; whole-model intermediate/logit contract not universally proven. |
+| S04-AC03 | Q | DENSE-REFERENCE-DIAGNOSTIC; sprint-36-dense-reference.json; sprint-13-moe-five-pair.json | Full MoE exact frozen tokens and independent selected layer; dense fast LP/greedy divergence; whole-model intermediate/logit contract not universally proven. Actual S46 explicit attention scoring diagnostic passed all four frozen positions near-exact (512,000 aligned normalized LP; all greedy). Longer native generation and broader task quality remain held. |
 | S04-AC04 | A | sprint-06-tiny-quality.json; sprint-13-moe-five-pair.json; QWEN2-PINNED-WITNESS | Actual full selected CPU generation with scoped explicit arithmetic and terminal limits; no speculation implied. |
 | S04-AC05 | A | CHECKPOINTS; CONTEXT-RANGE-CERTIFICATION; sprint-06-cancel.json | Actual CPU committed-state cancellation and mismatch/restart tests. |
-| S04-AC06 | Q | sprint-36-dense-reference.json; sprint-17-moe-simd-five-pair.json; QUALIFICATION-MATRIX | Explicit qualified modes pass narrow comparisons; default/fast dense divergent and held task-quality gate. |
+| S04-AC06 | Q | sprint-36-dense-reference.json; sprint-17-moe-simd-five-pair.json; QUALIFICATION-MATRIX | Explicit qualified modes pass narrow comparisons; default/fast dense divergent and held task-quality gate. S46 scoring-only explicit attention mode passed stringent frozen four, not default promotion or longer generation. |
 | S05-AC01 | P | RESOURCE-ESTIMATE; sprint-35-cpu-resource.json; MOE-RESIDENT-WITNESS | Actual CPU accounting and pinned range; physical shared pool/pin bounds not established on dGPU/UMA. |
 | S05-AC02 | A | CPU-RESOURCE-REFUSAL; sprint-36-cpu-resource.json | Actual native mapped model/context admission, bounded memory and pressure refusal before allocation. |
 | S05-AC03 | X | DESKTOP-OPENCL; evidence/sprint-05.md | No actual physical GPU fence/generation lifetime proof. |
@@ -72,7 +72,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S05-AC06 | X | sprint-36-cpu-resource.json; QUALIFICATION-MATRIX | Cloud byte ledger measured; actual target laptop memory/GPU high-water and overhead absent. |
 | S06-AC01 | A | C02-R1/R2/R4; Q8-SIMD-WITNESS | Required selected CPU packed shape kernels available; unsupported modes reject. Not every expansion architecture. |
 | S06-AC02 | A | C02-R2/R4; MIXED-QUANTIZATION; LOWBIT-SCOPED-GRAPH | Independent full row and logits oracles, exact packed/finite values, malformed/role rejections. |
-| S06-AC03 | Q | sprint-36-dense-reference.json; QUALIFICATION-MATRIX | S04 held quality; optimized CPU cannot inherit narrow exact token acceptance for broad logit/task contract. |
+| S06-AC03 | Q | sprint-36-dense-reference.json; QUALIFICATION-MATRIX | S04 held quality; optimized CPU cannot inherit narrow exact token acceptance for broad logit/task contract. S46 exact frozen four scoring improvement is actual; longer native generation/task evidence pending. |
 | S06-AC04 | A | CPU-RESOURCE-REFUSAL; sprint-06-cancel.json; sprint-36-cpu-resource.json | Cooperative actual worker/scratch refusal and repeated clean CPU restart. |
 | S06-AC05 | P | Q8-SIMD-WITNESS; PREFILL-OPT-WITNESS; CPU-TOPOLOGY | Actual paired shape/whole-model narrow ablations; complete repeatable selected ISA/thread/fusion matrix and whole-token impacts incomplete. |
 | S06-AC06 | A | QUALIFICATION-MATRIX; FEATURE-SCHEMA; CLI-CONTRACT | Selectable CPU baseline, explicit arithmetic; cloud/laptop labeled. |
@@ -116,7 +116,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S13-AC04 | A | CHECKPOINTS; CONTEXT-RANGE-CERTIFICATION; sprint-36-context-range.json | Actual prefix state and mismatch/restart exact native graph. |
 | S13-AC05 | P | sprint-06-cancel.json; CHECKPOINTS | CPU cancellation zero partial prompt output proven; real device failure case absent. |
 | S13-AC06 | X | QUALIFICATION-MATRIX; PREFILL-OPT-WITNESS | Cloud prefill data not laptop held-out paired crossover. |
-| S14-AC01 | Q | CONTEXT-RANGE-CERTIFICATION; sprint-36-dense-reference.json | Native exact state and copied prefix proof; broad actual reference logits/tolerance still held S04. |
+| S14-AC01 | Q | CONTEXT-RANGE-CERTIFICATION; sprint-36-dense-reference.json | Native exact state and copied prefix proof; broad actual reference logits/tolerance still held S04. S46 actual exact RoPE/QK/softmax/value arithmetic and frozen four scoring, longer actual positions and state/generation equivalence held. |
 | S14-AC02 | A | CHECKPOINTS; PRIVATE-CONVERSATION; CONTEXT-RANGE-CERTIFICATION | Actual revision/model/mode/token mismatch, private isolated session/restart. |
 | S14-AC03 | A | TYPED-PAGED-KV; CONTEXT-RANGE-CERTIFICATION; evidence/sprint-05.md | Actual page boundaries, recurrent restore and grouped rejected-tail parity. |
 | S14-AC04 | P | TYPED-PAGED-KV; CPU-RESOURCE-REFUSAL | CPU committed state and pressure; physical device fence generation unqualified. |

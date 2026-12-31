@@ -278,3 +278,77 @@ pub fn batch(folder:str,sha:str,mode:str,texts:[str])->u8 needs {std.sys.Fs,std.
     std.sys.Stdio.write_out("{\"schema\":1,\"model\":\"sentence-transformers/paraphrase-MiniLM-L3-v2\",\"revision\":\"$REV\",\"model_sha256\":\"$MODEL\",\"architecture\":\"bert-encoder-only\",\"device\":\"cpu\",\"mode\":${std.json.encode(mode)},\"dimension\":$D,\"batch_size\":${tokens.len()},\"total_tokens\":$total,\"max_input_tokens\":$MAX,\"max_batch_inputs\":$MAX_BATCH,\"max_batch_total_tokens\":$MAX_TOTAL,\"model_snapshots_prepared\":1,\"l2_normalized\":$l2,\"truncated\":false,\"semantic_quality_qualified\":false,\"results\":$result}\n")?
     0
 }
+
+// Supported-model bi-encoder cosine reranking. No cross-encoder attention,
+// decoder generation, probability-calibrated relevance or implicit adapter.
+pub const RERANK_MAX_CANDIDATES:u64=4
+@derive(Copy)
+pub struct RankedPair {pub index:u64,pub cosine:f64,pub normalized:f64}
+priv fn cosine(a:[f32],b:[f32])->Option<f64>{
+    if a.len()!=D||b.len()!=D{return .None}
+    let dot:f64=0.0;let aa:f64=0.0;let bb:f64=0.0
+    for i in 0..D{
+        if !std.f32.is_finite(a[i])||!std.f32.is_finite(b[i]){return .None}
+        let x=a[i].to_f64();let y=b[i].to_f64()
+        dot+=x*y;aa+=x*x;bb+=y*y
+    }
+    if aa<=0.0||bb<=0.0||!std.f64.is_finite(aa)||!std.f64.is_finite(bb){return .None}
+    let c=dot/(std.f64.sqrt(aa)*std.f64.sqrt(bb))
+    if !std.f64.is_finite(c)||c>1.000000000001||c< -1.000000000001{return .None}
+    .Some(std.num.min(1.0,std.num.max(-1.0,c)))
+}
+pub fn rerank_prepared(e:PreparedEncoder,query:[u64],docs:[Vec<u64>])->Option<Vec<RankedPair>>{
+    if docs.len()==0||docs.len()>RERANK_MAX_CANDIDATES||!valid_ids(query){return .None}
+    let total=query.len()
+    for doc in docs{if !valid_ids(doc)||doc.len()>MAX_TOTAL-total{return .None};total+=doc.len()}
+    let .Some(q)=embed_prepared(e,query,false) else{return .None}
+    let pairs=Vec.new<RankedPair>()
+    for i in 0..docs.len(){
+        if std.tasks.scope_cancelled(){return .None}
+        let .Some(v)=embed_prepared(e,docs[i],false) else{return .None}
+        let .Some(score)=cosine(q,v) else{return .None}
+        pairs.push(RankedPair{index:i,cosine:score,normalized:(score+1.0)*0.5})
+    }
+    // Stable descending score; exact ties keep input order.
+    for i in 1..pairs.len(){
+        let j=i
+        while j>0 && pairs[j].cosine>pairs[j-1].cosine{
+            let a=pairs[j];let b=pairs[j-1];pairs[j]=b;pairs[j-1]=a;j-=1
+        }
+    }
+    .Some(move pairs)
+}
+
+pub fn rerank(folder:str,sha:str,query:str,texts:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if sha!=MODEL||texts.len()==0||texts.len()>RERANK_MAX_CANDIDATES{return 2}
+    if read_pin("${folder}/config.json",CONFIG,1024*1024).is_none()||read_pin("${folder}/1_Pooling/config.json",POOL,1024*1024).is_none()||read_pin("${folder}/sentence_bert_config.json",SBERT,1024*1024).is_none()||read_pin("${folder}/modules.json",MODULES,1024*1024).is_none(){return 2}
+    let .Some(q)=altra.wordpiece.encode_pinned("${folder}/vocab.txt",VOCAB,"${folder}/tokenizer.json",TOKENIZER,"single",query) else{return 2}
+    if !valid_ids(q){return 2}
+    let docs=Vec.new<Vec<u64>>();let total=q.len()
+    for text in texts{
+        let .Some(ids)=altra.wordpiece.encode_pinned("${folder}/vocab.txt",VOCAB,"${folder}/tokenizer.json",TOKENIZER,"single",text) else{return 2}
+        if !valid_ids(ids)||ids.len()>MAX_TOTAL-total{return 2}
+        total+=ids.len();docs.push(move ids)
+    }
+    let .Some(raw)=read_pin("${folder}/model.safetensors",MODEL,MODEL_SIZE) else{return 2}
+    let .Ok(e)=prepare_owned(move raw) else{return 2}
+    let .Some(pairs)=rerank_prepared(e,q,docs) else{return 2}
+    let result="["
+    for i in 0..pairs.len(){
+        if i>0{result.push(",")}
+        let r=pairs[i]
+        result.push("{\"rank\":${i+1},\"index\":${r.index},\"token_count\":${docs[r.index].len()},\"tokens\":${json_ids(docs[r.index])},\"cosine\":${r.cosine},\"normalized_score\":${r.normalized}}")
+    }
+    result.push("]")
+    std.sys.Stdio.write_out("{\"schema\":1,\"model\":\"sentence-transformers/paraphrase-MiniLM-L3-v2\",\"revision\":\"$REV\",\"model_sha256\":\"$MODEL\",\"architecture\":\"bert-encoder-only\",\"ranking\":\"bi-encoder-cosine\",\"normalization\":\"(cosine+1)/2\",\"tie_break\":\"input-index-ascending\",\"candidate_count\":${pairs.len()},\"max_candidates\":$RERANK_MAX_CANDIDATES,\"max_total_tokens\":$MAX_TOTAL,\"query_tokens\":${json_ids(q)},\"total_tokens\":$total,\"model_snapshots_prepared\":1,\"cross_encoder\":false,\"calibrated_probability\":false,\"semantic_quality_qualified\":false,\"truncated\":false,\"results\":$result}\n")?
+    0
+}
+
+test "MiniLM cosine is bounded and rejects zero, malformed and nonfinite vectors"{
+    let a=Vec.filled<f32>(D,1.0);let neg=Vec.filled<f32>(D,-1.0);let z=Vec.filled<f32>(D,0.0)
+    let .Some(positive)=cosine(a,a) else{assert false;return}
+    let .Some(negative)=cosine(a,neg) else{assert false;return}
+    assert std.f64.abs(positive-1.0)<0.000000000001
+    assert std.f64.abs(negative+1.0)<0.000000000001
+    assert cosine(a,z).is_none()&&cosine(a,[1.0]).is_none()
+}

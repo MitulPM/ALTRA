@@ -144,6 +144,8 @@ Usage:
   altra plan-check <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
   altra unigram-tokenize <tokenizer.json> <SHA> <plain|single> <text>
+  altra serve-local-minilm <official-bundle-dir> <model-SHA> <port> <connections>
+  altra minilm-rerank <official-bundle-dir> <model-SHA> <query> <candidate-text...>
   altra minilm-embed-batch <official-bundle-dir> <model-SHA> <mean|mean-l2|tokens|tokens-l2> <text...>
   altra minilm-embed <official-bundle-dir> <model-SHA> <mean|mean-l2> <text>
   altra wordpiece-tokenize <vocab> <vocab-SHA> <tokenizer.json> <config-SHA> <plain|single> <text>
@@ -195,7 +197,7 @@ Usage:
   altra constrain-json <TinyStories model> <bounded JSON Schema> -- <prompt IDs...>
   altra constrain-json-stream <TinyStories model> <sha256> <bounded JSON Schema> -- <prompt IDs...>
   altra logit-compare <reference logits> <candidate logits> <vocabulary-size>
-  altra lfm-reference-score <exact dense model> <trusted SHA> <fast|compat|q8-only|rms-only|compat-zen4-swiglu|compat-zen4-swiglu-conv> <top-k 1..32> <summary|full> <IDs 2..9>
+  altra lfm-reference-score <exact dense model> <trusted SHA> <fast|compat|q8-only|rms-only|compat-zen4-swiglu|compat-zen4-swiglu-conv|compat-zen4-attention> <top-k 1..32> <summary|full> <IDs 2..9>
   altra reference-score <exact Tiny model> <trusted SHA> <top-k 1..32> <summary|full> <IDs 2..9>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
   altra decision-score <official TinyStories GGUF> <trusted SHA> <prefix IDs...> --choices <candidate IDs...>
@@ -256,7 +258,8 @@ Usage:
   altra calibrate-certificate <model> <expected SHA> <new absolute .altra-calibration.json>
   altra tune-memory-cache-select <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
   altra tune-memory-cache-requalify <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
-  altra generate [profile] --load-mode mmap|read --ram-limit <bytes> --fit true [--vram-limit <bytes>] [--expert-cache 0] [--expert-cpu-share 0] [--prefetch 0] [--placement fixed|auto] [--overlap false] [--fallback refuse|cpu] ... --ids <IDs...>  # exact Tiny scalar only; unsupported controls fail closed
+  altra memory-lock-probe <small-file> <sha256>  # actual Linux <=1 MiB lock/unlock, not model qualification
+  altra generate [profile] --load-mode mmap|read|mlock --ram-limit <bytes> --fit true [--vram-limit <bytes>] [--expert-cache 0] [--expert-cpu-share 0] [--prefetch 0] [--placement fixed|auto] [--overlap false] [--fallback refuse|cpu] ... --ids <IDs...>  # exact Tiny scalar only; unsupported controls fail closed
   altra pressure-run <cert> <cert-sha> <model> <registry> <name> <base-revision> <interactive|batch> <ram-cap-bytes> <min-free-bytes> <deadline-ms> <thermal-mC-or-0> <energy-domain-uJ-or-0> <IDs...>
   altra tune-memory-plan <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3
   altra tune-memory-run <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3 <new.altra-memory-tune.json>
@@ -1056,6 +1059,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="token-count-model" && args.len()==3{return altra.token_api.count(args[1],args[2])?}
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
         if args[0]=="unigram-tokenize"&&args.len()==5{return altra.unigram.run(args[1],args[2],args[3],args[4])?}
+        if args[0]=="serve-local-minilm"&&args.len()==5{return altra.http_cli.run_minilm_http(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
+        if args[0]=="minilm-rerank"&&args.len()>=4{return altra.minilm_encoder.rerank(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="minilm-embed-batch"&&args.len()>=4{return altra.minilm_encoder.batch(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="minilm-embed"&&args.len()==5{return altra.minilm_encoder.run(args[1],args[2],args[3],args[4])?}
         if args[0]=="wordpiece-tokenize"&&args.len()==7{return altra.wordpiece.run(args[1],args[2],args[3],args[4],args[5],args[6])?}
@@ -1117,12 +1122,13 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         }
         if args[0]=="generation-config-schema"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.schema())?;return 0}
         if args[0]=="generation-config-man"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.man())?;return 0}
+        if args[0]=="memory-lock-probe"&&args.len()==3{provide {altra.model_lock.LockIo}{return altra.model_lock.probe(args[1],args[2])?}}
         if args[0]=="generate"&&altra.cpu_constraints.requested(args[1..args.len()]){
-            provide {altra.cpu_constraints.Affinity,altra.session.Seals,std.os.Libc}{return altra.cpu_constraints.run(args[1..args.len()])?}
+            provide {altra.cpu_constraints.Affinity,altra.session.Seals,std.os.Libc,altra.model_lock.LockIo}{return altra.cpu_constraints.run(args[1..args.len()])?}
         }
         if args[0]=="generate"&&altra.optimization_flags.requested(args[1..args.len()]){return altra.optimization_flags.run(args[1..args.len()])?}
         if args[0]=="generate"&&altra.manual_memory.requested(args[1..args.len()]){
-            provide {altra.session.Seals,std.os.Libc}{return altra.manual_memory.run(args[1..args.len()])?}
+            provide {altra.session.Seals,std.os.Libc,altra.model_lock.LockIo}{return altra.manual_memory.run(args[1..args.len()])?}
         }
         if args[0]=="generate" {
             let .Some(raw)=altra.generation_config.resolve(args[1..args.len()]) else{std.sys.Stdio.eprintln("Invalid opted-in generation environment. See altra generation-config-schema.");return 2}

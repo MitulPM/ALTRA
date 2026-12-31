@@ -1,0 +1,59 @@
+namespace altra.model_lock
+// Linux process-local full-span lock only; no RLIMIT mutation or partial lock.
+pub extern service LockIo{
+    @target(os:"linux")
+    fn lock(@ptr bytes:[u8],size:std.ffi.CSize)->i32="mlock"
+    @target(os:"linux")
+    fn unlock(@ptr bytes:[u8],size:std.ffi.CSize)->i32="munlock"
+}
+priv fn limit()->Option<u64> needs {std.sys.Fs}{
+    if !std.os.linux(){return .None}
+    let .Some(text):Option<str>=try std.sys.Fs.read_text("/proc/self/limits") else{return .None}
+    let found:Option<u64>=.None
+    for l in text.lines(){
+        let p=std.text.split_whitespace(l)
+        if p.len()<3||p[0]!="Max"||p[1]!="locked"||p[2]!="memory"{continue}
+        if found.is_some()||p.len()!=6||p[5]!="bytes"{return .None}
+        if p[3]=="unlimited"{found=.Some(std.u64.MAX)}
+        else{let .Some(n):Option<u64>=try std.num.parse_u64(p[3]) else{return .None};found=.Some(n)}
+    };found
+}
+pub fn locked_bytes()->Option<u64> needs {std.sys.Fs}{
+    if !std.os.linux(){return .None}
+    let .Some(text):Option<str>=try std.sys.Fs.read_text("/proc/self/status") else{return .None}
+    for l in text.lines(){
+        let p=std.text.split_whitespace(l)
+        if p.len()==3&&p[0]=="VmLck:"&&p[2]=="kB"{let .Some(n):Option<u64>=try std.num.parse_u64(p[1]) else{return .None};if n>std.u64.MAX/1024{return .None};return .Some(n*1024)}
+    };.None
+}
+pub fn capacity(bytes:u64)->bool needs {std.sys.Fs}{
+    let .Some(max)=limit() else{return false};let .Some(used)=locked_bytes() else{return false}
+    // Conservative 64 KiB rounding bounds supported Linux host page sizes.
+    if bytes==0||bytes>1024*1024*1024||used>max{return false}
+    let rounded=((bytes+65535)/65536)*65536
+    rounded<=max-used
+}
+pub fn acquire(bytes:[u8])->Option<u64> needs {std.sys.Fs,LockIo}{
+    if !capacity(bytes.len()){return .None}
+    let .Some(before)=locked_bytes() else{return .None}
+    if LockIo.lock(bytes,std.ffi.CSize.from_u64(bytes.len()))!=0{return .None}
+    let .Some(after)=locked_bytes() else{let _=LockIo.unlock(bytes,std.ffi.CSize.from_u64(bytes.len()));return .None}
+    if after<before||after-before<bytes.len(){let _=LockIo.unlock(bytes,std.ffi.CSize.from_u64(bytes.len()));return .None};.Some(after-before)
+}
+pub fn release(bytes:[u8])->bool needs {LockIo}{
+    std.os.linux()&&LockIo.unlock(bytes,std.ffi.CSize.from_u64(bytes.len()))==0
+}
+pub fn probe(path:str,sha:str)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo,LockIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError}{
+    if !std.os.linux()||!altra.local_artifact.valid_sha(sha){return 2}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
+    if st.kind!=.File||st.len==0||st.len>1024*1024||!capacity(st.len){std.sys.Stdio.eprintln("Lock probe refused: observed RLIMIT_MEMLOCK or small-file scope.");return 2}
+    let map=altra.session.open(path,st.len,0)?;defer{let _:Option<()>=try altra.session.close(move map)}
+    let .Some(d)=altra.session.digest(map) else{return 2};if std.enc.hex_str(d)!=sha{return 2}
+    let bytes=altra.session.view_of(map);let .Some(before)=locked_bytes() else{return 2}
+    let .Some(delta)=acquire(bytes) else{return 2}
+    if !release(bytes){return 2}
+    let .Some(after)=locked_bytes() else{return 2};if after!=before{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"actual_locked_delta_bytes\":$delta,\"mapped_bytes\":${bytes.len()},\"actual_unlocked\":true,\"sha256\":${std.json.encode(sha)},\"model_inference_qualified\":false,\"rlimit_changed\":false}\n")?;0
+}

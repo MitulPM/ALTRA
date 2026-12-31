@@ -249,12 +249,13 @@ priv fn context_config(c:Context)->ContextConfig{
 }
 
 @export("altra_capabilities_v2")
-pub fn capabilities()->u64{255}
+pub fn capabilities()->u64{511}
 // Bit 0 core model/context; bit 1 tokenize/decode; bit 2 sequence/sampler;
 // bit 3 pull stream with synchronous cancel; bit 4 config introspection;
 // bit 5 synchronous bounded foreign callback with transactional prefix;
 // bit 6 bounded independent-sequence transactional batch (serial compute);
-// bit 7 exact MiniLM raw-ID native encoder and mean/mean-L2 embeddings.
+// bit 7 exact MiniLM raw-ID native encoder and mean/mean-L2 embeddings;
+// bit 8 exact Qwen3 metadata-only native chat render and token count/IDs.
 
 @export("altra_sampler_open_v2")
 pub fn sampler_open(c:SamplerConfig,mut out:u64)->u32{
@@ -543,4 +544,69 @@ pub fn encoder_embed(h:u64,ids:[u64],pooling:u32,mut output:[f32],mut count:u64)
     for x in values{if !std.f32.is_finite(x){return COMPUTE}}
     for i in 0..values.len(){output[i]=values[i]}
     count=values.len();OK
+}
+
+// Exact metadata-only Qwen3 template; no model weights, file paths or Jinja.
+@repr(C)
+pub struct ChatTemplateConfig {
+    pub size:u32
+    pub version:u32
+    pub max_messages:u32
+    pub max_request_bytes:u32
+    pub max_rendered_bytes:u32
+    pub max_token_count:u32
+    pub flags:u32
+    pub reserved:u32
+}
+@export("altra_chat_template_metadata_bytes_v2")
+pub fn chat_template_metadata_bytes()->u64{altra.lfmtokenizer.QWEN3_TEMPLATE_PREFIX_BYTES}
+
+@export("altra_chat_template_open_v2")
+pub fn chat_template_open(data:[u8],mut out:u64)->u32{
+    if data.len()!=altra.lfmtokenizer.QWEN3_TEMPLATE_PREFIX_BYTES{return SHAPE}
+    if std.enc.hex_str(std.crypto.sha256(data))!=altra.lfmtokenizer.QWEN3_TEMPLATE_PREFIX_SHA{return UNSUPPORTED}
+    let .Ok(h)=altra.gguf.inspect_header(data,altra.lfmtokenizer.QWEN3_TEMPLATE_SOURCE_BYTES) else{return INVALID}
+    if h.data_offset!=data.len()||h.big_endian||h.tensor_count!=310||h.metadata_count!=28||altra.gguf.metadata_string(data,h,"general.architecture")!=.Ok("qwen3"){return INVALID}
+    let .Some(adapter)=altra.lfmtokenizer.qwen3_template_adapter(data,h) else{return INVALID}
+    let .Ok(handle)=std.hot.try_box_new(move adapter) else{return RESOURCE}
+    out=handle;OK
+}
+@export("altra_chat_template_close_v2")
+pub fn chat_template_close(h:u64)->u32{
+    if std.hot.try_box_drop<altra.lfmtokenizer.Qwen3TemplateAdapter>(h){OK}else{STALE}
+}
+@export("altra_chat_template_config_v2")
+pub fn chat_template_config(h:u64,mut c:ChatTemplateConfig)->u32{
+    if c.size!=32||c.version!=VERSION||c.reserved!=0{return SHAPE}
+    let .Some(valid)=std.hot.try_with_box<altra.lfmtokenizer.Qwen3TemplateAdapter,bool>(h,|_t|->bool{true}) else{return STALE}
+    if !valid{return STALE}
+    c=ChatTemplateConfig{size:32,version:VERSION,max_messages:16,max_request_bytes:8192,max_rendered_bytes:16384,max_token_count:16384,flags:3,reserved:0};OK
+}
+priv fn template_result(h:u64,request:[u8])->Result<altra.lfmtokenizer.Qwen3TemplateResult,u32>{
+    if request.len()==0{return .Err(SHAPE)}
+    if request.len()>altra.lfmtokenizer.QWEN3_TEMPLATE_MAX_REQUEST{return .Err(LIMIT)}
+    let .Some(v)=std.hot.try_with_box<altra.lfmtokenizer.Qwen3TemplateAdapter,Option<altra.lfmtokenizer.Qwen3TemplateResult>>(h,|t|->Option<altra.lfmtokenizer.Qwen3TemplateResult>{
+        altra.lfmtokenizer.qwen3_template_prepare(t,request)
+    }) else{return .Err(STALE)}
+    let .Some(r)=v else{return .Err(INVALID)}
+    .Ok(move r)
+}
+@export("altra_chat_template_count_v2")
+pub fn chat_template_count(h:u64,request:[u8],mut rendered_bytes:u64,mut token_count:u64)->u32{
+    let v=template_result(h,request)
+    if v is .Err(e){return e}
+    let .Ok(r)=v else{return COMPUTE}
+    rendered_bytes=r.rendered.len();token_count=r.ids.len();OK
+}
+@export("altra_chat_template_render_v2")
+pub fn chat_template_render(h:u64,request:[u8],mut text:[u8],mut ids:[u64],mut rendered_bytes:u64,mut token_count:u64)->u32{
+    if text.len()>altra.lfmtokenizer.QWEN3_TEMPLATE_MAX_RENDER||ids.len()>altra.lfmtokenizer.QWEN3_TEMPLATE_MAX_IDS{return LIMIT}
+    let v=template_result(h,request)
+    if v is .Err(e){return e}
+    let .Ok(r)=v else{return COMPUTE}
+    if text.len()<r.rendered.len()||ids.len()<r.ids.len(){return BUFFER}
+    let bytes=std.bytes.of_str(r.rendered)
+    for i in 0..bytes.len(){text[i]=bytes[i]}
+    for i in 0..r.ids.len(){ids[i]=r.ids[i]}
+    rendered_bytes=bytes.len();token_count=r.ids.len();OK
 }

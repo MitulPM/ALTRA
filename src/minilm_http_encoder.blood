@@ -1,0 +1,45 @@
+namespace altra.minilm_encoder
+
+// One explicit immutable official bundle snapshot. All seven source files
+// must retain their startup identities; no automatic reload or substitution.
+pub struct HttpEncoder{priv model:PreparedEncoder,priv folder:str,priv stats:Vec<std.sys.Stat>}
+priv fn http_files(folder:str)->Vec<str>{
+    ["$folder/config.json","$folder/1_Pooling/config.json","$folder/sentence_bert_config.json","$folder/modules.json","$folder/vocab.txt","$folder/tokenizer.json","$folder/model.safetensors"]
+}
+pub fn http_current(e:HttpEncoder)->bool needs {std.sys.Fs}{
+    let files=http_files(e.folder)
+    for i in 0..files.len(){if (try std.sys.Fs.lstat(files[i]))!=.Ok(e.stats[i]){return false}}
+    true
+}
+pub fn http_open(folder:str,sha:str)->Option<HttpEncoder> needs {std.sys.Fs}{
+    if sha!=MODEL{return .None}
+    let files=http_files(folder);let stats=Vec.new<std.sys.Stat>()
+    for f in files{
+        if !altra.model_catalog.plain_ancestors(f){return .None}
+        let .Ok(st)=try std.sys.Fs.lstat(f) else{return .None}
+        if st.kind!=.File{return .None};stats.push(st)
+    }
+    if read_pin(files[0],CONFIG,1024*1024).is_none()||read_pin(files[1],POOL,1024*1024).is_none()||read_pin(files[2],SBERT,1024*1024).is_none()||read_pin(files[3],MODULES,1024*1024).is_none(){return .None}
+    let .Some(ids)=altra.wordpiece.encode_pinned(files[4],VOCAB,files[5],TOKENIZER,"single","hello") else{return .None}
+    if ids!=[101u64,7592,102]{return .None}
+    let .Some(raw)=read_pin(files[6],MODEL,MODEL_SIZE) else{return .None}
+    let .Ok(e)=prepare_owned(move raw) else{return .None}
+    let .Some(smoke)=embed_prepared(e,ids,true) else{return .None}
+    if smoke.len()!=D{return .None}
+    let mass:f64=0.0
+    for x in smoke{if !std.f32.is_finite(x){return .None};mass+=x.to_f64()*x.to_f64()}
+    if std.f64.abs(mass-1.0)>0.0001{return .None}
+    let out=HttpEncoder{model:e,folder:folder.clone(),stats:stats}
+    if !http_current(out){return .None}
+    .Some(out)
+}
+pub fn http_encode(e:HttpEncoder,text:str)->Option<Vec<u64>> needs {std.sys.Fs}{
+    if !http_current(e)||text.len()>2048||text.contains("\0"){return .None}
+    let .Some(ids)=altra.wordpiece.encode_pinned("${e.folder}/vocab.txt",VOCAB,"${e.folder}/tokenizer.json",TOKENIZER,"single",text) else{return .None}
+    if !valid_ids(ids)||!http_current(e){return .None}
+    .Some(ids)
+}
+pub fn http_embed(e:HttpEncoder,ids:[u64])->Option<Vec<f32>>{embed_prepared(e.model,ids,true)}
+pub fn http_rerank(e:HttpEncoder,q:[u64],docs:[Vec<u64>])->Option<Vec<RankedPair>>{rerank_prepared(e.model,q,docs)}
+pub fn http_values(x:[f32])->str{json_vec(x)}
+pub fn http_revision()->str{REV}

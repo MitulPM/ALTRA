@@ -1,0 +1,98 @@
+namespace altra.runtime_floor
+
+// Kernel-visible instruction feature intersection over every CPU available
+// to the calling thread. No guessed physical CPU, no GPU/ISA execution claim,
+// no raw proc data. Missing observation differs from a missing flag.
+priv fn field(raw:str,key:str)->Option<str>{
+    let result:Option<str>=.None
+    for line in raw.lines(){
+        let .Ok(at)=try line.find(":") else{continue}
+        if line[0..at].trim()!=key{continue}
+        if result.is_some(){return .None}
+        result=.Some(line[at+1..line.len()].trim())
+    }
+    result
+}
+priv fn allowed()->Option<Vec<u64>> needs {std.sys.Fs}{
+    let .Some(raw):Option<str>=try std.sys.Fs.read_text("/proc/self/status") else{return .None}
+    if raw.len()>65536{return .None}
+    let .Some(value)=field(raw,"Cpus_allowed_list") else{return .None}
+    altra.cpu_topology.cpu_ids(value)
+}
+priv fn generic(arm:bool)->Vec<str>{
+    if arm{return ["fp","asimd"]}
+    ["lm","fpu","cx8","cmov","mmx","fxsr","sse","sse2","syscall"]
+}
+priv fn optimized_extra(arm:bool)->Vec<str>{
+    if arm{return ["crc32","atomics","asimddp","asimdrdm"]}
+    // Linux uses pni for SSE3, abm for LZCNT. Exposed AVX plus XSAVE
+    // denotes OS-visible support, not a physical CPUID/XGETBV claim.
+    ["cx16","lahf_lm","popcnt","pni","ssse3","sse4_1","sse4_2","avx","avx2","bmi1","bmi2","f16c","fma","abm","movbe","xsave"]
+}
+priv fn extras(arm:bool)->Vec<str>{
+    if arm{return ["aes","pmull","sha1","sha2","sha3","sve","sve2","fphp","asimdhp","cpuid"]}
+    ["aes","pclmulqdq","sha_ni","avx512f","avx512dq","avx512cd","avx512bw","avx512vl","avx512pf","avx512er"]
+}
+priv fn known(arm:bool)->Vec<str>{
+    let out=generic(arm)
+    for s in optimized_extra(arm){out.push(s.clone())}
+    for s in extras(arm){out.push(s.clone())}
+    out
+}
+pub fn intersect(raw:str,ids:[u64],arm:bool)->Option<Vec<str>>{
+    if raw.len()==0||raw.len()>8*1024*1024||ids.len()==0||ids.len()>4096{return .None}
+    let common=known(arm);let seen=Vec.new<u64>()
+    for stanza in raw.split("\n\n"){
+        let .Some(id_raw)=field(stanza,"processor") else{continue}
+        let .Some(id):Option<u64>=try std.num.parse_u64(id_raw) else{return .None}
+        let found=false;for x in ids{if x==id{found=true}}
+        if !found{continue}
+        if seen.contains(id){return .None}
+        let .Some(flags)=field(stanza,if arm{"Features"}else{"flags"}) else{return .None}
+        if flags.len()==0||flags.len()>16384{return .None}
+        let words=flags.split(" ");let next=Vec.new<str>()
+        for flag in common{
+            if words.contains(flag)||(flag=="abm"&&words.contains("lzcnt")){next.push(flag.clone())}
+        }
+        common=move next;seen.push(id)
+    }
+    if seen.len()!=ids.len(){return .None}
+    .Some(common)
+}
+priv fn list(xs:[str])->str{
+    let out="["
+    for i in 0..xs.len(){if i>0{out.push(",")};out.push(std.json.encode(xs[i]))}
+    out.push("]");out
+}
+priv fn missing(have:[str],need:[str])->Vec<str>{
+    let result=Vec.new<str>()
+    for x in need{let found=false;for y in have{if y==x{found=true}};if !found{result.push(x.clone())}}
+    result
+}
+pub fn observe()->str needs {std.sys.Fs}{
+    let unavailable="{\"schema\":1,\"scope\":\"linux-allowed-CPU-feature-intersection\",\"available\":false,\"allowed_cpu_count\":null,\"observed_features\":null,\"generic_missing\":null,\"optimized_missing\":null,\"compiled_profile\":null,\"binary_execution_qualified\":false,\"gpu_execution_qualified\":false}"
+    if !std.os.linux(){return unavailable}
+    let arm=std.os.host_cpu()==.Aarch64
+    let .Some(ids)=allowed() else{return unavailable}
+    let .Some(raw):Option<str>=try std.sys.Fs.read_text("/proc/cpuinfo") else{return unavailable}
+    let .Some(have)=intersect(raw,ids,arm) else{return unavailable}
+    let .Some(after)=allowed() else{return unavailable}
+    if after!=ids{return unavailable}
+    let baseline=generic(arm);let opt=baseline.clone()
+    for x in optimized_extra(arm){opt.push(x.clone())}
+    let a=missing(have,baseline);let b=missing(have,opt)
+    "{\"schema\":1,\"scope\":\"linux-allowed-CPU-feature-intersection\",\"available\":true,\"allowed_cpu_count\":${ids.len()},\"observed_features\":${list(have)},\"generic_policy\":${std.json.encode(if arm{"aarch64-default-visible-fp-asimd"}else{"x86-64-baseline-visible"})},\"optimized_policy\":${std.json.encode(if arm{"armv8.2-a-dotprod-lse-visible-subset"}else{"x86-64-v3-visible"})},\"generic_missing\":${list(a)},\"optimized_missing\":${list(b)},\"compiled_profile\":null,\"binary_execution_qualified\":false,\"gpu_execution_qualified\":false}"
+}
+test "ISA intersection is affinity scoped and fails on missing and duplicate processor metadata"{
+    let raw="processor : 0\nflags : sse2 avx avx2 abm\n\nprocessor : 1\nflags : sse2 avx lzcnt\n\n"
+    assert intersect(raw,[0,1],false)==.Some(["sse2","avx","abm"])
+    assert intersect(raw,[0],false)==.Some(["sse2","avx","avx2","abm"])
+    assert intersect(raw,[2],false).is_none()
+    assert intersect("${raw}processor : 0\nflags : avx\n",[0],false).is_none()
+    assert intersect("processor : 0\nflags :\n",[0],false).is_none()
+}
+test "ARM flags do not infer unsupported architecture or accelerator execution"{
+    let raw="processor : 0\nFeatures : fp asimd atomics asimddp\n\nprocessor : 1\nFeatures : fp asimd atomics\n"
+    assert intersect(raw,[0,1],true)==.Some(["fp","asimd","atomics"])
+    assert intersect(raw,[0],true)==.Some(["fp","asimd","atomics","asimddp"])
+}

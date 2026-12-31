@@ -1,0 +1,36 @@
+namespace altra.llama_dense
+// Ordinary explicit mmap or actual sealed-copy read. Reuse same Qwen graph
+// and exact full-file SHA; caller cap includes all source/copy accounting.
+pub fn manual_qwen(c:altra.unified.Config,load_mode:str,ram:u64,vram:u64,placement:str,fallback:str)->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo,altra.session.Seals,std.os.Libc,altra.model_lock.LockIo}
+ fails {std.sys.IoError,Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if c.expected_sha!=.Some(qwen_official_sha())||c.mode!=.Q8Zen4||c.workers!=1||c.context>1024||c.steps>32||altra.unified.alternate_policy(c){return 2}
+    for id in c.ids{if id>=151936{return 2}}
+    let .Ok(st)=try std.sys.Fs.lstat(c.model) else{return 2}
+    if st.kind!=.File||st.len!=675710816{return 2}
+    let f=preflight(c.model,c.context)?
+    let total=st.len+f.workspace_bytes+256*1024*1024+if load_mode=="read"{st.len+1024*1024}else{0}
+    if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{std.sys.Stdio.eprintln("Manual memory refused: ram-fit-refused-before-weights-mapped; no fallback.");return 2}
+    if load_mode=="mlock"&&!altra.model_lock.capacity(st.len){std.sys.Stdio.eprintln("Manual memory refused: full-model RLIMIT_MEMLOCK insufficient; no fallback.");return 2}
+    let map=if load_mode=="read"{altra.session.open_sealed_limit(c.model,qwen_official_sha(),f.workspace_bytes,st.len)?}else{altra.session.open(c.model,st.len,f.workspace_bytes)?}
+    if load_mode=="read"&&(!altra.session.is_sealed(map)||!altra.session.sealed_current(map)){let _:Option<()>=try altra.session.close(move map);return 2}
+    let p=compile(move map,c.context)?;defer{let _:Option<()>=try close(move p)}
+    if !p.graph.qwen2||std.enc.hex_32(p.identity)!=qwen_official_sha(){return 2}
+    let bytes=altra.session.view_of(p.model);let delta:u64=0;let held=false
+    if load_mode=="mlock"{let .Some(d)=altra.model_lock.acquire(bytes) else{return 2};delta=d;held=true}
+    defer{if held{let _=altra.model_lock.release(bytes)}}
+    let acc=altra.session.accounting(p.model)?
+    if acc.ledger.ready.host+256*1024*1024!=total{return 2}
+    let state=state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?
+    let logits=Vec.new<f32>();let output=Vec.new<u64>()
+    let w=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move w)};let start=std.sys.Clock.now()
+    for id in c.ids{if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"manual-memory-prefill",0)};logits=kv_step_checked(p,mut state,id)?}
+    for i in 0..c.steps{if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){return altra.cancel.cancelled(stop,"manual-memory-decode",output.len())};let id=kv_argmax(logits)?;output.push(id);if id==p.graph.dims.eos||i+1==c.steps{break};logits=kv_step_checked(p,mut state,id)?}
+    if !altra.session.unchanged(p.model){return 2}
+    if load_mode=="read"&&!altra.session.sealed_current(p.model){return 2}
+    let line="";for i in 0..output.len(){if i>0{line.push(" ")};line.push("${output[i]}")};line.push("\n")
+    if held{if !altra.model_lock.release(bytes){return 2};held=false}
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.eprintln("ALTRA manual-memory-state {\"schema\":1,\"requested_load_mode\":${std.json.encode(load_mode)},\"effective_load_mode\":${std.json.encode(if load_mode=="read"{"sealed-read-copy"}else{load_mode.clone()})},\"requested_placement\":${std.json.encode(placement)},\"effective_placement\":\"cpu-fixed\",\"requested_fallback\":${std.json.encode(fallback)},\"fallback_occurred\":false,\"fit_enforced\":true,\"ram_limit_bytes\":$ram,\"vram_limit_bytes\":$vram,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"headroom_bytes\":268435456,\"admitted_total_bytes\":$total,\"effective_vram_bytes\":0,\"model_sha256\":${std.json.encode(qwen_official_sha())},\"immutable_kernel_seals\":${load_mode=="read"},\"actual_locked_delta_bytes\":$delta,\"rss_measured\":false}")
+    0
+}

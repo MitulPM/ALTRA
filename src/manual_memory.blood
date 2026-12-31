@@ -12,8 +12,8 @@ pub fn requested(raw:[str])->bool{
 priv fn vals(s:str,allowed:[str])->bool{for a in allowed{if s==a{return true}};false}
 priv fn reject(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Manual memory refused: $reason; no fallback.");2}
 pub fn run(raw:[str])->u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo,altra.session.Seals,std.os.Libc}
-    fails {std.sys.IoError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo,altra.session.Seals,std.os.Libc,altra.model_lock.LockIo}
+    fails {std.sys.IoError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.policy.AdmissionError,altra.llama_dense.Error,altra.kv.Error}{
     let rest=Vec.new<str>();let seen=Vec.new<str>();let mode="mmap";let placement="fixed";let fallback="refuse";let ram=std.u64.MAX;let vram:u64=0;let fit=true
     let i:u64=0
     // Profile selectors precede option pairs; do not interpret their values.
@@ -35,8 +35,8 @@ pub fn run(raw:[str])->u8
         else if k=="--overlap"{if v!="false"{return reject("overlap-unqualified")}}
     }
     if !fit{return reject("disabling-admission-not-supported")}
-    if mode=="mlock"||mode=="direct"{return reject("load-mode-unqualified")}
-    if mode=="read"&&std.os.target()!=.Linux{return reject("sealed-read-linux-only")}
+    if mode=="direct"{return reject("load-mode-unqualified")}
+    if (mode=="read"||mode=="mlock")&&std.os.target()!=.Linux{return reject("sealed-read-linux-only")}
     if ram<=HEAD{return reject("ram-limit-below-required-headroom-before-model-io")}
     if altra.generate_input.requested(rest)||!altra.cli_help.generate_shape(rest){return reject("raw-id-ordinary-scope-only")}
     let path:Option<str>=.None
@@ -44,7 +44,22 @@ pub fn run(raw:[str])->u8
     while pos<rest.len(){if rest[pos]=="--ids"{break};if rest[pos]=="--model"{path=.Some(rest[pos+1].clone())};pos+=2}
     let .Some(model_path)=path else{return reject("model-required")}
     let .Ok(st)=try std.sys.Fs.lstat(model_path) else{return reject("model-stat-required")}
-    if st.kind!=.File||st.len==0||st.len>64*1024*1024{return reject("exact-tiny-size-required")}
+    if st.kind!=.File||st.len==0||st.len>64*1024*1024&&st.len!=675710816{return reject("exact-supported-model-size-required")}
+    if mode=="mlock"&&!altra.model_lock.capacity(st.len){return reject("full-model-RLIMIT_MEMLOCK-insufficient")}
+    if st.len==675710816{
+        // Parse plain settings before reading model content. Profile expansion
+        // also checks scope; direct requests fail the cap before header I/O.
+        if rest[0]!="--named-profile"&&rest[0]!="--config"{
+            let .Some(q)=altra.unified.parse(rest) else{return 2}
+            if q.expected_sha!=.Some(altra.llama_dense.qwen_official_sha())||q.context>1024{return 2}
+            let d=altra.llama_dense.Dimensions{embedding:896,feed_forward:4864,layers:24,heads:14,kv_heads:2,head_dim:64,rotary_dim:64,context:32768,vocab:151936,eos:151645,theta:1000000.0,epsilon:0.000001}
+            let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.fit(d,q.context) else{return 2}
+            let total=HEAD+st.len+f.workspace_bytes+if mode=="read"{st.len+1024*1024}else{0}
+            if total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return reject("ram-fit-refused-before-model-content-io")}
+        }
+        let .Some(expanded)=altra.profile_registry.expand(rest) else{return 2};let .Some(q)=altra.unified.parse(expanded) else{return 2}
+        return altra.llama_dense.manual_qwen(q,mode,ram,vram,placement,fallback)?
+    }
     let initial_total=HEAD+st.len+6*128*288*8+16*1024*1024+(if mode=="read"{st.len+1024*1024}else{0})
     if initial_total>ram||(altra.host.discover().available_ram_upper_bound_bytes??0)<initial_total{return reject("ram-fit-refused-before-model-content-io")}
     let .Some(expanded)=altra.profile_registry.expand(rest) else{return reject("profile-invalid")}
@@ -64,6 +79,9 @@ pub fn run(raw:[str])->u8
     let bytes=altra.session.view_of(model);let .Ok(header)=altra.gguf.inspect(bytes) else{return 2}
     altra.reference.validate_model(bytes,header)?
     if mode=="read"&&(!altra.session.is_sealed(model)||!altra.session.sealed_current(model)){return 2}
+    let lock_delta:u64=0;let held=false
+    if mode=="mlock"{let .Some(d)=altra.model_lock.acquire(bytes) else{return reject("full-model-mlock-kernel-refused")};lock_delta=d;held=true}
+    defer{if held{let _=altra.model_lock.release(bytes)}}
     let state=altra.reference.state_new();let logits=Vec.new<f32>();let output=Vec.new<u64>()
     for id in config.ids{if id>=32000{return 2};logits=altra.reference.step_mode(bytes,header,mut state,id,.F32Scalar)?}
     for j in 0..config.steps{
@@ -74,7 +92,8 @@ pub fn run(raw:[str])->u8
     let acc=altra.session.accounting(model)?
     if acc.ledger.ready.host+HEAD!=total||total>ram{return 2}
     let line="";for i in 0..output.len(){if i>0{line.push(" ")};line.push("${output[i]}")};line.push("\n")
+    if held{if !altra.model_lock.release(bytes){return 2};held=false}
     std.sys.Stdio.write_out(line)?
-    std.sys.Stdio.eprintln("ALTRA manual-memory-state {\"schema\":1,\"requested_load_mode\":${std.json.encode(mode)},\"effective_load_mode\":${std.json.encode(if mode=="read"{"sealed-read-copy"}else{"mmap"})},\"requested_placement\":${std.json.encode(placement)},\"effective_placement\":\"cpu-fixed\",\"requested_fallback\":${std.json.encode(fallback)},\"fallback_occurred\":false,\"fit_enforced\":true,\"ram_limit_bytes\":${ram},\"vram_limit_bytes\":$vram,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"headroom_bytes\":$HEAD,\"admitted_total_bytes\":$total,\"effective_vram_bytes\":0,\"expert_cache_bytes\":0,\"expert_cpu_share\":null,\"prefetch\":0,\"overlap\":false,\"rss_measured\":false}")
+    std.sys.Stdio.eprintln("ALTRA manual-memory-state {\"schema\":1,\"requested_load_mode\":${std.json.encode(mode)},\"effective_load_mode\":${std.json.encode(if mode=="read"{"sealed-read-copy"}else{mode.clone()})},\"requested_placement\":${std.json.encode(placement)},\"effective_placement\":\"cpu-fixed\",\"requested_fallback\":${std.json.encode(fallback)},\"fallback_occurred\":false,\"fit_enforced\":true,\"ram_limit_bytes\":${ram},\"vram_limit_bytes\":$vram,\"actual_ready_lease_bytes\":${acc.ledger.ready.host},\"headroom_bytes\":$HEAD,\"admitted_total_bytes\":$total,\"effective_vram_bytes\":0,\"expert_cache_bytes\":0,\"expert_cpu_share\":null,\"prefetch\":0,\"overlap\":false,\"actual_locked_delta_bytes\":$lock_delta,\"rss_measured\":false}")
     0
 }

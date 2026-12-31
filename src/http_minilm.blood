@@ -1,0 +1,192 @@
+namespace altra.http_cli
+
+// Explicit local authenticated MiniLM embeddings/rerank profile. Native
+// encoder-only immutable snapshot; no generative model, no remote fallback.
+priv const MINI_ID:str="sentence-transformers/paraphrase-MiniLM-L3-v2"
+priv const MINI_RAM:u64=256*1024*1024
+priv const MINI_NS:u64=30000000000
+@derive(Copy,Eq)
+priv enum MiniOp{Health,Models,Capabilities,Embeddings,Rerank,Other}
+priv struct MiniHead{op:MiniOp,head:altra.local_http.Head}
+priv enum MiniParse{Incomplete,Reject{code:u64,vendor:bool},Ready{info:MiniHead}}
+priv enum MiniIncoming{Closed,Reject{code:u64,vendor:bool},Request{op:MiniOp,value:Received}}
+priv fn mini_parse(bytes:[u8],port:u64,key:str)->MiniParse{
+    if bytes.len()>altra.local_http.REQUEST_LIMIT{return .Reject{code:413,vendor:false}}
+    let end:Option<u64>=.None
+    if bytes.len()>=4{for i in 0..bytes.len()-3{if bytes[i]==13&&bytes[i+1]==10&&bytes[i+2]==13&&bytes[i+3]==10{end=.Some(i);break}}}
+    let .Some(at)=end else{return if bytes.len()>=altra.local_http.HEAD_LIMIT{.Reject{code:431,vendor:false}}else{.Incomplete}}
+    if at+4>altra.local_http.HEAD_LIMIT{return .Reject{code:431,vendor:false}}
+    let first:u64=0
+    for i in 0..at+1{if bytes[i]==13&&bytes[i+1]==10{first=i;break}}
+    if first==0{return .Reject{code:400,vendor:false}}
+    let .Ok(line)=try std.bytes.to_str_ascii(bytes[0..first]) else{return .Reject{code:400,vendor:false}}
+    let op:MiniOp=match line{
+        "GET /health HTTP/1.1"=>.Health,
+        "GET /v1/models HTTP/1.1"=>.Models,
+        "GET /altra/v1/capabilities HTTP/1.1"=>.Capabilities,
+        "POST /v1/embeddings HTTP/1.1"=>.Embeddings,
+        "POST /altra/v1/rerank HTTP/1.1"=>.Rerank,
+        _=>.Other
+    }
+    let vendor=op==.Embeddings||op==.Models
+    let mapped=if op==.Embeddings||op==.Rerank{"POST /altra/v1/generate HTTP/1.1"}else if op==.Models||op==.Capabilities{"GET /health HTTP/1.1"}else{line.clone()}
+    let transformed=std.bytes.Bytes.new();transformed.push_str(mapped);transformed.push_bytes(bytes[first..bytes.len()])
+    match altra.local_http.parse_head(transformed.view_of(),port,key){
+        .Incomplete=>.Incomplete,.Reject{status}=>.Reject{code:status,vendor:vendor},
+        .Ready{head}=>.Ready{info:MiniHead{op:op,head:altra.local_http.Head{route:head.route,body_at:at+4,body_len:head.body_len}}}
+    }
+}
+priv fn mini_receive(fd:std.os.Fd,port:u64,key:str)->MiniIncoming needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let deadline=std.perf.now_ns()+READ_NS;let poll=std.sys.Poll.open()?;defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:4},std.sys.Interest.of(.Readable))?
+    let bytes=std.bytes.Bytes.with_capacity(altra.local_http.HEAD_LIMIT)
+    while true{
+        if std.perf.now_ns()>=deadline{return .Reject{code:408,vendor:false}}
+        match mini_parse(bytes.view_of(),port,key){
+            .Reject{code,vendor}=>return .Reject{code:code,vendor:vendor},
+            .Ready{info}=>{if bytes.len()==info.head.body_at+info.head.body_len{return .Request{op:info.op,value:Received{head:info.head,data:move bytes}}}},
+            .Incomplete=>{}
+        }
+        if bytes.len()>=altra.local_http.REQUEST_LIMIT{return .Reject{code:413,vendor:false}}
+        if !until(mut poll,deadline,false)?{return .Reject{code:408,vendor:false}}
+        let n=std.sys.Net.recv_upto(fd,mut bytes,std.num.min(4096,altra.local_http.REQUEST_LIMIT-bytes.len()))?;if n==0{return .Closed}
+    }
+    .Closed
+}
+priv struct MiniRequest{query:Option<str>,texts:Vec<str>,limit:u64}
+priv fn mini_text(c:std.json.Cursor)->Option<str>{
+    let .Ok(t)=try c.as_str() else{return .None}
+    if t.len()>2048||t.contains("\0"){return .None};.Some(t)
+}
+priv fn mini_texts(c:std.json.Cursor,single:bool)->Option<Vec<str>>{
+    if single&&(try std.json.Cursor.kind(c))==.Ok(.Str){let .Some(t)=mini_text(c) else{return .None};return .Some([t])}
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let arr=c;let out=Vec.new<str>()
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_elem(mut arr) else{return .None};let .Some(item)=next else{break}
+        if out.len()>=4{return .None};let .Some(t)=mini_text(item) else{return .None};out.push(t)
+    }
+    if out.len()==0{return .None};.Some(out)
+}
+priv fn mini_request(body:[u8],rerank:bool)->Result<MiniRequest,u64>{
+    let cursor=std.json.Cursor.new(body);let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{return .Err(400)}
+    if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None))||(try std.json.Cursor.kind(doc))!=.Ok(.Object){return .Err(400)}
+    let seen=Vec.new<str>();let model=false;let query:Option<str>=.None;let texts:Option<Vec<str>>=.None;let limit:Option<u64>=.None
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .Err(400)};let .Some(f)=next else{break}
+        let .Ok(k)=try std.json.Field.key_str(f) else{return .Err(400)}
+        if seen.contains(k){return .Err(400)};seen.push(k.clone())
+        if k=="model"{let .Ok(m)=try f.value.as_str() else{return .Err(400)};if m!=MINI_ID{return .Err(404)};model=true}
+        else if k==if rerank{"documents"}else{"input"}{texts=mini_texts(f.value,!rerank);if texts.is_none(){return .Err(400)}}
+        else if rerank&&k=="query"{query=mini_text(f.value);if query.is_none(){return .Err(400)}}
+        else if rerank&&k=="top_n"{let .Ok(n)=try f.value.as_u64() else{return .Err(400)};if n==0||n>4{return .Err(400)};limit=.Some(n)}
+        else if !rerank&&k=="encoding_format"{if (try f.value.as_str())!=.Ok("float"){return .Err(400)}}
+        else if !rerank&&k=="dimensions"{if (try f.value.as_u64())!=.Ok(384u64){return .Err(400)}}
+        else{return .Err(400)}
+    }
+    if !model||(rerank&&query.is_none()){return .Err(400)}
+    let .Some(t)=texts else{return .Err(400)}
+    if limit.is_some()&&(limit??0)>t.len(){return .Err(400)}
+    .Ok(MiniRequest{query:query,texts:t,limit:limit??t.len()})
+}
+priv fn mini_error(code:u64,vendor:bool)->altra.local_http.Reply{
+    if vendor{return altra.openai_subset.error(code,if code==404{"model_not_found"}else{"minilm_request_refused"},"Pinned local MiniLM model, bounded text input, float384 and authorized service only.",.None)}
+    altra.local_http.error(code)
+}
+priv fn mini_telemetry(start:u64,before:altra.telemetry.MemorySample,after:altra.telemetry.MemorySample)->str needs {std.sys.Clock}{
+    "{\"latency_ns\":${std.perf.now_ns()-start},\"process_rss_before_bytes\":${elapsed_json(before.rss_bytes)},\"process_rss_after_bytes\":${elapsed_json(after.rss_bytes)},\"process_pss_after_bytes\":${elapsed_json(after.pss_bytes)},\"process_peak_rss_bytes\":${elapsed_json(after.peak_rss_bytes)},\"immutable_model_snapshot_bytes\":${altra.minilm_encoder.MODEL_SIZE},\"model_snapshots_prepared\":1}"
+}
+priv fn mini_compute(fd:std.os.Fd,e:altra.minilm_encoder.HttpEncoder,req:MiniRequest,rerank:bool)->altra.local_http.Reply
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Poll,std.sys.Stdio,altra.host.MemoryIo}{
+    if !altra.minilm_encoder.http_current(e)||(altra.host.discover().available_ram_upper_bound_bytes??0)<MINI_RAM{return mini_error(503,!rerank)}
+    let start=std.perf.now_ns();let deadline=start+MINI_NS
+    let before=altra.telemetry.memory()
+    let .Ok(poll)=try std.sys.Poll.open() else{return mini_error(500,!rerank)};defer{let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))).is_err(){return mini_error(500,!rerank)}
+    let q:Vec<u64>=[]
+    if req.query is .Some(text){
+        let .Some(ids)=altra.minilm_encoder.http_encode(e,text) else{return mini_error(400,!rerank)};q=ids
+    }
+    let docs=Vec.new<Vec<u64>>();let total=q.len()
+    for i in 0..req.texts.len(){
+        if sync_cancelled(mut poll,"minilm","tokenize",i,req.texts.len()){return mini_error(400,!rerank)}
+        let .Some(ids)=altra.minilm_encoder.http_encode(e,req.texts[i]) else{return mini_error(400,!rerank)}
+        if ids.len()>128-total{return mini_error(400,!rerank)}
+        total+=ids.len();docs.push(ids)
+    }
+    let rows="["
+    if rerank{
+        if std.perf.now_ns()>=deadline{return mini_error(504,false)}
+        let .Some(ranked)=altra.minilm_encoder.http_rerank(e,q,docs) else{return mini_error(500,false)}
+        if ranked.len()!=docs.len(){return mini_error(500,false)}
+        for i in 0..req.limit{
+            if i>0{rows.push(",")}
+            let r=ranked[i]
+            rows.push("{\"rank\":${i+1},\"index\":${r.index},\"cosine\":${r.cosine},\"normalized_score\":${r.normalized},\"token_count\":${docs[r.index].len()}}")
+        }
+    }else{
+        for i in 0..docs.len(){
+            if sync_cancelled(mut poll,"minilm","embedding",i,docs.len()){return mini_error(400,true)}
+            if std.perf.now_ns()>=deadline{return mini_error(504,true)}
+            let .Some(v)=altra.minilm_encoder.http_embed(e,docs[i]) else{return mini_error(500,true)}
+            if v.len()!=384{return mini_error(500,true)}
+            if i>0{rows.push(",")}
+            rows.push("{\"object\":\"embedding\",\"index\":$i,\"embedding\":${altra.minilm_encoder.http_values(v)}}")
+        }
+    }
+    rows.push("]")
+    if sync_cancelled(mut poll,"minilm","publication",docs.len(),docs.len()){return mini_error(400,!rerank)}
+    if std.perf.now_ns()>=deadline{return mini_error(504,!rerank)}
+    if !altra.minilm_encoder.http_current(e){return mini_error(503,!rerank)}
+    let after=altra.telemetry.memory();let telemetry=mini_telemetry(start,before,after);let sha=altra.minilm_encoder.MODEL
+    let counts="{\"prompt_tokens\":$total,\"total_tokens\":$total}"
+    if rerank{return altra.local_http.Reply{status:200,json:"{\"schema\":1,\"model\":\"$MINI_ID\",\"model_sha256\":\"$sha\",\"ranking\":\"bi-encoder-cosine\",\"normalization\":\"(cosine+1)/2\",\"calibrated_probability\":false,\"cross_encoder\":false,\"semantic_quality_qualified\":false,\"candidate_count\":${docs.len()},\"query_tokens\":${q.len()},\"results\":$rows,\"usage\":$counts,\"telemetry\":$telemetry,\"truncated\":false}"}}
+    altra.local_http.Reply{status:200,json:"{\"object\":\"list\",\"model\":\"$MINI_ID\",\"data\":$rows,\"usage\":$counts,\"altra\":{\"model_sha256\":\"$sha\",\"dimension\":384,\"pooling\":\"mean-l2\",\"l2_normalized\":true,\"truncated\":false,\"telemetry\":$telemetry}}"}
+}
+pub fn run_minilm_http(folder:str,sha:str,port_arg:u64,connections:u64)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,altra.host.MemoryIo}
+ fails {std.sys.IoError}{
+    if sha!=altra.minilm_encoder.MODEL||port_arg>65535||connections==0||connections>1024{return 2}
+    let .Some(key)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2};if !altra.local_http.valid_token(key){return 2}
+    let available=altra.host.discover().available_ram_upper_bound_bytes??0
+    let required=altra.minilm_encoder.MODEL_SIZE+MINI_RAM
+    if available<required{return 2}
+    let .Some(e)=altra.minilm_encoder.http_open(folder,sha) else{return 2}
+    let registered=wall_seconds();std.sys.Process.ignore_sigpipe()
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port_arg.to_u16()),std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None})?
+    defer{std.sys.Net.close_quiet(move listener)}
+    std.sys.Net.set_nonblocking(listener,true)?;let port=std.sys.Net.local_port(listener)?.to_u64()
+    let poll=std.sys.Poll.open()?;defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.eprintln("ALTRA native MiniLM HTTP ready at http://127.0.0.1:$port; bearer required.")
+    for _ in 0..connections{
+        if !until(mut poll,std.perf.now_ns()+IDLE_NS,false)?{break}
+        let .Ok(fd)=try std.sys.Net.accept_nonblocking(listener) else{continue};defer{std.sys.Net.close_quiet(move fd)}
+        match (try mini_receive(fd,port,key)){
+            .Ok(.Reject{code,vendor})=>{let _=try respond(fd,mini_error(code,vendor))},
+            .Ok(.Request{op,value})=>{
+                if !altra.minilm_encoder.http_current(e){let _=try respond(fd,mini_error(503,op==.Embeddings||op==.Models));return 2}
+                let reply=match op{
+                    .Health=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"status\":\"ready\",\"model_validated\":true,\"workers\":1}"},
+                    .Models=>altra.local_http.Reply{status:200,json:"{\"object\":\"list\",\"data\":[{\"id\":\"$MINI_ID\",\"object\":\"model\",\"created\":$registered,\"owned_by\":\"altra\"}]}"},
+                    .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"protocol\":\"altra-native-http-v1\",\"profile\":\"pinned-minilm-encoder\",\"model\":\"$MINI_ID\",\"model_sha256\":\"$sha\",\"revision\":\"${altra.minilm_encoder.http_revision()}\",\"backend\":\"cpu-f32\",\"dimension\":384,\"l2_normalized\":true,\"max_input_tokens\":128,\"max_batch_inputs\":4,\"max_total_tokens\":128,\"max_rerank_candidates\":4,\"openai_embeddings_subset\":true,\"native_rerank\":true,\"openai_compatible\":false,\"generation_supported\":false,\"network_fallback\":false,\"loopback_only\":true,\"authenticated\":true,\"concurrent_inference\":1,\"startup_available_ram_bytes\":$available,\"startup_required_ram_bytes\":$required,\"inference_boundary_deadline_ms\":30000}"},
+                    .Embeddings|.Rerank=>{
+                        let rerank=op==.Rerank;let raw=value.data.view_of()[value.head.body_at..value.head.body_at+value.head.body_len]
+                        match mini_request(raw,rerank){.Ok(request)=>mini_compute(fd,e,request,rerank),.Err(code)=>mini_error(code,!rerank)}
+                    },
+                    _=>altra.local_http.error(404)
+                }
+                let _=try respond(fd,reply)
+            },
+            _=>{}
+        }
+    }
+    0
+}
+test "MiniLM HTTP bounded explicit model and input policy"{
+    let .Ok(r)=mini_request(std.bytes.of_str("{\"model\":\"sentence-transformers/paraphrase-MiniLM-L3-v2\",\"input\":[\"hello\",\"world\"],\"encoding_format\":\"float\",\"dimensions\":384}"),false) else{assert false;return}
+    assert r.texts==["hello","world"]
+    assert mini_request(std.bytes.of_str("{\"model\":\"other\",\"input\":\"x\"}"),false) is .Err(404)
+    assert mini_request(std.bytes.of_str("{\"model\":\"sentence-transformers/paraphrase-MiniLM-L3-v2\",\"input\":[1,2]}"),false).is_err()
+    assert mini_request(std.bytes.of_str("{\"model\":\"sentence-transformers/paraphrase-MiniLM-L3-v2\",\"query\":\"x\",\"documents\":[\"a\"],\"top_n\":2}"),true).is_err()
+}

@@ -130,8 +130,8 @@ jobs:
           python3 tests/verify_support_probe.py "$bin" --tiny "$model"
           python3 tests/verify_openapi_contract.py --altra "$bin" --tiny "$model"
           # Host setuptools may predate PEP 639. Explicit checksum-pinned build-only tools.
-          python3 -m venv "$RUNNER_TEMP/sdk-build"
-          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r sdk/python/build-requirements.lock
+          python3.12 -m venv "$RUNNER_TEMP/sdk-build"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r sdk/python/build-requirements.lock -r tests/jsonschema-requirements.lock
           PATH="$RUNNER_TEMP/sdk-build/bin:$PATH" bash tests/verify_sdk_compatibility.sh sdk-compat-baseline "$bin" "$model"
           "$RUNNER_TEMP/sdk-build/bin/python" -m pip wheel --no-index --no-deps --no-build-isolation sdk/python -w "$RUNNER_TEMP/token-wheel"
           "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --no-index --no-deps --target "$RUNNER_TEMP/token-client" "$RUNNER_TEMP/token-wheel/"*.whl
@@ -175,6 +175,7 @@ jobs:
           python3 tests/verify_optimization_flags.py "$bin" "$model"
           python3 tests/verify_optimization_inventory.py "$bin" "$model"
           python3 tests/verify_cpu_constraints.py "$bin" "$model"
+          python3 tests/verify_native_runtime_floor.py "$bin" "$RUNNER_TEMP/runtime-floor.json"
           python3 tests/verify_kv_block.py "$bin" "$model"
           python3 tests/verify_extension_adapter.py --altra "$bin" --tiny "$model" --output "$RUNNER_TEMP/adapter.json"
           python3 tests/verify_extension_catalog.py --altra "$bin" --tiny "$model" --output "$RUNNER_TEMP/adapter-catalog.json"
@@ -208,6 +209,8 @@ jobs:
           echo "8f4b264b80206c830bebbdcae377e137925650a433b689343a63bdc9b3145460  $mini/modules.json" | sha256sum -c -
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_encoder.py --altra "$bin" --bundle "$mini" --google-tokenization "$wp/google-tokenization.py" --output "$RUNNER_TEMP/minilm-encoder.json"
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_batch.py --altra "$bin" --bundle "$mini" --google-tokenization "$wp/google-tokenization.py" --output "$RUNNER_TEMP/minilm-batch.json"
+          "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_rerank.py --altra "$bin" --bundle "$mini" --google-tokenization "$wp/google-tokenization.py" --output "$RUNNER_TEMP/minilm-rerank.json"
+          "$RUNNER_TEMP/sdk-build/bin/python" tests/verify_minilm_http.py "$bin" "$mini"
           uni="$RUNNER_TEMP/unigram"
           mkdir "$uni"
           curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/google-t5/t5-small/resolve/3479082dc36f8a4730936ef1c9b88cd8b0835c53/tokenizer.json -o "$uni/tokenizer.json"

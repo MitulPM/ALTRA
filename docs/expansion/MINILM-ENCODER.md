@@ -20,3 +20,13 @@ altra minilm-embed-batch /local/exact-bundle cf1e4e2d420c664973037c3c73125d7a8fc
 ```
 
 1–4 text inputs, 128 token IDs per input and 128 total including CLS/SEP; exact 384-dimensional outputs. Four explicit modes: `mean`, `mean-l2`, `tokens` (one contextual last-hidden-state vector per input token, not static vocabulary embeddings), `tokens-l2` (each token vector is unit-normalized). No cross-input attention or padding; independent sequences share one prepared exact read-only model snapshot, preserving input order and token IDs. Complete batch validated before weight loading; output is emitted only when every input succeeds. No silent truncation or partial results on refusals, bounded 2 MiB JSON payload. This is sequential bounded batching, not a latency/throughput claim. The independent witness compares all token and sentence coordinates, normalization, shapes, exact individual sentence CLI results, 128-token boundary and malformed/overlength/aggregate refusals.
+
+## Supported-model pair ranking
+
+```sh
+altra minilm-rerank /local/exact-bundle cf1e4e2d420c664973037c3c73125d7a8fc69952495093ef8f50596f8943a433 "A cat sits on a mat." "Computer program" "A cat on the mat"
+```
+
+Exact native bi-encoder reranking using genuine independent MiniLM sentence means, not generated scores or a cross-encoder. Query is embedded once; 1–4 candidates use the same prepared model, with 128 token aggregate budget (query included), 128 per text. Raw cosine uses finite F64 reductions and is bounded to [-1,1]; the reported [0,1] normalized score is explicitly (cosine+1)/2, not a calibrated probability and not query-dependent softmax. Sort descending cosine; exact ties preserve original input index. Every result includes original index and token IDs. All validation and scoring precede stdout. No silent truncation, implicit fallback, mixed model, trained cross-encoder or semantic-quality claim. Internal pure `rerank_prepared` can be called from a future endpoint without model parsing or duplicate math.
+
+Independent `tests/verify_minilm_rerank.py` checks actual pair scores against full independent NumPy/BERT evaluation, exact ranks, repeat JSON, tie order and permutation-invariant scores. The illustrative texts demonstrate numeric/scoring correctness, not retrieval benchmark accuracy.

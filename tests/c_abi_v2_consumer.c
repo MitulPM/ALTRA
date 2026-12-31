@@ -44,8 +44,32 @@ static void exercise_encoder(const char *path,uint64_t tiny_model) {
     count=999;out[0]=999.f;
     assert(altra_encoder_embed_v2(encoder,ids,6,1,out,386,&count)==6 && count==999 && out[0]==999.f);
 }
+static void exercise_chat_template(const char *path,uint64_t tiny_model) {
+    const uint64_t prefix_len=altra_chat_template_metadata_bytes_v2();assert(prefix_len==5951136);
+    FILE *f=fopen(path,"rb");assert(f);uint8_t *prefix=malloc((size_t)prefix_len);assert(prefix);
+    assert(fread(prefix,1,(size_t)prefix_len,f)==prefix_len);assert(fclose(f)==0);
+    uint64_t chat=999,nt=999,ni=999;
+    assert(altra_chat_template_open_v2(prefix,1,&chat)==2 && chat==999);
+    assert(altra_chat_template_open_v2(prefix,(size_t)prefix_len,&chat)==1 && chat!=999 && chat!=tiny_model);
+    memset(prefix,0,(size_t)prefix_len);free(prefix);
+    altra_c_abi_v2_ChatTemplateConfig cfg={sizeof(cfg),0x20000u,0,0,0,0,0,0};
+    assert(altra_chat_template_config_v2(chat,&cfg)==1 && cfg.max_messages==16 && cfg.max_request_bytes==8192 && cfg.flags==3);
+    assert(altra_chat_template_close_v2(tiny_model)==6 && altra_model_close_v2(chat)==6);
+    const uint8_t request[]="{\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}],\"enable_thinking\":false,\"add_generation_prompt\":true}";
+    const char expected[]="<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const uint64_t expected_ids[]={151644,872,198,9707,0,151645,198,151644,77091,198,151667,271,151668,271};
+    uint8_t text[256];uint64_t ids[32];memset(text,177,sizeof(text));for(unsigned i=0;i<32;i++)ids[i]=999;
+    assert(altra_chat_template_count_v2(chat,request,sizeof(request)-1,&nt,&ni)==1 && nt==sizeof(expected)-1 && ni==14);
+    nt=999;ni=999;
+    assert(altra_chat_template_render_v2(chat,request,sizeof(request)-1,text,1,ids,32,&nt,&ni)==8 && nt==999 && ni==999 && text[0]==177 && ids[0]==999);
+    assert(altra_chat_template_render_v2(chat,request,sizeof(request)-1,text,256,ids,32,&nt,&ni)==1 && nt==sizeof(expected)-1 && ni==14);
+    assert(!memcmp(text,expected,(size_t)nt) && !memcmp(ids,expected_ids,sizeof(expected_ids)) && text[nt]==177 && ids[ni]==999);
+    assert(altra_chat_template_close_v2(chat)==1 && altra_chat_template_close_v2(chat)==6);
+    nt=999;ni=999;
+    assert(altra_chat_template_count_v2(chat,request,sizeof(request)-1,&nt,&ni)==6 && nt==999 && ni==999);
+}
 int main(int argc, char **argv) {
-    assert(argc == 2 || argc == 3);
+    assert(argc >= 2 && argc <= 4);
     assert(altra_v2_thread_enter() == 0);
     assert(altra_abi_version_v2() == 0x20000u);
     FILE *f=fopen(argv[1],"rb");assert(f);
@@ -54,7 +78,8 @@ int main(int argc, char **argv) {
     assert(fread(bytes,1,(size_t)n,f)==(size_t)n);assert(fclose(f)==0);
     uint64_t model=0,context=0,count=999,pos=999;
     assert(altra_model_open_v2(bytes,(size_t)n,&model)==1 && model);
-    if(argc==3) exercise_encoder(argv[2],model);
+    if(argc>=3) exercise_encoder(argv[2],model);
+    if(argc==4) exercise_chat_template(argv[3],model);
     memset(bytes,0,(size_t)n);free(bytes);
     altra_c_abi_v2_ContextConfig cfg={sizeof(cfg),0x20000u,16,0};
     assert(altra_context_open_v2(model,&cfg,&context)==1 && context);
@@ -76,7 +101,7 @@ int main(int argc, char **argv) {
     assert(altra_context_reset_v2(context)==1);
     assert(altra_context_position_v2(context,&pos)==1 && pos==0);
     assert(altra_context_close_v2(context)==1 && altra_context_close_v2(context)==6);
-    assert(altra_capabilities_v2()==255);
+    assert(altra_capabilities_v2()==511);
     uint64_t seq=0,seq2=0,sampler=0,sampler2=0;
     altra_c_abi_v2_SamplerConfig sample_cfg={sizeof(sample_cfg),0x20000u,42,40,2.5,.98,.01,1.1,64,0};
     assert(altra_sequence_open_v2(model,&cfg,&seq)==1);

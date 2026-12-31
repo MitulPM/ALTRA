@@ -74,6 +74,17 @@ def inventory(root):
     unigram_lines=[line.strip() for line in (root/"tests/unigram-reference-requirements.lock").read_text().splitlines() if line.strip() and not line.startswith("#")]
     if unigram_lines != [f"{unigram_pin['requirement']} --hash=sha256:{unigram_pin['sha256']}"]:
         raise ValueError("Review changed reference Unigram pin")
+    schema_pins = [
+        {"requirement":"attrs==26.1.0","sha256":"c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309","license":"MIT","scope":"independent JSON Schema validation test only; CPython 3.12 Linux x86-64"},
+        {"requirement":"jsonschema==4.26.0","sha256":"d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce","license":"MIT","scope":"independent JSON Schema validation test only; CPython 3.12 Linux x86-64"},
+        {"requirement":"jsonschema-specifications==2025.9.1","sha256":"98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe","license":"MIT","scope":"independent JSON Schema validation test only; CPython 3.12 Linux x86-64"},
+        {"requirement":"referencing==0.37.0","sha256":"381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231","license":"MIT","scope":"independent JSON Schema validation test only; CPython 3.12 Linux x86-64"},
+        {"requirement":"rpds-py==2026.6.3","sha256":"ecabd69db66de867690f9797f2f8fa27ba501bbc24540cbdbdc649cd15888ba6","license":"MIT and bundled wheel notices","scope":"independent JSON Schema validation test only; CPython 3.12 Linux x86-64"},
+        {"requirement":"typing-extensions==4.16.0","sha256":"481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8","license":"PSF-2.0","scope":"independent JSON Schema validation test only; CPython 3.12 Linux x86-64"},
+    ]
+    schema_lines=[line.strip() for line in (root/"tests/jsonschema-requirements.lock").read_text().splitlines() if line.strip() and not line.startswith("#")]
+    if schema_lines != [f"{x['requirement']} --hash=sha256:{x['sha256']}" for x in schema_pins]:
+        raise ValueError("Review changed JSON Schema test-only wheel pins")
     licenses = {p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in LICENSES}
     actions, artifacts = {}, {}
     for path in sorted((root/".github/workflows").glob("*.y*ml")):
@@ -96,7 +107,7 @@ def inventory(root):
                        "optional_linux_process_filter":"system libseccomp.so.2 (LGPL-2.1); dynamically loaded only for explicit offline sandbox; not bundled or required for ordinary inference",
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
-            "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],"unigram_reference_test_only":[unigram_pin],
+            "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],"unigram_reference_test_only":[unigram_pin],"jsonschema_test_only":schema_pins,
                      "optional_local_signing":"system OpenSSL Ed25519 signature creation only when explicitly provided a private local key; native BLOOD verifies detached signature; no key bundled, no release publishing",
                      "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},
             "licenses":licenses,

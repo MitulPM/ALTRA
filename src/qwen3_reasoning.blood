@@ -106,17 +106,42 @@ priv fn qwen3_channels(t:QwenTokenizer,ids:[u64],thinking:bool)->Option<Qwen3Cha
     }
     .Some(Qwen3Channels{reasoning:reasoning,text:text,state:state})
 }
+// Pure exact no-tools template adapter shared by CLI and FFI. The ABI
+// retains only the independently admitted owned tokenizer metadata.
+pub const QWEN3_TEMPLATE_PREFIX_BYTES:u64=5951136
+pub const QWEN3_TEMPLATE_SOURCE_BYTES:u64=639446688
+pub const QWEN3_TEMPLATE_PREFIX_SHA:str="1f8a364a8f904368255bacc24fd2e2add508fb62f1efdedc56fa79e344065cbc"
+pub const QWEN3_TEMPLATE_MAX_REQUEST:u64=8192
+pub const QWEN3_TEMPLATE_MAX_RENDER:u64=16384
+pub const QWEN3_TEMPLATE_MAX_IDS:u64=16384
+pub struct Qwen3TemplateAdapter {priv tokenizer:QwenTokenizer}
+pub struct Qwen3TemplateResult {
+    pub rendered:str,pub ids:Vec<u64>,pub thinking:bool,pub generation:bool
+}
+pub fn qwen3_template_adapter(data:[u8],h:altra.gguf.ModelHeader)->Option<Qwen3TemplateAdapter>{
+    let .Some(t):Option<QwenTokenizer>=try qwen3_tokenizer(data,h) else{return .None}
+    .Some(Qwen3TemplateAdapter{tokenizer:move t})
+}
+pub fn qwen3_template_prepare(t:Qwen3TemplateAdapter,raw:[u8])->Option<Qwen3TemplateResult>{
+    if raw.len()==0||raw.len()>QWEN3_TEMPLATE_MAX_REQUEST||(try std.text.from_utf8_slice(raw)).is_err(){return .None}
+    let .Some(r)=qwen3_request(raw) else{return .None}
+    let .Some(render)=qwen3_render(t.tokenizer,r) else{return .None}
+    let .Some(ids):Option<Vec<u64>>=try qwen3_render_ids(t.tokenizer,render) else{return .None}
+    if render.len()>QWEN3_TEMPLATE_MAX_RENDER||ids.len()>QWEN3_TEMPLATE_MAX_IDS{return .None}
+    .Some(Qwen3TemplateResult{rendered:move render,ids:move ids,thinking:r.thinking,generation:r.generation})
+}
+
 pub fn qwen3_template_command(path:str,sha:str,request:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     if sha!=altra.llama_dense.qwen3_official_sha(){return 2}
     let .Ok(source)=try std.sys.Fs.lstat(path) else{return 2}
     let .Some(f)=altra.local_artifact.fingerprint(path) else{return 2}
     if f.sha256!=sha||(try std.sys.Fs.lstat(path))!=.Ok(source){return 2}
-    let .Some(raw)=finite_file(request,8192) else{return 2};let .Some(r)=qwen3_request(raw) else{return 2}
+    let .Some(raw)=finite_file(request,QWEN3_TEMPLATE_MAX_REQUEST) else{return 2}
     let .Some(h)=altra.unified.read_header(path) else{return 2};if h.family!=.Qwen3Experimental{return 2}
-    let .Some(t):Option<QwenTokenizer>=try qwen3_tokenizer(h.bytes,h.model) else{return 2}
-    let .Some(render)=qwen3_render(t,r) else{return 2};let .Some(ids):Option<Vec<u64>>=try qwen3_render_ids(t,render) else{return 2}
+    let .Some(t)=qwen3_template_adapter(h.bytes,h.model) else{return 2}
+    let .Some(r)=qwen3_template_prepare(t,raw) else{return 2}
     if (try std.sys.Fs.lstat(path))!=.Ok(source){return 2}
-    std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":\"$sha\",\"template_sha256\":\"$QWEN3_TEMPLATE\",\"enable_thinking\":${r.thinking},\"add_generation_prompt\":${r.generation},\"rendered\":${std.json.encode(render)},\"token_ids\":${finite_ids(ids)},\"model_mapped\":false,\"inference_run\":false}\n")?
+    std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":\"$sha\",\"template_sha256\":\"$QWEN3_TEMPLATE\",\"enable_thinking\":${r.thinking},\"add_generation_prompt\":${r.generation},\"rendered\":${std.json.encode(r.rendered)},\"token_ids\":${finite_ids(r.ids)},\"model_mapped\":false,\"inference_run\":false}\n")?
     0
 }
 pub fn qwen3_reasoning_command(path:str,sha:str,request:str,context:u64,steps:u64)->u8

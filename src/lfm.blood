@@ -360,6 +360,43 @@ priv fn normalize_rotate_policy(mut a:[f32],weights:[f32],pos:u64,compat:bool) f
     }
 }
 
+priv fn normalize_rotate_zen4(mut a:[f32],weights:[f32],pos:u64) fails {LfmError}{
+    if weights.len()!=64||a.len()%64!=0{fail .Shape}
+    for h in 0..a.len()/64{
+        let base=h*64
+        let n=rms_compat(a[base..base+64],weights)?
+        let .Some(r)=altra.compat_zen4_math.rope_head(n,pos) else{fail .Shape}
+        for d in 0..64{a[base+d]=r[d]}
+    }
+}
+// Fixed bounded scoring-only comparator attention, not a general serving
+// backend, not a change to default KV representation or accumulation.
+priv fn gqa_zen4(q:[f32],kv:altra.kv.Store,layer:u64,steps:u64)->Vec<f32> fails {LfmError}{
+    if q.len()!=2048||steps==0||steps>8{fail .Shape}
+    let out=Vec.filled<f32>(2048,0.0)
+    for h in 0..32{
+        let start=h*64;let kstart=(h/4)*64
+        let scores=Vec.filled<f32>(steps,0.0)
+        for t in 0..steps{
+            let .Ok(k)=try altra.kv.key(kv,layer,t) else{fail .Shape}
+            if k.len()!=512{fail .Shape}
+            let .Some(s)=altra.compat_zen4_math.dot64(q[start..start+64],k[kstart..kstart+64]) else{fail .NonFinite}
+            scores[t]=s*0.125
+        }
+        let .Some(p)=altra.compat_zen4_math.softmax_short(scores) else{fail .NonFinite}
+        let value=Vec.filled<f32>(steps,0.0)
+        for d in 0..64{
+            for t in 0..steps{
+                let .Ok(v)=try altra.kv.value(kv,layer,t) else{fail .Shape}
+                if v.len()!=512{fail .Shape}
+                value[t]=v[kstart+d]
+            }
+            let .Some(o)=altra.compat_zen4_math.value_dot_short(p,value) else{fail .NonFinite}
+            out[start+d]=o
+        }
+    }
+    out
+}
 // Each query group attends to its own KV head. KV arrays are time-major,
 // read-only, and contain only the visible prefix (including current position).
 pub fn gqa(q: [f32], k: [f32], v: [f32], q_heads: u64, kv_heads: u64, dim: u64) -> Vec<f32> fails { LfmError } {
@@ -621,7 +658,7 @@ priv fn step_impl(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
     let runtime:Option<altra.gpu.Q8GraphRuntime>=.None
     defer {let _=graph_runtime_close(move runtime)}
     let metrics=graph_metrics_new()
-    step_core(data,graph,mut state,token,fast,workers,need_logits,trace_enabled,mut trace,gpu_percent,gpu_budget,paired,false,false,false,false,mut runtime,mut metrics)?
+    step_core(data,graph,mut state,token,fast,workers,need_logits,trace_enabled,mut trace,gpu_percent,gpu_budget,paired,false,false,false,false,false,mut runtime,mut metrics)?
 }
 
 // Separate state type forbids silently resuming an ordinary F32-activation
@@ -637,22 +674,22 @@ pub fn step_compat_compiled(program:CompiledProgram,mut state:CompatState,token:
     defer {let _=graph_runtime_close(move runtime)}
     let trace=Vec.new<u64>()
     let metrics=graph_metrics_new()
-    let result=step_core(program_view(program),program.graph,mut state.inner,token,false,0,need_logits,false,mut trace,0,0,false,true,true,false,false,mut runtime,mut metrics)?
+    let result=step_core(program_view(program),program.graph,mut state.inner,token,false,0,need_logits,false,mut trace,0,0,false,true,true,false,false,false,mut runtime,mut metrics)?
     if !program_unchanged(program) {state.inner.valid=false;fail .BadTensor}
     result
 }
 
 // A separate explicit diagnostic state preserves the frozen compatibility
 // and ordinary defaults, with comparator-specific bounded SwiGLU only.
-pub struct CompatZen4State {priv inner:State,priv fused_conv:bool}
-pub fn compat_zen4_state_new(context:u64,fused_conv:bool)->CompatZen4State fails {LfmError}{CompatZen4State{inner:state_new(context)?,fused_conv:fused_conv}}
+pub struct CompatZen4State {priv inner:State,priv fused_conv:bool,priv attention:bool}
+pub fn compat_zen4_state_new(context:u64,fused_conv:bool,attention:bool)->CompatZen4State fails {LfmError}{CompatZen4State{inner:state_new(context)?,fused_conv:fused_conv,attention:attention}}
 pub fn step_compat_zen4_compiled(program:CompiledProgram,mut state:CompatZen4State,token:u64)->Vec<f32>
  needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError}{
     if !state.inner.valid||!program_unchanged(program){state.inner.valid=false;fail .BadTensor}
     let runtime:Option<altra.gpu.Q8GraphRuntime>=.None
     defer{let _=graph_runtime_close(move runtime)}
     let trace=Vec.new<u64>();let metrics=graph_metrics_new()
-    let result=step_core(program_view(program),program.graph,mut state.inner,token,false,0,true,false,mut trace,0,0,false,true,true,true,state.fused_conv,mut runtime,mut metrics)?
+    let result=step_core(program_view(program),program.graph,mut state.inner,token,false,0,true,false,mut trace,0,0,false,true,true,true,state.fused_conv,state.attention,mut runtime,mut metrics)?
     if !program_unchanged(program){state.inner.valid=false;fail .BadTensor}
     result
 }
@@ -669,7 +706,7 @@ pub fn step_ablation_compiled(program:CompiledProgram,mut state:AblationState,to
     defer{let _=graph_runtime_close(move runtime)}
     let trace=Vec.new<u64>();let metrics=graph_metrics_new()
     let q=state.quantized
-    let result=step_core(program_view(program),program.graph,mut state.inner,token,!q,0,true,false,mut trace,0,0,false,q,!q,false,false,mut runtime,mut metrics)?
+    let result=step_core(program_view(program),program.graph,mut state.inner,token,!q,0,true,false,mut trace,0,0,false,q,!q,false,false,false,mut runtime,mut metrics)?
     if !program_unchanged(program){state.inner.valid=false;fail .BadTensor}
     result
 }
@@ -687,7 +724,7 @@ pub fn graph_step(program:CompiledProgram,mut state:State,token:u64,need_logits:
 
     if runtime.is_none(){fail LfmError.DeviceFailure}
     let trace=Vec.new<u64>()
-    let result=step_core(program_view(program),program.graph,mut state,token,true,0,need_logits,false,mut trace,0,0,false,false,false,false,false,mut runtime,mut metrics)?
+    let result=step_core(program_view(program),program.graph,mut state,token,true,0,need_logits,false,mut trace,0,0,false,false,false,false,false,false,mut runtime,mut metrics)?
     if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
     result
 }
@@ -720,7 +757,7 @@ pub fn graph_runtime_open(program:CompiledProgram,percent:u64,resident_budget:u6
     match move r {.Ok(v)=>.Some(move v),.Err(_)=>fail LfmError.DeviceFailure}
 }
 
-priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fast: bool, workers: u64, need_logits:bool, trace_enabled:bool, mut trace:Vec<u64>,gpu_percent:u64,gpu_budget:u64,paired:bool,compat:bool,rms_only:bool,zen4_swiglu:bool,zen4_conv:bool,mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics) -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
+priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fast: bool, workers: u64, need_logits:bool, trace_enabled:bool, mut trace:Vec<u64>,gpu_percent:u64,gpu_budget:u64,paired:bool,compat:bool,rms_only:bool,zen4_swiglu:bool,zen4_conv:bool,zen4_attention:bool,mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics) -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
     if !state.valid {fail LfmError.BadTensor}
     let pos = state.position
     if pos >= state.context { fail .ContextFull }
@@ -742,10 +779,9 @@ priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
             let v = dispatch_matrix(data, a.v, z, fast, workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
             let qw = norm_weights(data, a.q_norm)?
             let kw = norm_weights(data, a.k_norm)?
-            normalize_rotate_policy(mut q,qw,pos,rms_only)?
-            normalize_rotate_policy(mut k,kw,pos,rms_only)?
+            if zen4_attention{normalize_rotate_zen4(mut q,qw,pos)?;normalize_rotate_zen4(mut k,kw,pos)?}else{normalize_rotate_policy(mut q,qw,pos,rms_only)?;normalize_rotate_policy(mut k,kw,pos,rms_only)?}
             if (try altra.kv.write(mut state.kv,a.cache_index,pos,k,v)).is_err() { fail LfmError.Shape }
-            let attended = gqa_paged(q,state.kv,a.cache_index,pos+1,32,8,64)?
+            let attended=if zen4_attention{gqa_zen4(q,state.kv,a.cache_index,pos+1)?}else{gqa_paged(q,state.kv,a.cache_index,pos+1,32,8,64)?}
             let o = dispatch_matrix(data, a.output, attended, fast, workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
             for d in 0..2048 { x[d] += o[d] }
         } else {
