@@ -180,3 +180,13 @@ See the [expanded sprint 01](expansion/SPRINT-01.md),
 [02](expansion/SPRINT-02.md), [03](expansion/SPRINT-03.md) and
 [04](expansion/SPRINT-04.md) evidence; expanded requirements are separately
 tracked in [ACCEPTANCE.md](expansion/ACCEPTANCE.md).
+
+
+- Follow-up explicit MoE comparator arithmetic: [actual pinned full model
+  smoke](https://github.com/MitulPM/ALTRA/actions/runs/52915780191) returns
+  both frozen cases exactly (including both warmups) against the official
+  llama.cpp b13368 CPU reference. This resolves the earlier smoke mismatch
+  without altering frozen cases or default arithmetic. The [raw
+  receipt](evidence/sprint-11-moe-comparator-raw.json) is retained. The
+  five measured pairs per case, matched timing, physical GPU and broader
+  matrix requirements remain separate.

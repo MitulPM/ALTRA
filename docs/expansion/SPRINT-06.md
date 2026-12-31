@@ -24,3 +24,15 @@ also pass.
 Integrated source check, 364/364 BLOOD native tests, build and 20/20
 independent harness tests passed. Full-model hosted requalification
 will be separate from this source proof.
+
+
+## Actual full checkpoint smoke result
+
+[Hosted run 52915780191](https://github.com/MitulPM/ALTRA/actions/runs/52915780191)
+passed with the exact full 8,868,428,480-byte official model and pinned
+llama.cpp comparator. Both warmups and both measured cases match:
+BOS [37009,535,835], raw [1,10] → [32692,792,6780]. Previous
+held-out mismatch is resolved in this narrow explicit mode. The
+[raw receipt](../evidence/sprint-11-moe-comparator-raw.json) retains
+the measured boundaries; fresh-process vs resident timing is not
+comparable, and smoke cannot satisfy the five-pair quality gate.

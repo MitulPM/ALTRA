@@ -24,3 +24,19 @@ Integrated Linux source check, 365/365 native tests, native build and 20/20
 independent harness unit tests passed. Ordinary real TinyStories generation
 matches all eight expected tokens and Linux doctor retains observed capacity.
 Foreign OS hosted checks remain pending until their actual results.
+
+## Actual hosted results
+
+- [Linux x64](https://github.com/MitulPM/ALTRA/actions/runs/52916109945) and
+  [Linux ARM64](https://github.com/MitulPM/ALTRA/actions/runs/52916109935)
+  passed.
+- [Windows x64](https://github.com/MitulPM/ALTRA/actions/runs/52916110039)
+  compiled, linked and ran with official BLOOD #905363dd; native total
+  17,174,360,064 bytes, observed available/admission upper bound
+  14,361,083,904 bytes. Not an inference run.
+- [macOS ARM64](https://github.com/MitulPM/ALTRA/actions/runs/52916109920)
+  compiled, linked and independently verified native total 7,516,192,768
+  bytes and available 797,097,984 bytes before test compilation; afterward
+  session tests returned NoCapacity and related admission failure. Exact
+  capacity at allocation unknown. Model generation never ran because the
+  preceding test gate failed. No relaxation of capacity/headroom permitted.

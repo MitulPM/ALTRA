@@ -243,7 +243,7 @@ priv fn unavailable(now:u64)->HardwareProfile {
 /// are not guessed. Observed host RAM remains only an upper bound, never authorization.
 pub fn discover() -> HardwareProfile needs { std.sys.Fs, std.sys.Clock, MemoryIo } {
     let now = std.sys.Clock.now()
-    if std.os.target() is .MacOs{return platform_profile(now)}
+    if std.os.target() is .MacOs || std.os.target() is .Windows{return platform_profile(now)}
     if !std.os.linux(){return unavailable(now)}
     let cpuinfo = read_text_optional("/proc/cpuinfo") ?? ""
     let memory = parse_meminfo(read_text_optional("/proc/meminfo") ?? "")

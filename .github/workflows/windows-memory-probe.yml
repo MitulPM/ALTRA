@@ -1,4 +1,4 @@
-name: Experimental Windows x64 native memory probe
+name: Experimental Windows x64 native CPU qualification
 on:
   push:
     branches: [develop]
@@ -65,4 +65,16 @@ jobs:
           if ($d.status -ne "observed" -or $d.method -ne "windows-physical-commit-virtual" -or $d.total_bytes -le 0 -or $d.available_bytes -lt 0 -or $d.available_bytes -gt $d.total_bytes -or $d.admission_upper_bound_bytes -lt 0 -or $d.admission_upper_bound_bytes -gt $d.available_bytes -or $d.runtime_admitted -ne $false -or $d.reservation_guaranteed -ne $false) {
             throw "Invalid observation"
           }
-# Probe only. No Windows model admission, package, GPU or release is claimed.
+          $model = Join-Path $env:RUNNER_TEMP "stories15M-q8_0.gguf"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o $model
+          if ($LASTEXITCODE -ne 0) { throw "Official model download failed" }
+          $sha = "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+          if ((Get-FileHash $model -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { throw "Model hash mismatch" }
+          & $bin verify-model $model $sha
+          if ($LASTEXITCODE -ne 0) { throw "Native model verification failed" }
+          $tokens = @(& $bin run-ids $model 8 1 9038 2501)
+          if ($LASTEXITCODE -ne 0) { throw "Native model generation failed" }
+          if (($tokens -join ',') -ne '263,931,29892,727,471,263,2217,7826') { throw "Model tokens differ" }
+          & $blood test 'ordinary session refuses workspace beyond physical RAM and recovers' --engine native
+          if ($LASTEXITCODE -ne 0) { throw "Native memory refusal/recovery test failed" }
+# CPU reference qualification only. No full platform matrix, package, GPU or release is claimed.
