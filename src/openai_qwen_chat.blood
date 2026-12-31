@@ -1,8 +1,8 @@
 namespace altra.openai_qwen_chat
 
 pub fn model_id()->str{"qwen25-pinned-q8"}
-pub struct Request {pub messages:Vec<altra.lfmtokenizer.ChatMessage>,pub steps:u64}
-pub enum Error {Malformed,Unknown,Duplicate,ModelRequired,ModelNotFound,InvalidMessages,Limit,Stream,Greedy,Single}
+pub struct Request {pub messages:Vec<altra.lfmtokenizer.ChatMessage>,pub steps:u64,pub stream:bool,pub include_usage:bool}
+pub enum Error {Malformed,Unknown,Duplicate,ModelRequired,ModelNotFound,InvalidMessages,Limit,Stream,StreamOptions,Greedy,Single}
 
 pub fn parse(bytes:[u8])->Request fails {Error}{
     if bytes.len()==0||bytes.len()>altra.local_http.BODY_LIMIT{fail .Malformed}
@@ -12,6 +12,7 @@ pub fn parse(bytes:[u8])->Request fails {Error}{
     if (try std.json.Cursor.kind(doc))!=.Ok(.Object){fail .Malformed}
     let seen=Vec.new<str>();let model=false;let messages:Option<Vec<altra.lfmtokenizer.ChatMessage>>=.None
     let steps:u64=altra.local_http.GENERATION_LIMIT
+    let streaming=false;let usage:Option<bool>=.None
     while true{
         let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{fail .Malformed}
         let .Some(field)=next else{break}
@@ -30,8 +31,16 @@ pub fn parse(bytes:[u8])->Request fails {Error}{
             if value==0||value>altra.local_http.GENERATION_LIMIT{fail .Limit}
             steps=value
         }else if key=="stream"{
-            // Do not turn buffered generation into fake SSE.
-            if (try std.json.Cursor.as_bool(field.value))!=.Ok(false){fail .Stream}
+            let .Ok(v)=try std.json.Cursor.as_bool(field.value) else{fail .Stream}
+            streaming=v
+        }else if key=="stream_options"{
+            let options=field.value
+            if (try std.json.Cursor.kind(options))!=.Ok(.Object){fail .StreamOptions}
+            let .Ok(.Some(f))=try std.json.Cursor.next_field(mut options) else{fail .StreamOptions}
+            if (try std.json.Field.key_str(f))!=.Ok("include_usage"){fail .StreamOptions}
+            let .Ok(v)=try std.json.Cursor.as_bool(f.value) else{fail .StreamOptions}
+            if !((try std.json.Cursor.next_field(mut options)) is .Ok(.None)){fail .StreamOptions}
+            usage=.Some(v)
         }else if key=="temperature"||key=="presence_penalty"||key=="frequency_penalty"{
             if (try std.json.Cursor.as_f64(field.value))!=.Ok(0.0){fail .Greedy}
         }else if key=="top_p"{
@@ -42,7 +51,8 @@ pub fn parse(bytes:[u8])->Request fails {Error}{
     }
     if !model{fail .ModelRequired}
     let .Some(m)=messages else{fail .InvalidMessages}
-    Request{messages:move m,steps:steps}
+    if usage.is_some()&&!streaming{fail .StreamOptions}
+    Request{messages:move m,steps:steps,stream:streaming,include_usage:usage??false}
 }
 pub fn http_error(status:u64)->altra.local_http.Reply{
     if status==404{return altra.openai_subset.error(404,"unsupported_endpoint","This profile supports GET /v1/models and POST /v1/chat/completions.",.None)}
@@ -57,7 +67,8 @@ pub fn request_error(e:Error)->altra.local_http.Reply{
         .ModelNotFound=>altra.openai_subset.error(404,"model_not_found","This service does not serve that model.",.Some("model"))
         .InvalidMessages=>altra.openai_subset.error(400,"invalid_messages","Supply plain system/user/assistant messages; final role must be user.",.Some("messages"))
         .Limit=>altra.openai_subset.error(400,"max_tokens_out_of_range","max_tokens must be an integer from 1 through 16.",.Some("max_tokens"))
-        .Stream=>altra.openai_subset.error(400,"stream_unsupported","Only stream=false is supported; no buffered pseudo-streaming.",.Some("stream"))
+        .Stream=>altra.openai_subset.error(400,"invalid_stream_parameter","stream must be a Boolean.",.Some("stream"))
+        .StreamOptions=>altra.openai_subset.error(400,"invalid_stream_options","Only include_usage Boolean is allowed, with stream=true.",.Some("stream_options"))
         .Greedy=>altra.openai_subset.error(400,"greedy_only","Only temperature=0, top_p=1 and zero penalties are supported.",.None)
         .Single=>altra.openai_subset.error(400,"single_choice_only","Only n=1 is supported.",.Some("n"))
     }
@@ -72,7 +83,7 @@ test "Qwen chat OpenAI strict request/response shape"{
     let good="{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":5,\"stream\":false,\"n\":1,\"temperature\":0}"
     let r=parse(std.bytes.of_str(good))?
     assert r.messages.len()==2&&r.steps==5
-    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"stream\":true}"))) is .Err(.Stream)
+    assert parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"))?.include_usage
     assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"tool\",\"content\":\"Hi\"}]}"))) is .Err(.InvalidMessages)
     assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[]}"))) is .Err(.Unknown)
     let doc=std.json.Cursor.new(std.bytes.of_str(completion("chatcmpl-test",3,"hello",10,2,true).json))

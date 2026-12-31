@@ -27,7 +27,7 @@ def audit():
     assert expected=={("POST","/v1/responses"),("POST","/v1/messages"),("POST","/v1/messages/count_tokens")}
     actual={(m.upper(),p) for p,item in SPEC["paths"].items() for m in resolve(item)}
     assert actual==base|expected and len(actual)==13
-    assert SPEC["x-altra-streaming"] is SPEC["x-altra-stateful"] is False
+    assert SPEC["x-altra-streaming"]=={"chat":True,"responses":False,"messages":False} and SPEC["x-altra-stateful"] is False
     req=SPEC["components"]["schemas"]
     assert conforms({"model":MODEL,"input":"Hi","store":False},req["ResponsesRequest"])
     assert not conforms({"model":MODEL,"input":"Hi","stream":True},req["ResponsesRequest"])

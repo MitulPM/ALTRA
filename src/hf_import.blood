@@ -240,7 +240,7 @@ priv fn find(entries:[Snapshot],name:str)->Option<Snapshot>{for e in entries{if 
 priv fn get_json(dir:str,entries:[Snapshot],name:str)->Vec<u8> needs {std.sys.Fs} fails {Error}{
     let .Some(s)=find(entries,name) else{fail .Manifest};let .Some(raw)=raw_verified(std.path.join(dir,name),s.stat,s.entry.sha,MAX_JSON) else{fail .Identity};raw
 }
-priv fn inspect(dir:str,manifest_path:str,manifest_sha:str,budget:u64)->str needs {std.sys.Fs} fails {Error}{
+priv fn verify_bundle(dir:str,manifest_path:str,manifest_sha:str,budget:u64,template:Option<Template>)->CheckedBundle needs {std.sys.Fs} fails {Error}{
     if budget==0||budget>std.sys.MAX_FILE_LEN||!altra.local_artifact.valid_sha(manifest_sha)||!altra.model_catalog.plain_ancestors(dir)||!altra.model_catalog.plain_ancestors(manifest_path){fail .Path}
     let .Ok(anchor)=try std.sys.Fs.lstat(dir) else{fail .Path};if anchor.kind!=.Dir{fail .Path}
     let .Ok(mstat)=try std.sys.Fs.lstat(manifest_path) else{fail .Path}
@@ -254,28 +254,42 @@ priv fn inspect(dir:str,manifest_path:str,manifest_sha:str,budget:u64)->str need
         for old in snapshots{if st.dev==old.stat.dev&&st.inode==old.stat.inode&&st.inode_hi==old.stat.inode_hi{fail .Identity}}
         total+=st.len;snapshots.push(Snapshot{entry:e.clone(),stat:st})
     }
-    let c=config(get_json(dir,snapshots,"config.json")?)?;let t=tokenizer(get_json(dir,snapshots,"tokenizer.json")?,c)?
-    if find(snapshots,"tokenizer_config.json").is_some(){if !tokenizer_config_ok(get_json(dir,snapshots,"tokenizer_config.json")?){fail .Tokenizer}}
+    let cfg=get_json(dir,snapshots,"config.json")?;let c=config(cfg)?
+    let token_raw=get_json(dir,snapshots,"tokenizer.json")?
+    let t=if template is .Some(a){template_config(cfg,c,a)?;template_tokenizer(token_raw,c,a)?}else{tokenizer(token_raw,c)?}
+    if find(snapshots,"tokenizer_config.json").is_some(){if template.is_some()||!tokenizer_config_ok(get_json(dir,snapshots,"tokenizer_config.json")?){fail .Tokenizer}}
     let ix=index(get_json(dir,snapshots,"model.safetensors.index.json")?,entries)?
     let matched=std.BTreeMap.new<str,bool>();let payload:u64=0;let shards:u64=0
-    let tensor_json="["
+    let bound=Vec.new<BoundTensor>()
     for s in snapshots{
         if shard_file(s.entry.file).is_none(){continue};shards+=1
         let h=shard_info(std.path.join(dir,s.entry.file),s,c)?
         if h.payload_bytes>ix.total-payload||h.tensors.len()>MAX_TENSORS-matched.len(){fail .Index};payload+=h.payload_bytes
         for tensor in h.tensors{
             if matched.contains(tensor.name)||ix.map.get_cloned(tensor.name)!=.Some(s.entry.file.clone()){fail .Index}
-            if matched.len()>0{tensor_json.push(",")};matched.insert(tensor.name.clone(),true)
-            tensor_json.push("{\"name\":${std.json.encode(tensor.name)},\"shard\":${std.json.encode(s.entry.file)},\"dtype\":${std.json.encode(tensor.dtype)},\"absolute_offset\":${h.data_offset+tensor.begin},\"bytes\":${tensor.end-tensor.begin},\"shape\":[")
-            for i in 0..tensor.shape.len(){if i>0{tensor_json.push(",")};tensor_json.push("${tensor.shape[i]}")};tensor_json.push("]}")
-            if tensor_json.len()>MAX_REPORT{fail .Budget}
+            matched.insert(tensor.name.clone(),true)
+            bound.push(BoundTensor{tensor:tensor.clone(),shard:s.entry.file.clone(),absolute:h.data_offset+tensor.begin})
         }
     }
-    tensor_json.push("]")
     if matched.len()!=ix.map.len()||payload!=ix.total{fail .Index}
     for s in snapshots{if !same_path(std.path.join(dir,s.entry.file),s.stat){fail .Changed}}
     if !same_path(dir,anchor)||!same_path(manifest_path,mstat){fail .Changed}
-    let out="{\"schema\":1,\"status\":\"verified-local-import-inventory\",\"manifest_sha256\":\"$manifest_sha\",\"total_artifact_bytes\":$total,\"shard_count\":$shards,\"tensor_count\":${matched.len()},\"payload_bytes\":$payload,\"exact_index_match\":true,\"architecture\":${std.json.encode(c.architecture)},\"model_type\":${std.json.encode(c.family)},\"config\":{\"hidden_size\":${c.hidden},\"layers\":${c.layers},\"heads\":${c.heads},\"kv_heads\":${c.kv_heads},\"head_dim\":${c.head_dim},\"intermediate_size\":${c.intermediate},\"declared_vocab_size\":${c.vocab},\"context\":${c.context}},\"tokenizer\":{\"model_type\":${std.json.encode(t.kind)},\"vocabulary_entries\":${t.vocab},\"added_tokens\":${t.added},\"highest_token_id\":${t.highest},\"merge_count\":${t.merges}},\"artifacts\":["
+    CheckedBundle{config:c,tokens:t,entries:entries,snapshots:snapshots,bound:bound,total:total,payload:payload,shards:shards,anchor:anchor,manifest_stat:mstat}
+}
+priv struct BoundTensor{tensor:altra.safetensors.Tensor,shard:str,absolute:u64}
+priv struct CheckedBundle{config:Config,tokens:Tokens,entries:Vec<Entry>,snapshots:Vec<Snapshot>,bound:Vec<BoundTensor>,total:u64,payload:u64,shards:u64,anchor:std.sys.Stat,manifest_stat:std.sys.Stat}
+priv fn inspect(dir:str,manifest_path:str,manifest_sha:str,budget:u64)->str needs {std.sys.Fs} fails {Error}{
+    let b=verify_bundle(dir,manifest_path,manifest_sha,budget,.None)?
+    let c=b.config;let t=b.tokens;let entries=b.entries;let total=b.total;let payload=b.payload;let shards=b.shards
+    let tensor_json="["
+    for i in 0..b.bound.len(){let row=b.bound[i];let tensor=row.tensor
+        if i>0{tensor_json.push(",")}
+        tensor_json.push("{\"name\":${std.json.encode(tensor.name)},\"shard\":${std.json.encode(row.shard)},\"dtype\":${std.json.encode(tensor.dtype)},\"absolute_offset\":${row.absolute},\"bytes\":${tensor.end-tensor.begin},\"shape\":[")
+        for j in 0..tensor.shape.len(){if j>0{tensor_json.push(",")};tensor_json.push("${tensor.shape[j]}")};tensor_json.push("]}")
+        if tensor_json.len()>MAX_REPORT{fail .Budget}
+    }
+    tensor_json.push("]")
+    let out="{\"schema\":1,\"status\":\"verified-local-import-inventory\",\"manifest_sha256\":\"$manifest_sha\",\"total_artifact_bytes\":$total,\"shard_count\":$shards,\"tensor_count\":${b.bound.len()},\"payload_bytes\":$payload,\"exact_index_match\":true,\"architecture\":${std.json.encode(c.architecture)},\"model_type\":${std.json.encode(c.family)},\"config\":{\"hidden_size\":${c.hidden},\"layers\":${c.layers},\"heads\":${c.heads},\"kv_heads\":${c.kv_heads},\"head_dim\":${c.head_dim},\"intermediate_size\":${c.intermediate},\"declared_vocab_size\":${c.vocab},\"context\":${c.context}},\"tokenizer\":{\"model_type\":${std.json.encode(t.kind)},\"vocabulary_entries\":${t.vocab},\"added_tokens\":${t.added},\"highest_token_id\":${t.highest},\"merge_count\":${t.merges}},\"artifacts\":["
     for i in 0..entries.len(){if i>0{out.push(",")};let e=entries[i];out.push("{\"file\":${std.json.encode(e.file)},\"bytes\":${e.bytes},\"sha256\":\"${e.sha}\"}")}
     out.push("],\"tensors\":$tensor_json,\"known_supplied_tensor_roles_shapes_verified\":true,\"architecture_graph_complete_checked\":false,\"tokenizer_execution_verified\":false,\"gguf_conversion_performed\":false,\"generation_admitted\":false,\"publisher_provenance_verified\":false,\"remote_code_executed\":false,\"network_requests\":false,\"files_modified\":false}\n")
     out

@@ -85,11 +85,11 @@ def call(binary,*args):
     assert p.returncode==0,(p.returncode,p.stderr[:2000])
     return p.stdout
 class Service:
-    def __init__(self,binary,catalog,alias,ttl,mode):
+    def __init__(self,binary,catalog,alias,ttl,mode,expected_sha=None):
         self.key=secrets.token_hex(32)
         self.validated_responses=0
         self.log=tempfile.TemporaryFile()
-        self.child=subprocess.Popen([str(binary),"serve-local-catalog",str(catalog),alias,"0","512",str(ttl),mode],env={**os.environ,"ALTRA_HTTP_TOKEN":self.key},stdout=self.log,stderr=self.log)
+        self.child=subprocess.Popen([str(binary),"serve-local-catalog",str(catalog),alias,"0","512",str(ttl),mode,*([expected_sha] if expected_sha else [])],env={**os.environ,"ALTRA_HTTP_TOKEN":self.key},stdout=self.log,stderr=self.log)
         self.op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline=time.monotonic()+10
         while time.monotonic()<deadline:

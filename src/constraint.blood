@@ -28,11 +28,17 @@ priv fn child(g:Grammar,node:u64,token:u64)->Option<u64>{
     .None
 }
 pub fn compile(alternatives:[Vec<u64>],vocab:u64,eos:u64)->Grammar fails {Error}{
-    if alternatives.len()==0||alternatives.len()>MAX_ALTERNATIVES||vocab==0||vocab>MAX_VOCAB||eos>=vocab{fail .Shape}
+    compile_bounded(alternatives,vocab,eos,MAX_ALTERNATIVES,MAX_TOKENS)?
+}
+pub fn compile_structured(alternatives:[Vec<u64>],vocab:u64,eos:u64)->Grammar fails {Error}{
+    compile_bounded(alternatives,vocab,eos,altra.structured_grammar.MAX_ALTERNATIVES,altra.structured_grammar.MAX_BYTES)?
+}
+priv fn compile_bounded(alternatives:[Vec<u64>],vocab:u64,eos:u64,maximum:u64,depth:u64)->Grammar fails {Error}{
+    if alternatives.len()==0||alternatives.len()>maximum||vocab==0||vocab>MAX_VOCAB||eos>=vocab{fail .Shape}
     let nodes=Vec.new<Node>();nodes.push(empty_node())
     let g=Grammar{nodes:move nodes,vocabulary:vocab,eos:eos,max_depth:0}
     for seq in alternatives{
-        if seq.len()==0||seq.len()>MAX_TOKENS{fail Error.Shape}
+        if seq.len()==0||seq.len()>depth{fail Error.Shape}
         g.max_depth=std.num.max(g.max_depth,seq.len())
         let at:u64=0
         for id in seq {
@@ -60,6 +66,14 @@ pub fn legal(g:Grammar,c:Cursor,token:u64)->bool{
     if c.node>=g.nodes.len()||complete(g,c)||token>=g.vocabulary{return false}
     if token==g.eos{return terminal(g,c)}
     child(g,c.node,token).is_some()
+}
+pub fn legal_ids(g:Grammar,c:Cursor)->Vec<u64>{
+    let result=Vec.new<u64>()
+    if c.node>=g.nodes.len()||complete(g,c){return result}
+    if terminal(g,c){result.push(g.eos)}
+    for edge in g.nodes[c.node].edges{result.push(edge.token)}
+    result.sort_by {a,b=>a.cmp(b)}
+    result
 }
 // Mask without fabricating +/-infinite logits: choose the maximum over only
 // legal IDs, while validating the ENTIRE original vocabulary is finite.

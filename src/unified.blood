@@ -234,9 +234,23 @@ pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock
 }
 pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error} {
+    // Repeat the ordinary parser invariant before graph/model admission.
+    // The final output slot remains conservatively reserved; never trim
+    // supplied IDs or shift/reset context to make an invalid request fit.
+    if config.context==0||config.steps==0||config.ids.len()==0||config.ids.len()>config.context||config.steps>config.context-config.ids.len(){return 2}
     let emitted=Vec.new<u64>()
     let ended=false
     let .Some(h)=read_header(config.model) else{return 2}
+    // Reject changed/unsupported executable metadata (including any RoPE
+    // scaling not implemented by the exact graph) before weights are mapped.
+    if h.family==.Tiny{
+        let valid:Option<()>=try altra.reference.validate_sampling_header(h.bytes,h.model)
+        if valid.is_none(){return 2}
+    }
+    if h.family==.Dense{
+        let valid:Option<()>=try altra.lfm.validate_sampling_header(h.bytes,h.model)
+        if valid.is_none(){return 2}
+    }
     if h.family==.LlamaExperimental||h.family==.Qwen2Experimental||h.family==.Qwen3Experimental {
         if config.workers!=1||config.mode==.Fused{return 2}
         let raw=Vec.with_capacity<str>(config.ids.len())

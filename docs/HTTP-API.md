@@ -229,7 +229,7 @@ IDs, decode and both plain template variants, explicit BOS and special
 decode, exact SHA/size and stale-source refusal, generation refusal,
 and process mappings observed on Linux. No model downloads or publication.
 
-## Explicit Qwen2.5 plain synchronous OpenAI chat profile
+## Explicit Qwen2.5 plain OpenAI chat profile (synchronous and live SSE)
 
 For the exact official Qwen2.5-0.5B-Instruct Q8_0 GGUF (SHA256
 `ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e`)
@@ -274,15 +274,34 @@ stop on actual admitted EOG or length on actual token limit, and usage
 computed from the rendered input and actual emitted IDs (including EOG).
 Generated unsupported control tokens or incomplete UTF-8 cause complete
 structured refusal rather than silently dropping characters or guessing.
-No SSE: **stream=true is refused**, not buffered or replayed. There is
-no cross-request state, tool execution, Anthropic, Responses, audio/image,
-parallel inference, remote fallback, or generic OpenAI compatibility.
-Synchronous graph execution has boundary deadline checks, not an
-independently qualified per-token socket-disconnect cancellation path.
-See `/altra/v1/capabilities` for explicit profile flags.
+`stream:true` enables genuine incremental Chat Completions SSE.
+The same native graph prefills once, samples a token and emits any
+complete UTF-8 prefix before the next actual graph step; incomplete
+UTF-8 bytes are retained briefly, never guessed or replayed. Frames
+are `chat.completion.chunk` with one consistent random ID and timestamp:
+assistant role first, content deltas, final empty delta with actual
+stop/length reason. Optional `stream_options:{"include_usage":true}`
+adds usage:null on ordinary chunks, then a separate empty-choices
+chunk with actual input/generated/total token counts. Final
+`data: [DONE]` appears only after successful completion. Failed writes,
+peer disconnect, stale identity, unsupported control/invalid bytes or
+deadline failures terminate without successful DONE; after headers, a
+structured error frame is sent if the connection still accepts writes.
+Cancellation is bounded at token/graph-step boundaries, not mid-kernel.
+
+There is no cross-request state, tool execution, Anthropic, Responses,
+audio/image, parallel inference, remote fallback, or generic OpenAI
+compatibility; ordinary raw native routes still have no SSE. Synchronous
+graph execution retains its boundary deadline checks. See
+`/altra/v1/capabilities` for explicit profile flags, and official
+[Chat chunk fields](https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/chat/chat_completion_chunk.py)
+and [stream usage option](https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/chat/chat_completion_stream_options_param.py)
+for the wire contract.
 
 ```sh
 python3 tests/verify_qwen_chat_http.py --altra /local/altra \
+  --qwen /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf
+python3 tests/verify_qwen_chat_sse.py --altra /local/altra \
   --qwen /models/Qwen2.5-0.5B-Instruct-Q8_0.gguf
 ```
 
@@ -290,7 +309,7 @@ python3 tests/verify_qwen_chat_http.py --altra /local/altra \
 
 `serve qwen-api <exact Qwen2.5 Q8_0 GGUF> <port> <connections>` (equivalent
 `serve-local-qwen-api`) is the explicitly opt-in 13-route profile.
-It includes the existing synchronous chat and native token/raw operations,
+It includes the existing synchronous/live-SSE chat and native token/raw operations,
 plus `POST /v1/responses`, `POST /v1/messages` and
 `POST /v1/messages/count_tokens`. Use the separate offline
 [OpenAPI contract](openapi-qwen-api-v1.json). The fixed, chat-only,
@@ -301,10 +320,12 @@ OpenAI/Anthropic features, model behavior, or a vendor-hosted product.
 The exact admitted resident Qwen2.5 model is still `qwen25-pinned-q8`;
 no alternate model or backend can be selected. No downloads, remote
 requests, model fallback, stored conversation, tool execution, media,
-SSE, reasoning, or implicit background work. Unsupported fields and
-duplicate parameters are rejected, including `previous_response_id`,
-`conversation`, `thread`, `tools`, and `stream:true`. No replayed
-buffered tokens are called streaming.
+reasoning, or implicit background work. Responses and Messages themselves
+remain synchronous: unsupported fields and duplicate parameters are
+rejected, including `previous_response_id`, `conversation`, `thread`,
+`tools`, and `stream:true` on those protocols. Their distinct event
+sequencing remains unimplemented. Chat SSE inherits the verified
+separate chat path; no buffered tokens are called streaming.
 
 Responses accepts a single input string or typed message items with
 plain string or text content blocks (`input_text`, and `output_text`

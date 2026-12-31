@@ -23,8 +23,8 @@ def conforms(data,schema):
 
 def audit():
     assert fixed.audit()==10
-    assert SPEC["openapi"]=="3.1.0" and SPEC["info"]["version"]=="1.0.0"
-    assert SPEC["security"]==[{"localBearer":[]}] and SPEC["x-altra-streaming"] is False
+    assert SPEC["openapi"]=="3.1.0" and SPEC["info"]["version"]=="1.1.0"
+    assert SPEC["security"]==[{"localBearer":[]}] and SPEC["x-altra-streaming"] is True
     src=(ROOT/"src/local_http.blood").read_text()
     base=set(re.findall(r'"(GET|POST) (/[\w/-]+) HTTP/1\.1"=>\.Some',src))
     extension=re.findall(r'if qwen_chat&&lines\[0\]=="(GET|POST) (/[\w/-]+) HTTP/1\.1"\{\.Some\(\.OpenAIChatCompletions\)\}',src)
@@ -35,7 +35,7 @@ def audit():
     schema=SPEC["components"]["schemas"]["ChatRequest"]
     good={"model":MODEL,"messages":[{"role":"user","content":"Hi"}]}
     assert conforms(good,schema)
-    for bad in [dict(good,stream=True),dict(good,tools=[]),dict(good,n=2),dict(good,temperature=.1),dict(good,max_tokens=17),dict(good,messages=[{"role":"tool","content":"x"}])]:
+    for bad in [dict(good,stream=1),dict(good,tools=[]),dict(good,n=2),dict(good,temperature=.1),dict(good,max_tokens=17),dict(good,messages=[{"role":"tool","content":"x"}])]:
         assert not conforms(bad,schema)
     try:import jsonschema
     except ImportError:pass
@@ -92,7 +92,7 @@ def check(binary,model):
         assert match and env["ALTRA_HTTP_TOKEN"] not in line,(line,proc.poll())
         port=int(match.group(1))
         assert request("/health")["status"]=="ready"
-        caps=request("/altra/v1/capabilities");assert caps["openai_chat_completions_subset"] and not caps["openai_chat_completions_streaming_subset"]
+        caps=request("/altra/v1/capabilities");assert caps["openai_chat_completions_subset"] and caps["openai_chat_completions_streaming_subset"]
         assert request("/altra/v1/models")["models"][0]["sha256"]==SHA
         assert request("/v1/models")["data"][0]["id"]==MODEL
         native=request("/altra/v1/generate","POST",{"input_ids":[9707],"max_tokens":1})
@@ -118,7 +118,7 @@ def check(binary,model):
         fail(good,"invalid_api_key",401,False)
         fail(good,"forbidden_origin",403,headers={"Origin":"https://invalid.example"})
         fail(dict(good,model="not-loaded"),"model_not_found",404)
-        fail(dict(good,stream=True),"stream_unsupported")
+        fail(dict(good,stream=1),"invalid_stream_parameter")
         fail(dict(good,temperature=.7),"greedy_only")
         fail(dict(good,n=2),"single_choice_only")
         fail(dict(good,max_tokens=17),"max_tokens_out_of_range")
@@ -137,7 +137,7 @@ def check(binary,model):
         assert proc.returncode==0 and out==b"" and env["ALTRA_HTTP_TOKEN"].encode() not in err
         return {"schema":1,"requests":count,"exact_profile_routes":audit(),"model_sha256":SHA,
                 "binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),"actual_cli_parity":proof,
-                "auth_and_refusal":True,"native_raw_and_token_routes_retained":True,"request_ids_unique":True,"streaming_refused":True,"no_fallback":True,"profile":"serve-local-qwen-chat"}
+                "auth_and_refusal":True,"native_raw_and_token_routes_retained":True,"request_ids_unique":True,"invalid_stream_parameter_refused":True,"no_fallback":True,"profile":"serve-local-qwen-chat"}
     finally:
         if proc.poll() is None:proc.kill();proc.wait()
 if __name__=="__main__":

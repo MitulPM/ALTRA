@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "ALTRA exact Qwen2.5 synchronous chat profile",
-    "version": "1.0.0",
-    "description": "Opt-in serve-local-qwen-chat only; native fixed routes referenced from the unchanged offline contract; no SSE or general OpenAI capability claim."
+    "title": "ALTRA exact Qwen2.5 plain chat profile",
+    "version": "1.1.0",
+    "description": "Opt-in serve-local-qwen-chat only. Native fixed routes referenced from unchanged offline contract. Plain synchronous and genuine token-boundary Chat SSE subset, no universal OpenAI compatibility."
   },
   "servers": [
     {
@@ -201,6 +201,23 @@
                 "schema": {
                   "$ref": "#/components/schemas/ChatCompletion"
                 }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "Live SSE: role first, complete UTF-8 content deltas, finish reason, optional final usage, [DONE] only success. Structured error and close on post-header failure."
+                },
+                "x-altra-frame-schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ChatChunk"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OpenAIError"
+                    }
+                  ]
+                },
+                "x-altra-terminal": "data: [DONE] only after successful generation"
               }
             }
           },
@@ -590,7 +607,7 @@
             "const": true
           },
           "openai_chat_completions_streaming_subset": {
-            "const": false
+            "const": true
           },
           "openai_chat_default_temperature": {
             "const": 0
@@ -665,7 +682,7 @@
             "default": 16
           },
           "stream": {
-            "const": false,
+            "type": "boolean",
             "default": false
           },
           "n": {
@@ -683,6 +700,19 @@
           },
           "presence_penalty": {
             "const": 0
+          },
+          "stream_options": {
+            "type": "object",
+            "properties": {
+              "include_usage": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "include_usage"
+            ],
+            "additionalProperties": false,
+            "description": "Only with stream=true. Additional empty-choices usage chunk before successful [DONE]."
           }
         },
         "required": [
@@ -785,10 +815,274 @@
           "usage"
         ],
         "additionalProperties": false
+      },
+      "ChatChunk": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^chatcmpl-altra-[0-9a-f]{32}$"
+              },
+              "object": {
+                "const": "chat.completion.chunk"
+              },
+              "created": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "model": {
+                "const": "qwen25-pinned-q8"
+              },
+              "choices": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "index": {
+                      "const": 0
+                    },
+                    "delta": {
+                      "type": "object",
+                      "properties": {
+                        "role": {
+                          "const": "assistant"
+                        }
+                      },
+                      "required": [
+                        "role"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "finish_reason": {
+                      "const": null
+                    },
+                    "logprobs": {
+                      "const": null
+                    }
+                  },
+                  "required": [
+                    "index",
+                    "delta",
+                    "finish_reason",
+                    "logprobs"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 1
+              },
+              "usage": {
+                "const": null
+              }
+            },
+            "required": [
+              "id",
+              "object",
+              "created",
+              "model",
+              "choices"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^chatcmpl-altra-[0-9a-f]{32}$"
+              },
+              "object": {
+                "const": "chat.completion.chunk"
+              },
+              "created": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "model": {
+                "const": "qwen25-pinned-q8"
+              },
+              "choices": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "index": {
+                      "const": 0
+                    },
+                    "delta": {
+                      "type": "object",
+                      "properties": {
+                        "content": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "content"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "finish_reason": {
+                      "const": null
+                    },
+                    "logprobs": {
+                      "const": null
+                    }
+                  },
+                  "required": [
+                    "index",
+                    "delta",
+                    "finish_reason",
+                    "logprobs"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 1
+              },
+              "usage": {
+                "const": null
+              }
+            },
+            "required": [
+              "id",
+              "object",
+              "created",
+              "model",
+              "choices"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^chatcmpl-altra-[0-9a-f]{32}$"
+              },
+              "object": {
+                "const": "chat.completion.chunk"
+              },
+              "created": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "model": {
+                "const": "qwen25-pinned-q8"
+              },
+              "choices": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "index": {
+                      "const": 0
+                    },
+                    "delta": {
+                      "type": "object",
+                      "properties": {},
+                      "required": [],
+                      "additionalProperties": false
+                    },
+                    "finish_reason": {
+                      "enum": [
+                        "stop",
+                        "length"
+                      ]
+                    },
+                    "logprobs": {
+                      "const": null
+                    }
+                  },
+                  "required": [
+                    "index",
+                    "delta",
+                    "finish_reason",
+                    "logprobs"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 1
+              },
+              "usage": {
+                "const": null
+              }
+            },
+            "required": [
+              "id",
+              "object",
+              "created",
+              "model",
+              "choices"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^chatcmpl-altra-[0-9a-f]{32}$"
+              },
+              "object": {
+                "const": "chat.completion.chunk"
+              },
+              "created": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "model": {
+                "const": "qwen25-pinned-q8"
+              },
+              "choices": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 0
+              },
+              "usage": {
+                "type": "object",
+                "properties": {
+                  "prompt_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64
+                  },
+                  "completion_tokens": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "total_tokens": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "maximum": 80
+                  }
+                },
+                "required": [
+                  "prompt_tokens",
+                  "completion_tokens",
+                  "total_tokens"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "id",
+              "object",
+              "created",
+              "model",
+              "choices",
+              "usage"
+            ],
+            "additionalProperties": false
+          }
+        ]
       }
     }
   },
   "x-altra-profile": "serve-local-qwen-chat",
   "x-altra-official-model-sha256": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e",
-  "x-altra-streaming": false
+  "x-altra-streaming": true
 }

@@ -188,6 +188,12 @@ altra serve catalog /private/catalog local 0 250 60000 lazy
 altra ps PORT
 altra load PORT
 altra unload PORT
+altra pause PORT
+altra resume PORT
+altra cache-clear PORT
+altra restart-plan PORT 1500
+altra drain PORT
+altra stop PORT
 ```
 
 Chat requires the explicitly selected qualified family and exact role/template
@@ -200,6 +206,11 @@ service; they require an explicit loopback port and environment-held
 current transition rather than falsely declaring completed residency; poll
 `ps` for final state. No implicit daemon discovery, process enumeration,
 remote URL or cross-model load. Responses are size- and deadline-bounded.
+The same authenticated transport supports pause/resume, drain/stop and
+cache-clear. Stop refuses while undrained. Restart-plan is read-only and
+reports whether an explicit drained restart is needed for the proposed idle
+TTL; it does not change a saved profile, launch a process, or cancel work.
+See [operating the catalog service](expansion/CATALOG-RESIDENT-LIFECYCLE.md).
 
 `convert split` and `convert merge` expose the supported GGUF shard
 transformations only (no generic HF/safetensors conversion).
@@ -209,12 +220,12 @@ path with explicit supported encoding code, selected tensors and
 `inspect`, `generate`, `detokenize` and `version` contracts are unchanged.
 
 `serve qwen-chat <exact Qwen2.5 GGUF> <port> <connections>` explicitly enables
-the resident plain synchronous Chat Completions profile with mandatory local
-bearer and no SSE. `serve-local-qwen-chat` is the equivalent verb. Existing
+the resident plain synchronous and live Chat SSE Completions profile with
+mandatory local bearer, role/content/finish and opt-in usage. `serve-local-qwen-chat` is the equivalent verb. Existing
 `serve qwen` remains native raw generation and tokenizer/template only.
 
 `serve qwen-api <exact Qwen2.5 GGUF> <port> <connections>` or
-`serve-local-qwen-api` enables the separate synchronous plain chat,
-Responses, Messages and Count Tokens wire subsets. State, SSE, tools,
+`serve-local-qwen-api` enables plain sync/live-SSE chat, plus synchronous Responses, Messages
+and Count Tokens subsets. State, Responses/Messages SSE, tools,
 media and vendor fallback are not implemented. Other serve profiles
 retain their prior exact route inventory.

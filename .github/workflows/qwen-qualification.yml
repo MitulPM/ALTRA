@@ -22,6 +22,9 @@ on:
       - src/qwen_wire.blood
       - tests/verify_qwen_wire_api.py
       - tests/verify_qwen_chat_http.py
+      - tests/verify_qwen_chat_sse.py
+      - tests/verify_context_budget.py
+      - src/context_budget.blood
       - src/http_lifecycle.blood
       - src/http_router.blood
       - src/http_queue.blood
@@ -112,6 +115,7 @@ jobs:
           python3 tests/verify_openapi_contract.py --altra "$bin" --qwen "$model"
           python3 tests/verify_qwen_chat_http.py --altra "$bin" --qwen "$model"
           python3 tests/verify_qwen_wire_api.py --altra "$bin" --qwen "$model"
+          python3 tests/verify_qwen_chat_sse.py --altra "$bin" --qwen "$model"
           python3 tests/verify_qwen_resident.py --altra "$bin" --model "$model" --wrong-model "$RUNNER_TEMP/llama.tar.gz"
           python3 tests/verify_generate_input.py --altra "$bin" --qwen "$model"
           python3 tests/verify_prompt_inspection.py --altra "$bin" --qwen "$model" --generate-real
@@ -120,6 +124,7 @@ jobs:
             'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$tiny"
           echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $tiny" | sha256sum -c -
           python3 tests/verify_catalog_discovery.py "$bin" "$tiny" "$model"
+          python3 tests/verify_context_budget.py "$bin" --tiny "$tiny" --qwen "$model"
           python3 tests/verify_catalog_lifecycle.py "$bin" "$tiny" "$model"
           python3 tests/verify_catalog_drain.py "$bin" "$tiny" "$model"
           python3 tests/verify_catalog_admin.py "$bin" "$tiny" "$model"

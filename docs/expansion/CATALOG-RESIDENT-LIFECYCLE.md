@@ -77,3 +77,22 @@ inference, dynamic multi-model routing or broad model coverage.
 
 For the additive drain/stop routes and optional exact restart SHA, see [catalog graceful drain](CATALOG-GRACEFUL-DRAIN.md) and the version 1.3.0 [OpenAPI contract](../openapi-catalog-v1.json).
 For owner pause/resume and explicit zero-cache semantics, see [catalog admin controls](CATALOG-ADMIN-CONTROLS.md).
+
+
+## Ordinary operator commands and safe configuration restart
+
+The native loopback client accepts `ps`, `load`, `unload`, `pause`, `resume`,
+`drain`, `stop`, and `cache-clear`, using the same explicit bearer as the
+catalog service. Read-only `altra restart-plan PORT NEW_IDLE_TTL_MS` emits the
+current state, pinned model alias/digest, current and proposed TTL and whether
+restart is required. A plan never changes the process or saved profile.
+
+For an actual TTL change, an operator explicitly drains, waits for `drained`,
+stops the old process, then launches the same catalog and alias with the
+previous trusted SHA and the new TTL. Check readiness and exact identity before
+dispatching again. Drain lets current generation complete; stop cannot force
+an active service to exit. No hidden restart, credential persistence, automatic
+process supervision or remote administration. The prior CLI aliases remain
+compatible. The new listener may choose an ephemeral port; callers must use the
+newly observed endpoint. Other profile/settings changes are not silently
+translated to running-server configuration.

@@ -1,7 +1,7 @@
 namespace altra.http_cli
 // Direct native bounded loopback client. No shell/curl, external host,
 // token arguments, automatic server creation, or model replacement.
-priv fn lifecycle_response(raw:[u8])->Option<str>{
+priv fn lifecycle_response(raw:[u8],command:str)->Option<str>{
     if raw.len()==0||raw.len()>65536{return .None}
     let sep:u64=0
     if raw.len()<4{return .None}
@@ -26,25 +26,34 @@ priv fn lifecycle_response(raw:[u8])->Option<str>{
     if !media||n==0||raw.len()-sep-4!=n{return .None}
     let body=raw[sep+4..raw.len()]
     let .Ok(obj)=try std.json.Value.parse_bytes(body) else{return .None}
+    if command=="cache-clear"{
+        let .Ok(result)=try obj.get("result") else{return .None}
+        if result.as_str()!=.Some("no-persistent-cache"){return .None}
+        let .Ok(entries)=try obj.get("cleared_entries") else{return .None}
+        let .Ok(bytes)=try obj.get("cleared_bytes") else{return .None}
+        if entries.as_u64()!=.Some(0)||bytes.as_u64()!=.Some(0){return .None}
+        let .Ok(s)=try std.bytes.to_str(body) else{return .None}
+        return .Some(s)
+    }
     let .Ok(st)=try obj.get("status") else{return .None}
     let .Some(state)=st.as_str() else{return .None}
-    if state!="ready"&&state!="unloaded"&&state!="loading"&&state!="unloading"&&state!="faulted"&&state!="draining"&&state!="drained"&&state!="stopping"{return .None}
+    if state!="ready"&&state!="unloaded"&&state!="loading"&&state!="unloading"&&state!="faulted"&&state!="draining"&&state!="drained"&&state!="stopping"&&state!="paused"&&state!="paused-unloaded"{return .None}
     let .Ok(digest)=try obj.get("expected_model_sha256") else{return .None}
     let .Some(sha)=digest.as_str() else{return .None}
     if !altra.local_artifact.valid_sha(sha){return .None}
     let .Ok(s)=try std.bytes.to_str(body) else{return .None}
     .Some(s)
 }
-pub fn lifecycle_client(k:str,raw_port:str)->u8
+pub fn lifecycle_client(k:str,raw_port:str,requested_ttl:Option<u64>)->u8
     needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Stdio}
     fails {std.sys.IoError}{
     let .Some(port):Option<u64>=try std.num.parse_u64(raw_port) else{return 2}
     if port==0||port>65535{return 2}
     let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2}
     if !altra.local_http.valid_token(secret){return 2}
-    let method=if k=="ps"{"GET"}else{"POST"}
-    let path=match k{"ps"=>"status","load"=>"load","unload"=>"unload",_=>return 2}
-    let framing=if k=="ps"{"\r\n"}else{"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"}
+    let method=if k=="ps"||k=="restart-plan"{"GET"}else{"POST"}
+    let path=match k{"ps"=>"status","restart-plan"=>"status","load"=>"load","unload"=>"unload","pause"=>"pause","resume"=>"resume","drain"=>"drain","stop"=>"stop","cache-clear"=>"cache-clear",_=>return 2}
+    let framing=if method=="GET"{"\r\n"}else{"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"}
     let tx=std.bytes.Bytes.new()
     tx.push_str("${method} /altra/v1/lifecycle/${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${secret}\r\nConnection: close\r\n${framing}")
     std.sys.Process.ignore_sigpipe()
@@ -71,7 +80,23 @@ pub fn lifecycle_client(k:str,raw_port:str)->u8
         if !until(mut rp,read_deadline,false)?{return 2}
         let n=std.sys.Net.recv_upto(fd,mut rx,std.num.min(4096,65536-rx.len()))?
         if n==0{
-            let .Some(body)=lifecycle_response(rx.view_of()) else{return 2}
+            let .Some(body)=lifecycle_response(rx.view_of(),k) else{return 2}
+            if k=="restart-plan"{
+                let .Some(next)=requested_ttl else{return 2}
+                let .Ok(obj)=try std.json.Value.parse_bytes(std.bytes.of_str(body)) else{return 2}
+                let .Ok(ttl)=try obj.get("idle_ttl_ms") else{return 2}
+                let .Some(old)=ttl.as_u64() else{return 2}
+                let .Ok(alias)=try obj.get("catalog_alias") else{return 2}
+                let .Some(name)=alias.as_str() else{return 2}
+                if !altra.model_catalog.valid_alias(name){return 2}
+                let .Ok(d)=try obj.get("expected_model_sha256") else{return 2}
+                let .Some(sha)=d.as_str() else{return 2}
+                let .Ok(state)=try obj.get("status") else{return 2}
+                let .Some(phase)=state.as_str() else{return 2}
+                let action=if old==next{"none"}else{"drain-wait-stop-restart"}
+                std.sys.Stdio.write_out("{\"schema\":1,\"read_only\":true,\"current_state\":${std.json.encode(phase)},\"catalog_alias\":${std.json.encode(name)},\"expected_model_sha256\":${std.json.encode(sha)},\"current_idle_ttl_ms\":$old,\"requested_idle_ttl_ms\":$next,\"restart_required\":${old!=next},\"action\":${std.json.encode(action)},\"force_cancel\":false,\"configuration_mutated\":false}\n")?
+                return 0
+            }
             std.sys.Stdio.write_out("${body}\n")?
             return 0
         }

@@ -16,11 +16,34 @@ priv fn emit_ids(ids:[u64],ended_eos:bool) needs {std.sys.Stdio} fails {std.sys.
     body.push("],\"finish_reason\":\"${if ended_eos{"terminal_eos"}else{"terminal_leaf"}}\"}\n")
     std.sys.Stdio.write_out(body)?
 }
-priv fn run_tiny(path:str,g:altra.constraint.Grammar,prompt:[u64],literals:[str],options:[Vec<u64>])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
+priv fn stream_choice(choices:[u64],logits:[f32],id:u64,index:u64,bytes:[u8],eos:bool)
+    needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let out="{\"type\":\"${if eos{"terminal_eos"}else{"token"}}\",\"index\":$index,\"id\":$id,\"visible_hex\":\"${std.enc.hex_str(bytes)}\",\"legal_logits\":["
+    for i in 0..choices.len(){if i>0{out.push(",")};let t=choices[i];out.push("{\"id\":$t,\"logit\":${logits[t]}}")}
+    out.push("]}\n");std.sys.Stdio.write_out(out)?
+}
+priv fn stop_code(w:std.sys.SignalWatcher,start:u64,phase:str,committed:u64,streaming:bool)->Option<u8>
+    needs {std.sys.Signals,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError}{
+    if altra.cancel.inspect(w,start,120000000000)? is .Some(stop){
+        if streaming{std.sys.Stdio.eprintln("ALTRA constrained stream incomplete; discard partial output")}
+        if !streaming&&stop==.Deadline{return .Some(2)}
+        return .Some(altra.cancel.cancelled(stop,phase,committed))
+    }
+    .None
+}
+priv fn run_tiny(path:str,g:altra.constraint.Grammar,prompt:[u64],literals:[str],options:[Vec<u64>],streaming:bool,expected_sha:Option<str>)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError}{
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watch)}
+    let start=std.sys.Clock.now()
     let map=altra.session.open(path,64*1024*1024,32*1024*1024)?
     defer{let cleanup:Option<()>=try altra.session.close(move map);if cleanup.is_none(){std.sys.Stdio.eprintln("Mapping cleanup failed.")}}
+    if expected_sha is .Some(sha){
+        let .Some(actual)=altra.session.digest(map) else{return 2}
+        if std.enc.hex_str(actual)!=sha{std.sys.Stdio.eprintln("Constrained model digest mismatch.");return 2}
+    }
+    if stop_code(watch,start,"loading",0,streaming)? is .Some(code){return code}
     let bytes=altra.session.view_of(map)
     let .Ok(h)=altra.gguf.inspect(bytes) else{return 2}
     altra.reference.validate_model(bytes,h)?
@@ -38,31 +61,52 @@ priv fn run_tiny(path:str,g:altra.constraint.Grammar,prompt:[u64],literals:[str]
     }else{.None}
     let s=altra.reference.state_new()
     let logits=Vec.new<f32>()
-    let deadline=std.perf.now_ns()+120000000000
+    if streaming{
+        let .Some(sha)=expected_sha else{return 2}
+        std.sys.Stdio.write_out("{\"type\":\"config\",\"schema\":1,\"grammar\":\"finite-json-schema-trie\",\"alternatives\":${literals.len()},\"max_content_tokens\":${altra.constraint.max_depth(g)},\"model_sha256\":\"$sha\",\"selection\":\"masked-native-logit-argmax\"}\n")?
+    }
     for id in prompt{
-        if std.perf.now_ns()>=deadline{return 2}
+        if stop_code(watch,start,"prefill",0,streaming)? is .Some(code){return code}
         logits=altra.reference.step_mode(bytes,h,mut s,id,.F32Scalar)?
     }
     let c=altra.constraint.start()
     let ids=Vec.with_capacity<u64>(altra.constraint.max_depth(g))
     let ended=false
     while !altra.constraint.complete(g,c){
-        if std.perf.now_ns()>=deadline||ids.len()>altra.constraint.max_depth(g){return 2}
+        if stop_code(watch,start,"decode",ids.len(),streaming)? is .Some(code){return code}
+        if ids.len()>altra.constraint.max_depth(g){return 2}
         let .Ok(id)=try altra.constraint.choose(g,c,logits) else{return 2}
-        if (try altra.constraint.advance(g,mut c,id)).is_err(){return 2}
+        if streaming{
+            let .Some(v)=vocab else{return 2}
+            let piece=if id==2{Vec.new<u8>()}else{let b=altra.tokenizer.decode(v,[id])?;b.view_of().to_vec()}
+            // Every streamed token is a verified byte fallback for an exact
+            // legal trie edge, or explicit terminal EOS. Model identity is
+            // checked before emitting any committed prefix fragment.
+            if id!=2&&(piece.len()!=1||id!=piece[0].to_u64()+3){return 2}
+            if !altra.constraint.legal(g,c,id)||!altra.session.unchanged(map){return 2}
+            if stop_code(watch,start,"decode",ids.len(),streaming)? is .Some(code){return code}
+            let choices=altra.constraint.legal_ids(g,c)
+            if (try altra.constraint.advance(g,mut c,id)).is_err(){return 2}
+            stream_choice(choices,logits,id,ids.len(),piece,id==2)?
+        }else if (try altra.constraint.advance(g,mut c,id)).is_err(){return 2}
         if id==2{ended=true;break}
         ids.push(id)
         if !altra.constraint.complete(g,c){logits=altra.reference.step_mode(bytes,h,mut s,id,.F32Scalar)?}
     }
-    // No partial output is published on inference/grammar/deadline failure.
-    if std.perf.now_ns()>=deadline||!altra.constraint.validates(g,ids)||!altra.session.unchanged(map){return 2}
+    // Buffered legacy routes still publish no partial output. Stream consumers
+    // must discard on nonzero exit or absent validated terminal receipt.
+    if stop_code(watch,start,"decode",ids.len(),streaming)? is .Some(code){return code}
+    if !altra.constraint.validates(g,ids)||!altra.session.unchanged(map){return 2}
     if vocab is .Some(v){
         let decoded=altra.tokenizer.decode(v,ids)?
         let valid=false
         for literal in literals{if decoded.view_of()==std.bytes.of_str(literal){valid=true}}
         if !valid{return 2}
-        std.sys.Stdio.write_out(decoded.view_of())?
-        std.sys.Stdio.write_out("\n")?
+        if streaming{
+            let cursor=std.json.Cursor.new(decoded.view_of())
+            if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.Some(_)))||!((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None)){return 2}
+            std.sys.Stdio.write_out("{\"type\":\"finish\",\"reason\":\"${if ended{"terminal_eos"}else{"terminal_leaf"}}\",\"generated_tokens\":${ids.len()},\"schema_validated\":true,\"content_sha256\":\"${std.enc.hex_str(std.crypto.sha256(decoded.view_of()))}\"}\n")?
+        }else{std.sys.Stdio.write_out(decoded.view_of())?;std.sys.Stdio.write_out("\n")?}
     }else{emit_ids(ids,ended)?}
     0
 }
@@ -97,7 +141,7 @@ priv fn run_lfm(path:str,g:altra.constraint.Grammar,prompt:[u64])->u8
     0
 }
 pub fn raw(kind:str,path:str,grammar_json:str,raw_ids:[str])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.lfm.LfmError}{
     if kind!="tiny"&&kind!="lfm"{return 2}
     let vocab:u64=if kind=="tiny"{32000}else{128000}
@@ -106,27 +150,42 @@ pub fn raw(kind:str,path:str,grammar_json:str,raw_ids:[str])->u8
     let .Some(options)=altra.constraint.parse_ids(std.bytes.of_str(grammar_json)) else{return 2}
     let .Ok(g)=try altra.constraint.compile(options,vocab,eos) else{return 2}
     if prompt.len()+altra.constraint.max_depth(g)>128{return 2}
-    if kind=="tiny"{return run_tiny(path,g,prompt,[],options)?}
+    if kind=="tiny"{return run_tiny(path,g,prompt,[],options,false,.None)?}
     run_lfm(path,g,prompt)?
 }
 pub fn json(path:str,schema:str,raw_ids:[str])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError}{
-    // Reject an unsupported or ambiguous schema prior to touching model I/O.
-    let .Some(literals)=altra.constraint.parse_json_schema(std.bytes.of_str(schema)) else{
-        std.sys.Stdio.eprintln("Unsupported schema: only exact boolean or string-enum schemas are accepted.")
+    structured(path,schema,raw_ids,false,.None)?
+}
+pub fn json_stream(path:str,sha:str,schema:str,raw_ids:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError}{
+    if !altra.local_artifact.valid_sha(sha){std.sys.Stdio.eprintln("Constrained stream requires exact lowercase SHA-256.");return 2}
+    structured(path,schema,raw_ids,true,.Some(sha.clone()))?
+}
+priv fn structured(path:str,schema:str,raw_ids:[str],streaming:bool,expected_sha:Option<str>)->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError}{
+    // Reject unsupported, ambiguous, unbounded and oversized schema language
+    // prior to touching any model I/O. No silent pruning of valid alternatives.
+    // Buffered v1 accepts its previously admitted top-level string enum
+    // (up to 32 alternatives and 64 canonical bytes), even when the newer
+    // recursive schema compiler's per-scalar bounds are stricter.
+    let legacy:Option<Vec<str>>=if streaming{.None}else{altra.constraint.parse_json_schema(std.bytes.of_str(schema))}
+    let compiled=if legacy.is_some(){legacy}else{altra.structured_grammar.compile_json(std.bytes.of_str(schema))}
+    let .Some(literals)=compiled else{
+        std.sys.Stdio.eprintln("Unsupported or oversized finite JSON schema; use boolean, null, string enum, bounded integer/enum, bounded array and closed object with explicit required. See STRUCTURED-GRAMMAR.md.")
         return 2
     }
     let .Some(prompt)=parse_prompt(raw_ids,32000) else{return 2}
     let seqs=Vec.with_capacity<Vec<u64>>(literals.len())
     for literal in literals {
-        // Tiny SentencePiece byte-fallback ID offset confirmed for the real
-        // selected model by tokenizer.load and an exact decode round-trip.
         let seq=Vec.with_capacity<u64>(literal.len())
         for i in 0..literal.len(){seq.push(literal.byte(i).to_u64()+3)}
         seqs.push(move seq)
     }
-    let .Ok(g)=try altra.constraint.compile(seqs,32000,2) else{return 2}
-    if prompt.len()+altra.constraint.max_depth(g)>128{return 2}
-    run_tiny(path,g,prompt,literals,seqs)?
+    let .Ok(g)=try altra.constraint.compile_structured(seqs,32000,2) else{return 2}
+    if prompt.len()+altra.constraint.max_depth(g)>128{std.sys.Stdio.eprintln("Constrained context refused before model I/O; grammar worst-case length exceeds 128-slot reference.");return 2}
+    run_tiny(path,g,prompt,literals,seqs,streaming,expected_sha)?
 }

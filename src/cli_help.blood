@@ -37,6 +37,8 @@ pub fn command_help(help:str,verb:str)->Option<str>{
         out.push("No implicit listener, model or connection budget. Use port 0 for an ephemeral loopback port; connections must be 1..1024. ALTRA_HTTP_TOKEN must be an explicit random 64-character lowercase hex secret. Check model digest and support matrix. No cloud fallback.\n")
     }else if verb=="serve-local-tokenizer"{
         out.push("Metadata-only exact dense LFM2.5/SmolLM official artifact. Supply its trusted SHA-256, loopback port 0..65535 and cap 1..1024. ALTRA_HTTP_TOKEN mandatory. Full file SHA streamed before listening; header-only tokenizer, no model mapping/inference. See docs/openapi-tokenizer-v1.json.\n")
+    }else if verb=="serve-local-prefix"{
+        out.push("Explicit opt-in Tiny scalar raw-token prefix KV cache, two independent owner tokens and admin env token (ALTRA_PREFIX_ADMIN_TOKEN, ALTRA_PREFIX_USER_A_TOKEN, ALTRA_PREFIX_USER_B_TOKEN). One bounded owner/session prefix slot each, exact token-prefix continuation, real KV/logits reuse and owner eviction. See docs/openapi-prefix-v1.json.\n")
     }else if verb=="serve-local-queue"{
         out.push("Explicit pinned local CPU model, three distinct env bearer keys (ALTRA_QUEUE_ADMIN_TOKEN, ALTRA_QUEUE_USER_A_TOKEN, ALTRA_QUEUE_USER_B_TOKEN). 1..8 pending jobs, 100..30000 ms queue wait, 64 bounded records; two-owner round-robin, serial inference only, no continuous batching. See docs/openapi-queue-v1.json.\n")
     }else if verb=="serve-local-router-scoped"{
@@ -45,6 +47,10 @@ pub fn command_help(help:str,verb:str)->Option<str>{
         out.push("Two distinct pinned Tiny/Qwen catalog aliases and exact SHA-256 digests, explicit authenticated selection, one resident map at a time. Port 0..65535, cap 1..1024, TTL 100..600000 ms. Generate requires exact selected alias and SHA. No implicit substitution, no concurrent model scheduling, no network. See docs/openapi-router-v1.json.\n")
     }else if verb=="serve-local-catalog"{
         out.push("Pinned local catalog alias only. Loopback port 0..65535, cap 1..1024, idle TTL 100..600000 milliseconds, lazy or startup, optional trusted expected SHA for exact restart. Authenticated drain is latched; stop requires drain. ALTRA_HTTP_TOKEN must be a random 64-character lowercase hex secret. Unload/TTL release mapping and reservation; OS RSS and GPU acceleration are not inferred. See docs/expansion/CATALOG-RESIDENT-LIFECYCLE.md.\n")
+    }else if verb=="restart-plan"{
+        out.push("Read-only comparison of running catalog service idle TTL (100..600000 ms). A change requires explicit drain, wait for drained, stop, then start with the same catalog alias and trusted digest and the requested TTL. No automatic service restart, cancellation, or profile mutation. ALTRA_HTTP_TOKEN required.\n")
+    }else if verb=="pause"||verb=="resume"||verb=="drain"||verb=="stop"||verb=="cache-clear"||verb=="ps"||verb=="load"||verb=="unload"{
+        out.push("Authenticated catalog service on loopback only; ALTRA_HTTP_TOKEN required. Drain is irreversible for the running process and allows current generation to finish. Stop refuses unless drained. Cache-clear never unloads weights.\n")
     }else if verb=="doctor"{out.push("Default output is readable host diagnostics; use --json and optional --model for redacted machine-readable report. Hardware observation is not acceleration qualification.\n")}
     else if verb=="completion"{out.push("Explicit shell required: bash or zsh. Prints shell code; never modifies startup files or executes it.\n")}
     else if verb=="sample-ids"||verb=="sample-ids-help"{out.push(altra.sampling_cli.usage());out.push("\n")}
@@ -81,6 +87,12 @@ pub fn server_values_ok(args:[str])->bool{
         if args.len()!=5||args[1].len()==0||args[1].starts_with("-")||!altra.local_artifact.valid_sha(args[2]){return false}
         let .Some(port):Option<u64>=try std.num.parse_u64(args[3]) else{return false}
         let .Some(cap):Option<u64>=try std.num.parse_u64(args[4]) else{return false}
+        return port<=65535&&cap>=1&&cap<=1024
+    }
+    if k=="serve-local-prefix"{
+        if args.len()!=6||args[1].len()==0||args[1].starts_with("-")||!altra.model_catalog.valid_alias(args[2])||!altra.local_artifact.valid_sha(args[3]){return false}
+        let .Some(port):Option<u64>=try std.num.parse_u64(args[4]) else{return false}
+        let .Some(cap):Option<u64>=try std.num.parse_u64(args[5]) else{return false}
         return port<=65535&&cap>=1&&cap<=1024
     }
     if k=="serve-local-queue"{

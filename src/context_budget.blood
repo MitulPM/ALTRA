@@ -1,0 +1,98 @@
+namespace altra.context_budget
+// Exact artifact/header and observed host budget, no inferred quality or
+// implicit RoPE scaling. Uses the same resource plan as resource-estimate.
+priv fn mode_cap(f:altra.unified.Family,mode:str)->u64{
+    if f==.Tiny{return if mode=="scalar"||mode=="fast"||mode=="q8a"{128}else{0}}
+    if f==.Dense{
+        if mode=="compat"{return 128}
+        return if mode=="scalar"||mode=="fast"||mode=="fused"{altra.kv.MAX_CONTEXT}else{0}
+    }
+    if f==.Moe{return if mode=="moe-compat"{4096}else{0}}
+    if f==.LlamaExperimental||f==.Qwen2Experimental||f==.Qwen3Experimental{
+        return if mode=="scalar"||mode=="fast"||mode=="q8a"||mode=="compat"||mode=="q8zen4"{altra.kv.MAX_CONTEXT}else{0}
+    }
+    0
+}
+priv fn total(h:altra.unified.Header,p:altra.resource_estimate.HostPlan)->u64 {
+    (if p.streamed{0}else{h.size})+p.state+p.scratch+p.headroom
+}
+priv fn max_fit(path:str,h:altra.unified.Header,cap:u64,available:u64)->u64 needs {std.sys.Fs}{
+    // State/scratch reservation is monotone in context for admitted graphs.
+    // Bounded search also respects graph-specific state/shape budget limits.
+    let lo:u64=0;let hi=cap+1
+    while lo+1<hi{
+        let mid=lo+(hi-lo)/2
+        if altra.resource_estimate.host_plan(path,h,mid) is .Some(p){
+            if total(h,p)<=available{lo=mid;continue}
+        }
+        hi=mid
+    }
+    lo
+}
+priv fn refusal(reason:str,remedy:str)->str{
+    "{\"schema\":1,\"kind\":\"context-budget\",\"status\":\"refused\",\"reason\":${std.json.encode(reason)},\"remedy\":${std.json.encode(remedy)},\"inference_run\":false,\"weights_mapped\":false,\"context_reset\":false,\"input_truncated\":false}\n"
+}
+priv fn report_plan(h:altra.unified.Header,p:Option<altra.resource_estimate.HostPlan>)->str{
+    let .Some(v)=p else{return "null"}
+    "{\"mapped_weight_reserve_bytes\":${if v.streamed{0}else{h.size}},\"kv_reserved_bytes\":${v.kv},\"recurrent_reserved_bytes\":${v.recurrent},\"state_reserved_bytes\":${v.state},\"scratch_reserved_bytes\":${v.scratch},\"headroom_bytes\":${v.headroom},\"host_total_reserve_bytes\":${total(h,v)},\"streamed_weight_path\":${v.streamed}}"
+}
+pub fn run(path:str,sha:str,mode:str,requested_raw:str,prompt_raw:str,output_raw:str,rope:str)->u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError}{
+    // Unsupported requested scaling refuses without opening a model path.
+    if rope!="none"&&rope!="original"{std.sys.Stdio.write_out(refusal("unsupported-rope-policy","Use none/original; extrapolating RoPE policies are not qualified."))?;return 2}
+    let requested=std.num.parse_u64(requested_raw)??0
+    let prompt=std.num.parse_u64(prompt_raw)??0
+    let output=std.num.parse_u64(output_raw)??0
+    if !altra.local_artifact.valid_sha(sha)||requested==0||prompt==0||output==0||requested>1048576||prompt>1048576||output>1048576{
+        std.sys.Stdio.write_out(refusal("invalid-request","Use a trusted SHA and positive decimal context, prompt-count and max-output."))?;return 2
+    }
+    let .Ok(before)=try std.sys.Fs.lstat(path) else{std.sys.Stdio.write_out(refusal("artifact-unavailable","Supply exact local pinned GGUF path."))?;return 2}
+    let .Some(h)=altra.unified.read_header(path) else{std.sys.Stdio.write_out(refusal("invalid-model-header","Supply exact supported GGUF."))?;return 2}
+    let mode_limit=mode_cap(h.family,mode)
+    if mode_limit==0{std.sys.Stdio.write_out(refusal("unsupported-mode-or-family","Check exact graph support and choose its explicit ordinary CPU mode."))?;return 2}
+    let .Ok(arch)=altra.gguf.metadata_string(h.bytes,h.model,"general.architecture") else{return 2}
+    let .Ok(model_context)=altra.gguf.metadata_uint(h.bytes,h.model,"${arch}.context_length") else{return 2}
+    if model_context==0{return 2}
+    let scale_type=if altra.gguf.metadata_index(h.model,"${arch}.rope.scaling.type").is_some(){
+        let .Ok(v)=altra.gguf.metadata_string(h.bytes,h.model,"${arch}.rope.scaling.type") else{return 2}
+        v
+    }else{"none"}
+    let scale_factor=if altra.gguf.metadata_index(h.model,"${arch}.rope.scaling.factor").is_some(){
+        let .Ok(v)=altra.gguf.metadata_float(h.bytes,h.model,"${arch}.rope.scaling.factor") else{return 2}
+        v
+    }else{1.0}
+    if scale_type!="none"||scale_factor!=1.0{std.sys.Stdio.write_out(refusal("unsupported-model-rope-scaling","The exact native reference supports only original unscaled RoPE."))?;return 2}
+    let theta=if altra.gguf.metadata_index(h.model,"${arch}.rope.freq_base").is_some(){
+        let .Ok(v)=altra.gguf.metadata_float(h.bytes,h.model,"${arch}.rope.freq_base") else{return 2}
+        v
+    }else{10000.0}
+    if !std.f64.is_finite(theta)||theta<1.0{return 2}
+    let cap=std.num.min(model_context,mode_limit)
+    if altra.resource_estimate.host_plan(path,h,1).is_none(){std.sys.Stdio.write_out(refusal("unqualified-graph","Native graph preflight refused executable metadata or tensor roles."))?;return 2}
+    let .Some(official)=altra.model_catalog.matched_official(sha,h.size) else{std.sys.Stdio.write_out(refusal("unqualified-artifact-identity","Use an exact pinned catalog artifact digest for this evidence profile."))?;return 2}
+    let .Some(finger)=altra.local_artifact.fingerprint(path) else{return 2}
+    if finger.sha256!=sha||finger.bytes!=h.size||(try std.sys.Fs.lstat(path))!=.Ok(before){std.sys.Stdio.write_out(refusal("artifact-digest-mismatch","Do not reuse changed artifact identity."))?;return 2}
+    let observed=altra.host.discover().available_ram_upper_bound_bytes
+    let fitting=if observed is .Some(bytes){max_fit(path,h,cap,bytes)}else{0}
+    let plan:Option<altra.resource_estimate.HostPlan>=if requested<=cap{altra.resource_estimate.host_plan(path,h,requested)}else{.None}
+    let reason=if requested>cap{"context-exceeds-model-mode-cap"}else if prompt+output>requested{"prompt-plus-output-exceeds-context"}else if observed.is_none(){"host-bound-unavailable"}else if plan.is_none(){"state-budget-refused"}else if requested>fitting{"host-memory-fit-refused"}else{"fits-estimate"}
+    if (try std.sys.Fs.lstat(path))!=.Ok(before){return 2}
+    let ok=reason=="fits-estimate"
+    let fitting_text=if observed.is_some(){"${fitting}"}else{"null"}
+    let remaining=if observed.is_some(){"${if fitting>prompt{fitting-prompt}else{0}}"}else{"null"}
+    let maxplan:Option<altra.resource_estimate.HostPlan>=if fitting>0{altra.resource_estimate.host_plan(path,h,fitting)}else{.None}
+    if (try std.sys.Fs.lstat(path))!=.Ok(before){return 2}
+    let allocation_text=if plan.is_some(){"${if h.family==.Tiny{128}else{requested}}"}else{"null"}
+    let observed_text=if observed is .Some(n){"${n}"}else{"null"}
+    let out="{\"schema\":1,\"kind\":\"context-budget\",\"status\":${std.json.encode(if ok{"estimated-fit"}else{"refused"})},\"reason\":${std.json.encode(reason)},\"artifact_sha256\":${std.json.encode(sha)},\"catalog_id\":${std.json.encode(official)},\"artifact_digest_verified\":true,\"model_file_bytes\":${h.size},\"family\":${std.json.encode(altra.unified.family_name(h.family))},\"mode\":${std.json.encode(mode)},\"model_declared_context\":${model_context},\"engine_mode_context_cap\":${mode_limit},\"metadata_and_mode_cap\":${cap},\"requested_context\":${requested},\"requested_prompt_tokens\":${prompt},\"requested_max_output\":${output},\"reserved_prompt_plus_output\":${prompt+output},\"allocation_context_if_admitted\":${allocation_text},\"available_host_upper_bound_bytes\":${observed_text},\"max_fitting_context\":${fitting_text},\"max_output_for_prompt_at_fitting_context\":${remaining},\"requested_plan\":${report_plan(h,plan)},\"max_fitting_plan\":${report_plan(h,maxplan)},\"rope_requested\":${std.json.encode(rope)},\"rope_effective\":\"original-unscaled\",\"rope_model_scaling_type\":\"none\",\"rope_model_scaling_factor\":1,\"rope_frequency_base\":${theta},\"rope_extrapolation_supported\":false,\"swap_counted_as_ram\":false,\"weights_mapped\":false,\"runtime_admitted\":false,\"inference_run\":false,\"network_requests\":false,\"input_truncated\":false,\"context_reset\":false,\"long_context_quality_verified\":false,\"remedy\":\"Lower requested context or output/prompt length rather than dropping context; choose a smaller qualified model if host reserve does not fit.\",\"scope\":\"exact pinned CPU context estimate; actual host allocation and model-specific arithmetic remain runtime checks\"}\n"
+    std.sys.Stdio.write_out(out)?
+    if ok{0}else{2}
+}
+test "context budgeting mode caps preserve Tiny fixed allocation and Dense compat limit"{
+    assert mode_cap(.Tiny,"scalar")==128
+    assert mode_cap(.Dense,"compat")==128
+    assert mode_cap(.Dense,"fast")==8192
+    assert mode_cap(.Qwen2Experimental,"q8zen4")==8192
+    assert mode_cap(.Moe,"moe-compat")==4096
+    assert mode_cap(.Tiny,"fused")==0
+}

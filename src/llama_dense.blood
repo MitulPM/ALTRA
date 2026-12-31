@@ -694,3 +694,54 @@ pub fn qwen_generate_cancel(p:Program,prompt:[u64],steps:u64,deadline:u64,cancel
     if std.sync.WaitFlag.is_set(cancel)||std.perf.now_ns()>=deadline{fail .Budget}
     out
 }
+
+// Incremental, one-request cursor over the exact same resident Qwen graph.
+// It owns only the per-request KV/logits. The next graph step never occurs
+// until the caller explicitly requests the next sampled ID, enabling real
+// backpressure and cancellation between each committed output token.
+pub struct QwenStream {
+    priv state:State
+    priv logits:Vec<f32>
+    priv input:u64
+    priv steps:u64
+    priv generated:u64
+    priv previous:Option<u64>
+    priv ended:bool
+}
+pub fn qwen_stream_open(p:Program,input:u64,steps:u64)->QwenStream
+    needs {std.sys.Fs} fails {Error,altra.kv.Error}{
+    if !qwen_program_unchanged(p){fail .StaleModel}
+    if input==0||input>64||steps==0||steps>16||input+steps>p.capacity{fail .ContextFull}
+    QwenStream{state:state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?,logits:[],
+        input:input,steps:steps,generated:0,previous:.None,ended:false}
+}
+priv fn check_qwen_cursor(p:Program,c:QwenStream,deadline:u64) needs {std.sys.Fs,std.sys.Clock} fails {Error}{
+    if !qwen_program_unchanged(p){fail .StaleModel}
+    if c.state.identity!=p.identity||c.state.capacity!=p.capacity||c.state.mode!=.Q8Zen4{fail .StateIdentity}
+    if std.perf.now_ns()>=deadline{fail .Budget}
+}
+pub fn qwen_stream_prefill(p:Program,mut c:QwenStream,token:u64,deadline:u64)
+    needs {std.sys.Fs,std.sys.Clock} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    check_qwen_cursor(p,c,deadline)?
+    if c.state.position>=c.input||c.generated!=0||c.ended{fail Error.Shape}
+    if token>=p.graph.dims.vocab{fail .TokenOutOfRange}
+    c.logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut c.state,token)?
+    check_qwen_cursor(p,c,deadline)?
+}
+pub fn qwen_stream_next(p:Program,mut c:QwenStream,deadline:u64)->u64
+    needs {std.sys.Fs,std.sys.Clock} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    check_qwen_cursor(p,c,deadline)?
+    if c.state.position<c.input||c.ended||c.generated>=c.steps{fail Error.Shape}
+    if c.previous is .Some(token){
+        // The previous sampled token is consumed only now, after the caller
+        // had a chance to publish it or abandon the whole request.
+        c.logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut c.state,token)?
+        check_qwen_cursor(p,c,deadline)?
+    }
+    let .Ok(id)=altra.model.greedy_argmax(c.logits) else{fail Error.NonFinite}
+    check_qwen_cursor(p,c,deadline)?
+    c.generated+=1
+    c.ended=qwen_end(id)||c.generated==c.steps
+    c.previous=.Some(id)
+    id
+}

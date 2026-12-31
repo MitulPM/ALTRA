@@ -1,0 +1,32 @@
+namespace altra.openai_qwen_chat
+
+// Actual OpenAI Chat Completions chunk shapes. Role first; UTF-8 text
+// deltas emitted by live resident graph; optional separate final usage.
+pub fn chunk(id:str,created:u64,delta:str,finish:Option<str>,include_usage:bool)->str{
+    let reason=if finish is .Some(v){std.json.encode(v)}else{"null"}
+    let usage=if include_usage{",\"usage\":null"}else{""}
+    "data: {\"id\":${std.json.encode(id)},\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":${std.json.encode(model_id())},\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$reason,\"logprobs\":null}]${usage}}\n\n"
+}
+pub fn role_chunk(id:str,created:u64,include_usage:bool)->str{
+    chunk(id,created,"{\"role\":\"assistant\"}",.None,include_usage)
+}
+pub fn text_chunk(id:str,created:u64,text:str,include_usage:bool)->str{
+    chunk(id,created,"{\"content\":${std.json.encode(text)}}",.None,include_usage)
+}
+pub fn finish_chunk(id:str,created:u64,eos:bool,include_usage:bool)->str{
+    chunk(id,created,"{}",.Some(if eos{"stop"}else{"length"}),include_usage)
+}
+pub fn usage_chunk(id:str,created:u64,prompt:u64,generated:u64)->str{
+    "data: {\"id\":${std.json.encode(id)},\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":${std.json.encode(model_id())},\"choices\":[],\"usage\":{\"prompt_tokens\":$prompt,\"completion_tokens\":$generated,\"total_tokens\":${prompt+generated}}}\n\n"
+}
+
+test "Qwen chat SSE role, text, finish and optional usage shapes"{
+    let a=role_chunk("chatcmpl-test",123,true)
+    assert a.contains("\"role\":\"assistant\"")&&a.contains("\"usage\":null")
+    let b=text_chunk("chatcmpl-test",123,"€\n",false)
+    assert !b.contains("\"usage\"")&&b.contains("\"content\"")
+    let c=finish_chunk("chatcmpl-test",123,true,true)
+    assert c.contains("\"finish_reason\":\"stop\"")&&c.contains("\"delta\":{}")
+    let d=usage_chunk("chatcmpl-test",123,4,3)
+    assert d.contains("\"choices\":[]")&&d.contains("\"total_tokens\":7")
+}

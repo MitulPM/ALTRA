@@ -1,0 +1,168 @@
+namespace altra.structured_grammar
+
+// Finite canonical JSON grammar. Enumerate ALL supported value assignments,
+// not samples of unrestricted schemas; reject if the bounded grammar would
+// exceed its alternative, depth, property, scalar or byte limits.
+pub const MAX_ALTERNATIVES:u64=128
+pub const MAX_BYTES:u64=96
+priv const MAX_DEPTH:u64=4
+priv const MAX_PROPERTIES:u64=4
+priv const MAX_ARRAY:u64=3
+priv const MAX_ENUM:u64=16
+priv struct Property{name:str,values:Vec<str>}
+priv fn push(mut out:Vec<str>,s:str)->bool{
+    if out.len()>=MAX_ALTERNATIVES||s.len()>MAX_BYTES||out.contains(s){return false}
+    out.push(s.clone());true
+}
+priv fn string_enum(c:std.json.Cursor)->Option<Vec<str>>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let arr=c;let out=Vec.new<str>()
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_elem(mut arr) else{return .None}
+        let .Some(x)=n else{break}
+        let .Ok(v)=try std.json.Cursor.as_str(x) else{return .None}
+        if out.len()>=MAX_ENUM||v.len()>32||!push(mut out,std.json.encode(v)){return .None}
+    }
+    if out.len()==0{return .None};.Some(out)
+}
+priv fn integer_enum(c:std.json.Cursor)->Option<Vec<str>>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let arr=c;let out=Vec.new<str>()
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_elem(mut arr) else{return .None}
+        let .Some(x)=n else{break}
+        let .Ok(v)=try std.json.Cursor.as_i64(x) else{return .None}
+        if out.len()>=MAX_ENUM||v< -1000000||v>1000000||!push(mut out,"$v"){return .None}
+    }
+    if out.len()==0{return .None};.Some(out)
+}
+priv fn required(c:std.json.Cursor)->Option<Vec<str>>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return .None}
+    let arr=c;let out=Vec.new<str>()
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_elem(mut arr) else{return .None}
+        let .Some(x)=n else{break}
+        let .Ok(v)=try std.json.Cursor.as_str(x) else{return .None}
+        if v.len()>24||out.len()>=MAX_PROPERTIES||out.contains(v){return .None}
+        out.push(v)
+    }
+    .Some(out)
+}
+priv fn object_values(c:std.json.Cursor,names:[str],depth:u64)->Option<Vec<str>>{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Object){return .None}
+    let doc=c;let props=Vec.new<Property>();let seen=Vec.new<str>()
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=next else{break}
+        let .Ok(name)=try std.json.Field.key_str(f) else{return .None}
+        if name.len()>24||seen.contains(name)||props.len()>=MAX_PROPERTIES{return .None}
+        let .Some(values)=node(f.value,depth+1) else{return .None}
+        seen.push(name.clone());props.push(Property{name:move name,values:move values})
+    }
+    for name in names{if !seen.contains(name){return .None}}
+    props.sort_by {a,b=>std.text.cmp(a.name,b.name)}
+    let prefix:Vec<str>=[""]
+    for prop in props{
+        let next=Vec.new<str>()
+        let key=std.json.encode(prop.name)
+        let mandatory=false;for name in names{if name==prop.name{mandatory=true}}
+        for prior in prefix{
+            if !mandatory{if !push(mut next,prior){return .None}}
+            for value in prop.values{
+                let joined=prior.clone()
+                if joined.len()>0{joined.push(",")}
+                joined.push(key);joined.push(":");joined.push(value)
+                if joined.len()+2>MAX_BYTES||!push(mut next,joined){return .None}
+            }
+        }
+        prefix=move next
+    }
+    let out=Vec.new<str>()
+    for body in prefix{if !push(mut out,"{$body}"){return .None}}
+    .Some(out)
+}
+priv fn array_values(item:std.json.Cursor,lo:u64,hi:u64,depth:u64)->Option<Vec<str>>{
+    if hi>MAX_ARRAY||lo>hi{return .None}
+    let .Some(values)=node(item,depth+1) else{return .None}
+    let out=Vec.new<str>();let prefix:Vec<str>=[""]
+    for n in 0..hi+1{
+        if n>=lo{for body in prefix{if !push(mut out,"[$body]"){return .None}}}
+        if n==hi{break}
+        let next=Vec.new<str>()
+        for prior in prefix{
+            for value in values{
+                let body=prior.clone();if body.len()>0{body.push(",")};body.push(value)
+                if body.len()+2>MAX_BYTES||!push(mut next,body){return .None}
+            }
+        }
+        prefix=move next
+    }
+    .Some(out)
+}
+priv fn node(c:std.json.Cursor,depth:u64)->Option<Vec<str>>{
+    if depth>MAX_DEPTH||(try std.json.Cursor.kind(c))!=.Ok(.Object){return .None}
+    let doc=c;let keys=Vec.new<str>();let typ:Option<str>=.None
+    let choices:Option<std.json.Cursor>=.None;let props:Option<std.json.Cursor>=.None;let req:Option<std.json.Cursor>=.None
+    let extra=false;let lower:Option<i64>=.None;let upper:Option<i64>=.None
+    let items:Option<std.json.Cursor>=.None;let min_items:Option<u64>=.None;let max_items:Option<u64>=.None
+    while true{
+        let .Ok(n)=try std.json.Cursor.next_field(mut doc) else{return .None}
+        let .Some(f)=n else{break}
+        let .Ok(key)=try std.json.Field.key_str(f) else{return .None}
+        if keys.contains(key)||keys.len()>=6{return .None};keys.push(key.clone())
+        if key=="type"{let .Ok(v)=try std.json.Cursor.as_str(f.value) else{return .None};typ=.Some(v)}
+        else if key=="enum"{choices=.Some(f.value)}
+        else if key=="properties"{props=.Some(f.value)}
+        else if key=="required"{req=.Some(f.value)}
+        else if key=="additionalProperties"{if (try std.json.Cursor.as_bool(f.value))!=.Ok(false){return .None};extra=true}
+        else if key=="minimum"{let .Ok(v)=try std.json.Cursor.as_i64(f.value) else{return .None};lower=.Some(v)}
+        else if key=="maximum"{let .Ok(v)=try std.json.Cursor.as_i64(f.value) else{return .None};upper=.Some(v)}
+        else if key=="items"{items=.Some(f.value)}
+        else if key=="minItems"{let .Ok(v)=try std.json.Cursor.as_u64(f.value) else{return .None};min_items=.Some(v)}
+        else if key=="maxItems"{let .Ok(v)=try std.json.Cursor.as_u64(f.value) else{return .None};max_items=.Some(v)}
+        else{return .None}
+    }
+    let .Some(t)=typ else{return .None}
+    if t=="boolean"&&keys.len()==1{return .Some(["false","true"])}
+    if t=="null"&&keys.len()==1{return .Some(["null"])}
+    if t=="string"&&keys.len()==2{let .Some(e)=choices else{return .None};return string_enum(e)}
+    if t=="integer"{
+        if keys.len()==2{let .Some(e)=choices else{return .None};return integer_enum(e)}
+        if keys.len()!=3{return .None}
+        let .Some(lo)=lower else{return .None};let .Some(hi)=upper else{return .None}
+        if lo< -1000000||hi>1000000||hi<lo||hi-lo>=MAX_ENUM.to_i64(){return .None}
+        let out=Vec.new<str>();let v=lo
+        while v<=hi{if !push(mut out,"$v"){return .None};v+=1}
+        return .Some(out)
+    }
+    if t=="object"&&keys.len()==4&&extra{
+        let .Some(p)=props else{return .None};let .Some(r)=req else{return .None}
+        let .Some(names)=required(r) else{return .None};return object_values(p,names,depth)
+    }
+    if t=="array"&&keys.len()==4{
+        let .Some(item)=items else{return .None};let .Some(lo)=min_items else{return .None};let .Some(hi)=max_items else{return .None}
+        return array_values(item,lo,hi,depth)
+    }
+    .None
+}
+pub fn compile_json(raw:[u8])->Option<Vec<str>>{
+    if raw.len()==0||raw.len()>32768{return .None}
+    let stream=std.json.Cursor.new(raw)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut stream) else{return .None}
+    if !((try std.json.Cursor.next_doc(mut stream)) is .Ok(.None)){return .None}
+    node(doc,0)
+}
+test "structured grammar exhaustive bounded object integers optional arrays and escaped names"{
+    let schema="{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":-1,\"maximum\":0},\"a\\\"\":{\"type\":\"array\",\"minItems\":0,\"maxItems\":1,\"items\":{\"type\":\"boolean\"}}},\"required\":[\"n\"],\"additionalProperties\":false}"
+    let .Some(v)=compile_json(std.bytes.of_str(schema)) else{assert false;return}
+    assert v.len()==8&&v.contains("{\"n\":-1}")&&v.contains("{\"a\\\"\":[true],\"n\":0}")
+    assert compile_json(std.bytes.of_str("{\"type\":\"null\"}"))==.Some(["null"])
+    assert compile_json(std.bytes.of_str("{\"type\":\"integer\",\"enum\":[-2,4]}"))==.Some(["-2","4"])
+}
+test "structured grammar rejects unknown keywords unsupported unbounded and duplicate semantics"{
+    for raw in ["{\"type\":\"object\",\"properties\":{},\"required\":[]}","{\"type\":\"object\",\"properties\":{},\"required\":[\"x\"],\"additionalProperties\":false}","{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}","{\"type\":\"integer\",\"enum\":[1,1]}","{\"type\":\"boolean\",\"enum\":[true]}","{\"type\":\"string\"}","{\"type\":\"array\",\"items\":{\"type\":\"boolean\"},\"minItems\":0,\"maxItems\":4}","{\"type\":\"null\",\"$$ref\":\"x\"}","{\"type\":\"null\",\"type\":\"null\"} {}"]{
+        assert compile_json(std.bytes.of_str(raw)).is_none()
+    }
+    // Eight item choices times eight times eight exceeds the language cap.
+    assert compile_json(std.bytes.of_str("{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":7},\"minItems\":3,\"maxItems\":3}")).is_none()
+}

@@ -1,0 +1,193 @@
+namespace altra.hf_import
+
+// Narrow explicit conversion from completely indexed unquantized local tensor
+// payloads and an exact trusted existing GGUF metadata template. The template
+// owns tokenizer behavior; the tokenizer.json here is an explicitly labeled
+// exact snapshot of its scored GGUF vocabulary, not fabricated HF merges.
+priv const TEMPLATE_CAP:u64=128*1024*1024
+priv const CHUNK:u64=1024*1024
+priv const HEAD_CAP:u64=64*1024*1024
+priv struct Template{path:str,sha:str,stat:std.sys.Stat,prefix:Vec<u8>,h:altra.gguf.ModelHeader,d:altra.llama_dense.Dimensions}
+priv struct Placement{source:BoundTensor,gguf:str,dims:Vec<u64>,code:u32,relative:u64,bytes:u64}
+priv struct Conversion{header:Vec<u8>,placements:Vec<Placement>,payload:u64,map_sha:str}
+priv struct Converted{sha:str,bytes:u64,tensors:u64,roles_sha:str,clean:bool,durable:bool}
+priv fn read_template(path:str,sha:str)->Template needs {std.sys.Fs} fails {Error}{
+    if !altra.local_artifact.valid_sha(sha)||!altra.model_catalog.plain_ancestors(path){fail .Path}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{fail .Identity};defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{fail .Identity}
+    if st.kind!=.File||st.len==0||st.len>TEMPLATE_CAP||!same_path(path,st){fail .Budget}
+    let cap=std.num.min(st.len,HEAD_CAP);let n=std.num.min(cap,65536)
+    let p=Vec.new<u8>()
+    while true{
+        let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,n) else{fail .Identity};p=raw
+        let parsed=altra.gguf.inspect_header(p,st.len)
+        if parsed is .Err(.Truncated)&&n<cap{n=std.num.min(cap,n*2);continue}
+        if parsed.is_err(){fail .Architecture};break
+    }
+    let .Ok(h)=altra.gguf.inspect_header(p,st.len) else{fail .Architecture}
+    if h.version!=3||h.big_endian||h.data_offset>p.len()||altra.gguf.metadata_string(p,h,"general.architecture")!=.Ok("llama")||altra.gguf.metadata_string(p,h,"tokenizer.ggml.model")!=.Ok("llama"){fail .Architecture}
+    let .Ok(d)=try altra.llama_dense.dimensions(p,h) else{fail .Architecture}
+    if d.rotary_dim!=d.head_dim{fail .Architecture}
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{fail .Identity}
+    if std.enc.hex_str(hash)!=sha||!same_path(path,st){fail .Identity}
+    Template{path:path.clone(),sha:sha.clone(),stat:st,prefix:p[0..h.data_offset].to_vec(),h:move h,d:move d}
+}
+priv fn template_has(t:Template,key:str)->bool{for row in t.h.tensors{if row.name==key{return true}};false}
+priv fn meta_uint(t:Template,key:str)->u64 fails {Error}{let .Ok(v)=altra.gguf.metadata_uint(t.prefix,t.h,key) else{fail .Architecture};v}
+priv fn config_id(n:std.json.DocNode,t:Template,key:str,meta:str)->bool{
+    let v=n.get(key)
+    let m=altra.gguf.metadata_uint(t.prefix,t.h,meta)
+    if m is .Ok(id)&&id<t.d.vocab{if v is .Some(x){return x.as_u64()==.Some(id)};return false}
+    if v is .Some(x){return x.is_null()};true
+}
+priv fn template_config(raw:[u8],c:Config,t:Template) fails {Error}{
+    if c.family!="llama"||c.hidden!=t.d.embedding||c.intermediate!=t.d.feed_forward||c.layers!=t.d.layers||c.heads!=t.d.heads||c.kv_heads!=t.d.kv_heads||c.head_dim!=t.d.head_dim||c.vocab!=t.d.vocab||c.context!=t.d.context{fail .Architecture}
+    let .Some(doc)=json_doc(raw) else{fail .Json};let n=doc.root()
+    let allowed=["architectures","model_type","hidden_size","num_hidden_layers","num_attention_heads","num_key_value_heads","head_dim","intermediate_size","vocab_size","max_position_embeddings","bos_token_id","eos_token_id","pad_token_id","unk_token_id","torch_dtype","dtype","rms_norm_eps","rope_theta","hidden_act","tie_word_embeddings","attention_bias","mlp_bias","rope_scaling"]
+    let it=n.fields();while it.next(n) is .Some(f){if !contains(allowed,f.key_str()){fail .Architecture}}
+    let .Some(epsnode)=n.get("rms_norm_eps") else{fail .Architecture};let .Some(eps)=epsnode.as_f64() else{fail .Architecture}
+    let .Some(theta_node)=n.get("rope_theta") else{fail .Architecture};let .Some(theta)=theta_node.as_f64() else{fail .Architecture}
+    let .Some(tied)=n.get("tie_word_embeddings") else{fail .Architecture}
+    if !eps.is_finite()||std.f32.to_bits(eps.to_f32())!=std.f32.to_bits(t.d.epsilon)||theta!=t.d.theta||field(n,"hidden_act")!=.Some("silu")||tied.as_bool()!=.Some(!template_has(t,"output.weight")){fail .Architecture}
+    for k in ["attention_bias","mlp_bias"]{if n.get(k) is .Some(v){if v.as_bool()!=.Some(false){fail .Architecture}}}
+    if n.get("rope_scaling") is .Some(v){if !v.is_null(){fail .Architecture}}
+    if !config_id(n,t,"bos_token_id","tokenizer.ggml.bos_token_id")||!config_id(n,t,"eos_token_id","tokenizer.ggml.eos_token_id")||!config_id(n,t,"pad_token_id","tokenizer.ggml.padding_token_id")||!config_id(n,t,"unk_token_id","tokenizer.ggml.unknown_token_id"){fail .Tokenizer}
+}
+priv fn template_tokenizer(raw:[u8],c:Config,t:Template)->Tokens fails {Error}{
+    let .Some(doc)=json_doc(raw) else{fail .Json};let n=doc.root()
+    if !keys(n,["schema","kind","template_sha256","model","tokens","score_bits","token_types","special_ids"])||number(n,"schema")!=.Some(1)||field(n,"kind")!=.Some("altra-gguf-template-v1")||field(n,"template_sha256")!=.Some(t.sha.clone())||field(n,"model")!=.Some("llama"){fail .Tokenizer}
+    let .Ok(pieces)=altra.gguf.metadata_strings(t.prefix,t.h,"tokenizer.ggml.tokens") else{fail .Tokenizer}
+    let .Ok(scores)=altra.gguf.metadata_f32s(t.prefix,t.h,"tokenizer.ggml.scores") else{fail .Tokenizer}
+    let .Ok(types)=altra.gguf.metadata_i32s(t.prefix,t.h,"tokenizer.ggml.token_type") else{fail .Tokenizer}
+    if pieces.len()!=c.vocab||scores.len()!=c.vocab||types.len()!=c.vocab{fail .Tokenizer}
+    let .Some(tokens)=n.get("tokens") else{fail .Tokenizer};let .Some(bits)=n.get("score_bits") else{fail .Tokenizer};let .Some(kinds)=n.get("token_types") else{fail .Tokenizer}
+    if !tokens.is_array()||!bits.is_array()||!kinds.is_array()||tokens.len()!=c.vocab||bits.len()!=c.vocab||kinds.len()!=c.vocab{fail .Tokenizer}
+    let ti=tokens.elems();let bi=bits.elems();let ki=kinds.elems();let i:u64=0
+    while ti.next(tokens) is .Some(piece){let .Some(score)=bi.next(bits) else{fail .Tokenizer};let .Some(kind)=ki.next(kinds) else{fail .Tokenizer}
+        if piece.as_str()!=.Some(pieces[i].clone())||score.as_u64()!=.Some(std.f32.to_bits(scores[i]).to_u64())||!scores[i].is_finite()||kind.as_i64()!=.Some(types[i].to_i64()){fail .Tokenizer};i+=1
+    }
+    let .Some(special)=n.get("special_ids") else{fail .Tokenizer}
+    if !keys(special,["bos_token_id","eos_token_id","unknown_token_id","seperator_token_id","padding_token_id"]){fail .Tokenizer}
+    for key in ["bos_token_id","eos_token_id","unknown_token_id","seperator_token_id","padding_token_id"]{if number(special,key)!=.Some(meta_uint(t,"tokenizer.ggml.$key")?){fail .Tokenizer}}
+    Tokens{kind:"altra-gguf-template-v1",vocab:c.vocab,added:0,highest:c.vocab-1,merges:0}
+}
+priv fn hf_role(name:str,layers:u64)->Option<str>{
+    if name=="token_embd.weight"{return .Some("model.embed_tokens.weight")}
+    if name=="output_norm.weight"{return .Some("model.norm.weight")}
+    if name=="output.weight"{return .Some("lm_head.weight")}
+    let parts=name.split(".")
+    if parts.len()!=4||parts[0]!="blk"||parts[3]!="weight"{return .None}
+    let .Some(layer):Option<u64>=try std.num.parse_u64(parts[1]) else{return .None};if layer>=layers||"${layer}"!=parts[1]{return .None}
+    let role=match parts[2]{"attn_norm"=>"input_layernorm","ffn_norm"=>"post_attention_layernorm","attn_q"=>"self_attn.q_proj","attn_k"=>"self_attn.k_proj","attn_v"=>"self_attn.v_proj","attn_output"=>"self_attn.o_proj","ffn_gate"=>"mlp.gate_proj","ffn_up"=>"mlp.up_proj","ffn_down"=>"mlp.down_proj",_=>return .None}
+    .Some("model.layers.${layer}.$role.weight")
+}
+priv fn add(a:u64,b:u64)->u64 fails {Error}{if a>std.sys.MAX_FILE_LEN||b>std.sys.MAX_FILE_LEN-a{fail .Budget};a+b}
+priv fn aligned(a:u64,align:u64)->u64 fails {Error}{if align==0{fail .Architecture};let rem=a%align;add(a,if rem==0{0}else{align-rem})?}
+priv fn string_wire(mut b:std.bytes.Bytes,s:str){b.push_u64_le(s.len());b.push_str(s)}
+priv fn lineage(mut b:std.bytes.Bytes,key:str,value:str){string_wire(mut b,key);b.push_u32_le(8);string_wire(mut b,value)}
+priv fn old_hint(key:str)->bool{key=="general.file_type"||key=="general.quantization_version"}
+priv fn plan_convert(b:CheckedBundle,t:Template,manifest_sha:str,budget:u64)->Conversion fails {Error}{
+    let count=t.d.layers*9+if template_has(t,"output.weight"){3}else{2}
+    if t.h.tensor_count!=count||b.bound.len()!=count{fail .Index}
+    let by=std.BTreeMap.new<str,u64>();for i in 0..b.bound.len(){by.insert(b.bound[i].tensor.name.clone(),i)}
+    let roles=std.BTreeMap.new<str,bool>();let plans=Vec.new<Placement>();let payload:u64=0
+    let map="ALTRA-INDEXED-TEMPLATE-MAP-v1\n"
+    for target in t.h.tensors{
+        let .Some(name)=hf_role(target.name,t.d.layers) else{fail .Architecture}
+        if roles.contains(name){fail .Index};roles.insert(name.clone(),true)
+        let .Some(i)=by.get_cloned(name) else{fail .Index};let source=b.bound[i]
+        let rank=target.dims.len();if rank!=source.tensor.shape.len()||rank==0||rank>2{fail .Shard}
+        for j in 0..rank{if target.dims[j]!=source.tensor.shape[rank-1-j]{fail .Shard}}
+        let code:u32=match source.tensor.dtype{"F32"=>0,"F16"=>1,"BF16"=>30,_=>fail .Quantization}
+        if rank==1&&code!=0{fail .Shard} // qualified generic Llama norm roles require FP32
+        let n=source.tensor.end-source.tensor.begin
+        payload=aligned(payload,t.h.alignment)?
+        plans.push(Placement{source:source.clone(),gguf:target.name.clone(),dims:target.dims.clone(),code:code,relative:payload,bytes:n})
+        payload=add(payload,n)?
+        map.push("${source.tensor.name}:${target.name}:${source.tensor.dtype}:$n\n")
+    }
+    let map_sha=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(map)))
+    let metadata_count:u64=3;let header_bytes:u64=24
+    for m in t.h.metadata{
+        if m.key.starts_with("altra.import."){fail .Architecture}
+        if old_hint(m.key){continue};metadata_count+=1;header_bytes=add(header_bytes,12+m.key.len()+m.value_len)?
+    }
+    for key in ["altra.import.manifest_sha256","altra.import.template_sha256","altra.import.role_map_sha256"]{header_bytes=add(header_bytes,20+key.len()+64)?}
+    for p in plans{header_bytes=add(header_bytes,24+p.gguf.len()+p.dims.len()*8)?}
+    header_bytes=aligned(header_bytes,t.h.alignment)?;payload=aligned(payload,t.h.alignment)?
+    if header_bytes>HEAD_CAP||add(header_bytes,payload)?>budget{fail .Budget}
+    let out=std.bytes.Bytes.with_capacity(header_bytes)
+    out.push_str("GGUF");out.push_u32_le(3);out.push_u64_le(count);out.push_u64_le(metadata_count)
+    for m in t.h.metadata{if !old_hint(m.key){string_wire(mut out,m.key);out.push_u32_le(m.type_code);out.push_bytes(t.prefix[m.value_offset..m.value_offset+m.value_len])}}
+    lineage(mut out,"altra.import.manifest_sha256",manifest_sha);lineage(mut out,"altra.import.template_sha256",t.sha);lineage(mut out,"altra.import.role_map_sha256",map_sha)
+    for p in plans{string_wire(mut out,p.gguf);out.push_u32_le(p.dims.len().to_u32());for d in p.dims{out.push_u64_le(d)};out.push_u32_le(p.code);out.push_u64_le(p.relative)}
+    while out.len()%t.h.alignment!=0{out.push_byte(0)}
+    if out.len()!=header_bytes{fail .Architecture}
+    let header=std.bytes.Bytes.into_vec(move out)
+    let .Ok(h)=altra.gguf.inspect_header(header,header_bytes+payload) else{fail .Architecture}
+    if h.tensor_count!=count||h.data_offset!=header_bytes||h.metadata_count!=metadata_count{fail .Architecture}
+    for i in 0..count{if h.tensors[i].name!=plans[i].gguf||h.tensors[i].byte_len!=plans[i].bytes||h.tensors[i].relative_offset!=plans[i].relative||h.tensors[i].type_code!=plans[i].code{fail .Architecture}}
+    Conversion{header:header,placements:plans,payload:payload,map_sha:map_sha}
+}
+priv fn write_bytes(fd:std.os.Fd,mut h:std.crypto.Sha256,data:[u8]) needs {std.sys.Fs} fails {std.sys.IoError}{std.sys.Fs.write_all(fd,data)?;h.update(data)}
+priv fn zero_pad(fd:std.os.Fd,mut h:std.crypto.Sha256,n:u64) needs {std.sys.Fs} fails {std.sys.IoError}{let zero:[u8;4096]=[0;4096];let left=n;while left>0{let take=std.num.min(left,4096);write_bytes(fd,mut h,zero[0..take])?;left-=take}}
+priv fn copy_role(dir:str,b:CheckedBundle,p:Placement,fd:std.os.Fd,mut hash:std.crypto.Sha256) needs {std.sys.Fs} fails {std.sys.IoError,Error}{
+    let .Some(s)=find(b.snapshots,p.source.shard) else{fail Error.Index};let path=std.path.join(dir,s.entry.file)
+    let src=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move src)}
+    if std.sys.Fs.stat_fd(src)?!=s.stat||!same_path(path,s.stat){fail Error.Changed}
+    let at:u64=0
+    while at<p.bytes{if std.tasks.scope_cancelled(){fail Error.Changed};let n=std.num.min(p.bytes-at,CHUNK);write_bytes(fd,mut hash,std.sys.Fs.read_exact_at(src,p.source.absolute+at,n)?)?;at+=n}
+    if std.sys.Fs.stat_fd(src)?!=s.stat||!same_path(path,s.stat){fail Error.Changed}
+}
+priv fn verify_output(dir:str,b:CheckedBundle,p:Conversion,temp:std.path.OsPath,expected:str) needs {std.sys.Fs} fails {std.sys.IoError,Error}{
+    let fd=std.sys.Fs.open_os(temp,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move fd)};let st=std.sys.Fs.stat_fd(fd)?
+    let len=p.header.len()+p.payload
+    if st.kind!=.File||st.len!=len||st.mode&63!=0||std.sys.Fs.read_exact_at(fd,0,p.header.len())?!=p.header{fail Error.Changed}
+    for r in p.placements{
+        let .Some(s)=find(b.snapshots,r.source.shard) else{fail Error.Index};let path=std.path.join(dir,s.entry.file)
+        let src=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move src)}
+        if std.sys.Fs.stat_fd(src)?!=s.stat||!same_path(path,s.stat){fail Error.Changed}
+        let at:u64=0;while at<r.bytes{if std.tasks.scope_cancelled(){fail Error.Changed};let n=std.num.min(r.bytes-at,CHUNK);let a=std.sys.Fs.read_exact_at(src,r.source.absolute+at,n)?;let copied=std.sys.Fs.read_exact_at(fd,p.header.len()+r.relative+at,n)?;if a!=copied{fail Error.Changed};at+=n}
+        if std.sys.Fs.stat_fd(src)?!=s.stat||!same_path(path,s.stat){fail Error.Changed}
+    }
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{fail Error.Changed}
+    if std.enc.hex_str(hash)!=expected||std.sys.Fs.stat_fd(fd)?!=st{fail Error.Changed}
+}
+priv fn recheck(path:str,st:std.sys.Stat,sha:str)->bool needs {std.sys.Fs}{
+    if !same_path(path,st){return false};let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return false};defer{std.sys.Fs.close_quiet(move fd)}
+    let .Some(d)=altra.local_artifact.digest_fd(fd,st) else{return false};std.enc.hex_str(d)==sha&&same_path(path,st)
+}
+priv fn convert(dir:str,manifest:str,msha:str,template:str,tsha:str,output:str,input_budget:u64,output_budget:u64)->Converted
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,Error}{
+    if output_budget==0||output_budget>std.sys.MAX_FILE_LEN||!altra.model_catalog.plain_ancestors(output)||!output.ends_with(".gguf")||altra.split_inspect.split_name(output).is_some()||output.starts_with("$dir/"){fail Error.Path}
+    match (try std.sys.Fs.lstat(output)){.Ok(_)=>fail Error.Path,.Err(e)=>{if e.kind!=.NotFound{fail e}}}
+    let .Some(parent)=std.path.parent_view(output) else{fail Error.Path};let parent_stat=std.sys.Fs.lstat(parent)?
+    if parent_stat.kind!=.Dir||parent_stat.mode&18!=0{fail Error.Path}
+    let t=read_template(template,tsha)?
+    let b=verify_bundle(dir,manifest,msha,input_budget,.Some(t.clone()))?
+    let p=plan_convert(b,t,msha,output_budget)?;let size=p.header.len()+p.payload
+    if size>std.sys.MAX_FILE_LEN-64*1024*1024||(altra.model_fetch.disk_available(parent)??0)<size+64*1024*1024{fail Error.Budget}
+    let temp=std.sys.AtomicFile.create(output,384)?;let (tp,fd)=std.sys.AtomicFile.into_parts(move temp)
+    errdefer{let _:Option<()>=try std.sys.Fs.remove_os(tp)};defer{std.sys.Fs.close_quiet(move fd)}
+    let h=std.crypto.Sha256.new();write_bytes(fd,mut h,p.header)?;let at:u64=0
+    for r in p.placements{zero_pad(fd,mut h,r.relative-at)?;copy_role(dir,b,r,fd,mut h)?;at=r.relative+r.bytes}
+    zero_pad(fd,mut h,p.payload-at)?;std.sys.Fs.sync(fd,.Stable)?;let sha=std.enc.hex_str(h.finish())
+    verify_output(dir,b,p,tp,sha)?
+    for s in b.snapshots{if !recheck(std.path.join(dir,s.entry.file),s.stat,s.entry.sha){fail Error.Changed}}
+    if !recheck(template,t.stat,tsha)||!recheck(manifest,b.manifest_stat,msha)||!same_path(dir,b.anchor)||!altra.model_catalog.plain_ancestors(output){fail Error.Changed}
+    let now=std.sys.Fs.lstat(parent)?;let written=std.sys.Fs.stat_fd(fd)?
+    if now.kind!=.Dir||now.dev!=parent_stat.dev||now.inode!=parent_stat.inode||now.inode_hi!=parent_stat.inode_hi||now.mode&18!=0||written.kind!=.File||written.mode&63!=0||written.len!=size||std.sys.Fs.stat_os(tp)?!=written{fail Error.Changed}
+    std.sys.Fs.link_os(tp,std.path.OsPath.from_str(output))?
+    let clean:Option<()>=try std.sys.Fs.remove_os(tp);let durable:Option<()>=try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
+    Converted{sha:sha,bytes:size,tensors:p.placements.len(),roles_sha:p.map_sha,clean:clean.is_some(),durable:durable.is_some()}
+}
+pub fn convert_template(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    if args.len()!=8{return 2}
+    let r=try {convert(args[0],args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0)?} catch{
+        std.sys.IoError{..}=>{std.sys.Stdio.eprintln("Template conversion refused: local filesystem operation failed.");return 2}
+        e=>{std.sys.Stdio.eprintln("Template conversion refused: ${reason(e)}. No output published.");return 2}
+    }
+    let status=if r.clean&&r.durable{"published"}else{"published-with-warning"}
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"$status\",\"sha256\":\"${r.sha}\",\"bytes\":${r.bytes},\"tensor_count\":${r.tensors},\"manifest_sha256\":\"${args[2]}\",\"metadata_template_sha256\":\"${args[4]}\",\"role_map_sha256\":\"${r.roles_sha}\",\"exact_complete_template_roles\":true,\"template_tokenizer_snapshot_exact\":true,\"weight_bytes_preserved\":true,\"quantization_performed\":false,\"gguf_conversion_performed\":true,\"source_unchanged\":true,\"generation_admitted\":false,\"generic_hf_tokenizer_conversion\":false,\"directory_synced\":${r.durable},\"temp_clean\":${r.clean}}\n")?
+    if r.clean&&r.durable{0}else{3}
+}
