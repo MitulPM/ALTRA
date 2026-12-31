@@ -131,7 +131,7 @@ pub fn run(raw:[str])->u8
     if !seen.contains("--ubatch-size"){ubatch=batch}
     if ubatch>batch{return reject("microbatch-exceeds-logical-batch")}
     if batch>1&&spec!="off"{return reject("grouped-prefill-incompatible-with-speculation")}
-    if device!="cpu"||kv!="f32"||(spec=="off"&&depth!=0)||(spec!="off"&&depth==0)||(spec!="separate"&&(draft!=""||dsha!=""||conf!=0||draft_context.is_some()||seen.contains("--draft-threads")||seen.contains("--draft-quant")))||(spec=="separate"&&(draft==""||!altra.local_artifact.valid_sha(dsha)||thermal!=0)){return reject("incompatible-draft-controls")}
+    if device!="cpu"||altra.kv.precision(kv).is_none()||(spec!="separate"&&kv!="f32")||(spec=="off"&&depth!=0)||(spec!="off"&&depth==0)||(spec!="separate"&&(draft!=""||dsha!=""||conf!=0||draft_context.is_some()||seen.contains("--draft-threads")||seen.contains("--draft-quant")))||(spec=="separate"&&(draft==""||!altra.local_artifact.valid_sha(dsha)||thermal!=0)){return reject("incompatible-draft-controls")}
     if !thermal_ok(thermal){return reject("thermal-limit-unobserved-or-exceeded")}
     if altra.generate_input.requested(rest)||!altra.cli_help.generate_shape(rest){return reject("raw-id-scope")}
     if shift{
@@ -157,7 +157,7 @@ pub fn run(raw:[str])->u8
     if spec=="separate"{
         let dc=draft_context??c.context
         if dc>c.context||c.ids.len()+c.steps>dc{return reject("draft-context-before-model-map")}
-        let args:Vec<str>=[c.model.clone(),altra.openai_subset.official_sha(),draft,dsha,"${c.context}","${c.steps}","$depth","$conf","cpu",draft_threads,"f32",draft_quant,"$ram","refuse"]
+        let args:Vec<str>=[c.model.clone(),altra.openai_subset.official_sha(),draft,dsha,"${c.context}","${c.steps}","$depth","$conf","cpu",draft_threads,kv,draft_quant,"$ram","refuse"]
         for id in c.ids{args.push("$id")}
         return altra.separate_draft.run_controlled_context(args,trace,deadline*1000000,dc)?
     }

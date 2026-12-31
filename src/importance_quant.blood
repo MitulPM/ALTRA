@@ -1,8 +1,8 @@
 namespace altra.importance_quant
 // Immutable in-process measurement profile. Never loads an untrusted
 // external importance file, and no prompt text or raw IDs persisted in output.
-pub struct Profile{pub source_sha256:str,pub prompt_sha256:str,pub sha256:str,pub layers:u64,pub cols:u64,pub samples:u64,pub weights:Vec<f32>,pub strong:Vec<u64>,pub matrix:bool}
-pub fn empty()->Profile{Profile{source_sha256:"",prompt_sha256:"",sha256:"",layers:0,cols:0,samples:0,weights:Vec.new<f32>(),strong:Vec.new<u64>(),matrix:false}}
+pub struct Profile{pub source_sha256:str,pub prompt_sha256:str,pub sha256:str,pub layers:u64,pub cols:u64,pub samples:u64,pub weights:Vec<f32>,pub strong:Vec<u64>,pub matrix:bool,pub iq_code:u32}
+pub fn empty()->Profile{Profile{source_sha256:"",prompt_sha256:"",sha256:"",layers:0,cols:0,samples:0,weights:Vec.new<f32>(),strong:Vec.new<u64>(),matrix:false,iq_code:0}}
 pub fn measured(source:str,tokens:[u64],layers:u64,cols:u64,moments:[f64])->Option<Profile>{
     if tokens.len()==0||tokens.len()>128{return .None}
     let ids=std.bytes.Bytes.with_capacity(tokens.len()*4)
@@ -38,22 +38,22 @@ pub fn normalized(source:str,provenance:str,samples:u64,layers:u64,cols:u64,mome
         }
         let .Some(i)=best else{return .None};strong.push(i)
     }
-    .Some(Profile{source_sha256:source.clone(),prompt_sha256:provenance.clone(),sha256:std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(wire))),layers:layers,cols:cols,samples:samples,weights:move weights,strong:move strong,matrix:matrix})
+    .Some(Profile{source_sha256:source.clone(),prompt_sha256:provenance.clone(),sha256:std.enc.hex_str(std.crypto.sha256(std.bytes.Bytes.view_of(wire))),layers:layers,cols:cols,samples:samples,weights:move weights,strong:move strong,matrix:matrix,iq_code:0})
 }
 pub fn rules(p:Profile)->Vec<str>{
     let out=Vec.new<str>()
-    for i in 0..p.layers{let code:u32=if p.strong.contains(i){14}else{12};out.push("$code:^blk\\.$i\\.ffn_down\\.weight$")}
+    for i in 0..p.layers{let code:u32=if p.iq_code!=0{p.iq_code}else if p.strong.contains(i){14}else{12};out.push("$code:^blk\\.$i\\.ffn_down\\.weight$")}
     out
 }
 pub fn for_tensor(p:Profile,name:str,code:u32)->[f32] from {p}{
-    if p.layers==0||code!=12{return p.weights[0..0]}
+    if p.layers==0||code!=(if p.iq_code!=0{p.iq_code}else{12}){return p.weights[0..0]}
     for i in 0..p.layers{
-        if name=="blk.$i.ffn_down.weight"&&!p.strong.contains(i){return p.weights[i*p.cols..(i+1)*p.cols]}
+        if name=="blk.$i.ffn_down.weight"&&(p.iq_code!=0||!p.strong.contains(i)){return p.weights[i*p.cols..(i+1)*p.cols]}
     }
     p.weights[0..0]
 }
 pub fn expected_code(p:Profile,name:str)->Option<u32>{
-    for i in 0..p.layers{if name=="blk.$i.ffn_down.weight"{return .Some(if p.strong.contains(i){14}else{12})}}
+    for i in 0..p.layers{if name=="blk.$i.ffn_down.weight"{return .Some(if p.iq_code!=0{p.iq_code}else if p.strong.contains(i){14}else{12})}}
     .None
 }
 pub fn report(p:Profile)->str{

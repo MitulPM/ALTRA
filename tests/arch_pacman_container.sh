@@ -31,7 +31,11 @@ grep -q 'exists in filesystem' /tmp/conflict.log
 test "$(cat /usr/bin/altra)" = 'retain pre-existing conflict sentinel'
 if pacman -Q "$name"; then exit 2; fi
 pacman -Q > /tmp/after-conflict
-cmp /tmp/before /tmp/after-conflict
+test -s /tmp/before
+test -s /tmp/after-conflict
+before_sha=$(sha256sum /tmp/before | cut -d' ' -f1)
+conflict_sha=$(sha256sum /tmp/after-conflict | cut -d' ' -f1)
+test "$before_sha" = "$conflict_sha"
 rm /usr/bin/altra # only this disposable test's own sentinel
 echo "ALTRA_FILE_CONFLICT_REFUSED=true"
 # Actual package-manager transaction: no --nodeps, no --overwrite, no
@@ -56,6 +60,8 @@ if pacman -Q "$name"; then exit 2; fi
 test ! -e /usr/bin/altra
 test ! -e "$doc"
 pacman -Q > /tmp/after-remove
-cmp /tmp/before /tmp/after-remove
+test -s /tmp/after-remove
+remove_sha=$(sha256sum /tmp/after-remove | cut -d' ' -f1)
+test "$before_sha" = "$remove_sha"
 echo "ALTRA_PACMAN_REMOVE_BASELINE_RESTORED=true"
 test "$(sha256sum /model.gguf | cut -d' ' -f1)" = "$ALTRA_MODEL_SHA"

@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix='altra-draft-') as td:
  # Header mutation refused before weights mapped, no stdout config/finish.
  bad=root/'bad.gguf';wrong=bytearray(raw);wrong[0]=0;bad.write_bytes(wrong)
  denied=args.copy();denied[2]=bad;denied[3]=digest(bad);res=cli('tiny-draft-verify',*denied,code=2);assert not res.stdout
- for idx,val in [(8,'gpu'),(9,2),(10,'f16'),(11,'q4'),(12,256*1024*1024),(6,5),(7,10001),(3,'0'*64)]:
+ for idx,val in [(8,'gpu'),(9,2),(10,'q4'),(11,'q4'),(12,256*1024*1024),(6,5),(7,10001),(3,'0'*64)]:
   denied=args.copy();denied[idx]=val;assert not cli('tiny-draft-verify',*denied,code=2).stdout
  assert digest(m)==sha
  print(json.dumps({'status':'passed','binary_sha256':digest(b),'target_sha256':sha,'draft_sha256':dsha,'actual_draft_variant':True,'draft_trained':False,'proposed_tokens':finish['proposed_tokens'],'accepted_tokens':finish['accepted_tokens'],'committed_tokens':finish['committed_tokens'],'mismatch_windows':finish['mismatch_windows'],'actual_independent_draft_oracle':True,'actual_exact_target_tokens':base,'confidence_gate':True,'depth_zero_no_proposals':True,'negative_refusals':9,'sequential_not_acceleration':True}))

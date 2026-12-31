@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Hosted-only disposable Scoop install, without public bucket or PATH changes."""
-import argparse, hashlib, json, os, platform, stat, struct, subprocess, sys, tempfile, zipfile
+import argparse, hashlib, json, os, platform, re, stat, struct, subprocess, sys, tempfile, zipfile
 from pathlib import Path, PurePosixPath
 SCOOP_COMMIT="b588a06e41d920d2123ec70aee682bae14935939"
 SCOOP_REPO="https://github.com/ScoopInstaller/Scoop.git"
+SCOOP_SUBJECT="chore(release): Bump to version 0.5.3 (resync) (#6436)"
+SCOOP_RELEASE_BANNER="v0.5.3 - Released at 2025-08-11"
 SHA="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
 NAME="altra-local-dev-proof";BAD="altra-local-bad-proof";VERSION="0.0.1"
 IDS=[263,931,29892,727,471,263,2217,7826]
@@ -53,6 +55,18 @@ def pe_metadata(raw):
         declared_os_version=list(osver),declared_subsystem_version=list(subver),
         static_import_dlls=dlls,delay_import_directory_present=delay,
         oldest_os_or_driver_execution_qualified=False)
+def verified_version_banner(banner,head,subject):
+    # The official v0.5.3 CLI deliberately emits a commit banner for some
+    # Git checkouts, and a changelog release banner for others. Neither
+    # string alone authenticates Scoop: fully pinned HEAD remains mandatory.
+    assert head==SCOOP_COMMIT and subject==SCOOP_SUBJECT
+    m=re.fullmatch(r"Current Scoop version:\s+(.+)",banner.strip())
+    assert m,m
+    value=m.group(1)
+    if value==SCOOP_RELEASE_BANNER:return "pinned-release-banner"
+    commit=re.fullmatch(r"([0-9a-f]{7,40}) (.+)",value)
+    assert commit and head.startswith(commit.group(1)) and commit.group(2)==subject,(banner,head)
+    return "pinned-commit-banner"
 def self_test():
     raw=bytearray(0x600);raw[:2]=b"MZ";struct.pack_into("<I",raw,0x3c,0x80)
     raw[0x80:0x84]=b"PE\0\0";struct.pack_into("<HH",raw,0x84,0x8664,1);struct.pack_into("<H",raw,0x94,240)
@@ -67,7 +81,22 @@ def self_test():
         try:pe_metadata(bytes(x))
         except (AssertionError,struct.error,UnicodeError):denials+=1
         else:raise AssertionError("invalid PE accepted")
-    return {"schema":1,"static_pe_parser_cases":1,"invalid_pe_refusals":denials,"synthetic_only":True,"scoop_installed":False}
+    observed="Current Scoop version:\nb588a06 "+SCOOP_SUBJECT
+    assert verified_version_banner(observed,SCOOP_COMMIT,SCOOP_SUBJECT)=="pinned-commit-banner"
+    assert verified_version_banner("Current Scoop version:\n"+SCOOP_RELEASE_BANNER,SCOOP_COMMIT,SCOOP_SUBJECT)=="pinned-release-banner"
+    bad_banners=[
+        (observed.replace("b588a06","0000000"),SCOOP_COMMIT,SCOOP_SUBJECT),
+        (observed,"0"*40,SCOOP_SUBJECT),
+        (observed,SCOOP_COMMIT,"unreviewed"),
+        (observed+"\nextra output",SCOOP_COMMIT,SCOOP_SUBJECT),
+        ("Current Scoop version: v0.5.3 - Released at 2025-08-12",SCOOP_COMMIT,SCOOP_SUBJECT),
+        ("v0.5.3",SCOOP_COMMIT,SCOOP_SUBJECT),
+    ]
+    for banner,head,subject in bad_banners:
+        try:verified_version_banner(banner,head,subject)
+        except AssertionError:pass
+        else:raise AssertionError("invalid Scoop identity banner accepted")
+    return {"schema":1,"static_pe_parser_cases":1,"invalid_pe_refusals":denials,"synthetic_only":True,"scoop_installed":False,"pinned_banner_variants":2,"invalid_banner_refusals":len(bad_banners)}
 def registry_environment():
     # Compare in memory only; never record private registry values in receipt.
     import winreg
@@ -107,12 +136,13 @@ def verify(a):
         git=["git","-c","credential.helper=","-c","core.autocrlf=false","-c",f"core.hooksPath={hooks}"]
         call([*git,"init",src],env);call([*git,"-C",src,"fetch","--depth=1","--no-tags",SCOOP_REPO,SCOOP_COMMIT],env,timeout=120)
         call([*git,"-C",src,"checkout","--detach","FETCH_HEAD"],env)
-        assert txt(call([*git,"-C",src,"rev-parse","HEAD"],env))==SCOOP_COMMIT
+        checkout_head=txt(call([*git,"-C",src,"rev-parse","HEAD"],env));assert checkout_head==SCOOP_COMMIT
+        checkout_subject=txt(call([*git,"-C",src,"show","-s","--format=%s","HEAD"],env));assert checkout_subject==SCOOP_SUBJECT
         (scoop/"config.json").write_text(json.dumps({"root_path":str(scoop),"global_path":str(root/"global"),"cache_path":str(scoop/"cache"),
              "aria2_enabled":False,"use_external_7zip":False,"use_sqlite_cache":False,"no_junction":True,"show_manifest":False}),encoding="utf-8")
         prefix=["pwsh","-NoLogo","-NoProfile","-NonInteractive","-File",str(src/"bin"/"scoop.ps1")]
         def manager(*args,success=True,timeout=180):return call([*prefix,*args],env,success=success,timeout=timeout,cwd=root)
-        version=txt(manager("--version"));assert "v0.5.3" in version,version
+        version=txt(manager("--version"));banner_kind=verified_version_banner(version,checkout_head,checkout_subject)
         assert not list((scoop/"buckets").iterdir()) and not list((scoop/"shims").iterdir())
         archive_dir=root/"archive"
         call([sys.executable,a.packager,a.binary,archive_dir],env)
@@ -158,6 +188,7 @@ def verify(a):
         assert txt(call([*git,"-C",src,"rev-parse","HEAD"],env))==SCOOP_COMMIT and not txt(call([*git,"-C",src,"status","--porcelain"],env))
         assert sha(a.binary)==binary_sha and sha(a.model)==SHA and sentinel.read_bytes()==b"retain exact owner data" and list(owner.iterdir())==[sentinel]
         return dict(schema=1,kind="actual-local-scoop-native-package",passed=True,scoop_source_commit=SCOOP_COMMIT,
+                    scoop_version_banner_kind=banner_kind,scoop_release_tag="v0.5.3",
                     runner="GitHub-hosted Windows x64",binary_sha256=binary_sha,archive_sha256=archsha,model_sha256=SHA,
                     runtime_floor=floor,installed_payload_hashes=contents,install_receipt_sha256=receipt_sha,native_ids=ids,
                     wrong_archive_digest_refused=True,actual_scoop_install=True,actual_scoop_uninstall=True,empty_buckets=True,

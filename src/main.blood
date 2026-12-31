@@ -45,6 +45,7 @@ Usage:
   altra importance-save <absolute model> <trusted SHA> <new .altra-imatrix> <raw calibration IDs...>
   altra importance-merge <new .altra-imatrix> <matrix A> <SHA A> <matrix B> <SHA B>
   altra importance-show <matrix> <trusted matrix SHA>
+  altra quantize-iq4-importance <absolute input> <new output> <trusted model SHA> allow-lossy <20|23> <matrix> <trusted matrix SHA>
   altra quantize-importance-matrix <absolute input> <new output> <trusted model SHA> allow-lossy <matrix> <trusted matrix SHA>
   altra importance-measure <absolute model> <trusted SHA> <raw calibration IDs...>
   altra quantize-importance <absolute input> <new output> <trusted SHA> allow-lossy <raw calibration IDs...>
@@ -326,9 +327,9 @@ Usage:
   altra moe-role-audit <official-model.gguf> <trusted SHA>
   altra llama-role-audit <model.gguf> <trusted SHA> <context>
   altra numerical-generate <exact-Tiny> <sha> <context> <steps> <strict|bounded> <scalar|fast|q8a> <K:f32|f16|bf16> <V:f32|f16|bf16> <off|manual|auto> <logit-error-micro> <KV-error-micro> <IDs...>
-  altra generate --spec-type off|lookup|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32 --draft-context <tokens> --draft-threads 1 --draft-quant q8-tokenizer-exact|q8-header-exact|q4k-converted-ffn-down --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
+  altra generate --spec-type off|lookup|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32|f16|bf16 --draft-context <tokens> --draft-threads 1 --draft-quant q8-tokenizer-exact|q8-header-exact|q4k-converted-ffn-down --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
   altra tiny-draft-convert <exact Tiny> <target-SHA> <new.draft.gguf>
-  altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1 f32 q8-header-exact|q8-tokenizer-exact|q4k-converted-ffn-down <ram-bytes> refuse <IDs...>
+  altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1 f32|f16|bf16 q8-header-exact|q8-tokenizer-exact|q4k-converted-ffn-down <ram-bytes> refuse <IDs...>
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
   altra llama-score-ids <model.gguf> <context> <mode> <IDs...>
@@ -1386,6 +1387,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="importance-save"{return altra.llama_dense_cli.importance_save(args[1..args.len()])?}
         if args[0]=="importance-merge"{return altra.importance_store.run_merge(args[1..args.len()])?}
         if args[0]=="importance-show"{return altra.llama_dense_cli.importance_show(args[1..args.len()])?}
+        if args[0]=="quantize-iq4-importance"{return altra.llama_dense_cli.importance_iq4(args[1..args.len()])?}
         if args[0]=="quantize-importance-matrix"{return altra.llama_dense_cli.importance_reuse(args[1..args.len()])?}
         if args[0]=="importance-measure"{return altra.llama_dense_cli.importance_measure(args[1..args.len()])?}
         if args[0]=="quantize-importance"{return altra.llama_dense_cli.importance_convert(args[1..args.len()])?}

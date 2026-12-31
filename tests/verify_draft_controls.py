@@ -47,7 +47,7 @@ def main():
         assert wide[0]["joint_admitted_bytes"]-tight[0]["joint_admitted_bytes"]==saved
         cap=tight[0]["joint_admitted_bytes"]
         exact=witness(11,cap);assert exact==tight
-        for flag,val in [("--draft-context",0),("--draft-context",10),("--draft-context",129),("--draft-threads",2),("--draft-quant","q4"),("--draft-quant","q8-tokenizer-exact"),("--draft-kv","f16")]:
+        for flag,val in [("--draft-context",0),("--draft-context",10),("--draft-context",129),("--draft-threads",2),("--draft-quant","q4"),("--draft-quant","q8-tokenizer-exact"),("--draft-kv","q4")]:
             if flag=="--draft-kv":opts=common[:-2]+[flag,val]
             else:opts=common+[flag,val]
             r=run(*base,*opts,"--trace","true",*tail,ok=False)

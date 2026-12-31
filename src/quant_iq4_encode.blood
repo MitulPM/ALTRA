@@ -1,0 +1,128 @@
+// Independent native scalar implementation of pinned ggml-org/llama.cpp
+// b13368 nonlinear IQ4 bulk quantization mathematical conventions (MIT).
+// Copyright (c) 2023-2026 The ggml authors; docs/licenses/llama.cpp-MIT.txt.
+// Exact two wire layouts only. No IQ1/2/3, UD, or quality claim.
+namespace altra.quant_iq4_encode
+priv const LEVELS:[f32;16]=[-127.0,-104.0,-83.0,-65.0,-49.0,-35.0,-22.0,-10.0,1.0,13.0,25.0,38.0,53.0,69.0,89.0,113.0]
+pub fn supported(c:u32)->bool{c==20||c==23}
+priv fn checked(x:f32)->f32 fails {altra.cpu.CpuError}{if !std.f32.is_finite(x){fail .NonFiniteScale};x}
+priv fn level(x:f32)->u8{
+    let low:u64=0;let high:u64=15
+    while low<high{let mid=(low+high)/2;if x>=(LEVELS[mid]+LEVELS[mid+1])*0.5{low=mid+1}else{high=mid}}
+    low.to_u8()
+}
+@derive(Copy)
+priv struct Moment{cross:f32,energy:f32}
+priv fn measure(x:[f32],w:[f32],inv:f32)->Moment fails {altra.cpu.CpuError}{
+    let xy:f32=0.0;let yy:f32=0.0
+    for j in 0..x.len(){
+        let q=LEVELS[level(checked(inv*x[j])?).to_u64()]
+        xy=checked(xy+(w[j]*q)*x[j])?
+        yy=checked(yy+(w[j]*q)*q)?
+    }
+    Moment{cross:xy,energy:yy}
+}
+priv fn scale_group(x:[f32],weights:[f32],variance:f32)->f32 fails {altra.cpu.CpuError}{
+    let peak:f32=0.0;let magnitude:f32=0.0
+    for v in x{let abs=std.f32.abs(v);if abs>magnitude{peak=v;magnitude=abs}}
+    if magnitude<0.000000000000001{return 0.0}
+    let w=Vec.filled<f32>(32,0.0)
+    for i in 0..32{
+        let square=checked(x[i]*x[i])?
+        w[i]=if weights.len()==0{square}else{checked(weights[i]*std.f32.sqrt(checked(variance+square)?))?}
+    }
+    // The baseline is signed max/127; the remaining inverse scales cover
+    // the 15 fixed bulk search candidates in ascending signed offset order.
+    let first=measure(x,w,checked(1.0/(peak/127.0))?)?
+    let scale=if first.energy>0.0{checked(first.cross/first.energy)?}else{0.0}
+    let value=checked(scale*first.cross)?
+    for i in 0..15{
+        let inv=checked((i.to_f32()-134.0)/peak)?
+        let a=measure(x,w,inv)?
+        if a.energy>0.0 && checked(a.cross*a.cross)?>checked(value*a.energy)?{
+            scale=checked(a.cross/a.energy)?;value=checked(scale*a.cross)?
+        }
+    }
+    scale
+}
+priv fn rounded(v:f32)->i32 fails {altra.cpu.CpuError}{
+    if !std.f32.is_finite(v)||std.f32.abs(v)>4194303.0{fail .NonFiniteScale}
+    // Native IEEE nearest-even integer using the existing GGML-compatible
+    // stable F32 offset convention for a bounded scale coefficient.
+    (std.f32.to_bits(v+12582912.0)&8388607).to_i32()-4194304
+}
+priv fn put16(mut out:[u8],at:u64,v:u16){out[at]=(v&255).to_u8();out[at+1]=(v>>8).to_u8()}
+priv fn pack_group(x:[f32],scale:f32,mut out:[u8]) fails {altra.cpu.CpuError}{
+    let inv=if scale==0.0{0.0}else{checked(1.0/scale)?}
+    for j in 0..16{let a=level(checked(inv*x[j])?);let b=level(checked(inv*x[j+16])?);out[j]=a|(b<<4)}
+}
+pub fn encode(code:u32,x:[f32],weights:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
+    if !supported(code){fail .UnsupportedFormat}
+    let n:u64=if code==20{32}else{256}
+    if x.len()!=n||out.len()!=if code==20{18}else{136}{fail .Shape}
+    if weights.len()!=0&&weights.len()!=n{fail .Shape}
+    let sum:f32=0.0
+    for v in x{if !std.f32.is_finite(v){fail .NonFiniteInput};sum=checked(sum+checked(v*v)?)?}
+    for w in weights{if !std.f32.is_finite(w)||w<=0.0||w>8192.0{fail .NonFiniteInput}}
+    let variance=checked(sum*(2.0/n.to_f32()))?
+    let scales=Vec.filled<f32>(n/32,0.0)
+    let max_scale:f32=0.0
+    for g in 0..scales.len(){
+        let at=g*32
+        let w=if weights.len()==0{weights}else{weights[at..at+32]}
+        let s=scale_group(x[at..at+32],w,variance)?
+        scales[g]=s;if std.f32.abs(s)>std.f32.abs(max_scale){max_scale=s}
+    }
+    for i in 0..out.len(){out[i]=0}
+    if code==20{
+        put16(mut out,0,altra.quant_encode.fp16_bits(scales[0])?)
+        pack_group(x,scales[0],mut out[2..18])?;return
+    }
+    let base=-max_scale/32.0
+    put16(mut out,0,altra.quant_encode.fp16_bits(base)?)
+    let inv=if base==0.0{0.0}else{checked(1.0/base)?}
+    let high:u16=0
+    for g in 0..8{
+        let l=std.num.max(-32,std.num.min(31,rounded(checked(inv*scales[g])?)?))
+        let wire=(l+32).to_u8()
+        out[4+g/2]|=(wire&15)<<(if g%2==0{0u8}else{4u8})
+        high|=(wire.to_u16()>>4)<<(2*g).to_u16()
+        pack_group(x[g*32..(g+1)*32],checked(base*l.to_f32())?,mut out[8+16*g..8+16*(g+1)])?
+    }
+    put16(mut out,2,high)
+}
+pub fn encode_weighted_row(code:u32,x:[f32],weights:[f32],mut out:[u8]) fails {altra.cpu.CpuError}{
+    if !supported(code){fail .UnsupportedFormat}
+    let .Some(l)=altra.quant_formats.layout(code) else{fail .UnsupportedFormat}
+    if x.len()==0||x.len()%l.elements!=0||weights.len()!=x.len()||out.len()!=x.len()/l.elements*l.bytes{fail .Shape}
+    for i in 0..x.len()/l.elements{
+        encode(code,x[i*l.elements..(i+1)*l.elements],weights[i*l.elements..(i+1)*l.elements],mut out[i*l.bytes..(i+1)*l.bytes])?
+    }
+}
+test "native IQ4 bulk zero row has deterministic canonical output and malformed bounds refuse"{
+    let x=Vec.filled<f32>(32,0.0);let out=Vec.filled<u8>(18,0)
+    encode(20,x,[],mut out)?
+    assert out[0]==0&&out[1]==0
+    for i in 2..18{assert out[i]==136}
+    assert (try encode(21,x,[],mut out)).is_err()
+    assert (try encode(20,x,[1.0],mut out)).is_err()
+}
+
+
+test "pinned b13368 GGML bulk IQ4 weighted and unweighted exact independent patterned bytes" {
+    for code in [20u32,23]{
+        let n:u64=if code==20{32}else{256}
+        let x=Vec.filled<f32>(n,0.0);let w=Vec.filled<f32>(n,0.0)
+        for i in 0..n{
+            x[i]=(((i*17)%43).to_i32()-21).to_f32()/16.0*(1+(i/32)%5).to_f32()
+            w[i]=((i*7)%19+1).to_f32()/8.0
+        }
+        let packed=Vec.filled<u8>(if code==20{18}else{136},0)
+        encode(code,x,[],mut packed)?
+        let expected=if code==20{"0fd671a6b3c6a4dfc64d86b44a145e88326256f8987be625c0e39136f70ffb24"}else{"7d247e895cfe6ddbf9db710094be2ba42868aa7b81b0700d71fde2979256e842"}
+        assert std.enc.hex_str(std.crypto.sha256(packed))==expected
+        encode(code,x,w,mut packed)?
+        let weighted=if code==20{"4e96bc03084f9521b9133ca2fbb03847ab261739bff1268e64369804d80df4c3"}else{"43a501a74f9011204a0b08c4f871dbe6bd842e611b68e6eaad1f8a01cd2b581f"}
+        assert std.enc.hex_str(std.crypto.sha256(packed))==weighted
+    }
+}

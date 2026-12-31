@@ -1,0 +1,95 @@
+namespace altra.reference
+// Independent state for the speculative draft only. Default flat F32 remains
+// byte-for-byte the existing reference path. Explicit F16/BF16 stores both K
+// and V as actual u16 page planes; decoded values are consumed at attention,
+// never a second full FP32 cache. Scratch per head is bounded at 48 floats.
+pub struct DraftState{
+    priv flat:State
+    priv typed:altra.kv.Store
+    priv precision:altra.kv.Precision
+    priv capacity:u64
+    priv pos:u64
+}
+pub fn draft_state_bytes(c:u64,t:altra.kv.Precision)->Option<u64>{
+    if bounded_state_bytes(c).is_none(){return .None}
+    if t==.F32{return bounded_state_bytes(c)}
+    if t!=.F16&&t!=.BF16{return .None}
+    let .Some(k):Option<altra.kv.Store>=try altra.kv.new_typed(6,288,c,t,t) else{return .None}
+    .Some(altra.kv.reserved_bytes(k))
+}
+pub fn draft_state_new(c:u64,t:altra.kv.Precision)->DraftState fails {ReferenceError}{
+    if draft_state_bytes(c,t).is_none(){fail .UnsupportedShape}
+    let flat=if t==.F32{state_new_bounded(c)?}else{State{position:0,keys:[],values:[]}}
+    let .Some(k):Option<altra.kv.Store>=try altra.kv.new_typed(6,288,c,t,t) else{fail .UnsupportedShape}
+    DraftState{flat:move flat,typed:move k,precision:t,capacity:c,pos:0}
+}
+pub fn draft_state_allocated(s:DraftState)->u64{
+    (s.flat.keys.len()+s.flat.values.len())*4+altra.kv.allocated_payload_bytes(s.typed)
+}
+pub fn draft_state_copy(s:DraftState)->DraftState fails {ReferenceError}{
+    let .Some(k):Option<altra.kv.Store>=try altra.kv.copy_prefix(s.typed,if s.precision==.F32{0}else{s.pos},s.capacity) else{fail .UnsupportedShape}
+    DraftState{flat:State{position:s.flat.position,keys:s.flat.keys.clone(),values:s.flat.values.clone()},typed:move k,precision:s.precision,capacity:s.capacity,pos:s.pos}
+}
+priv fn draft_typed_attention(q:[f32],k:altra.kv.Store,layer:u64,pos:u64)->Vec<f32> fails {ReferenceError}{
+    let out=Vec.filled<f32>(288,0.0)
+    for head in 0..6{
+        let h0=head*48
+        let logits=Vec.filled<f32>(pos+1,0.0)
+        for at in 0..pos+1{
+            let .Some(key):Option<Vec<f32>>=try altra.kv.key_part_decoded(k,layer,at,h0,48) else{fail .NonFinite}
+            let sum:f32=0.0
+            for d in 0..48{sum+=q[h0+d]*key[d]}
+            logits[at]=sum/std.f32.sqrt(48.0)
+        }
+        let .Ok(weights)=altra.model.softmax(logits) else{fail .NonFinite}
+        for at in 0..pos+1{
+            let .Some(value):Option<Vec<f32>>=try altra.kv.value_part_decoded(k,layer,at,h0,48) else{fail .NonFinite}
+            for d in 0..48{out[h0+d]+=weights[at]*value[d]}
+        }
+    }
+    out
+}
+pub fn draft_step(data:[u8],header:altra.gguf.ModelHeader,mut state:DraftState,token:u64)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
+    if state.precision==.F32{return step_mode(data,header,mut state.flat,token,.F32Scalar)?}
+    let pos=state.pos
+    if pos>=state.capacity{fail .ContextFull}
+    let made:Option<()>=try altra.kv.ensure(mut state.typed,pos)
+    if made.is_none(){fail .UnsupportedShape}
+    let x=embed(data,header,token)?
+    for layer in 0..6{
+        let prefix="blk.$layer"
+        let z=norm(data,header,"${prefix}.attn_norm.weight",x)?
+        let q=multiply(data,header,"${prefix}.attn_q.weight",z,288,.F32Scalar)?
+        let k=multiply(data,header,"${prefix}.attn_k.weight",z,288,.F32Scalar)?
+        let v=multiply(data,header,"${prefix}.attn_v.weight",z,288,.F32Scalar)?
+        rotate(mut q,pos)?;rotate(mut k,pos)?
+        let written:Option<()>=try altra.kv.write(mut state.typed,layer,pos,k,v)
+        if written.is_none(){fail .NonFinite}
+        let a=draft_typed_attention(q,state.typed,layer,pos)?
+        let ao=multiply(data,header,"${prefix}.attn_output.weight",a,288,.F32Scalar)?
+        for d in 0..288{x[d]+=ao[d]}
+        let zz=norm(data,header,"${prefix}.ffn_norm.weight",x)?
+        let gate=multiply(data,header,"${prefix}.ffn_gate.weight",zz,768,.F32Scalar)?
+        let up=multiply(data,header,"${prefix}.ffn_up.weight",zz,768,.F32Scalar)?
+        for d in 0..768{gate[d]=gate[d]/(1.0+std.f32.exp(-gate[d]))*up[d]}
+        let down=multiply(data,header,"${prefix}.ffn_down.weight",gate,288,.F32Scalar)?
+        for d in 0..288{x[d]+=down[d]}
+    }
+    let final_x=norm(data,header,"output_norm.weight",x)?
+    let logits=multiply(data,header,"output.weight",final_x,32000,.F32Scalar)?
+    for value in logits{if !std.f32.is_finite(value){fail .NonFinite}}
+    state.pos+=1
+    logits
+}
+test "draft actual typed page geometry versus flat independent capacity"{
+    assert draft_state_bytes(11,.F32)==.Some(152064)
+    assert draft_state_bytes(11,.F16)==.Some(110592)
+    assert draft_state_bytes(128,.BF16)==.Some(884736)
+    assert draft_state_bytes(0,.F16).is_none()&&draft_state_bytes(129,.F16).is_none()&&draft_state_bytes(11,.Q8Block).is_none()
+    let .Some(a):Option<DraftState>=try draft_state_new(11,.F16) else{assert false;return}
+    assert draft_state_allocated(a)==0
+    let .Some(b):Option<DraftState>=try draft_state_copy(a) else{assert false;return}
+    assert draft_state_allocated(b)==0
+    let .Some(c):Option<DraftState>=try draft_state_new(11,.F32) else{assert false;return}
+    assert draft_state_allocated(c)==152064
+}
