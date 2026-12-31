@@ -35,6 +35,9 @@ def audit():
     schema=SPEC["components"]["schemas"]["ChatRequest"]
     good={"model":MODEL,"messages":[{"role":"user","content":"Hi"}]}
     assert conforms(good,schema)
+    assert conforms(dict(good,max_completion_tokens=16),schema)
+    assert not conforms(dict(good,max_tokens=2,max_completion_tokens=2),schema)
+    assert not conforms(dict(good,max_completion_tokens=17),schema)
     for bad in [dict(good,stream=1),dict(good,tools=[]),dict(good,n=2),dict(good,temperature=.1),dict(good,max_tokens=17),dict(good,messages=[{"role":"tool","content":"x"}])]:
         assert not conforms(bad,schema)
     try:import jsonschema
@@ -61,7 +64,7 @@ def check(binary,model):
         text=cli("qwen-detokenize",model,"skip",*ids).decode("utf-8")
         expected.append((prompt,ids,text,n,messages))
     env={**os.environ,"ALTRA_HTTP_TOKEN":secrets.token_hex(32)}
-    count=0;cap=32
+    count=0;cap=36
     proc=subprocess.Popen([str(binary),"serve","qwen-chat",str(model),"0",str(cap)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     def request(path,method="GET",payload=None,status=200,auth=True,headers=None):
         nonlocal count
@@ -122,6 +125,12 @@ def check(binary,model):
         fail(dict(good,temperature=.7),"greedy_only")
         fail(dict(good,n=2),"single_choice_only")
         fail(dict(good,max_tokens=17),"max_tokens_out_of_range")
+        fail(dict(good,max_completion_tokens=2),"duplicate_parameter")
+        modern={k:v for k,v in good.items() if k!="max_tokens"}
+        fail(dict(modern,max_completion_tokens=17),"max_tokens_out_of_range")
+        legacy=request(path,"POST",good)
+        newer=request(path,"POST",dict(modern,max_completion_tokens=2))
+        assert newer["choices"][0]["message"]==legacy["choices"][0]["message"] and newer["usage"]==legacy["usage"]
         fail(dict(good,tools=[]),"unsupported_parameter")
         fail(dict(good,reasoning_effort="low"),"unsupported_parameter")
         fail(dict(good,messages=[{"role":"tool","content":"x"}]),"invalid_messages")

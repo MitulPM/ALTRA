@@ -108,6 +108,14 @@ def inventory(root):
             digest, _, _ = ARTIFACTS[u]
             if digest not in s: raise ValueError("Missing reviewed digest: "+u+" in "+rel)
             artifacts.setdefault(u,[]).append(rel)
+    langchain_witness_files = {
+        "tests/langchain-sdk-requirements.lock":"270e4de69d40f8879aaf38cd9d7b76dc8cee68542988933de93ab4d563eb2d2f",
+        "docs/langchain-sdk-wheel-lock.json":"84c4135a76d62ab5cc6da5e02c0303c3bc36a33f4dd0da2dbd93d75ce5312bf7",
+        "docs/langchain-sdk-runtime-versions.json":"01f39716b97d2f04f87d6b7526329cab500d0a4baee3e65b72363822e972b199",
+    }
+    for path, digest in langchain_witness_files.items():
+        if hashlib.sha256((root/path).read_bytes()).hexdigest()!=digest:
+            raise ValueError("Review changed optional LangChain witness lock: "+path)
     return {"schema":1,"scope":"repository-declared dependencies, source attribution and direct CI qualification inputs",
             "runtime":{"engine":"BLOOD 0.0.28","native_external_packages":[],
                        "sdk_runtime_dependencies":[],"optional_gpu_loader":"system OpenCL; optional, no forced driver SDK",
@@ -115,6 +123,7 @@ def inventory(root):
                        "optional_downloader_transport":"Linux /usr/bin/curl (curl license) and /usr/bin/df (GNU coreutils GPL-3.0-or-later), explicit public-model acquisition only; not bundled or mandatory for local inference",
                        "os_libs":"platform C runtime/loader and OS system libraries; not an OS-transitive SBOM"},
             "build":{"sdk_build_only":expected_build_pins,"numeric_oracle_test_only":[oracle_pin],"unigram_reference_test_only":[unigram_pin],"jsonschema_test_only":schema_pins,"upstream_sdk_optional_test_only":upstream_sdk_pins,
+                     "langchain_optional_witness":{"files":langchain_witness_files,"scope":"isolated optional observed Linux local consumer qualification only; official wheels not bundled, no CI or ALTRA runtime dependency, release license/OSV qualification not asserted"},
                      "optional_local_signing":"system OpenSSL Ed25519 signature creation only when explicitly provided a private local key; native BLOOD verifies detached signature; no key bundled, no release publishing",
                      "toolchain":"BLOOD v0.0.28, exact platform archive SHA-256; clang-19 host compiler where required; OS build tools are host-provisioned"},
             "licenses":licenses,

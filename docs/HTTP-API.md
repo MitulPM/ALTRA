@@ -263,7 +263,7 @@ curl --header "Authorization: Bearer $ALTRA_HTTP_TOKEN" \
 One plain-text system/user/assistant conversation, optional leading
 system, strict alternation and final user; no tool/media/control literals.
 16 messages maximum, 1024 UTF-8 bytes per message, 64 rendered input
-tokens, 16 generated tokens (default 16), no truncation. The exact model
+tokens, 16 generated tokens (default 16), no truncation. Use either `max_tokens` or its modern alias `max_completion_tokens` (not both); configured Qwen2 chat profiles retain their own exact output limits. The exact model
 template inserts its default system message when absent. One greedy
 choice, default temperature 0; only top_p=1 and zero penalties, n=1.
 Unknown/duplicate parameters or alternate model IDs are refused.

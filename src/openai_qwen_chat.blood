@@ -13,7 +13,7 @@ pub fn parse_bounded(bytes:[u8],max_output:u64)->Request fails {Error}{
     if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None)){fail .Malformed}
     if (try std.json.Cursor.kind(doc))!=.Ok(.Object){fail .Malformed}
     let seen=Vec.new<str>();let model=false;let messages:Option<Vec<altra.lfmtokenizer.ChatMessage>>=.None
-    let steps:u64=max_output
+    let steps:u64=max_output;let limit_seen=false
     let streaming=false;let usage:Option<bool>=.None
     while true{
         let .Ok(next)=try std.json.Cursor.next_field(mut doc) else{fail .Malformed}
@@ -28,7 +28,8 @@ pub fn parse_bounded(bytes:[u8],max_output:u64)->Request fails {Error}{
         }else if key=="messages"{
             let .Some(m)=altra.http_tokens.parse_messages(field.value) else{fail .InvalidMessages}
             messages=.Some(move m)
-        }else if key=="max_tokens"{
+        }else if key=="max_tokens"||key=="max_completion_tokens"{
+            if limit_seen{fail .Duplicate};limit_seen=true
             let .Ok(value)=try std.json.Cursor.as_u64(field.value) else{fail .Limit}
             if value==0||value>max_output{fail .Limit}
             steps=value
@@ -69,7 +70,7 @@ pub fn request_error_bounded(e:Error,max_output:u64)->altra.local_http.Reply{
         .ModelRequired=>altra.openai_subset.error(400,"model_required","Supply the listed model ID.",.Some("model"))
         .ModelNotFound=>altra.openai_subset.error(404,"model_not_found","This service does not serve that model.",.Some("model"))
         .InvalidMessages=>altra.openai_subset.error(400,"invalid_messages","Supply plain system/user/assistant messages; final role must be user.",.Some("messages"))
-        .Limit=>altra.openai_subset.error(400,"max_tokens_out_of_range","max_tokens must be an integer from 1 through $max_output.",.Some("max_tokens"))
+        .Limit=>altra.openai_subset.error(400,"max_tokens_out_of_range","max_tokens or max_completion_tokens must be an integer from 1 through $max_output.",.Some("max_tokens"))
         .Stream=>altra.openai_subset.error(400,"invalid_stream_parameter","stream must be a Boolean.",.Some("stream"))
         .StreamOptions=>altra.openai_subset.error(400,"invalid_stream_options","Only include_usage Boolean is allowed, with stream=true.",.Some("stream_options"))
         .Greedy=>altra.openai_subset.error(400,"greedy_only","Only temperature=0, top_p=1 and zero penalties are supported.",.None)
@@ -92,4 +93,14 @@ test "Qwen chat OpenAI strict request/response shape"{
     let doc=std.json.Cursor.new(std.bytes.of_str(completion("chatcmpl-test",3,"hello",10,2,true).json))
     assert doc.field("object")?.as_str()?=="chat.completion"
     assert doc.field("usage")?.field("total_tokens")?.as_u64()?==12
+}
+
+test "Qwen chat modern completion budget alias is bounded and mutually exclusive"{
+    let modern="{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_completion_tokens\":4}"
+    assert parse(std.bytes.of_str(modern))?.steps==4
+    let both="{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":4,\"max_completion_tokens\":4}"
+    assert (try parse(std.bytes.of_str(both))) is .Err(.Duplicate)
+    let bad="{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_completion_tokens\":17}"
+    assert (try parse(std.bytes.of_str(bad))) is .Err(.Limit)
+    assert parse_bounded(std.bytes.of_str(bad),32)?.steps==17
 }

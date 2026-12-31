@@ -25,8 +25,9 @@ def valid(data, schema):
         return valid(data, SPEC["components"]["schemas"][schema["$ref"].split("/")[-1]])
     if "oneOf" in schema:
         return sum(valid(data,x) for x in schema["oneOf"]) == 1
-    supported={"type","const","enum","minimum","maximum","minItems","maxItems","items","required","properties","additionalProperties","pattern","maxLength","default","description"}
+    supported={"type","const","enum","minimum","maximum","minItems","maxItems","items","required","properties","additionalProperties","pattern","maxLength","default","description","not"}
     assert not set(schema)-supported, set(schema)-supported
+    if "not" in schema and valid(data,schema["not"]):return False
     def equal(a,b):
         return (type(a)==type(b) or (type(a) in (int,float) and type(b) in (int,float))) and a==b
     if "const" in schema and not equal(data,schema["const"]):return False
