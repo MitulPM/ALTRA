@@ -18,6 +18,9 @@ on:
       - src/calibration_matrix.blood
       - tests/verify_qwen3_reasoning.py
       - src/qwen3_reasoning.blood
+      - src/http_qwen3_reasoning.blood
+      - tests/verify_qwen3_reasoning_http.py
+      - docs/openapi-qwen3-reasoning-v1.json
       - src/llama_dense*.blood
       - src/generate_input.blood
       - src/generation_output.blood
@@ -225,6 +228,7 @@ jobs:
           echo "$qwen3sha  $qwen3" | sha256sum -c -
           "$bin" verify-model "$qwen3" "$qwen3sha"
           python3 tests/verify_qwen3_reasoning.py "$bin" "$server" "$qwen3"
+          python3 tests/verify_qwen3_reasoning_http.py "$bin" "$qwen3"
           for repeat in 1 2; do
             "$bin" llama-run-ids "$qwen3" 128 3 q8zen4 9707 > "$RUNNER_TEMP/qwen3-hello"
             printf '%s\n' 1479 198 40 | cmp - "$RUNNER_TEMP/qwen3-hello"

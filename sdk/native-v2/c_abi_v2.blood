@@ -249,11 +249,12 @@ priv fn context_config(c:Context)->ContextConfig{
 }
 
 @export("altra_capabilities_v2")
-pub fn capabilities()->u64{127}
+pub fn capabilities()->u64{255}
 // Bit 0 core model/context; bit 1 tokenize/decode; bit 2 sequence/sampler;
 // bit 3 pull stream with synchronous cancel; bit 4 config introspection;
 // bit 5 synchronous bounded foreign callback with transactional prefix;
-// bit 6 bounded independent-sequence transactional batch (serial compute).
+// bit 6 bounded independent-sequence transactional batch (serial compute);
+// bit 7 exact MiniLM raw-ID native encoder and mean/mean-L2 embeddings.
 
 @export("altra_sampler_open_v2")
 pub fn sampler_open(c:SamplerConfig,mut out:u64)->u32{
@@ -490,4 +491,56 @@ pub fn sequence_generate_batch(sequences:[u64],samplers:[u64],prompt:[u64],promp
         counts[slots[i]]=t.len()
     }
     OK
+}
+
+// Separate exact MiniLM owner-thread encoder. Tiny model/tokenizer handles
+// cannot be accepted by these operations or used as implicit fallbacks.
+@repr(C)
+pub struct EncoderConfig {
+    pub size:u32
+    pub version:u32
+    pub dimensions:u32
+    pub max_context:u32
+    pub pooling_flags:u32
+    pub reserved:u32
+}
+
+@export("altra_encoder_open_v2")
+pub fn encoder_open(data:[u8],mut out:u64)->u32{
+    if data.len()!=altra.minilm_encoder.MODEL_SIZE{return SHAPE}
+    // Caller bytes are immutable for this call; verify the retained snapshot.
+    let owned=Vec.with_capacity<u8>(data.len())
+    for b in data{owned.push(b)}
+    let r=altra.minilm_encoder.prepare_owned(move owned)
+    if r is .Err(e){return match e{.Shape=>SHAPE,.Unsupported=>UNSUPPORTED,.Invalid=>INVALID}}
+    let .Ok(enc)=r else{return COMPUTE}
+    let .Ok(h)=std.hot.try_box_new(move enc) else{return RESOURCE}
+    out=h;OK
+}
+@export("altra_encoder_close_v2")
+pub fn encoder_close(h:u64)->u32{
+    if std.hot.try_box_drop<altra.minilm_encoder.PreparedEncoder>(h){OK}else{STALE}
+}
+@export("altra_encoder_config_v2")
+pub fn encoder_config(h:u64,mut c:EncoderConfig)->u32{
+    if c.size!=24||c.version!=VERSION||c.reserved!=0{return SHAPE}
+    let .Some(valid)=std.hot.try_with_box<altra.minilm_encoder.PreparedEncoder,bool>(h,|_e|->bool{true}) else{return STALE}
+    if !valid{return STALE}
+    c=EncoderConfig{size:24,version:VERSION,dimensions:384,max_context:128,pooling_flags:3,reserved:0};OK
+}
+@export("altra_encoder_embed_v2")
+pub fn encoder_embed(h:u64,ids:[u64],pooling:u32,mut output:[f32],mut count:u64)->u32{
+    if ids.len()>altra.minilm_encoder.MAX||output.len()>512{return LIMIT}
+    if ids.len()<2{return SHAPE}
+    if pooling>1{return UNSUPPORTED}
+    if output.len()<altra.minilm_encoder.D{return BUFFER}
+    if !altra.minilm_encoder.valid_ids(ids){return INVALID}
+    let .Some(v)=std.hot.try_with_box<altra.minilm_encoder.PreparedEncoder,Option<Vec<f32>>>(h,|e|->Option<Vec<f32>>{
+        altra.minilm_encoder.embed_prepared(e,ids,pooling==1)
+    }) else{return STALE}
+    let .Some(values)=v else{return COMPUTE}
+    if values.len()!=altra.minilm_encoder.D{return COMPUTE}
+    for x in values{if !std.f32.is_finite(x){return COMPUTE}}
+    for i in 0..values.len(){output[i]=values[i]}
+    count=values.len();OK
 }

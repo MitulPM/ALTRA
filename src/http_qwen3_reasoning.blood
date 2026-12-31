@@ -1,0 +1,186 @@
+namespace altra.http_cli
+
+// Opt-in single pinned Qwen3 CPU model, strict native channel separation.
+// Existing Qwen2 HTTP paths use their unchanged independent profiles.
+priv const Q3_CONTEXT:u64=512
+priv const Q3_PROMPT:u64=384
+priv const Q3_OUTPUT:u64=128
+priv const Q3_DEADLINE:u64=90000000000
+priv const Q3_BYTES:u64=639446688
+priv fn q3_error(status:u64)->altra.local_http.Reply{
+    if status==404{return altra.openai_subset.error(404,"model_or_endpoint_not_found","This explicit profile serves only the listed pinned Qwen3 model and documented endpoints.",.None)}
+    if status==400{return altra.openai_subset.error(400,"invalid_reasoning_request","Supply exact Qwen3 model, plain typed history, boolean enable_thinking, greedy settings and bounded max_tokens; no tools or media.",.None)}
+    altra.openai_subset.http_error(status)
+}
+priv fn q3_usage(prompt:u64,generated:u64,reason:u64,text:u64)->str{
+    "{\"prompt_tokens\":$prompt,\"completion_tokens\":$generated,\"total_tokens\":${prompt+generated},\"completion_tokens_details\":{\"reasoning_tokens\":$reason},\"altra_text_tokens\":$text}"
+}
+priv fn q3_chunk(id:str,created:u64,delta:str,finish:str,usage:str,extra:str)->str{
+    "data: {\"id\":${std.json.encode(id)},\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":${std.json.encode(altra.lfmtokenizer.qwen3_http_model())},\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish,\"logprobs\":null}]$usage$extra}\n\n"
+}
+priv fn q3_usage_chunk(id:str,created:u64,usage:str)->str{
+    "data: {\"id\":${std.json.encode(id)},\"object\":\"chat.completion.chunk\",\"created\":$created,\"model\":${std.json.encode(altra.lfmtokenizer.qwen3_http_model())},\"choices\":[],\"usage\":$usage}\n\n"
+}
+priv fn q3_stream_failure(fd:std.os.Fd,mut poll:std.sys.Poller,deadline:u64,stats:StreamStats,status:u64,started:bool)->bool
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.os.Libc,std.sys.Stdio} fails {std.sys.IoError}{
+    if started{let _=stream_write(fd,mut poll,altra.openai_sse.failure(q3_error(status)),deadline)}
+    else{let _=respond(fd,q3_error(status))?}
+    log_stream(stats,"qwen3-channel-failure",false)
+}
+priv fn q3_chat(fd:std.os.Fd,p:altra.llama_dense.Program,t:altra.lfmtokenizer.Qwen3HttpAdapter,plan:altra.lfmtokenizer.Qwen3HttpPlan)->bool
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.os.Libc,altra.host.MemoryIo}
+ fails {std.sys.IoError}{
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(p).workspace_bytes{return respond(fd,q3_error(503))?}
+    let .Some(id)=random_id("chatcmpl-altra-q3-") else{return respond(fd,q3_error(500))?}
+    let created=wall_seconds();let deadline=std.perf.now_ns()+Q3_DEADLINE
+    let stats=StreamStats{requested:plan.steps,generated:0,text_events:0,first_data_ns:0,last_generated_ns:0}
+    std.sys.Net.set_nonblocking(fd,true)?
+    let poll=std.sys.Poll.open()?;defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable).with(.Writable))?
+    let .Some(cursor):Option<altra.llama_dense.Qwen3HttpCursor>=try altra.llama_dense.qwen3_http_cursor(p) else{return respond(fd,q3_error(503))?}
+    let logits=Vec.new<f32>()
+    for token in plan.prompt{
+        if !peer_ok(mut poll){return log_stream(stats,"qwen3-peer-prefill",false)}
+        let .Some(x):Option<Vec<f32>>=try altra.llama_dense.qwen3_http_step(p,mut cursor,token,deadline) else{return q3_stream_failure(fd,mut poll,deadline,stats,if std.perf.now_ns()>=deadline{504}else{503},false)?}
+        logits=x
+    }
+    let usage=if plan.usage{",\"usage\":null"}else{""}
+    if plan.stream{
+        if !stream_write(fd,mut poll,altra.openai_sse.headers(),deadline)||!stream_write(fd,mut poll,q3_chunk(id,created,"{\"role\":\"assistant\"}","null",usage,""),deadline){return log_stream(stats,"qwen3-start-refused",false)}
+    }
+    let ids=Vec.new<u64>();let state=if plan.thinking{"absent"}else{"disabled"}
+    let utf8=altra.openai_sse.new();let reasoning="";let content=""
+    for i in 0..plan.steps{
+        if !peer_ok(mut poll){return log_stream(stats,"qwen3-peer-unavailable",false)}
+        if std.perf.now_ns()>=deadline{return q3_stream_failure(fd,mut poll,deadline,stats,504,plan.stream)?}
+        let .Ok(token)=altra.model.greedy_argmax(logits) else{return q3_stream_failure(fd,mut poll,deadline,stats,500,plan.stream)?}
+        ids.push(token);stats.generated+=1;stats.last_generated_ns=std.perf.now_ns()
+        let kind=altra.lfmtokenizer.qwen3_http_token_kind(t,token)
+        if kind==1{
+            if !plan.thinking||i!=0||state!="absent"||!altra.openai_sse.empty(utf8){return q3_stream_failure(fd,mut poll,deadline,stats,500,plan.stream)?}
+            state="open"
+        }else if kind==2{
+            if !plan.thinking||state!="open"||!altra.openai_sse.empty(utf8){return q3_stream_failure(fd,mut poll,deadline,stats,500,plan.stream)?}
+            state="closed"
+        }else if kind==3{break}
+        else if kind==0{
+            let .Ok(bytes)=altra.lfmtokenizer.qwen3_http_decode(t,[token]) else{return q3_stream_failure(fd,mut poll,deadline,stats,500,plan.stream)?}
+            let .Ok(text)=try altra.openai_sse.feed(mut utf8,bytes) else{return q3_stream_failure(fd,mut poll,deadline,stats,500,plan.stream)?}
+            if text.len()>0{
+                let delta=if state=="open"{reasoning.push(text);"{\"reasoning_content\":${std.json.encode(text)}}"}else{content.push(text);"{\"content\":${std.json.encode(text)}}"}
+                if plan.stream{
+                    if !stream_write(fd,mut poll,q3_chunk(id,created,delta,"null",usage,""),deadline){return log_stream(stats,"qwen3-write-refused",false)}
+                    stats.text_events+=1;if stats.first_data_ns==0{stats.first_data_ns=std.perf.now_ns()}
+                }
+            }
+        }else{return q3_stream_failure(fd,mut poll,deadline,stats,500,plan.stream)?}
+        if i+1<plan.steps{
+            if !peer_ok(mut poll){return log_stream(stats,"qwen3-peer-unavailable",false)}
+            let .Some(x):Option<Vec<f32>>=try altra.llama_dense.qwen3_http_step(p,mut cursor,token,deadline) else{return q3_stream_failure(fd,mut poll,deadline,stats,if std.perf.now_ns()>=deadline{504}else{503},plan.stream)?}
+            logits=x
+        }
+    }
+    if !altra.openai_sse.empty(utf8)||!altra.llama_dense.qwen3_program_unchanged(p){return q3_stream_failure(fd,mut poll,deadline,stats,503,plan.stream)?}
+    let .Some(ch)=altra.lfmtokenizer.qwen3_http_channels(t,ids,plan.thinking) else{return q3_stream_failure(fd,mut poll,deadline,stats,500,plan.stream)?}
+    if ch.state!=state||ch.reasoning!=reasoning||ch.content!=content||!peer_ok(mut poll){return log_stream(stats,"qwen3-final-refused",false)}
+    let eos=altra.llama_dense.qwen_end(ids[ids.len()-1]);let complete=eos&&state!="open"
+    let finish=if eos&&complete{"\"stop\""}else{"\"length\""}
+    let extras=",\"reasoning_state\":${std.json.encode(state)},\"final_answer_complete\":$complete"
+    let counts=q3_usage(plan.prompt.len(),ids.len(),ch.reason_count,ch.text_count)
+    if plan.stream{
+        if !stream_write(fd,mut poll,q3_chunk(id,created,"{}",finish,usage,extras),deadline){return log_stream(stats,"qwen3-finish-refused",false)}
+        if plan.usage{if !stream_write(fd,mut poll,q3_usage_chunk(id,created,counts),deadline){return log_stream(stats,"qwen3-usage-refused",false)}}
+        if !stream_write(fd,mut poll,altra.openai_sse.done(),deadline){return log_stream(stats,"qwen3-done-refused",false)}
+        return log_stream(stats,"qwen3-complete",true)
+    }
+    respond(fd,altra.local_http.Reply{status:200,json:"{\"id\":${std.json.encode(id)},\"object\":\"chat.completion\",\"created\":$created,\"model\":${std.json.encode(altra.lfmtokenizer.qwen3_http_model())},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(content)},\"reasoning_content\":${std.json.encode(reasoning)}},\"finish_reason\":$finish}],\"usage\":$counts$extras}"})?
+}
+priv fn q3_raw(fd:std.os.Fd,p:altra.llama_dense.Program,body:[u8])->altra.local_http.Reply needs {std.sys.Fs,std.sys.Clock,std.sys.Poll,std.sys.Stdio,altra.host.MemoryIo}{
+    let parsed=altra.local_http.parse_qwen3_generation(body,altra.lfmtokenizer.qwen3_http_model())
+    if parsed is .Err(code){return altra.local_http.error(code)}
+    let .Ok(req)=parsed else{return altra.local_http.error(400)}
+    if req.prompt.len()+req.steps>Q3_CONTEXT{return altra.local_http.error(400)}
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<256*1024*1024+altra.llama_dense.model_fit(p).workspace_bytes{return altra.local_http.error(503)}
+    let deadline=std.perf.now_ns()+Q3_DEADLINE
+    let .Ok(poll)=try std.sys.Poll.open() else{return altra.local_http.error(500)};defer{let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))).is_err(){return altra.local_http.error(500)}
+    let .Some(cursor):Option<altra.llama_dense.Qwen3HttpCursor>=try altra.llama_dense.qwen3_http_cursor(p) else{return altra.local_http.error(503)}
+    let logits=Vec.new<f32>()
+    for i in 0..req.prompt.len(){
+        if sync_cancelled(mut poll,"qwen3","prefill",i,req.prompt.len()){return altra.local_http.error(400)}
+        let .Some(x):Option<Vec<f32>>=try altra.llama_dense.qwen3_http_step(p,mut cursor,req.prompt[i],deadline) else{return altra.local_http.error(if std.perf.now_ns()>=deadline{504}else{503})};logits=x
+    }
+    let ids=Vec.new<u64>()
+    for i in 0..req.steps{
+        if sync_cancelled(mut poll,"qwen3","decode",i,req.steps){return altra.local_http.error(400)}
+        let .Ok(id)=altra.model.greedy_argmax(logits) else{return altra.local_http.error(500)}
+        ids.push(id);if altra.llama_dense.qwen_end(id)||i+1==req.steps{break}
+        let .Some(x):Option<Vec<f32>>=try altra.llama_dense.qwen3_http_step(p,mut cursor,id,deadline) else{return altra.local_http.error(if std.perf.now_ns()>=deadline{504}else{503})};logits=x
+    }
+    if !altra.llama_dense.qwen3_program_unchanged(p)||sync_cancelled(mut poll,"qwen3","publication",ids.len(),req.steps){return altra.local_http.error(503)}
+    let text="{\"schema\":1,\"model\":${std.json.encode(altra.lfmtokenizer.qwen3_http_model())},\"sha256\":\"${altra.llama_dense.qwen3_official_sha()}\",\"token_ids\":["
+    for i in 0..ids.len(){if i>0{text.push(",")};text.push("${ids[i]}")}
+    text.push("],\"finish_reason\":\"${if altra.llama_dense.qwen_end(ids[ids.len()-1]){"eos"}else{"length"}}\"}")
+    altra.local_http.Reply{status:200,json:text}
+}
+priv fn q3_dispatch(fd:std.os.Fd,p:altra.llama_dense.Program,t:altra.lfmtokenizer.Qwen3HttpAdapter,r:Received,registered:u64,available:u64,required:u64,workspace:u64)->bool
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.os.Libc,altra.host.MemoryIo}
+ fails {std.sys.IoError}{
+    let model=altra.lfmtokenizer.qwen3_http_model();let sha=altra.llama_dense.qwen3_official_sha()
+    if !altra.llama_dense.qwen3_program_unchanged(p){return respond(fd,q3_error(503))?}
+    let body=r.data.view_of()[r.head.body_at..r.head.body_at+r.head.body_len]
+    if r.head.route==.OpenAIChatCompletions{
+        let plan=altra.lfmtokenizer.qwen3_http_plan(t,body)
+        if plan is .Err(code){return respond(fd,q3_error(code))?}
+        let .Ok(v)=plan else{return respond(fd,q3_error(500))?}
+        return q3_chat(fd,p,t,v)?
+    }
+    let reply=match r.head.route{
+        .Health=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"status\":\"ready\",\"model_validated\":true,\"workers\":1}"},
+        .Models=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"models\":[{\"id\":\"$model\",\"sha256\":\"$sha\",\"backend\":\"cpu-qwen3-q8zen4\",\"vocabulary\":151936,\"context\":512,\"evidence\":\"pinned-native-reasoning\"}]}"},
+        .OpenAIModels=>altra.local_http.Reply{status:200,json:"{\"object\":\"list\",\"data\":[{\"id\":\"$model\",\"object\":\"model\",\"created\":$registered,\"owned_by\":\"altra\"}]}"},
+        .Capabilities=>altra.local_http.Reply{status:200,json:"{\"schema\":1,\"profile\":\"qwen3-pinned-reasoning-http-v1\",\"model\":\"$model\",\"sha256\":\"$sha\",\"template_sha256\":\"${altra.lfmtokenizer.qwen3_http_template_sha()}\",\"reasoning_channel_supported\":true,\"reasoning_streaming\":true,\"thinking_disable_supported\":true,\"tools_supported\":false,\"media_supported\":false,\"openai_compatible\":false,\"openai_chat_completions_subset\":true,\"anthropic_compatible\":false,\"raw_token_generation\":true,\"persistent_kv\":false,\"network_fallback\":false,\"active_configuration\":${altra.support_contract.active_bounded(model,sha,"cpu-qwen3-q8zen4","q8zen4",Q3_CONTEXT,151936,false,false,Q3_PROMPT,Q3_OUTPUT,Q3_DEADLINE/1000000)},\"admission\":{\"startup_available_ram_bytes\":$available,\"startup_required_ram_bytes\":$required,\"workspace_bytes\":$workspace,\"model_bytes\":$Q3_BYTES}}"},
+        .Generate=>q3_raw(fd,p,body),
+        _=>if r.head.route==.OpenAICompletions{q3_error(404)}else{altra.local_http.error(404)}
+    }
+    respond(fd,reply)?
+}
+priv fn q3_smoke(p:altra.llama_dense.Program)->bool needs {std.sys.Fs,std.sys.Clock}{
+    let .Some(cursor):Option<altra.llama_dense.Qwen3HttpCursor>=try altra.llama_dense.qwen3_http_cursor(p) else{return false}
+    let .Some(logits):Option<Vec<f32>>=try altra.llama_dense.qwen3_http_step(p,mut cursor,9707,std.perf.now_ns()+Q3_DEADLINE) else{return false}
+    (altra.model.greedy_argmax(logits) is .Ok(id)&&id==1479u64)&&altra.llama_dense.qwen3_program_unchanged(p)
+}
+pub fn run_qwen3_reasoning_http(path:str,port_arg:u64,connections:u64)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.tasks.Tasks,altra.host.MemoryIo,std.sys.Random,std.os.Libc}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if port_arg>65535||connections==0||connections>1024{return 2}
+    let .Some(key)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2};if !altra.local_http.valid_token(key){return 2}
+    let fit=altra.llama_dense.preflight(path,Q3_CONTEXT)?
+    let available=altra.host.discover().available_ram_upper_bound_bytes??0
+    let required=Q3_BYTES+fit.workspace_bytes+512*1024*1024
+    if available<required{return 2}
+    let .Some(map):Option<altra.session.MappedModel>=try altra.session.open(path,Q3_BYTES,fit.workspace_bytes+256*1024*1024) else{return 2}
+    let p=altra.llama_dense.compile(move map,Q3_CONTEXT)?;defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if !altra.llama_dense.qwen3_program_unchanged(p){return 2}
+    let .Some(t)=altra.lfmtokenizer.qwen3_http_adapter(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p)) else{return 2}
+    if !q3_smoke(p){return 2}
+    let registered=wall_seconds();std.sys.Process.ignore_sigpipe()
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port_arg.to_u16()),std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:8,v6_only:.None})?
+    defer{std.sys.Net.close_quiet(move listener)}
+    std.sys.Net.set_nonblocking(listener,true)?;let port=std.sys.Net.local_port(listener)?.to_u64()
+    let poll=std.sys.Poll.open()?;defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.eprintln("ALTRA native Qwen3 reasoning HTTP ready at http://127.0.0.1:$port; bearer required.")
+    for _ in 0..connections{
+        if !altra.llama_dense.qwen3_program_unchanged(p){return 2}
+        if !until(mut poll,std.perf.now_ns()+IDLE_NS,false)?{break}
+        let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{continue}
+        defer{std.sys.Net.close_quiet(move client)}
+        match (try receive_wire(client,port,key,true,false)){
+            .Ok(.Reject{status,openai,anthropic:_})=>{let _=try respond(client,if openai{q3_error(status)}else{altra.local_http.error(status)})},
+            .Ok(.Request{value})=>{let _=try q3_dispatch(client,p,t,value,registered,available,required,fit.workspace_bytes)},
+            _=>{}
+        }
+    }
+    0
+}

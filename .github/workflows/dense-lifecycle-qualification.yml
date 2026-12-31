@@ -111,7 +111,9 @@ jobs:
           test -x "$tokenize"
           base=$(find "$RUNNER_TEMP/comparator" -type f -name "libggml-base.so*" -print -quit)
           test -f "$base"
-          python3 tests/verify_lfm_role_audit.py "$bin" "$model" "$base"
+          python3.12 -m venv "$RUNNER_TEMP/numeric-oracle"
+          "$RUNNER_TEMP/numeric-oracle/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/reference-oracle-requirements.lock
+          "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_lfm_role_audit.py "$bin" "$model" "$base"
           python3 tests/verify_special_policy.py "$bin" "$tokenize" lfm="$model" smol="$smol"
           python3 tests/verify_unicode_profiles.py "$bin" "$tokenize" lfm="$model" smol="$smol"
           python3 tests/verify_prompt_mode.py "$bin" lfm="$model" smol="$smol"

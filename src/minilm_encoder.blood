@@ -3,7 +3,7 @@ namespace altra.minilm_encoder
 // Exact author-published Sentence-Transformers paraphrase-MiniLM-L3-v2.
 // Native encoder-only, F32 masked-free single sequence (unpadded).
 // No arbitrary model import, remote code, causal cache, or semantic claim.
-priv const MODEL:str="cf1e4e2d420c664973037c3c73125d7a8fc69952495093ef8f50596f8943a433"
+pub const MODEL:str="cf1e4e2d420c664973037c3c73125d7a8fc69952495093ef8f50596f8943a433"
 priv const CONFIG:str="fc00f0ca1c3380f17937a4050908dd2cf743c36bebe437cf448b8aa4e7ddfe4d"
 priv const VOCAB:str="07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
 priv const TOKENIZER:str="a9576e4dadfe7f78f071a1c00ba6902cc83ec6ed7e9b590ee974950bd4d54393"
@@ -11,9 +11,10 @@ priv const POOL:str="4be450dde3b0273bb9787637cfbd28fe04a7ba6ab9d36ac48e92b11e350
 priv const SBERT:str="70f4448f31320443fe3557cacea5abf2dcc4915dda8c80646bec9f3bb0aa5a1f"
 priv const MODULES:str="8f4b264b80206c830bebbdcae377e137925650a433b689343a63bdc9b3145460"
 priv const REV:str="4ca70771034acceecb2e72475f72050fcdde4ddc"
-priv const D:u64=384
+pub const D:u64=384
 priv const FF:u64=1536
-priv const MAX:u64=128
+pub const MAX:u64=128
+pub const MODEL_SIZE:u64=69569488
 @derive(Copy,Eq)
 priv enum Error{Artifact,Roles,Shape,Numeric,Input,Cancelled}
 @derive(Copy)
@@ -132,7 +133,7 @@ priv fn attention(q:[f32],k:[f32],v:[f32],n:u64)->Vec<f32> fails {Error}{
     }}
     out
 }
-priv fn execute(data:[u8],g:Graph,ids:[u64],l2:bool)->Vec<f32> fails {Error,altra.cpu.CpuError}{
+priv fn hidden(data:[u8],g:Graph,ids:[u64])->Vec<f32> fails {Error,altra.cpu.CpuError}{
     let n=ids.len();let x=Vec.filled<f32>(n*D,0.0)
     let typ=row(data,g.typ,0,D)?
     for i in 0..n{
@@ -159,6 +160,9 @@ priv fn execute(data:[u8],g:Graph,ids:[u64],l2:bool)->Vec<f32> fails {Error,altr
             norm(data,layer.fnorm,layer.fb,mut x[i*D..(i+1)*D])?
         }
     }
+    x
+}
+priv fn pool_hidden(x:[f32],n:u64,l2:bool)->Vec<f32> fails {Error}{
     let out=Vec.filled<f32>(D,0.0);let mass:f64=0.0
     for j in 0..D{
         let sum:f64=0.0;for i in 0..n{sum+=x[i*D+j].to_f64()}
@@ -168,22 +172,109 @@ priv fn execute(data:[u8],g:Graph,ids:[u64],l2:bool)->Vec<f32> fails {Error,altr
     if l2{let denom=std.f64.sqrt(mass).to_f32();for i in 0..D{out[i]/=denom}}
     out
 }
+// Reusable exact immutable weight snapshot; all graph spans stay private.
+// The ABI caller supplies raw token IDs and cannot widen the CLI graph.
+pub struct PreparedEncoder {priv raw:Vec<u8>,priv roles:Graph}
+@derive(Copy,Eq)
+pub enum PrepareError{Shape,Unsupported,Invalid}
+
+pub fn prepare_owned(move raw:Vec<u8>)->Result<PreparedEncoder,PrepareError>{
+    if raw.len()!=MODEL_SIZE{return .Err(.Shape)}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=MODEL{return .Err(.Unsupported)}
+    let .Ok(meta)=altra.safetensors.inspect_header(raw,raw.len()) else{return .Err(.Invalid)}
+    let .Ok(g)=try graph(meta,raw) else{return .Err(.Invalid)}
+    .Ok(PreparedEncoder{raw:move raw,roles:move g})
+}
+pub fn valid_ids(ids:[u64])->bool{
+    if ids.len()<2||ids.len()>MAX{return false}
+    if ids[0]!=101||ids[ids.len()-1]!=102{return false}
+    for i in 0..ids.len(){
+        let id=ids[i]
+        if id==0||id>=30522{return false}
+        if i>0&&i+1<ids.len()&&(id==101||id==102||id==103){return false}
+    }
+    true
+}
+pub fn embed_prepared(e:PreparedEncoder,ids:[u64],l2:bool)->Option<Vec<f32>>{
+    if !valid_ids(ids){return .None}
+    let raw:Option<Vec<f32>>=try hidden(e.raw,e.roles,ids)
+    let .Some(x)=raw else{return .None}
+    let result:Option<Vec<f32>>=try pool_hidden(x,ids.len(),l2)
+    result
+}
+
 pub fn run(folder:str,sha:str,pool:str,text:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     if sha!=MODEL||(pool!="mean"&&pool!="mean-l2"){return 2}
     if read_pin("${folder}/config.json",CONFIG,1024*1024).is_none()||read_pin("${folder}/1_Pooling/config.json",POOL,1024*1024).is_none()||read_pin("${folder}/sentence_bert_config.json",SBERT,1024*1024).is_none()||read_pin("${folder}/modules.json",MODULES,1024*1024).is_none(){return 2}
     let .Some(ids)=altra.wordpiece.encode_pinned("${folder}/vocab.txt",VOCAB,"${folder}/tokenizer.json",TOKENIZER,"single",text) else{return 2}
-    if ids.len()<2||ids.len()>MAX{return 2}
-    for id in ids{if id>=30522||id==0{return 2}}
-    let .Some(raw)=read_pin("${folder}/model.safetensors",MODEL,69569488) else{return 2}
-    if raw.len()!=69569488{return 2}
-    let .Ok(meta)=altra.safetensors.inspect_header(raw,raw.len()) else{return 2}
-    let .Ok(g)=try graph(meta,raw) else{return 2}
-    let result:Option<Vec<f32>>=try execute(raw,g,ids,pool=="mean-l2")
-    let .Some(out)=result else{return 2}
+    if !valid_ids(ids){return 2}
+    let .Some(raw)=read_pin("${folder}/model.safetensors",MODEL,MODEL_SIZE) else{return 2}
+    let .Ok(e)=prepare_owned(move raw) else{return 2}
+    let .Some(out)=embed_prepared(e,ids,pool=="mean-l2") else{return 2}
     let idstr="["
     for i in 0..ids.len(){if i>0{idstr.push(",")};idstr.push("${ids[i]}")};idstr.push("]")
     let values="["
     for i in 0..out.len(){if i>0{values.push(",")};values.push("${out[i]}")};values.push("]")
     std.sys.Stdio.write_out("{\"schema\":1,\"model\":\"sentence-transformers/paraphrase-MiniLM-L3-v2\",\"revision\":\"$REV\",\"model_sha256\":\"$MODEL\",\"config_sha256\":\"$CONFIG\",\"tokenizer_sha256\":\"$TOKENIZER\",\"pooling_config_sha256\":\"$POOL\",\"architecture\":\"bert-encoder-only\",\"device\":\"cpu\",\"position\":\"learned-absolute\",\"attention\":\"bidirectional-mha-unpadded\",\"dtype\":\"F32\",\"pooling\":${std.json.encode(pool)},\"tokens\":$idstr,\"embedding\":$values,\"truncated\":false,\"semantic_quality_qualified\":false}\n")?
+    0
+}
+
+// One prepared model reused for all inputs. All tokenization/length checks
+// finish before loading weights, and all execution completes before stdout.
+priv const MAX_BATCH:u64=4
+priv const MAX_TOTAL:u64=128
+priv fn json_ids(ids:[u64])->str{
+    let out="[";for i in 0..ids.len(){if i>0{out.push(",")};out.push("${ids[i]}")};out.push("]");out
+}
+priv fn json_vec(x:[f32])->str{
+    let out="[";for i in 0..x.len(){if i>0{out.push(",")};out.push("${x[i]}")};out.push("]");out
+}
+priv fn token_rows(x:[f32],n:u64,l2:bool)->Option<str>{
+    if x.len()!=n*D{return .None}
+    let result="["
+    for i in 0..n{
+        if i>0{result.push(",")}
+        let row=Vec.filled<f32>(D,0.0);let mass:f64=0.0
+        for j in 0..D{row[j]=x[i*D+j];if !std.f32.is_finite(row[j]){return .None};mass+=row[j].to_f64()*row[j].to_f64()}
+        if l2{if mass<=0.0||!std.f64.is_finite(mass){return .None};let norm=std.f64.sqrt(mass).to_f32();for j in 0..D{row[j]/=norm}}
+        result.push(json_vec(row))
+    }
+    result.push("]");.Some(result)
+}
+pub fn batch(folder:str,sha:str,mode:str,texts:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if sha!=MODEL||texts.len()==0||texts.len()>MAX_BATCH||(mode!="mean"&&mode!="mean-l2"&&mode!="tokens"&&mode!="tokens-l2"){return 2}
+    if read_pin("${folder}/config.json",CONFIG,1024*1024).is_none()||read_pin("${folder}/1_Pooling/config.json",POOL,1024*1024).is_none()||read_pin("${folder}/sentence_bert_config.json",SBERT,1024*1024).is_none()||read_pin("${folder}/modules.json",MODULES,1024*1024).is_none(){return 2}
+    let tokens=Vec.new<Vec<u64>>();let total:u64=0
+    for text in texts{
+        let .Some(ids)=altra.wordpiece.encode_pinned("${folder}/vocab.txt",VOCAB,"${folder}/tokenizer.json",TOKENIZER,"single",text) else{return 2}
+        if !valid_ids(ids)||ids.len()>MAX_TOTAL-total{return 2}
+        total+=ids.len();tokens.push(move ids)
+    }
+    let .Some(raw)=read_pin("${folder}/model.safetensors",MODEL,MODEL_SIZE) else{return 2}
+    let .Ok(e)=prepare_owned(move raw) else{return 2}
+    let l2=mode=="mean-l2"||mode=="tokens-l2";let tokenwise=mode=="tokens"||mode=="tokens-l2"
+    let result="["
+    for i in 0..tokens.len(){
+        if std.tasks.scope_cancelled(){return 2}
+        let ids=tokens[i]
+        let raw:Option<Vec<f32>>=try hidden(e.raw,e.roles,ids)
+        let .Some(x)=raw else{return 2}
+        if x.len()!=ids.len()*D{return 2}
+        if i>0{result.push(",")}
+        result.push("{\"index\":$i,\"token_count\":${ids.len()},\"tokens\":${json_ids(ids)},\"dimension\":$D,")
+        if tokenwise{
+            let .Some(v)=token_rows(x,ids.len(),l2) else{return 2}
+            result.push("\"token_embeddings\":$v")
+        }else{
+            let r:Option<Vec<f32>>=try pool_hidden(x,ids.len(),l2)
+            let .Some(v)=r else{return 2}
+            if v.len()!=D{return 2}
+            result.push("\"embedding\":${json_vec(v)}")
+        }
+        result.push("}")
+    }
+    result.push("]")
+    if result.len()>2*1024*1024{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"model\":\"sentence-transformers/paraphrase-MiniLM-L3-v2\",\"revision\":\"$REV\",\"model_sha256\":\"$MODEL\",\"architecture\":\"bert-encoder-only\",\"device\":\"cpu\",\"mode\":${std.json.encode(mode)},\"dimension\":$D,\"batch_size\":${tokens.len()},\"total_tokens\":$total,\"max_input_tokens\":$MAX,\"max_batch_inputs\":$MAX_BATCH,\"max_batch_total_tokens\":$MAX_TOTAL,\"model_snapshots_prepared\":1,\"l2_normalized\":$l2,\"truncated\":false,\"semantic_quality_qualified\":false,\"results\":$result}\n")?
     0
 }

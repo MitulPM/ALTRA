@@ -55,6 +55,7 @@ Usage:
   altra serve-local-qwen <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (raw-only CPU)
   altra serve-local-qwen-chat <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain chat sync/SSE)
   altra transport-backpressure-probe  # synthetic loopback diagnostic, no model
+  altra serve-local-qwen3-reasoning <official Qwen3 Q8_0.gguf> <port> <connections>
   altra serve-local-qwen-api-tools <official Qwen2.5 Q8_0.gguf> <port> <connections>
   altra serve-local-qwen-api-context <official Qwen2.5 Q8_0.gguf> <port> <connections> <context> <max-prompt> <max-output>
   altra serve-local-qwen-api <official Qwen2.5-0.5B-Instruct Q8_0.gguf> <port> <max-connections> (plain Chat, Responses and Messages sync/SSE subsets)
@@ -143,6 +144,7 @@ Usage:
   altra plan-check <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens>
   altra plan-run <receipt> <receipt-sha> <model> <model-sha> <context> <workers> <mode> <max-tokens> <prompt-tokens> <IDs...>
   altra unigram-tokenize <tokenizer.json> <SHA> <plain|single> <text>
+  altra minilm-embed-batch <official-bundle-dir> <model-SHA> <mean|mean-l2|tokens|tokens-l2> <text...>
   altra minilm-embed <official-bundle-dir> <model-SHA> <mean|mean-l2> <text>
   altra wordpiece-tokenize <vocab> <vocab-SHA> <tokenizer.json> <config-SHA> <plain|single> <text>
   altra tokenizer-special-policy <model.gguf> <tokenizer-revision> <describe|encode|decode> [policy data...]
@@ -193,7 +195,7 @@ Usage:
   altra constrain-json <TinyStories model> <bounded JSON Schema> -- <prompt IDs...>
   altra constrain-json-stream <TinyStories model> <sha256> <bounded JSON Schema> -- <prompt IDs...>
   altra logit-compare <reference logits> <candidate logits> <vocabulary-size>
-  altra lfm-reference-score <exact dense model> <trusted SHA> <fast|compat|q8-only|rms-only> <top-k 1..32> <summary|full> <IDs 2..9>
+  altra lfm-reference-score <exact dense model> <trusted SHA> <fast|compat|q8-only|rms-only|compat-zen4-swiglu|compat-zen4-swiglu-conv> <top-k 1..32> <summary|full> <IDs 2..9>
   altra reference-score <exact Tiny model> <trusted SHA> <top-k 1..32> <summary|full> <IDs 2..9>
   altra score <model.gguf> <2 or more teacher-forced IDs...>
   altra decision-score <official TinyStories GGUF> <trusted SHA> <prefix IDs...> --choices <candidate IDs...>
@@ -929,6 +931,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local-qwen" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-qwen-chat" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_profile(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true)?}}
         if args[0]=="transport-backpressure-probe"&&args.len()==1{return provide {std.os.Libc}{altra.http_cli.transport_probe()?}}
+        if args[0]=="serve-local-qwen3-reasoning"&&args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen3_reasoning_http(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-qwen-api-tools"&&args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_tools(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0)?}}
         if args[0]=="serve-local-qwen-api-context"&&args.len()==7{return provide {std.os.Libc}{altra.http_cli.run_qwen_context(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0)?}}
         if args[0]=="serve-local-qwen-api" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_qwen_wire(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,true,true)?}}
@@ -1053,6 +1056,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="token-count-model" && args.len()==3{return altra.token_api.count(args[1],args[2])?}
         if args[0]=="detokenize-stream" && args.len()>=3{return altra.token_api.stream(args[1],args[2..args.len()])?}
         if args[0]=="unigram-tokenize"&&args.len()==5{return altra.unigram.run(args[1],args[2],args[3],args[4])?}
+        if args[0]=="minilm-embed-batch"&&args.len()>=4{return altra.minilm_encoder.batch(args[1],args[2],args[3],args[4..args.len()])?}
         if args[0]=="minilm-embed"&&args.len()==5{return altra.minilm_encoder.run(args[1],args[2],args[3],args[4])?}
         if args[0]=="wordpiece-tokenize"&&args.len()==7{return altra.wordpiece.run(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="tokenizer-special-policy"&&args.len()>=4{return altra.token_api.special_policy(args[1],args[2],args[3],args[4..args.len()])?}

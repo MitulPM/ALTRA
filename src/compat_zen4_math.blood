@@ -1,0 +1,152 @@
+namespace altra.compat_zen4_math
+// Explicit comparator arithmetic diagnostic, not a replacement for the
+// ordinary stable mathematical SiLU. Range-reduced degree-five exponential
+// uses F32 ties-to-nearest and fused polynomial operations in the same
+// ordering as the pinned llama.cpp b13368 AVX512 comparator. Mathematical
+// constants and arithmetic order after ggml-cpu/vec.h (MIT, adapted Arm
+// optimized routine; source https://github.com/ggml-org/llama.cpp/blob/b13368/ggml/src/ggml-cpu/vec.h).
+// Only the observed bounded normal range is admitted: do not extrapolate the
+// comparator's underflow/overflow semantics or alter other backend math.
+priv fn fused(a:f32,b:f32,c:f32)->f32{
+    (a.to_f64()*b.to_f64()+c.to_f64()).to_f32()
+}
+pub fn exp_bounded(x:f32)->Option<f32>{
+    if !std.f32.is_finite(x)||std.f32.abs(x)>80.0{return .None}
+    let bias=std.f32.from_bits(0x4b400000)
+    let n=fused(x,std.f32.from_bits(0x3fb8aa3b),bias)-bias
+    let b=fused(-n,std.f32.from_bits(0x35bfbe8e),fused(-n,std.f32.from_bits(0x3f317200),x))
+    let square=b*b
+    let high=fused(std.f32.from_bits(0x3c072010),b,std.f32.from_bits(0x3d2b9f17))
+    let low=fused(std.f32.from_bits(0x3e2aaf33),b,std.f32.from_bits(0x3efffedb))
+    let p=fused(fused(high,square,low),square,fused(std.f32.from_bits(0x3f7ffff6),b,1.0))
+    let power=std.f32.from_bits(((n.to_i32()+127).to_u32())<<23)
+    let out=p*power
+    if !std.f32.is_finite(out)||out<=0.0{return .None}
+    .Some(out)
+}
+pub fn swiglu(gate:f32,up:f32)->Option<f32>{
+    if !std.f32.is_finite(up){return .None}
+    let .Some(e)=exp_bounded(-gate) else{return .None}
+    let value=(gate/(1.0+e))*up
+    if !std.f32.is_finite(value){return .None}
+    .Some(value)
+}
+test "bounded compatibility polynomial refuses nonfinite and extreme inputs"{
+    assert exp_bounded(0.0)==.Some(1.0)
+    assert swiglu(0.0,3.0)==.Some(0.0)
+    assert exp_bounded(81.0).is_none()
+    assert exp_bounded(std.f32.from_bits(0x7fc00000)).is_none()
+}
+
+// Actual layer-0 rows from pinned C eval callback (BOS token 124894,
+// official LFM2.5 SHA 1e22128d..., ggml zen4 b13368).
+test "zen4 polynomial exact actual comparator first-layer SwiGLU vectors"{
+    assert swiglu(std.f32.from_bits(0xbd5e152f),std.f32.from_bits(0x3d047235))==.Some(std.f32.from_bits(0xba5f9195))
+    assert swiglu(std.f32.from_bits(0x3d280b7c),std.f32.from_bits(0x3d4c207c))==.Some(std.f32.from_bits(0x3a88be09))
+    assert swiglu(std.f32.from_bits(0xbd0d8ff8),std.f32.from_bits(0x3dcb38d6))==.Some(std.f32.from_bits(0xbadcdf02))
+    assert swiglu(std.f32.from_bits(0xbd16ed5f),std.f32.from_bits(0x3ded5513))==.Some(std.f32.from_bits(0xbb09580d))
+    assert swiglu(std.f32.from_bits(0x3df61177),std.f32.from_bits(0xbdd80fe0))==.Some(std.f32.from_bits(0xbbdc241e))
+    assert swiglu(std.f32.from_bits(0xbd7d4e9e),std.f32.from_bits(0x3dbd527d))==.Some(std.f32.from_bits(0xbb358a41))
+    assert swiglu(std.f32.from_bits(0xbccf94ee),std.f32.from_bits(0x3bd2a17e))==.Some(std.f32.from_bits(0xb8a8a12f))
+    assert swiglu(std.f32.from_bits(0xbba6fdc0),std.f32.from_bits(0x3d18976b))==.Some(std.f32.from_bits(0xb8c69102))
+    assert swiglu(std.f32.from_bits(0x3c66877f),std.f32.from_bits(0xbc1f6fb0))==.Some(std.f32.from_bits(0xb890954d))
+    assert swiglu(std.f32.from_bits(0x3cdb111d),std.f32.from_bits(0x3d22bb4a))==.Some(std.f32.from_bits(0x3a0d1dba))
+    assert swiglu(std.f32.from_bits(0xbc8b16e9),std.f32.from_bits(0x3dced060))==.Some(std.f32.from_bits(0xba5ed2e8))
+    assert swiglu(std.f32.from_bits(0xbd43b738),std.f32.from_bits(0x3c98b57f))==.Some(std.f32.from_bits(0xb9e3eb44))
+    assert swiglu(std.f32.from_bits(0xbc6f3108),std.f32.from_bits(0x3d286c51))==.Some(std.f32.from_bits(0xb99c3752))
+    assert swiglu(std.f32.from_bits(0xbcd7cbde),std.f32.from_bits(0xbd344e4e))==.Some(std.f32.from_bits(0x3a15fce6))
+    assert swiglu(std.f32.from_bits(0x3d11123e),std.f32.from_bits(0x3da2e32b))==.Some(std.f32.from_bits(0x3abbe166))
+    assert swiglu(std.f32.from_bits(0xbd525bfc),std.f32.from_bits(0x3bd3b616))==.Some(std.f32.from_bits(0xb9298015))
+    assert swiglu(std.f32.from_bits(0x3baa43de),std.f32.from_bits(0xbd57d86d))==.Some(std.f32.from_bits(0xb90fee6c))
+    assert swiglu(std.f32.from_bits(0xbd98828b),std.f32.from_bits(0xbb332648))==.Some(std.f32.from_bits(0x38cd827f))
+    assert swiglu(std.f32.from_bits(0xbdb1fd18),std.f32.from_bits(0x3c6e0ba8))==.Some(std.f32.from_bits(0xba1e516d))
+    assert swiglu(std.f32.from_bits(0xbcb50ab6),std.f32.from_bits(0xbd4f59fa))==.Some(std.f32.from_bits(0x3a110480))
+    assert swiglu(std.f32.from_bits(0xbd7f5d58),std.f32.from_bits(0xbd4fd83b))==.Some(std.f32.from_bits(0x3ac8de33))
+    assert swiglu(std.f32.from_bits(0xbd648b7a),std.f32.from_bits(0x3d003df2))==.Some(std.f32.from_bits(0xba5e9726))
+    assert swiglu(std.f32.from_bits(0xbc97d95b),std.f32.from_bits(0xbc9b986f))==.Some(std.f32.from_bits(0x3936e018))
+    assert swiglu(std.f32.from_bits(0xbc07634e),std.f32.from_bits(0xbd00351c))==.Some(std.f32.from_bits(0x39070c0b))
+    assert swiglu(std.f32.from_bits(0xbce5df7a),std.f32.from_bits(0xbb793190))==.Some(std.f32.from_bits(0x385c9f39))
+    assert swiglu(std.f32.from_bits(0xbd4a3ec2),std.f32.from_bits(0xbd0c1b5c))==.Some(std.f32.from_bits(0x3a57e909))
+    assert swiglu(std.f32.from_bits(0xbd6809e2),std.f32.from_bits(0xbd050ce0))==.Some(std.f32.from_bits(0x3a6a5d23))
+    assert swiglu(std.f32.from_bits(0x3cde4f53),std.f32.from_bits(0x3c331504))==.Some(std.f32.from_bits(0x391d9fe0))
+    assert swiglu(std.f32.from_bits(0xbc1c5348),std.f32.from_bits(0xbd669fd3))==.Some(std.f32.from_bits(0x398c286d))
+    assert swiglu(std.f32.from_bits(0xbd8d59aa),std.f32.from_bits(0xbc387eeb))==.Some(std.f32.from_bits(0x39c4b5dd))
+    assert swiglu(std.f32.from_bits(0xbdb695e4),std.f32.from_bits(0xbb854d44))==.Some(std.f32.from_bits(0x3935ad81))
+    assert swiglu(std.f32.from_bits(0xbdb45ca9),std.f32.from_bits(0x3bf18751))==.Some(std.f32.from_bits(0xb9a2ad97))
+    assert swiglu(std.f32.from_bits(0xbb91c8b0),std.f32.from_bits(0xbcf72934))==.Some(std.f32.from_bits(0x388c6ff1))
+    assert swiglu(std.f32.from_bits(0x3c0055ba),std.f32.from_bits(0xbd2fd904))==.Some(std.f32.from_bits(0xb930ff8f))
+    assert swiglu(std.f32.from_bits(0x3da97ebf),std.f32.from_bits(0xbdb0464a))==.Some(std.f32.from_bits(0xbb7312a7))
+    assert swiglu(std.f32.from_bits(0xbc5eba38),std.f32.from_bits(0x3aa9cdb8))==.Some(std.f32.from_bits(0xb712bada))
+    assert swiglu(std.f32.from_bits(0xbd8f49f1),std.f32.from_bits(0xbc9a43b3))==.Some(std.f32.from_bits(0x3a26a6d7))
+    assert swiglu(std.f32.from_bits(0x3ce32647),std.f32.from_bits(0xbd9d39e0))==.Some(std.f32.from_bits(0xba8d70ef))
+    assert swiglu(std.f32.from_bits(0x3d6532b1),std.f32.from_bits(0xbc62aea9))==.Some(std.f32.from_bits(0xb9d0a05c))
+    assert swiglu(std.f32.from_bits(0x3d1fb608),std.f32.from_bits(0xbd847344))==.Some(std.f32.from_bits(0xbaa87c44))
+    assert swiglu(std.f32.from_bits(0xbd095cdc),std.f32.from_bits(0x3cbcfd76))==.Some(std.f32.from_bits(0xb9c769e1))
+    assert swiglu(std.f32.from_bits(0xbd264c32),std.f32.from_bits(0xbd18c5de))==.Some(std.f32.from_bits(0x3a427439))
+    assert swiglu(std.f32.from_bits(0xbd26e6ee),std.f32.from_bits(0x3dc542e8))==.Some(std.f32.from_bits(0xbafbf94b))
+    assert swiglu(std.f32.from_bits(0xbbf9adc0),std.f32.from_bits(0x3d4cad0c))==.Some(std.f32.from_bits(0xb946dc8a))
+    assert swiglu(std.f32.from_bits(0x3ca617e8),std.f32.from_bits(0xbdaca114))==.Some(std.f32.from_bits(0xba624675))
+    assert swiglu(std.f32.from_bits(0x3c587509),std.f32.from_bits(0xbcc13c76))==.Some(std.f32.from_bits(0xb92477a7))
+    assert swiglu(std.f32.from_bits(0xbabb00b0),std.f32.from_bits(0xbd1d435d))==.Some(std.f32.from_bits(0x37e5974e))
+    assert swiglu(std.f32.from_bits(0xbb9296d2),std.f32.from_bits(0xbd5a3c76))==.Some(std.f32.from_bits(0x38f95efd))
+    assert swiglu(std.f32.from_bits(0xbdd635d0),std.f32.from_bits(0x3d0ac418))==.Some(std.f32.from_bits(0xbadc17ee))
+    assert swiglu(std.f32.from_bits(0xbd02c2d5),std.f32.from_bits(0xbc6e2f85))==.Some(std.f32.from_bits(0x396f709d))
+    assert swiglu(std.f32.from_bits(0xbe045694),std.f32.from_bits(0xbc64cb7c))==.Some(std.f32.from_bits(0x3a5d48fb))
+    assert swiglu(std.f32.from_bits(0xbcb2a494),std.f32.from_bits(0xbc9da90b))==.Some(std.f32.from_bits(0x3959a39f))
+    assert swiglu(std.f32.from_bits(0x3a3aba60),std.f32.from_bits(0x3d64a1a0))==.Some(std.f32.from_bits(0x37a6d316))
+    assert swiglu(std.f32.from_bits(0xbc24fc54),std.f32.from_bits(0xbbbb6298))==.Some(std.f32.from_bits(0x37f05067))
+    assert swiglu(std.f32.from_bits(0xbc16210e),std.f32.from_bits(0x3d19a08e))==.Some(std.f32.from_bits(0xb9335c7b))
+    assert swiglu(std.f32.from_bits(0xbbfe7090),std.f32.from_bits(0x3d815984))==.Some(std.f32.from_bits(0xb9800fe9))
+    assert swiglu(std.f32.from_bits(0xbd2f12e8),std.f32.from_bits(0xbd8431ce))==.Some(std.f32.from_bits(0x3ab0f28b))
+    assert swiglu(std.f32.from_bits(0xbd46499e),std.f32.from_bits(0xbc815add))==.Some(std.f32.from_bits(0x39c3897f))
+    assert swiglu(std.f32.from_bits(0xbca84bf0),std.f32.from_bits(0xbc8af807))==.Some(std.f32.from_bits(0x3934d784))
+    assert swiglu(std.f32.from_bits(0xbdb62d8c),std.f32.from_bits(0xbd4aaa5f))==.Some(std.f32.from_bits(0x3b09d01e))
+    assert swiglu(std.f32.from_bits(0xbc9771cf),std.f32.from_bits(0xbd46aa02))==.Some(std.f32.from_bits(0x39e8e103))
+    assert swiglu(std.f32.from_bits(0x3cde0dca),std.f32.from_bits(0xbca56114))==.Some(std.f32.from_bits(0xb99164c6))
+    assert swiglu(std.f32.from_bits(0x3c0f3168),std.f32.from_bits(0xbcebe018))==.Some(std.f32.from_bits(0xb904834c))
+    assert swiglu(std.f32.from_bits(0xbd62adb3),std.f32.from_bits(0xbc3eddee))==.Some(std.f32.from_bits(0x39a4548c))
+}
+
+// CPU comparator's actual FMA-contracted oldest-to-newest F32 convolution
+// accumulation; ordinary shortconv remains unchanged.
+pub fn conv3(old:f32,t0:f32,recent:f32,t1:f32,next:f32,t2:f32)->Option<f32>{
+    let out=fused(next,t2,fused(recent,t1,old*t0))
+    if !std.f32.is_finite(out){return .None}
+    .Some(out)
+}
+
+// Actual third-position recurrent layer-0 vectors where unfused arithmetic differed.
+test "zen4 fused convolution matches actual comparator mismatches"{
+    assert conv3(std.f32.from_bits(0x3ea98321),std.f32.from_bits(0xbc470000),std.f32.from_bits(0x3e854826),std.f32.from_bits(0xbdf60000),std.f32.from_bits(0x3f00f79a),std.f32.from_bits(0xbbeb0000))==.Some(std.f32.from_bits(0xbd1f585b))
+    assert conv3(std.f32.from_bits(0xbdf72240),std.f32.from_bits(0x3cb40000),std.f32.from_bits(0xbca294a3),std.f32.from_bits(0x3db90000),std.f32.from_bits(0xbddec167),std.f32.from_bits(0xbd900000))==.Some(std.f32.from_bits(0x3b51f1aa))
+    assert conv3(std.f32.from_bits(0xb81f3e3d),std.f32.from_bits(0xbc6c0000),std.f32.from_bits(0x3c20dec3),std.f32.from_bits(0xbe690000),std.f32.from_bits(0xbd16539c),std.f32.from_bits(0x3b320000))==.Some(std.f32.from_bits(0xbb18e9f5))
+    assert conv3(std.f32.from_bits(0xbc4594cc),std.f32.from_bits(0x3c9c0000),std.f32.from_bits(0x3cd2637b),std.f32.from_bits(0x3e6a0000),std.f32.from_bits(0x39037600),std.f32.from_bits(0xbbbc0000))==.Some(std.f32.from_bits(0x3bb8c27b))
+    assert conv3(std.f32.from_bits(0xbe4bde78),std.f32.from_bits(0x3cd10000),std.f32.from_bits(0x3e5525f0),std.f32.from_bits(0xbd750000),std.f32.from_bits(0xbec8867b),std.f32.from_bits(0x3ba90000))==.Some(std.f32.from_bits(0xbca026e8))
+    assert conv3(std.f32.from_bits(0x3f01e959),std.f32.from_bits(0x3d7a0000),std.f32.from_bits(0x3ec831fd),std.f32.from_bits(0xbd4c0000),std.f32.from_bits(0x3db5c956),std.f32.from_bits(0x3c250000))==.Some(std.f32.from_bits(0x3c4b0d32))
+    assert conv3(std.f32.from_bits(0xbc70890e),std.f32.from_bits(0x3cb90000),std.f32.from_bits(0xbc65ed1b),std.f32.from_bits(0x3e530000),std.f32.from_bits(0xbcd25cdf),std.f32.from_bits(0xbbd40000))==.Some(std.f32.from_bits(0xbb485980))
+    assert conv3(std.f32.from_bits(0x3c336598),std.f32.from_bits(0x3c830000),std.f32.from_bits(0xbc91c3b0),std.f32.from_bits(0x3e810000),std.f32.from_bits(0x3c5d614e),std.f32.from_bits(0xbba40000))==.Some(std.f32.from_bits(0xbb8f61b1))
+    assert conv3(std.f32.from_bits(0xbd20d757),std.f32.from_bits(0x3d090000),std.f32.from_bits(0xbeb7b905),std.f32.from_bits(0x3dbc0000),std.f32.from_bits(0xbf8a7257),std.f32.from_bits(0x3d3e0000))==.Some(std.f32.from_bits(0xbdace767))
+    assert conv3(std.f32.from_bits(0xbbd990eb),std.f32.from_bits(0xbaba0000),std.f32.from_bits(0xbe00a03b),std.f32.from_bits(0xbda20000),std.f32.from_bits(0xbdb86d2c),std.f32.from_bits(0x3cc40000))==.Some(std.f32.from_bits(0x3bff4ad3))
+    assert conv3(std.f32.from_bits(0x3c0a9e15),std.f32.from_bits(0x3c120000),std.f32.from_bits(0xbd122bae),std.f32.from_bits(0x3e660000),std.f32.from_bits(0xbd51833f),std.f32.from_bits(0xbade0000))==.Some(std.f32.from_bits(0xbc00aba6))
+    assert conv3(std.f32.from_bits(0xbe3c143a),std.f32.from_bits(0x3b380000),std.f32.from_bits(0x3dd137a6),std.f32.from_bits(0x3dd90000),std.f32.from_bits(0x3e1cf72c),std.f32.from_bits(0x3b550000))==.Some(std.f32.from_bits(0x3c310edd))
+    assert conv3(std.f32.from_bits(0x3d6ceb64),std.f32.from_bits(0x3b660000),std.f32.from_bits(0x3cd7e7cd),std.f32.from_bits(0x3dfd0000),std.f32.from_bits(0xbb035aaf),std.f32.from_bits(0xb82c0000))==.Some(std.f32.from_bits(0x3b62af2e))
+    assert conv3(std.f32.from_bits(0x3ad373f5),std.f32.from_bits(0x3cb10000),std.f32.from_bits(0x3d85045f),std.f32.from_bits(0x3e400000),std.f32.from_bits(0x3c43ece9),std.f32.from_bits(0xbc160000))==.Some(std.f32.from_bits(0x3c464d8f))
+    assert conv3(std.f32.from_bits(0xbc6ad66d),std.f32.from_bits(0x3c5a0000),std.f32.from_bits(0xbd4ffe77),std.f32.from_bits(0x3e350000),std.f32.from_bits(0xb958bedf),std.f32.from_bits(0xbbab0000))==.Some(std.f32.from_bits(0xbc162a4f))
+    assert conv3(std.f32.from_bits(0xbb9dc493),std.f32.from_bits(0x3cab0000),std.f32.from_bits(0xbbdbd6ec),std.f32.from_bits(0x3e890000),std.f32.from_bits(0x3cbee43f),std.f32.from_bits(0xbab00000))==.Some(std.f32.from_bits(0xbafc9239))
+    assert conv3(std.f32.from_bits(0xbbc70fe7),std.f32.from_bits(0xbccc0000),std.f32.from_bits(0xbd3318ae),std.f32.from_bits(0xbe000000),std.f32.from_bits(0x3dc1170f),std.f32.from_bits(0x3d2a0000))==.Some(std.f32.from_bits(0x3c1c2381))
+    assert conv3(std.f32.from_bits(0xbc700c31),std.f32.from_bits(0xbc9c0000),std.f32.from_bits(0xbd5e5bb7),std.f32.from_bits(0xbe7c0000),std.f32.from_bits(0xbbc15248),std.f32.from_bits(0xba460000))==.Some(std.f32.from_bits(0x3c5f8735))
+    assert conv3(std.f32.from_bits(0xb96f1341),std.f32.from_bits(0xbc3e0000),std.f32.from_bits(0xbdd4e693),std.f32.from_bits(0xbe3d0000),std.f32.from_bits(0x3caeb17e),std.f32.from_bits(0x3bcf0000))==.Some(std.f32.from_bits(0x3c9e4e49))
+    assert conv3(std.f32.from_bits(0xbc15466b),std.f32.from_bits(0x3bb70000),std.f32.from_bits(0xbcaf9647),std.f32.from_bits(0x3e150000),std.f32.from_bits(0xbdb2cb3e),std.f32.from_bits(0xbc0e0000))==.Some(std.f32.from_bits(0xbb1e243b))
+    assert conv3(std.f32.from_bits(0x3e39e8a6),std.f32.from_bits(0xbb960000),std.f32.from_bits(0x3d1006cd),std.f32.from_bits(0xbdb80000),std.f32.from_bits(0x3d94ca19),std.f32.from_bits(0x3cd20000))==.Some(std.f32.from_bits(0xbb0b7327))
+    assert conv3(std.f32.from_bits(0xbf8cca7e),std.f32.from_bits(0x39ed0000),std.f32.from_bits(0xc08ebdad),std.f32.from_bits(0x3ad10000),std.f32.from_bits(0xc05e0474),std.f32.from_bits(0x3da70000))==.Some(std.f32.from_bits(0xbe94ba5a))
+    assert conv3(std.f32.from_bits(0xba9ec808),std.f32.from_bits(0x3cd30000),std.f32.from_bits(0x3cc131e4),std.f32.from_bits(0x3e870000),std.f32.from_bits(0xbccdba3a),std.f32.from_bits(0xbb5a0000))==.Some(std.f32.from_bits(0x3bcd79a3))
+    assert conv3(std.f32.from_bits(0xbbb5dd9f),std.f32.from_bits(0xbc7a0000),std.f32.from_bits(0xbd420d34),std.f32.from_bits(0xbe1d0000),std.f32.from_bits(0xbd020380),std.f32.from_bits(0x3d230000))==.Some(std.f32.from_bits(0x3bc7667e))
+    assert conv3(std.f32.from_bits(0x3d4d0a31),std.f32.from_bits(0xba1d0000),std.f32.from_bits(0xbd7cb454),std.f32.from_bits(0xbdb60000),std.f32.from_bits(0xbc5db8d5),std.f32.from_bits(0x3bc80000))==.Some(std.f32.from_bits(0x3baff7d3))
+    assert conv3(std.f32.from_bits(0x3bd8400f),std.f32.from_bits(0x3c5e0000),std.f32.from_bits(0xbc9f8762),std.f32.from_bits(0x3e820000),std.f32.from_bits(0x3d0070f4),std.f32.from_bits(0xbc220000))==.Some(std.f32.from_bits(0xbba94050))
+    assert conv3(std.f32.from_bits(0x3cdac058),std.f32.from_bits(0x3a0a0000),std.f32.from_bits(0xbcc92002),std.f32.from_bits(0xbda60000),std.f32.from_bits(0x3de3117a),std.f32.from_bits(0x3c2d0000))==.Some(std.f32.from_bits(0x3b501001))
+    assert conv3(std.f32.from_bits(0xbccfc0d4),std.f32.from_bits(0xbba30000),std.f32.from_bits(0x3d087741),std.f32.from_bits(0xbddc0000),std.f32.from_bits(0x3bcb6ea7),std.f32.from_bits(0x3b960000))==.Some(std.f32.from_bits(0xbb606bb0))
+    assert conv3(std.f32.from_bits(0xbca57a73),std.f32.from_bits(0x3ca50000),std.f32.from_bits(0xbe123bcc),std.f32.from_bits(0x3e550000),std.f32.from_bits(0x3d476b3f),std.f32.from_bits(0xbc130000))==.Some(std.f32.from_bits(0xbcfa40d6))
+    assert conv3(std.f32.from_bits(0xb919ccc2),std.f32.from_bits(0xb9da0000),std.f32.from_bits(0xbe026d1a),std.f32.from_bits(0x3dd70000),std.f32.from_bits(0xbed4052e),std.f32.from_bits(0x3a9e0000))==.Some(std.f32.from_bits(0xbc6340b3))
+    assert conv3(std.f32.from_bits(0xb9cf118a),std.f32.from_bits(0x3ab60000),std.f32.from_bits(0x3ddc97d1),std.f32.from_bits(0x3e450000),std.f32.from_bits(0x39f4586c),std.f32.from_bits(0xbb860000))==.Some(std.f32.from_bits(0x3ca9bbae))
+    assert conv3(std.f32.from_bits(0xbbe1786d),std.f32.from_bits(0x3d9a0000),std.f32.from_bits(0x3d94caa5),std.f32.from_bits(0x3ce60000),std.f32.from_bits(0x3e09fdbb),std.f32.from_bits(0xbc050000))==.Some(std.f32.from_bits(0x39e0a50b))
+}

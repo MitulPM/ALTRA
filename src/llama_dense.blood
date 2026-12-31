@@ -1179,3 +1179,23 @@ pub fn qwen_tool_step(p:Program,mut c:QwenToolCursor,id:u64,deadline:u64)->Vec<f
     if !qwen_program_unchanged(p)||std.perf.now_ns()>=deadline{fail .Budget}
     logits
 }
+
+// Exact pinned Qwen3 resident graph, per-request state, no reused KV.
+pub fn qwen3_program_unchanged(p:Program)->bool needs {std.sys.Fs}{
+    p.graph.qwen3&&std.enc.hex_32(p.identity)==qwen3_official_sha()&&altra.session.unchanged(p.model)
+}
+pub struct Qwen3HttpCursor{priv state:State}
+pub fn qwen3_http_cursor(p:Program)->Qwen3HttpCursor needs {std.sys.Fs} fails {Error,altra.kv.Error}{
+    if !qwen3_program_unchanged(p){fail .StaleModel}
+    Qwen3HttpCursor{state:state_for(p.graph,p.identity,p.capacity,.Q8Zen4)?}
+}
+pub fn qwen3_http_step(p:Program,mut c:Qwen3HttpCursor,id:u64,deadline:u64)->Vec<f32>
+ needs {std.sys.Fs,std.sys.Clock} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    if !qwen3_program_unchanged(p){fail .StaleModel}
+    if std.perf.now_ns()>=deadline{fail .Budget}
+    if c.state.identity!=p.identity||c.state.capacity!=p.capacity||c.state.position>=p.capacity{fail .StateIdentity}
+    let logits=graph_step(altra.session.view_of(p.model),p.graph,p.identity,mut c.state,id)?
+    if !qwen3_program_unchanged(p){fail .StaleModel}
+    if std.perf.now_ns()>=deadline{fail .Budget}
+    logits
+}

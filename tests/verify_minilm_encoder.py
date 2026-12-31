@@ -27,7 +27,7 @@ def tokenizer(folder,reference):
     tok.wordpiece_tokenizer=mod.WordpieceTokenizer(vocab=tok.vocab,max_input_chars_per_word=100)
     return tok
 
-def reference_embedding(w,ids,normalized):
+def reference_embedding(w,ids,normalized,tokenwise=False):
     # Use independent vectorized float64 BLAS, exact math.erf, affine + mean variance.
     def norm(x,p):
         m=x.mean(axis=-1,keepdims=True);v=((x-m)**2).mean(axis=-1,keepdims=True)
@@ -46,8 +46,8 @@ def reference_embedding(w,ids,normalized):
         u=affine(x,p+".intermediate.dense")
         u=0.5*u*(1+np.vectorize(math.erf,otypes=[float])(u/np.sqrt(2)))
         x=norm(x+affine(u,p+".output.dense"),p+".output.LayerNorm")
-    out=x.mean(axis=0)
-    if normalized:out/=np.linalg.norm(out)
+    out=x if tokenwise else x.mean(axis=0)
+    if normalized:out/=np.linalg.norm(out,axis=-1,keepdims=True)
     return out
 
 def verify(binary,folder,reference):

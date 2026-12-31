@@ -22,8 +22,30 @@ static uint32_t notify(uint64_t token, uint64_t index, uint64_t user) {
     if(index==1) return state->mode;
     return 0;
 }
+static void exercise_encoder(const char *path,uint64_t tiny_model) {
+    FILE *f=fopen(path,"rb");assert(f);
+    assert(fseek(f,0,SEEK_END)==0);long n=ftell(f);assert(n==69569488);rewind(f);
+    uint8_t *bytes=malloc((size_t)n);assert(bytes);
+    assert(fread(bytes,1,(size_t)n,f)==(size_t)n);assert(fclose(f)==0);
+    uint64_t encoder=999,count=999;
+    assert(altra_encoder_open_v2(bytes,1,&encoder)==2 && encoder==999);
+    assert(altra_encoder_open_v2(bytes,(size_t)n,&encoder)==1 && encoder!=999 && encoder!=tiny_model);
+    memset(bytes,0,(size_t)n);free(bytes);
+    altra_c_abi_v2_EncoderConfig cfg={sizeof(cfg),0x20000u,0,0,0,0};
+    assert(altra_encoder_config_v2(encoder,&cfg)==1 && cfg.dimensions==384 && cfg.max_context==128 && cfg.pooling_flags==3);
+    assert(altra_encoder_close_v2(tiny_model)==6 && altra_model_close_v2(encoder)==6);
+    float out[386];for(unsigned i=0;i<386;i++) out[i]=999.f;
+    const uint64_t ids[]={101,7592,1010,2088,999,102};
+    assert(altra_encoder_embed_v2(encoder,ids,6,1,out,383,&count)==8 && count==999 && out[0]==999.f);
+    assert(altra_encoder_embed_v2(encoder,ids,6,1,out,386,&count)==1 && count==384 && out[384]==999.f && out[385]==999.f);
+    double norm=0.;for(unsigned i=0;i<384;i++) norm+=(double)out[i]*out[i];
+    assert(norm>.999998 && norm<1.000002);
+    assert(altra_encoder_close_v2(encoder)==1 && altra_encoder_close_v2(encoder)==6);
+    count=999;out[0]=999.f;
+    assert(altra_encoder_embed_v2(encoder,ids,6,1,out,386,&count)==6 && count==999 && out[0]==999.f);
+}
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     assert(altra_v2_thread_enter() == 0);
     assert(altra_abi_version_v2() == 0x20000u);
     FILE *f=fopen(argv[1],"rb");assert(f);
@@ -32,6 +54,7 @@ int main(int argc, char **argv) {
     assert(fread(bytes,1,(size_t)n,f)==(size_t)n);assert(fclose(f)==0);
     uint64_t model=0,context=0,count=999,pos=999;
     assert(altra_model_open_v2(bytes,(size_t)n,&model)==1 && model);
+    if(argc==3) exercise_encoder(argv[2],model);
     memset(bytes,0,(size_t)n);free(bytes);
     altra_c_abi_v2_ContextConfig cfg={sizeof(cfg),0x20000u,16,0};
     assert(altra_context_open_v2(model,&cfg,&context)==1 && context);
@@ -53,7 +76,7 @@ int main(int argc, char **argv) {
     assert(altra_context_reset_v2(context)==1);
     assert(altra_context_position_v2(context,&pos)==1 && pos==0);
     assert(altra_context_close_v2(context)==1 && altra_context_close_v2(context)==6);
-    assert(altra_capabilities_v2()==127);
+    assert(altra_capabilities_v2()==255);
     uint64_t seq=0,seq2=0,sampler=0,sampler2=0;
     altra_c_abi_v2_SamplerConfig sample_cfg={sizeof(sample_cfg),0x20000u,42,40,2.5,.98,.01,1.1,64,0};
     assert(altra_sequence_open_v2(model,&cfg,&seq)==1);

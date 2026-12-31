@@ -331,6 +331,19 @@ pub fn shortconv(bcx: [f32], taps: [f32], old: [f32], recent: [f32]) -> ShortCon
     ShortConv { gated: move out, pending: move next }
 }
 
+// Separate comparator-contracted arithmetic for diagnostic mode only.
+priv fn shortconv_zen4(bcx:[f32],taps:[f32],old:[f32],recent:[f32])->ShortConv fails {LfmError}{
+    let n=old.len()
+    if n==0||recent.len()!=n||bcx.len()/3!=n||bcx.len()%3!=0||taps.len()!=bcx.len(){fail .Shape}
+    let next=Vec.filled<f32>(n,0.0);let out=Vec.filled<f32>(n,0.0)
+    for d in 0..n{
+        next[d]=bcx[d]*bcx[2*n+d]
+        let .Some(v)=altra.compat_zen4_math.conv3(old[d],taps[3*d],recent[d],taps[3*d+1],next[d],taps[3*d+2]) else{fail LfmError.NonFinite}
+        out[d]=bcx[n+d]*v
+        if !std.f32.is_finite(next[d])||!std.f32.is_finite(out[d]){fail .NonFinite}
+    }
+    ShortConv{gated:move out,pending:move next}
+}
 priv fn normalize_rotate(mut a: [f32], weights: [f32], pos: u64) fails { LfmError } {
     normalize_rotate_policy(mut a,weights,pos,false)?
 }
@@ -608,7 +621,7 @@ priv fn step_impl(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
     let runtime:Option<altra.gpu.Q8GraphRuntime>=.None
     defer {let _=graph_runtime_close(move runtime)}
     let metrics=graph_metrics_new()
-    step_core(data,graph,mut state,token,fast,workers,need_logits,trace_enabled,mut trace,gpu_percent,gpu_budget,paired,false,false,mut runtime,mut metrics)?
+    step_core(data,graph,mut state,token,fast,workers,need_logits,trace_enabled,mut trace,gpu_percent,gpu_budget,paired,false,false,false,false,mut runtime,mut metrics)?
 }
 
 // Separate state type forbids silently resuming an ordinary F32-activation
@@ -624,11 +637,25 @@ pub fn step_compat_compiled(program:CompiledProgram,mut state:CompatState,token:
     defer {let _=graph_runtime_close(move runtime)}
     let trace=Vec.new<u64>()
     let metrics=graph_metrics_new()
-    let result=step_core(program_view(program),program.graph,mut state.inner,token,false,0,need_logits,false,mut trace,0,0,false,true,true,mut runtime,mut metrics)?
+    let result=step_core(program_view(program),program.graph,mut state.inner,token,false,0,need_logits,false,mut trace,0,0,false,true,true,false,false,mut runtime,mut metrics)?
     if !program_unchanged(program) {state.inner.valid=false;fail .BadTensor}
     result
 }
 
+// A separate explicit diagnostic state preserves the frozen compatibility
+// and ordinary defaults, with comparator-specific bounded SwiGLU only.
+pub struct CompatZen4State {priv inner:State,priv fused_conv:bool}
+pub fn compat_zen4_state_new(context:u64,fused_conv:bool)->CompatZen4State fails {LfmError}{CompatZen4State{inner:state_new(context)?,fused_conv:fused_conv}}
+pub fn step_compat_zen4_compiled(program:CompiledProgram,mut state:CompatZen4State,token:u64)->Vec<f32>
+ needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock,std.sys.Fs} fails {LfmError,altra.cpu.CpuError}{
+    if !state.inner.valid||!program_unchanged(program){state.inner.valid=false;fail .BadTensor}
+    let runtime:Option<altra.gpu.Q8GraphRuntime>=.None
+    defer{let _=graph_runtime_close(move runtime)}
+    let trace=Vec.new<u64>();let metrics=graph_metrics_new()
+    let result=step_core(program_view(program),program.graph,mut state.inner,token,false,0,true,false,mut trace,0,0,false,true,true,true,state.fused_conv,mut runtime,mut metrics)?
+    if !program_unchanged(program){state.inner.valid=false;fail .BadTensor}
+    result
+}
 // Diagnostic-only two-factor state. The selected arithmetic cannot change
 // during a sequence and no ordinary checkpoint/session accepts this type.
 pub struct AblationState {priv inner:State,priv quantized:bool}
@@ -642,7 +669,7 @@ pub fn step_ablation_compiled(program:CompiledProgram,mut state:AblationState,to
     defer{let _=graph_runtime_close(move runtime)}
     let trace=Vec.new<u64>();let metrics=graph_metrics_new()
     let q=state.quantized
-    let result=step_core(program_view(program),program.graph,mut state.inner,token,!q,0,true,false,mut trace,0,0,false,q,!q,mut runtime,mut metrics)?
+    let result=step_core(program_view(program),program.graph,mut state.inner,token,!q,0,true,false,mut trace,0,0,false,q,!q,false,false,mut runtime,mut metrics)?
     if !program_unchanged(program){state.inner.valid=false;fail .BadTensor}
     result
 }
@@ -660,7 +687,7 @@ pub fn graph_step(program:CompiledProgram,mut state:State,token:u64,need_logits:
 
     if runtime.is_none(){fail LfmError.DeviceFailure}
     let trace=Vec.new<u64>()
-    let result=step_core(program_view(program),program.graph,mut state,token,true,0,need_logits,false,mut trace,0,0,false,false,false,mut runtime,mut metrics)?
+    let result=step_core(program_view(program),program.graph,mut state,token,true,0,need_logits,false,mut trace,0,0,false,false,false,false,false,mut runtime,mut metrics)?
     if !program_unchanged(program) {state.valid=false;fail LfmError.BadTensor}
     result
 }
@@ -693,7 +720,7 @@ pub fn graph_runtime_open(program:CompiledProgram,percent:u64,resident_budget:u6
     match move r {.Ok(v)=>.Some(move v),.Err(_)=>fail LfmError.DeviceFailure}
 }
 
-priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fast: bool, workers: u64, need_logits:bool, trace_enabled:bool, mut trace:Vec<u64>,gpu_percent:u64,gpu_budget:u64,paired:bool,compat:bool,rms_only:bool,mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics) -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
+priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fast: bool, workers: u64, need_logits:bool, trace_enabled:bool, mut trace:Vec<u64>,gpu_percent:u64,gpu_budget:u64,paired:bool,compat:bool,rms_only:bool,zen4_swiglu:bool,zen4_conv:bool,mut runtime:Option<altra.gpu.Q8GraphRuntime>,mut metrics:GraphMetrics) -> Vec<f32> needs {std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,std.sys.Clock} fails {LfmError,altra.cpu.CpuError} {
     if !state.valid {fail LfmError.BadTensor}
     let pos = state.position
     if pos >= state.context { fail .ContextFull }
@@ -728,7 +755,7 @@ priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
             let taps = Vec.filled<f32>(6144,0.0)
             altra.cpu.decode_f32_row(span(data,t)?,mut taps)?
             let base = layer*4096
-            let convolved = shortconv(bcx,taps,state.conv[base..base+2048],state.conv[base+2048..base+4096])?
+            let convolved=if zen4_conv{shortconv_zen4(bcx,taps,state.conv[base..base+2048],state.conv[base+2048..base+4096])?}else{shortconv(bcx,taps,state.conv[base..base+2048],state.conv[base+2048..base+4096])?}
             let o = dispatch_matrix(data,c.output_proj,convolved.gated,fast,workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
             for d in 0..2048 {
                 x[d] += o[d]
@@ -748,8 +775,13 @@ priv fn step_core(data: [u8], graph: GraphPlan, mut state: State, token: u64, fa
         }
         for d in 0..10752 {
             let val = gate[d]
-            let silu = if val >= 0.0 { val / (1.0+std.f32.exp(-val)) } else { val*std.f32.exp(val)/(1.0+std.f32.exp(val)) }
-            gate[d] = silu*up[d]
+            if zen4_swiglu {
+                let .Some(v)=altra.compat_zen4_math.swiglu(val,up[d]) else{fail LfmError.NonFinite}
+                gate[d]=v
+            }else{
+                let silu = if val >= 0.0 { val / (1.0+std.f32.exp(-val)) } else { val*std.f32.exp(val)/(1.0+std.f32.exp(val)) }
+                gate[d] = silu*up[d]
+            }
         }
         let down = dispatch_matrix(data,lp.down,gate,fast,workers,gpu_percent,gpu_budget,compat,mut runtime,mut metrics)?
         for d in 0..2048 { x[d] += down[d] }

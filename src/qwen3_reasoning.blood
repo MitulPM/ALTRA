@@ -161,3 +161,58 @@ pub fn qwen3_reasoning_command(path:str,sha:str,request:str,context:u64,steps:u6
     std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":\"$sha\",\"template_sha256\":\"$QWEN3_TEMPLATE\",\"enable_thinking\":${r.thinking},\"reasoning_state\":${std.json.encode(channels.state)},\"reasoning_content\":${std.json.encode(reason_text)},\"text\":${std.json.encode(final_text)},\"prompt_ids\":${finite_ids(ids)},\"token_ids\":${finite_ids(out)},\"reasoning_token_ids\":${finite_ids(channels.reasoning)},\"text_token_ids\":${finite_ids(channels.text)},\"finish_reason\":\"${if eos{"eos"}else{"length"}}\",\"final_answer_complete\":${eos&&channels.state!="open"},\"tool_execution_supported\":false}\n")?
     0
 }
+
+// Separate explicit HTTP adapter; never load a different model's tokenizer.
+pub struct Qwen3HttpAdapter{priv tokenizer:QwenTokenizer}
+pub struct Qwen3HttpPlan{pub prompt:Vec<u64>,pub thinking:bool,pub steps:u64,pub stream:bool,pub usage:bool}
+pub struct Qwen3HttpChannels{pub reasoning:str,pub content:str,pub reason_count:u64,pub text_count:u64,pub state:str}
+pub fn qwen3_http_model()->str{"qwen3-pinned-q8"}
+pub fn qwen3_http_adapter(data:[u8],h:altra.gguf.ModelHeader)->Option<Qwen3HttpAdapter>{
+    let .Some(t):Option<QwenTokenizer>=try qwen3_tokenizer(data,h) else{return .None}
+    .Some(Qwen3HttpAdapter{tokenizer:t})
+}
+pub fn qwen3_http_plan(t:Qwen3HttpAdapter,raw:[u8])->Result<Qwen3HttpPlan,u64>{
+    let cursor=std.json.Cursor.new(raw)
+    let .Ok(.Some(doc))=try std.json.Cursor.next_doc(mut cursor) else{return .Err(400)}
+    if !((try std.json.Cursor.next_doc(mut cursor)) is .Ok(.None))||!wire_keys(doc,["model","messages","enable_thinking","max_tokens","stream","stream_options","temperature","top_p","n"]){return .Err(400)}
+    let .Some(model)=finite_text(doc,"model") else{return .Err(400)}
+    if model!=qwen3_http_model(){return .Err(404)}
+    let .Some(messages)=wire_field(doc,"messages") else{return .Err(400)}
+    let .Some(body)=wire_raw(messages) else{return .Err(400)}
+    let thinking=true
+    if wire_field(doc,"enable_thinking") is .Some(f){let .Ok(b)=try f.as_bool() else{return .Err(400)};thinking=b}
+    let steps:u64=128
+    if wire_field(doc,"max_tokens") is .Some(f){let .Ok(n)=try f.as_u64() else{return .Err(400)};if n==0||n>128{return .Err(400)};steps=n}
+    let stream=false
+    if wire_field(doc,"stream") is .Some(f){let .Ok(b)=try f.as_bool() else{return .Err(400)};stream=b}
+    let usage=false
+    if wire_field(doc,"stream_options") is .Some(f){
+        if !stream||!wire_keys(f,["include_usage"]){return .Err(400)}
+        let .Some(x)=wire_field(f,"include_usage") else{return .Err(400)};let .Ok(b)=try x.as_bool() else{return .Err(400)};usage=b
+    }
+    if wire_field(doc,"temperature") is .Some(f){if (try f.as_f64())!=.Ok(0.0){return .Err(400)}}
+    if wire_field(doc,"top_p") is .Some(f){if (try f.as_f64())!=.Ok(1.0){return .Err(400)}}
+    if wire_field(doc,"n") is .Some(f){if (try f.as_u64())!=.Ok(1u64){return .Err(400)}}
+    let requested="{\"messages\":$body,\"enable_thinking\":$thinking,\"add_generation_prompt\":true}"
+    let .Some(r)=qwen3_request(std.bytes.of_str(requested)) else{return .Err(400)}
+    let .Some(render)=qwen3_render(t.tokenizer,r) else{return .Err(400)}
+    let .Some(ids):Option<Vec<u64>>=try qwen3_render_ids(t.tokenizer,render) else{return .Err(400)}
+    if ids.len()==0||ids.len()>384||ids.len()+steps>512{return .Err(400)}
+    .Ok(Qwen3HttpPlan{prompt:ids,thinking:thinking,steps:steps,stream:stream,usage:usage})
+}
+pub fn qwen3_http_token_kind(t:Qwen3HttpAdapter,id:u64)->u8{
+    if id==QWEN3_THINK{return 1}
+    if id==QWEN3_END_THINK{return 2}
+    if id==151645||id==151643{return 3}
+    if id<t.tokenizer.inner.tokens.len()&&t.tokenizer.inner.token_types[id]==1{0}else{4}
+}
+pub fn qwen3_http_decode(t:Qwen3HttpAdapter,ids:[u64])->Result<Vec<u8>,TokError>{decode_qwen(t.tokenizer,ids,false)}
+pub fn qwen3_http_channels(t:Qwen3HttpAdapter,ids:[u64],thinking:bool)->Option<Qwen3HttpChannels>{
+    let .Some(ch)=qwen3_channels(t.tokenizer,ids,thinking) else{return .None}
+    let .Ok(reason)=decode_qwen(t.tokenizer,ch.reasoning,false) else{return .None}
+    let .Ok(content)=decode_qwen(t.tokenizer,ch.text,false) else{return .None}
+    let .Ok(a)=try std.text.from_utf8_slice(reason) else{return .None}
+    let .Ok(b)=try std.text.from_utf8_slice(content) else{return .None}
+    .Some(Qwen3HttpChannels{reasoning:a.clone(),content:b.clone(),reason_count:ch.reasoning.len(),text_count:ch.text.len(),state:ch.state.clone()})
+}
+pub fn qwen3_http_template_sha()->str{QWEN3_TEMPLATE}

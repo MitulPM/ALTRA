@@ -207,6 +207,7 @@ jobs:
           curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/sentence-transformers/paraphrase-MiniLM-L3-v2/resolve/4ca70771034acceecb2e72475f72050fcdde4ddc/modules.json -o "$mini/modules.json"
           echo "8f4b264b80206c830bebbdcae377e137925650a433b689343a63bdc9b3145460  $mini/modules.json" | sha256sum -c -
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_encoder.py --altra "$bin" --bundle "$mini" --google-tokenization "$wp/google-tokenization.py" --output "$RUNNER_TEMP/minilm-encoder.json"
+          "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_batch.py --altra "$bin" --bundle "$mini" --google-tokenization "$wp/google-tokenization.py" --output "$RUNNER_TEMP/minilm-batch.json"
           uni="$RUNNER_TEMP/unigram"
           mkdir "$uni"
           curl --fail --location --proto '=https' --tlsv1.2 --retry 2 https://huggingface.co/google-t5/t5-small/resolve/3479082dc36f8a4730936ef1c9b88cd8b0835c53/tokenizer.json -o "$uni/tokenizer.json"
@@ -225,6 +226,7 @@ jobs:
           bash scripts/build-c-abi-v2-linux.sh "$RUNNER_TEMP/altra-abi-v2"
           (cd "$RUNNER_TEMP/altra-abi-v2" && sha256sum -c SHA256SUMS)
           cc -std=c11 -Wall -Wextra -Werror -I"$RUNNER_TEMP/altra-abi-v2/include" tests/c_abi_v2_consumer.c -L"$RUNNER_TEMP/altra-abi-v2/lib" -laltra_v2 -Wl,-rpath,"$RUNNER_TEMP/altra-abi-v2/lib" -o "$RUNNER_TEMP/altra-v2-consumer"
-          "$RUNNER_TEMP/altra-v2-consumer" "$model"
+          "$RUNNER_TEMP/altra-v2-consumer" "$model" "$mini/model.safetensors"
           python3 tests/verify_c_abi_v2.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$model" "$bin"
+          "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_abi.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$bin" "$mini" "$model"
 # No release publishing, hardware/OS claims or GPU passes inferred from this job.
