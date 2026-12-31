@@ -41,11 +41,11 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C06-R5 | PARTIAL | Unified tokenize-model/detokenize plus native token-count, metadata fingerprint and JSONL stream; Smol/Qwen explicit BOS policies, LFM chat tokenize; native Python client and token APIs local, HTTP tokenizer/general templates incomplete. |
 | C06-R6 | ACCEPTED | Native tokenizer-info header-only inspection binds exact metadata revision and template SHA; independent actual Tiny/LFM/Smol/Qwen metadata parsing verifies hashes, mutation tests reject revision reuse; retained context cache full verified model SHA binds tokenizer/template bytes. No model payload-loaded claim. Unsupported tokenizer schemes separately tracked in C06-R1. |
 | C07-R1 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C07-R2 | PARTIAL | Native exact LFM and SmolLM plain system/user/assistant template contracts; tools and broader roles absent. |
+| C07-R2 | PARTIAL | Native exact LFM, SmolLM and Qwen2 plain system/user/assistant template contracts; Qwen actual 19/19 byte/ID render and 13/13 policy refusals, tools and broader roles absent. |
 | C07-R3 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C07-R4 | PARTIAL | LFM and SmolLM chat render/tokenize and actual completion; truncation/override not universal. |
+| C07-R4 | PARTIAL | LFM, SmolLM and Qwen2 chat render/tokenize and actual completion; truncation/override not universal. |
 | C07-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C07-R6 | PARTIAL | 127 exact LFM comparator cases plus 25 SmolLM rendered byte and token sequences; general Jinja, tool/agent templates not verified. |
+| C07-R6 | PARTIAL | 127 exact LFM cases, 25 SmolLM and 19 Qwen plain-chat rendered byte/token sequences, actual Qwen greedy greeting incl EOS exact; generic Jinja, tool/agent templates not verified. |
 | C08-R1 | PARTIAL | sampling.blood seeded plus listed filters fixed order; adjustable order and cross-model acceptance incomplete. |
 | C08-R2 | PARTIAL | penalties, bias, ban, EOS, exact stop implemented; DRY/Mirostat/XTC/dynamic temp missing. |
 | C08-R3 | PARTIAL | sampling_cli JSONL, stop bytes, tokens, finish reason, deadline and top-logprobs; model-specific cap still narrow. |
@@ -130,7 +130,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C21-R4 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C21-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
 | C21-R6 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |
-| C22-R1 | PARTIAL | Pinned benchmark matrix plus actual matched resident HTTP Tiny CPU benchmark and 3-way signed SIMD optimization (15/15 exact); broader model/device/concurrent/sustained phase evidence incomplete. |
+| C22-R1 | PARTIAL | Pinned benchmark matrix plus actual matched resident HTTP Tiny CPU benchmark and 3-way signed SIMD optimization (15/15 exact); actual full MoE 10/10 resident completed-task exact boundary, native 1.89/2.36s vs llama.cpp .33/.39s; broader device/concurrent/sustained engine-phase evidence incomplete. |
 | C22-R2 | PARTIAL | Native score teacher-forced rank/probability/PPL and Llama score IDs; full logit export and per-layer oracle broader comparisons incomplete. |
 | C22-R3 | PARTIAL | Native teacher-forced perplexity and aligned logit KL/MSE/cosine; actual SmolLM full 49152-logit q8zen4 witness max absolute 9e-7, KL 4.065e-14; broader contexts/model and task quality incomplete. |
 | C22-R4 | PARTIAL | Existing phase/telemetry/transfer and power unknown semantics; real hardware/concurrency not qualified. |
@@ -173,7 +173,7 @@ Frozen approved scope: 180 bundles in REQUIREMENTS.md. This integration-pass led
 | C28-R5 | PARTIAL | Explicit FP32 vs q8a mode; existing calibration and clear unsupported modes; diverse precision policy open. |
 | C28-R6 | PARTIAL | Native CLI help and strict effective config, explicit experimental flags; single generated schema incomplete. |
 | C29-R1 | PARTIAL | Native named profile create/list/show/edit/clone/import/export, logical tombstone, immutable CAS revisions, sealed copy/restore, explicit CLI precedence and exact actual generation; automatic hardware/model-specific identity/selection and Windows ACL qualification remain. |
-| C29-R2 | ACCEPTED | Native immutable CPU embedding calibration certificate binds verified model SHA, exact executable SHA/pinned toolchain, observed hardware class digest and CPU-only driver state, workload metrics and numeric parity; actual same-identity check, changed digest and overwrite refused, no automatic application. GPU calibration remains separate C11. |
+| C29-R2 | ACCEPTED | Native immutable CPU embedding calibration certificate binds verified model SHA, exact executable SHA/pinned toolchain, observed hardware class digest and CPU-only driver state, workload metrics and numeric parity; actual same-identity check, different same-count CPU affinity, changed digest and overwrite refused, no automatic application. GPU calibration remains separate C11. |
 | C29-R3 | PARTIAL | Existing bounded calibration choices; no full persistent tune/apply rollback. |
 | C29-R4 | PARTIAL | Named immutable hash-chained history, exact rollback as new revision, sealed backup/restore, actual stale/corrupt refusal and override precedence; incompatible profile requires explicit defaults, no automatic fallback. Cross-platform ACL remains open. |
 | C29-R5 | OPEN | No sufficient evidence recorded; retain exact requirements in REQUIREMENTS.md. |

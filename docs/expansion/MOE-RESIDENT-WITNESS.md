@@ -88,3 +88,9 @@ all passed. Generalized resident harness requalified Tiny 15/15 measured
 plus 3 warmups exact against pinned llama.cpp; actual raw receipt
 `tiny-resident-regression.json`. This confirms no observed Tiny-route
 regression, not the full MoE endpoint; actual MoE remains hosted-only.
+
+Actual hosted result: run 52924529832 passed 10/10 exact measured pairs
+and warmups. [Raw report](../evidence/sprint-21-moe-resident.json).
+Native medians 1.889914016 and 2.363373157 seconds; reference 0.333471172
+and 0.394569709 seconds. Completed-request boundary matched, internal
+phase and full v8 performance gates false. Native is slower.

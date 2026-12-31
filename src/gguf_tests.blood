@@ -297,3 +297,33 @@ test "unqualified official split checkpoint metadata rejects before model admiss
         assert inspect_header(b.view_of(), b.len()) is .Err(.UnsupportedShards)
     }
 }
+
+test "bounded deterministic GGUF single-bit mutation corpus preserves accepted extent invariants" {
+    let original=mixed_fixture()
+    let .Ok(base)=inspect(original) else{assert false;return}
+    let accepted:u64=0
+    let rejected:u64=0
+    // Every bit of every header byte (not payload), deterministic bounded corpus.
+    for i in 0..base.data_offset {
+        for bit in 0..8 {
+            let changed=original.clone()
+            changed[i]^=(1u8<<bit.to_u8())
+            match inspect(changed) {
+                .Ok(h)=>{
+                    accepted+=1
+                    assert h.data_offset<=changed.len()
+                    assert h.tensor_count==h.tensors.len()&&h.metadata_count==h.metadata.len()
+                    for t in h.tensors{
+                        assert t.offset>=h.data_offset&&t.offset<=changed.len()
+                        assert t.byte_len<=changed.len()-t.offset
+                    }
+                    for m in h.metadata{
+                        assert m.value_offset<=h.data_offset&&m.value_len<=h.data_offset-m.value_offset
+                    }
+                },
+                .Err(_)=>{rejected+=1}
+            }
+        }
+    }
+    assert accepted>0&&rejected>0&&accepted+rejected==base.data_offset*8
+}

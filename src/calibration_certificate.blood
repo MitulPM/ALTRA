@@ -4,24 +4,40 @@ namespace altra.calibration_certificate
 // recommendation, no GPU profile, no hidden state, no prompt or path persisted.
 priv fn num(n:Option<u64>)->str {if n is .Some(x){"$x"}else{"null"}}
 priv fn flag(n:Option<bool>)->str {if n is .Some(x){"$x"}else{"null"}}
-priv fn identity(p:altra.host.HardwareProfile,kernel:Option<str>)->Option<str> {
+priv fn identity(p:altra.host.HardwareProfile,kernel:Option<str>,affinity:Option<str>)->Option<str> {
     let .Some(cpu)=p.cpu_model else{return .None}
     let .Some(flags)=p.cpu_flags_first_processor else{return .None}
     let .Some(logical)=p.logical_cpus else{return .None}
     let .Some(total)=p.host_memory.total_bytes else{return .None}
     let .Some(k)=kernel else{return .None}
+    let .Some(cpus)=affinity else{return .None}
+    if cpus.len()==0||cpus.len()>4096{return .None}
     if cpu.len()==0||cpu.len()>256||flags.len()==0||flags.len()>4096||logical==0||total==0||k.len()>256{return .None}
     let target=if std.os.target() is .Linux{"linux"}else{return .None}
     let arch=match std.os.host_cpu(){.X86_64=>"x86_64",.Aarch64=>"aarch64"}
     // Stable observation class, not a per-person or device serial; excludes
     // paths, hostname, cgroup name, volatile free RAM, temperature and prompt.
-    let raw="{\"schema\":1,\"target\":\"$target\",\"arch\":\"$arch\",\"cpu\":${std.json.encode(cpu)},\"flags\":${std.json.encode(flags)},\"logical\":$logical,\"total\":$total,\"kernel\":${std.json.encode(k)},\"quota\":${num(p.cpu_quota_us)},\"period\":${num(p.cpu_period_us)},\"quota_unlimited\":${flag(p.cpu_quota_unlimited)},\"memory_limit\":${num(p.cgroup_root_limit_bytes)},\"memory_unlimited\":${flag(p.cgroup_root_memory_unlimited)}}"
+    let raw="{\"schema\":1,\"target\":\"$target\",\"arch\":\"$arch\",\"cpu\":${std.json.encode(cpu)},\"flags\":${std.json.encode(flags)},\"logical\":$logical,\"affinity_list\":${std.json.encode(cpus)},\"total\":$total,\"kernel\":${std.json.encode(k)},\"quota\":${num(p.cpu_quota_us)},\"period\":${num(p.cpu_period_us)},\"quota_unlimited\":${flag(p.cpu_quota_unlimited)},\"memory_limit\":${num(p.cgroup_root_limit_bytes)},\"memory_unlimited\":${flag(p.cgroup_root_memory_unlimited)}}"
     .Some(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(raw))))
+}
+priv fn affinity_list()->Option<str> needs {std.sys.Fs} {
+    if !std.os.linux(){return .None}
+    let raw:Option<str>=try std.sys.Fs.read_text("/proc/self/status")
+    let .Some(text)=raw else{return .None}
+    for line in text.lines(){
+        if line.starts_with("Cpus_allowed_list:"){
+            let list=line["Cpus_allowed_list:".len()..line.len()].trim()
+            if list.len()==0||list.len()>4096{return .None}
+            for b in std.bytes.of_str(list){if !(b>=48&&b<=57)&&b!=44&&b!=45{return .None}}
+            return .Some(list.clone())
+        }
+    }
+    .None
 }
 priv fn current_identity()->Option<str> needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo} {
     let p=altra.host.discover()
     let inventory=altra.telemetry.inventory()
-    identity(p,inventory.kernel)
+    identity(p,inventory.kernel,affinity_list())
 }
 priv struct Certificate {
     model_sha:str

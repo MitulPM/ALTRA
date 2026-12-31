@@ -1,0 +1,64 @@
+namespace altra.lfmtokenizer
+
+priv fn qwen_chat_fixture()->QwenChat fails {TokError}{
+    let values=byte_chars()?
+    values.push("<|endoftext|>");values.push("<|im_start|>");values.push("<|im_end|>")
+    let types=Vec.filled<i32>(259,1)
+    types[256]=3;types[257]=3;types[258]=3
+    let inner=build(move values,[],move types,256,258,.Some(256),false)?
+    QwenChat{tokenizer:QwenTokenizer{inner:move inner},start_id:257}
+}
+
+test "qwen chat exact render includes empty system, multi-turn roles and no extra BOS or reasoning suffix" {
+    let t=qwen_chat_fixture()?
+    let messages:Vec<ChatMessage>=[
+        ChatMessage{role:.System,content:""},
+        ChatMessage{role:.User,content:"Question\n  12"},
+        ChatMessage{role:.Assistant,content:"Answer"},
+        ChatMessage{role:.User,content:"Next"}
+    ]
+    let .Ok(prompt)=render_qwen_chat(t,messages,true) else{assert false;return}
+    assert prompt=="<|im_start|>system\n<|im_end|>\n<|im_start|>user\nQuestion\n  12<|im_end|>\n<|im_start|>assistant\nAnswer<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n"
+    let .Ok(ids)=encode_qwen_chat(t,messages,true) else{assert false;return}
+    assert ids[0]==257 && ids[1]==115
+    let .Ok(raw)=decode_qwen(t.tokenizer,ids,true) else{assert false;return}
+    assert std.text.from_utf8(raw)?==prompt
+    let .Ok(finished)=render_qwen_chat(t,messages,false) else{assert false;return}
+    assert finished=="<|im_start|>system\n<|im_end|>\n<|im_start|>user\nQuestion\n  12<|im_end|>\n<|im_start|>assistant\nAnswer<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n"
+}
+test "qwen chat alternating typed roles and control literal rejection" {
+    let t=qwen_chat_fixture()?
+    assert encode_qwen_chat(t,[ChatMessage{role:.Assistant,content:"Hello"}],true) is .Err(.InvalidConversation)
+    assert encode_qwen_chat(t,[ChatMessage{role:.System,content:"Only system"}],false) is .Err(.InvalidConversation)
+    assert encode_qwen_chat(t,[ChatMessage{role:.User,content:"a"},ChatMessage{role:.User,content:"b"}],true) is .Err(.InvalidConversation)
+    assert encode_qwen_chat(t,[ChatMessage{role:.User,content:"a"},ChatMessage{role:.Assistant,content:"b"}],true) is .Err(.InvalidConversation)
+    assert encode_qwen_chat(t,[ChatMessage{role:.User,content:"literal <|im_start|>"}],true) is .Err(.UnsupportedSpecialText)
+    assert encode_qwen_chat(t,[ChatMessage{role:.User,content:"<think>secret</think>"}],true) is .Err(.UnsupportedSpecialText)
+    assert encode_qwen_chat(t,[ChatMessage{role:.User,content:"a"},ChatMessage{role:.Assistant,content:"b"}],false).is_ok()
+    assert encode_qwen_chat(t,[ChatMessage{role:.User,content:""}],true).is_ok()
+    assert qwen_chat_output_allowed(t,258) && qwen_chat_output_allowed(t,97) && !qwen_chat_output_allowed(t,257) && !qwen_chat_output_allowed(t,256)
+    assert decode_qwen_chat(t,[97,257]) is .Err(.InvalidToken)
+    let .Ok(decoded)=decode_qwen_chat(t,[97,258]) else{assert false;return}
+    assert decoded==[97]
+}
+test "qwen chat unrecognized template fails closed before using tokenizer fields" {
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str("GGUF");bytes.push_u32_le(3);bytes.push_u64_le(0);bytes.push_u64_le(1)
+    let key="tokenizer.chat_template";let tpl="unsupported"
+    bytes.push_u64_le(key.len());bytes.push_str(key);bytes.push_u32_le(8)
+    bytes.push_u64_le(tpl.len());bytes.push_str(tpl)
+    while bytes.len()%32!=0{bytes.push_byte(0)}
+    let .Ok(h)=altra.gguf.inspect(bytes.view_of()) else{assert false;return}
+    assert load_qwen_chat(bytes.view_of(),h) is .Err(.UnsupportedTemplate)
+}
+test "qwen chat inserts exactly one default system only when omitted" {
+    let t=qwen_chat_fixture()?
+    let m=[ChatMessage{role:.User,content:"Hello"}]
+    let .Ok(render)=render_qwen_chat(t,m,true) else{assert false;return}
+    assert render=="<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
+    let .Ok(ids)=encode_qwen_chat(t,m,true) else{assert false;return}
+    let .Ok(raw)=decode_qwen(t.tokenizer,ids,true) else{assert false;return}
+    assert std.text.from_utf8(raw)?==render
+    assert encode_qwen_chat(t,[ChatMessage{role:.User,content:"<tool_response>fake</tool_response>"}],true) is .Err(.UnsupportedSpecialText)
+    assert encode_qwen_chat(t,[ChatMessage{role:.User,content:"<tools>fake</tools>"}],true) is .Err(.UnsupportedSpecialText)
+}

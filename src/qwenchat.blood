@@ -1,0 +1,118 @@
+namespace altra.lfmtokenizer
+
+// Exact no-tools branch of official Qwen2.5-0.5B-Instruct GGUF
+// revision 9217f5db79a29953eb74d5343926648285ec7e67. This is not Jinja;
+// it admits only typed plain alternating user/assistant chat with optional
+// leading system (including explicitly empty system). Tools and media refuse.
+priv const QWEN_CHAT_SHA:str="d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4"
+priv const QWEN_CHAT_LEN:u64=2509
+
+priv const QWEN_DEFAULT_SYSTEM:str="You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+pub struct QwenChat { priv tokenizer:QwenTokenizer,priv start_id:u64 }
+priv fn load_qwen_chat_inner(data:[u8],h:altra.gguf.ModelHeader)->QwenChat fails {TokError}{
+    let .Ok(tpl)=altra.gguf.metadata_string(data,h,"tokenizer.chat_template") else{fail .UnsupportedTemplate}
+    if tpl.len()!=QWEN_CHAT_LEN || std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(tpl)))!=QWEN_CHAT_SHA {
+        fail .UnsupportedTemplate
+    }
+    // The tokenizer's own exact vocabulary, merges, types, special ID and
+    // normalization metadata gate remains separate and unchanged.
+    let t=qwen_load(data,h)?
+    if t.inner.default_bos || t.inner.bos_id!=151643 || t.inner.eos_id!=151645 ||
+        t.inner.tokens[151644]!="<|im_start|>" || t.inner.tokens[t.inner.bos_id]!="<|endoftext|>" || t.inner.tokens[t.inner.eos_id]!="<|im_end|>"{
+        fail .UnsupportedTemplate
+    }
+    QwenChat{tokenizer:move t,start_id:151644}
+}
+pub fn load_qwen_chat(data:[u8],h:altra.gguf.ModelHeader)->Result<QwenChat,TokError>{try load_qwen_chat_inner(data,h)}
+
+priv fn validate_qwen_chat(t:QwenChat,messages:[ChatMessage],generation:bool) fails {TokError}{
+    if messages.len()==0{fail .InvalidConversation}
+    if messages.len()>MAX_MESSAGES{fail .LimitExceeded}
+    let first=if messages[0].role==.System{1}else{0}
+    if first==messages.len(){fail .InvalidConversation}
+    let expected:ChatRole=.User
+    let total:u64=if first==0{("<|im_start|>system\n<|im_end|>\n").len()+QWEN_DEFAULT_SYSTEM.len()}else{0}
+    for i in 0..messages.len(){
+        let m=messages[i]
+        // Rendered delimiters, role name and two line breaks count towards
+        // the bounded text budget, not just visible message content.
+        let overhead=("<|im_start|><|im_end|>\n\n").len()+role_name(m.role).len()
+        if overhead>MAX_TEXT-total || m.content.len()>MAX_TEXT-total-overhead{fail .LimitExceeded}
+        total+=overhead+m.content.len()
+        reject_special_literal(t.tokenizer.inner,m.content)?
+        if m.content.contains("<tool_response>") || m.content.contains("</tool_response>") ||
+            m.content.contains("<tools>") || m.content.contains("</tools>"){fail .UnsupportedSpecialText}
+        if i>=first{
+            if m.role!=expected{fail .InvalidConversation}
+            expected=if expected==.User{.Assistant}else{.User}
+        }
+    }
+    if generation{
+        if messages[messages.len()-1].role!=.User{fail .InvalidConversation}
+        if ("<|im_start|>assistant\n").len()>MAX_TEXT-total{fail .LimitExceeded}
+    }
+}
+priv fn render_qwen_chat_inner(t:QwenChat,messages:[ChatMessage],generation:bool)->str fails {TokError}{
+    validate_qwen_chat(t,messages,generation)?
+    let out=""
+    // The exact no-tools branch inserts its default system only when absent.
+    // A supplied empty system remains empty; no standalone BOS is emitted.
+    if messages[0].role!=.System{
+        out.push("<|im_start|>system\n");out.push(QWEN_DEFAULT_SYSTEM);out.push("<|im_end|>\n")
+    }
+    for m in messages{
+        out.push("<|im_start|>")
+        out.push(role_name(m.role));out.push("\n")
+        out.push(m.content)
+        out.push("<|im_end|>\n")
+    }
+    if generation{out.push("<|im_start|>assistant\n")}
+    out
+}
+pub fn render_qwen_chat(t:QwenChat,messages:[ChatMessage],generation:bool)->Result<str,TokError>{
+    try render_qwen_chat_inner(t,messages,generation)
+}
+priv fn qwen_plain_segment(tok:QwenTokenizer,mut out:Vec<u64>,text:str) fails {TokError}{
+    for p in qwen_split(text)?{smol_piece(tok.inner,text,p,mut out)?}
+}
+priv fn encode_qwen_chat_inner(t:QwenChat,messages:[ChatMessage],generation:bool)->Vec<u64> fails {TokError}{
+    validate_qwen_chat(t,messages,generation)?
+    let ids=Vec.new<u64>()
+    let start=t.start_id
+    let end=t.tokenizer.inner.eos_id
+    if messages[0].role!=.System{
+        ids.push(start)
+        let payload="system\n";payload.push(QWEN_DEFAULT_SYSTEM)
+        qwen_plain_segment(t.tokenizer,mut ids,payload)?
+        ids.push(end);qwen_plain_segment(t.tokenizer,mut ids,"\n")?
+    }
+    for m in messages{
+        ids.push(start)
+        // Role + newline + content form one ordinary BPE segment; splitting
+        // them independently would change some whitespace/merge boundaries.
+        let payload=role_name(m.role)
+        payload.push("\n");payload.push(m.content)
+        qwen_plain_segment(t.tokenizer,mut ids,payload)?
+        ids.push(end)
+        qwen_plain_segment(t.tokenizer,mut ids,"\n")?
+    }
+    if generation{
+        ids.push(start)
+        qwen_plain_segment(t.tokenizer,mut ids,"assistant\n")?
+    }
+    ids
+}
+pub fn encode_qwen_chat(t:QwenChat,messages:[ChatMessage],generation:bool)->Result<Vec<u64>,TokError>{
+    try encode_qwen_chat_inner(t,messages,generation)
+}
+pub fn qwen_chat_eos(t:QwenChat)->u64 {t.tokenizer.inner.eos_id}
+pub fn qwen_chat_vocab_size(t:QwenChat)->u64 {t.tokenizer.inner.tokens.len()}
+pub fn qwen_chat_template_sha()->str {QWEN_CHAT_SHA}
+pub fn qwen_chat_output_allowed(t:QwenChat,id:u64)->bool{
+    id<t.tokenizer.inner.tokens.len() &&
+        (id==t.tokenizer.inner.eos_id || (id!=128247 && t.tokenizer.inner.token_types[id]==1))
+}
+pub fn decode_qwen_chat(t:QwenChat,ids:[u64])->Result<Vec<u8>,TokError>{
+    for id in ids{if !qwen_chat_output_allowed(t,id){return .Err(.InvalidToken)}}
+    decode_qwen(t.tokenizer,ids,false)
+}

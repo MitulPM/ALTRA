@@ -1,4 +1,4 @@
-name: Pinned Qwen2.5 raw CPU qualification
+name: Pinned Qwen2.5 raw and plain-chat qualification
 on:
   push:
     branches: [develop]
@@ -61,4 +61,14 @@ jobs:
           printf '%s\n' 271 40 1079 | cmp - "$RUNNER_TEMP/unified"
           if "$bin" generate --model "$model" --sha256 "$(printf '0%.0s' {1..64})" --context 128 --mode q8zen4 --max-tokens 3 --ids 9707 > "$RUNNER_TEMP/wrong"; then exit 1; fi
           test ! -s "$RUNNER_TEMP/wrong"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 2 \
+            https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz -o "$RUNNER_TEMP/llama.tar.gz"
+          echo "20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83  $RUNNER_TEMP/llama.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/comparator"
+          tar -xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/comparator"
+          server=$(find "$RUNNER_TEMP/comparator" -type f -name llama-server -print -quit)
+          tokenize=$(find "$RUNNER_TEMP/comparator" -type f -name llama-tokenize -print -quit)
+          test -x "$server" && test -x "$tokenize"
+          python3 tests/verify_qwen_tokenizer.py --altra "$bin" --llama-tokenize "$tokenize" --model "$model" --output "$RUNNER_TEMP/qwen-tokenizer.json"
+          python3 tests/verify_qwen_chat.py --altra "$bin" --llama-server "$server" --model "$model" --output "$RUNNER_TEMP/qwen-chat.json"
 # These exact pinned raw cases are not a full model-family or performance gate.

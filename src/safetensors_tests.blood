@@ -87,3 +87,25 @@ test "Safetensors ordinary file preflight and symlink refusal" {
         assert invalid.is_none()
     }
 }
+
+test "bounded deterministic Safetensors single-bit mutation corpus preserves accepted extent invariants" {
+    let original=fixture("{\"__metadata__\":{\"format\":\"pt\"},\"x\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"y\":{\"dtype\":\"I8\",\"shape\":[2],\"data_offsets\":[8,10]}}",10)
+    let .Ok(base)=inspect_header(original,original.len()) else{assert false;return}
+    let accepted:u64=0
+    let rejected:u64=0
+    for i in 0..base.data_offset{
+        for bit in 0..8{
+            let changed=original.clone()
+            changed[i]^=(1u8<<bit.to_u8())
+            match inspect_header(changed,changed.len()){
+                .Ok(h)=>{
+                    accepted+=1
+                    assert h.data_offset<=changed.len()&&h.payload_bytes==changed.len()-h.data_offset
+                    for t in h.tensors{assert t.begin<=t.end&&t.end<=h.payload_bytes}
+                },
+                .Err(_)=>{rejected+=1}
+            }
+        }
+    }
+    assert accepted>0&&rejected>0&&accepted+rejected==base.data_offset*8
+}

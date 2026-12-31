@@ -249,3 +249,19 @@ test "MoE raw request separately admits exact 65536 vocabulary and inherits stri
         assert parse_moe_generation(std.bytes.of_str(invalid).view_of()).is_none()
     }
 }
+
+test "each individual bearer byte mutation keeps request unauthorized" {
+    let token="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let prefix="GET /health HTTP/1.1\r\nHost: localhost:8080\r\nAuthorization: Bearer "
+    let original=std.bytes.of_str("${prefix}${token}\r\n\r\n").view_of().to_vec()
+    assert parse_head(original,8080,token) is .Ready
+    for i in 0..token.len(){
+        for replacement in [48u8,49,57,97,102,65,0,13,10,255]{
+            let at=prefix.len()+i
+            if replacement==original[at]{continue}
+            let changed=original.clone()
+            changed[at]=replacement
+            assert !(parse_head(changed,8080,token) is .Ready)
+        }
+    }
+}
