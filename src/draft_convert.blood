@@ -1,0 +1,60 @@
+namespace altra.separate_draft
+// Narrow actual derived draft: exact pinned Tiny Q8 base, all six FFN-down
+// roles Q4_K (width768), no other tensor or tokenizer change. Not a trained
+// smaller architecture, no acceleration claim. All bytes reverified.
+pub const CONVERTED_DRAFT:str="q4k-converted-ffn-down"
+priv fn converted_role(name:str)->bool{
+    for i in 0..6{if name=="blk.$i.ffn_down.weight"{return true}}
+    false
+}
+priv fn converted_header(t:altra.unified.Header,d:altra.unified.Header)->bool{
+    if t.family!=.Tiny||d.family!=.Tiny||t.model.version!=d.model.version||t.model.big_endian||d.model.big_endian||t.model.alignment!=d.model.alignment||t.model.tensor_count!=57||d.model.tensor_count!=57||d.size>=t.size{return false}
+    if !(try altra.reference.validate_sampling_header(t.bytes,t.model)).is_ok()||!(try altra.reference.validate_sampling_header(d.bytes,d.model)).is_ok(){return false}
+    if altra.gguf.metadata_string(d.bytes,d.model,"altra.requant.source_sha256")!=.Ok(altra.openai_subset.official_sha())||altra.gguf.metadata_uint(d.bytes,d.model,"altra.requant.target_type")!=.Ok(12)||altra.gguf.metadata_uint(d.bytes,d.model,"general.quantization_version")!=.Ok(2)||altra.gguf.metadata_index(d.model,"general.file_type").is_some(){return false}
+    for m in t.model.metadata{
+        if m.key=="general.file_type"{continue}
+        let .Some(i)=altra.gguf.metadata_index(d.model,m.key) else{return false}
+        let n=d.model.metadata[i]
+        if m.type_code!=n.type_code||t.bytes[m.value_offset..m.value_offset+m.value_len]!=d.bytes[n.value_offset..n.value_offset+n.value_len]{return false}
+    }
+    for n in d.model.metadata{
+        if n.key=="altra.requant.source_sha256"||n.key=="altra.requant.target_type"||n.key=="general.quantization_version"{continue}
+        if altra.gguf.metadata_index(t.model,n.key).is_none(){return false}
+    }
+    let changed:u64=0
+    for i in 0..t.model.tensors.len(){
+        let a=t.model.tensors[i];let b=d.model.tensors[i]
+        if a.name!=b.name||a.dims!=b.dims{return false}
+        if converted_role(a.name){
+            if a.dims!=[768u64,288]||a.type_code!=8||b.type_code!=12||a.byte_len!=288*24*34||b.byte_len!=288*3*144{return false};changed+=1
+        }else if a.type_code!=b.type_code||a.byte_len!=b.byte_len{return false}
+    }
+    changed==6
+}
+priv fn converted_payload(tb:[u8],t:altra.gguf.ModelHeader,db:[u8],d:altra.gguf.ModelHeader)->bool{
+    for i in 0..t.tensors.len(){
+        let a=t.tensors[i];let b=d.tensors[i]
+        if converted_role(a.name){
+            let row=Vec.filled<f32>(768,0.0);let packed=Vec.filled<u8>(432,0)
+            for r in 0..288{
+                if std.tasks.scope_cancelled(){return false}
+                let at=a.offset+r*816;let bt=b.offset+r*432
+                if (try altra.cpu.decode_q8_0_row(tb[at..at+816],mut row)).is_err()||(try altra.quant_encode.encode_row(12,row,mut packed)).is_err()||db[bt..bt+432]!=packed{return false}
+            }
+        }else if tb[a.offset..a.offset+a.byte_len]!=db[b.offset..b.offset+b.byte_len]{return false}
+    }
+    true
+}
+pub fn convert_run(path:str,sha:str,output:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if sha!=altra.openai_subset.official_sha()||!output.ends_with(".gguf")||altra.split_inspect.split_name(output).is_some(){return 2}
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    if h.family!=.Tiny||!(try altra.reference.validate_sampling_header(h.bytes,h.model)).is_ok(){return 2}
+    let names=Vec.new<str>();for i in 0..6{names.push("blk.$i.ffn_down.weight")}
+    let conversion:Option<altra.gguf_merge.RequantResult>=try altra.gguf_merge.requantize(path,output,sha,12,names)
+    let .Some(r)=conversion else{return 2}
+    if r.changed_tensors!=6||r.preserved_tensors!=51||r.requantized_tensors!=6||r.output_bytes>=r.input_bytes||!r.durable||!r.temp_clean{return 2}
+    let .Some(d)=altra.unified.read_header(output) else{return 2}
+    if !converted_header(h,d){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"profile\":\"$CONVERTED_DRAFT\",\"source_sha256\":${std.json.encode(r.input_sha256)},\"draft_sha256\":${std.json.encode(r.sha256)},\"source_bytes\":${r.input_bytes},\"draft_bytes\":${r.output_bytes},\"changed_tensors\":6,\"preserved_tensors\":51,\"target_type\":12,\"source_unchanged\":true,\"tokenizer_exact\":true,\"durable\":true,\"temp_clean\":true,\"draft_trained\":false,\"speed_claimed\":false}\n")?
+    0
+}

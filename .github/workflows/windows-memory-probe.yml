@@ -2,7 +2,7 @@ name: Experimental Windows x64 native CPU qualification
 on:
   push:
     branches: [develop]
-    paths: [.github/workflows/windows-memory-probe.yml, src/host_platform_cpu.blood, src/host_windows_affinity.blood, tests/verify_desktop_cpu_topology.py, tests/verify_windows_affinity.py]
+    paths: [.github/workflows/windows-memory-probe.yml, src/host_platform_cpu.blood, src/host_windows_affinity.blood, tests/verify_desktop_cpu_topology.py, tests/verify_windows_affinity.py, tests/verify_installed_platform_smoke.py]
   workflow_dispatch:
 permissions:
   contents: read
@@ -88,6 +88,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Portable archive check failed" }
           python tests/verify_portable_installer.py $bin $model
           if ($LASTEXITCODE -ne 0) { throw "Portable installation check failed" }
+          python tests/verify_installed_platform_smoke.py --binary $bin --tiny $model --output (Join-Path $env:RUNNER_TEMP "installed-platform-smoke.json")
+          if ($LASTEXITCODE -ne 0) { throw "Unicode/read-only/large-offset installed smoke failed" }
           & $blood test 'ordinary session refuses workspace beyond physical RAM and recovers' --engine native
           if ($LASTEXITCODE -ne 0) { throw "Native memory refusal/recovery test failed" }
 # CPU reference qualification only. No full platform matrix, package, GPU or release is claimed.

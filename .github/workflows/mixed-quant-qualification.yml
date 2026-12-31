@@ -8,6 +8,9 @@ on:
       - src/quant*.blood
       - src/llama_dense*.blood
       - tests/verify_whole_model_quantization.py
+      - tests/verify_draft_conversion.py
+      - src/draft_convert.blood
+      - src/separate_draft.blood
       - tests/verify_high_precision_quantization.py
       - tests/verify_lowbit_model.py
       - tests/verify_iq_model.py
@@ -67,6 +70,7 @@ jobs:
           for test in verify_whole_model_quantization verify_high_precision_quantization verify_lowbit_model verify_iq_model verify_importance_recipe; do
             "$RUNNER_TEMP/oracle/bin/python" "tests/$test.py" --altra "$RUNNER_TEMP/altra" --tiny "$RUNNER_TEMP/tiny.gguf" --reference-library "$ref" --reference-sha "$sha"
           done
+          "$RUNNER_TEMP/oracle/bin/python" tests/verify_draft_conversion.py --altra "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/tiny.gguf" --reference "$ref" --output "$RUNNER_TEMP/draft-convert.json"
 
           quant=$(find "$RUNNER_TEMP/comparator" -name llama-quantize -type f -print -quit)
           test -x "$quant"

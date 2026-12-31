@@ -132,6 +132,7 @@ Usage:
   altra q8-repack-run <cache-dir> <Tiny.gguf> <model-SHA> <tensor> <first-row> <rows> <activation.f32> <input-SHA>
   altra q8-repack-evict <cache-dir> <key-SHA> <exact-cache-file-SHA>
   altra artifact-roles <absolute manifest.json>  # read-only separate artifact identity, no execution
+  altra artifact-compatibility <base.gguf> <SHA> <role> <format> <artifact> <SHA>  # exact scoped eligibility, no execution
   altra verify-model <local file> <trusted lowercase SHA-256>
   altra doctor [--json [--model <path>]]
   altra sandbox-generate --model <absolute path> --sha256 <digest> --max-tokens <N> --threads 1 --ids <IDs>
@@ -290,7 +291,7 @@ Usage:
   altra transfer-probe <model.gguf>
   altra transfer-overlap-probe <model.gguf> <rows (16..4096)> <pairs (5..20)>
   altra cache-replay <synthetic|attested> <calibration.csv> <evaluation.csv> <capacity-bytes>
-  altra bench-native <tiny|qwen2> <model> <sha256> <context> <max-output> <repeats> <warm-clients> <json|csv> <scalar|fast|q8zen4> <IDs...>
+  altra bench-native <tiny|qwen2> <model> <sha256> <context> <max-output> <repeats> <warm-clients> <json|csv|json-telemetry> <scalar|fast|q8zen4> <IDs...>
   altra bench-redacted <absolute-model> <steps> <repeats>=5 <IDs...>
   altra bench <absolute-binary> <absolute-model> <steps> <repeats>=5 <token IDs...>
   altra external-bench <absolute-llama-bench-b13368> <absolute-model> <prompt-count> <generation-count> <repeats>=5
@@ -316,7 +317,8 @@ Usage:
   altra llama-role-audit <model.gguf> <trusted SHA> <context>
   altra numerical-generate <exact-Tiny> <sha> <context> <steps> <strict|bounded> <scalar|fast|q8a> <K:f32|f16|bf16> <V:f32|f16|bf16> <off|manual|auto> <logit-error-micro> <KV-error-micro> <IDs...>
   altra generate --spec-type off|lookup|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32 --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
-  altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1 f32 q8-header-exact|q8-tokenizer-exact <ram-bytes> refuse <IDs...>
+  altra tiny-draft-convert <exact Tiny> <target-SHA> <new.draft.gguf>
+  altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1 f32 q8-header-exact|q8-tokenizer-exact|q4k-converted-ffn-down <ram-bytes> refuse <IDs...>
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
   altra llama-score-ids <model.gguf> <context> <mode> <IDs...>
@@ -998,6 +1000,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="catalog-cache"&&args.len()==7{return altra.catalog_discovery.cache(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="catalog-official"||args[0]=="catalog-init"||args[0]=="catalog-add-reference"||args[0]=="catalog-list"||args[0]=="catalog-show"{return altra.model_catalog.run(args[0],args[1..args.len()])?}
         if args[0]=="artifact-roles"&&args.len()==2{return altra.artifact_roles.run(args[1])?}
+        if args[0]=="artifact-compatibility"&&args.len()==7{return altra.artifact_compatibility.run(args[1],args[2],args[3],args[4],args[5],args[6])?}
         if args[0]=="verify-model" && args.len()==3{return altra.local_artifact.verify(args[1],args[2])?}
         if args[0]=="sandbox-generate"&&args.len()>1{provide {altra.process_sandbox.Filter}{return altra.process_sandbox.generate(args[1..args.len()])?}}
         if args[0]=="sandbox-probe"&&args.len()==2{provide {altra.process_sandbox.Filter,std.os.Libc}{return altra.process_sandbox.probe(args[1])?}}
@@ -1341,6 +1344,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="lfm-role-audit"&&args.len()==3{return altra.lfm.role_audit(args[1],args[2])?}
         if args[0]=="llama-role-audit"&&args.len()==4{return altra.llama_dense_cli.role_audit(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="numerical-generate"{return altra.llama_dense.numerical_policy(args[1..args.len()])?}
+        if args[0]=="tiny-draft-convert"&&args.len()==4{return altra.separate_draft.convert_run(args[1],args[2],args[3])?}
         if args[0]=="tiny-draft-verify"{return altra.separate_draft.run(args[1..args.len()])?}
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}

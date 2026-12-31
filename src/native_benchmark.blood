@@ -11,7 +11,7 @@ priv fn parse(xs:[str])->Option<Config>{
     let repeats=std.num.parse_u64(xs[5])??0;let clients=std.num.parse_u64(xs[6])??0
     let input_count=xs.len()-9
     if context==0||context>128||steps==0||steps>16||repeats==0||repeats>5||clients==0||clients>2||input_count>64||input_count+steps>context{return .None}
-    if xs[7]!="json"&&xs[7]!="csv"{return .None}
+    if xs[7]!="json"&&xs[7]!="csv"&&xs[7]!="json-telemetry"{return .None}
     if kind=="tiny"{
         if context!=128||!(xs[8]=="scalar"||xs[8]=="fast")||xs[2]!="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"{return .None}
     }else if xs[8]!="q8zen4"||xs[2]!=altra.llama_dense.qwen_official_sha(){return .None}
@@ -57,7 +57,7 @@ priv fn tiny_turn(c:Config,map:altra.session.MappedModel,h:altra.gguf.ModelHeade
     let eos=outputs[outputs.len()-1]==2
     Sample{repeat:repeat,phase:phase.clone(),client:client,model_setup:if phase=="cold"{start-submitted}else{0},queue_wait:if phase=="cold"{0}else{start-submitted},state_setup:setup-start,prefill:pref-setup,first:first,decode:previous-start-first,total:std.perf.now_ns()-start,intervals:move intervals,output:move outputs,finish:if eos{"eos"}else{"length"}}
 }
-priv fn tiny_repeat(c:Config,repeat:u64,mut samples:Vec<Sample>)->bool
+priv fn tiny_repeat(c:Config,repeat:u64,mut samples:Vec<Sample>,mut observations:Vec<altra.bench_telemetry.Observation>)->bool
     needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError}{
     let start=std.perf.now_ns();let map=altra.session.open(c.path,64*1024*1024,16*1024*1024)?
@@ -69,6 +69,7 @@ priv fn tiny_repeat(c:Config,repeat:u64,mut samples:Vec<Sample>)->bool
     let cold=tiny_turn(c,map,h,repeat,"cold",0,start)?
     if !sample_valid(cold,c.steps,cold.finish=="eos"){return false};samples.push(move cold)
     for a in arrivals(c.clients){let warm=tiny_turn(c,map,h,repeat,"warm",a.client,a.at)?;if !sample_valid(warm,c.steps,warm.finish=="eos"){return false};samples.push(move warm)}
+    if c.format=="json-telemetry"{observations.push(altra.bench_telemetry.sample("loaded-after-warm",.Some(repeat)))}
     altra.session.unchanged(map)
 }
 priv fn qwen_turn(c:Config,p:altra.llama_dense.Program,repeat:u64,phase:str,client:u64,submitted:u64)->Sample
@@ -88,7 +89,7 @@ priv fn qwen_turn(c:Config,p:altra.llama_dense.Program,repeat:u64,phase:str,clie
     let eos=altra.llama_dense.qwen_end(outputs[outputs.len()-1])
     Sample{repeat:repeat,phase:phase.clone(),client:client,model_setup:if phase=="cold"{start-submitted}else{0},queue_wait:if phase=="cold"{0}else{start-submitted},state_setup:setup-start,prefill:pref-setup,first:first,decode:previous-start-first,total:std.perf.now_ns()-start,intervals:move intervals,output:move outputs,finish:if eos{"eos"}else{"length"}}
 }
-priv fn qwen_repeat(c:Config,repeat:u64,mut samples:Vec<Sample>)->bool
+priv fn qwen_repeat(c:Config,repeat:u64,mut samples:Vec<Sample>,mut observations:Vec<altra.bench_telemetry.Observation>)->bool
     needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError}{
     let start=std.perf.now_ns();let fit=altra.llama_dense.preflight(c.path,c.context)?
@@ -99,6 +100,7 @@ priv fn qwen_repeat(c:Config,repeat:u64,mut samples:Vec<Sample>)->bool
     let cold=qwen_turn(c,p,repeat,"cold",0,start)?
     if !sample_valid(cold,c.steps,cold.finish=="eos"){return false};samples.push(move cold)
     for a in arrivals(c.clients){let warm=qwen_turn(c,p,repeat,"warm",a.client,a.at)?;if !sample_valid(warm,c.steps,warm.finish=="eos"){return false};samples.push(move warm)}
+    if c.format=="json-telemetry"{observations.push(altra.bench_telemetry.sample("loaded-after-warm",.Some(repeat)))}
     altra.llama_dense.qwen_program_unchanged(p)
 }
 priv fn numbers(xs:[u64],separator:str)->str{let out="";for i in 0..xs.len(){if i>0{out.push(separator)};out.push("${xs[i]}")};out}
@@ -106,12 +108,19 @@ priv fn identity_model(c:Config)->str{if c.kind=="tiny"{"stories15m-q8"}else{"qw
 priv fn arch_name()->str{match std.os.host_cpu(){.X86_64=>"x86_64",.Aarch64=>"aarch64"}}
 priv fn os_name()->str{match std.os.target(){.Linux=>"linux",.MacOs=>"macos",.Windows=>"windows",.Wasm=>"wasm"}}
 priv fn effective(c:Config)->str{if c.kind=="qwen2"{"q8zen4"}else if c.mode=="scalar"{"f32-scalar"}else{"f32-simd"}}
-priv fn json(c:Config,build:altra.local_artifact.Fingerprint,scope:str,rows:[Sample],ok:bool)->str{
+priv fn json(c:Config,build:altra.local_artifact.Fingerprint,scope:str,rows:[Sample],ok:bool,observations:[altra.bench_telemetry.Observation])->str{
     let out="{\"schema\":1,\"status\":${std.json.encode(if ok{"completed"}else{"refused-or-inconsistent"})},\"model\":${std.json.encode(identity_model(c))},\"model_sha256\":${std.json.encode(c.sha)},\"binary_sha256\":${std.json.encode(build.sha256)},\"binary_bytes\":${build.bytes},\"build_identity_scope\":${std.json.encode(scope)},\"os\":${std.json.encode(os_name())},\"cpu_arch\":${std.json.encode(arch_name())},\"backend\":\"cpu\",\"arithmetic\":${std.json.encode(effective(c))},\"requested_mode\":${std.json.encode(c.mode)},\"context\":${c.context},\"max_output\":${c.steps},\"prompt_ids\":[${numbers(c.ids,",")}],\"prompt_count\":${c.ids.len()},\"sampler\":\"greedy\",\"seed\":null,\"seed_used\":false,\"repeats\":${c.repeats},\"warm_offered_concurrency\":${c.clients},\"max_active_graphs\":1,\"producer_overlap_measured\":false,\"warm_fresh_kv\":true,\"cold_os_page_cache_controlled\":false,\"queue_kind\":\"bounded-in-process-fifo-independent-producers\",\"graph_workers\":1,\"external_comparison\":false,\"samples\":["
     for i in 0..rows.len(){let s=rows[i];if i>0{out.push(",")}
         out.push("{\"repeat\":${s.repeat},\"phase\":${std.json.encode(s.phase)},\"client\":${s.client},\"model_setup_ns\":${s.model_setup},\"queue_wait_ns\":${s.queue_wait},\"state_setup_ns\":${s.state_setup},\"prefill_ns\":${s.prefill},\"first_token_ready_ns\":${s.first},\"first_token_from_submission_ns\":${s.first+s.queue_wait+s.model_setup},\"decode_ns\":${s.decode},\"request_elapsed_ns\":${s.total},\"end_to_end_ns\":${s.total+s.queue_wait+s.model_setup},\"decode_intervals_ns\":[${numbers(s.intervals,",")}],\"output_ids\":[${numbers(s.output,",")}],\"generated_count\":${s.output.len()},\"finish_reason\":${std.json.encode(s.finish)}}")
     }
-    out.push("]}\n");out
+    out.push("]")
+    if c.format=="json-telemetry"{
+        out.push(",\"telemetry\":");out.push(altra.bench_telemetry.render(observations))
+        let prefill:u64=0;let decode:u64=0;let prompt_steps:u64=0;let decode_steps:u64=0
+        for r in rows{prefill+=r.prefill;decode+=r.decode;prompt_steps+=c.ids.len();decode_steps+=r.intervals.len()}
+        out.push(",\"graph_counters\":{\"completed_samples_only\":true,\"actual_prefill_graph_tokens\":$prompt_steps,\"actual_decode_graph_steps\":$decode_steps,\"prefill_graph_elapsed_ns\":$prefill,\"decode_loop_elapsed_ns\":$decode,\"persistent_prefix_cache_tokens\":0,\"prefix_cache_active\":false,\"isolated_kernel_timing_ns\":null,\"gpu_transfer_active\":false}")
+    }
+    out.push("}\n");out
 }
 priv fn csv(c:Config,build:altra.local_artifact.Fingerprint,scope:str,rows:[Sample],ok:bool)->str{
     let out="status,model,model_sha256,binary_sha256,binary_bytes,build_identity_scope,os,cpu_arch,backend,arithmetic,requested_mode,context,max_output,prompt_ids,prompt_count,sampler,seed,seed_used,repeats,warm_offered_concurrency,max_active_graphs,producer_overlap_measured,graph_workers,warm_fresh_kv,cold_os_page_cache_controlled,queue_kind,external_comparison,repeat,phase,client,model_setup_ns,queue_wait_ns,state_setup_ns,prefill_ns,first_token_ready_ns,first_token_from_submission_ns,decode_ns,request_elapsed_ns,end_to_end_ns,decode_intervals_ns,output_ids,generated_count,finish_reason\n"
@@ -121,17 +130,19 @@ priv fn csv(c:Config,build:altra.local_artifact.Fingerprint,scope:str,rows:[Samp
     out
 }
 pub fn run(args:[str])->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.host.MemoryIo} fails {std.sys.IoError}{
-    let .Some(c)=parse(args) else{std.sys.Stdio.eprintln("bench-native <tiny|qwen2> <model> <sha256> <context> <max-output> <repeats 1..5> <warm-clients 1..2> <json|csv> <scalar|fast|q8zen4> <IDs...>");return 2}
+    let .Some(c)=parse(args) else{std.sys.Stdio.eprintln("bench-native <tiny|qwen2> <model> <sha256> <context> <max-output> <repeats 1..5> <warm-clients 1..2> <json|csv|json-telemetry> <scalar|fast|q8zen4> <IDs...>");return 2}
     if c.clients>std.tasks.Tasks.width(){return 2}
     let (identity,scope)=altra.doctor_json.benchmark_identity();let .Some(build)=identity else{return 2}
-    let rows=Vec.new<Sample>();let ok=true
+    let rows=Vec.new<Sample>();let observations=Vec.new<altra.bench_telemetry.Observation>();let ok=true
+    if c.format=="json-telemetry"{observations.push(altra.bench_telemetry.sample("before",.None))}
     for repeat in 0..c.repeats{
-        let result:Option<bool>=if c.kind=="tiny"{try tiny_repeat(c,repeat,mut rows)}else{try qwen_repeat(c,repeat,mut rows)}
+        let result:Option<bool>=if c.kind=="tiny"{try tiny_repeat(c,repeat,mut rows,mut observations)}else{try qwen_repeat(c,repeat,mut rows,mut observations)}
         if result!=.Some(true){ok=false;break}
     }
     if rows.len()!=c.repeats*(1+c.clients){ok=false}
     for i in 1..rows.len(){if rows[i].output!=rows[0].output{ok=false}}
-    if c.format=="json"{std.sys.Stdio.write_out(json(c,build,scope,rows,ok))?}else{std.sys.Stdio.write_out(csv(c,build,scope,rows,ok))?}
+    if c.format=="json-telemetry"{observations.push(altra.bench_telemetry.sample("after",.None))}
+    if c.format=="json"||c.format=="json-telemetry"{std.sys.Stdio.write_out(json(c,build,scope,rows,ok,observations))?}else{std.sys.Stdio.write_out(csv(c,build,scope,rows,ok))?}
     if ok{0}else{2}
 }
 test "native benchmark bounded exact artifact/configuration and decode timing accounting"{

@@ -2,7 +2,7 @@ name: Experimental macOS ARM64 native CPU qualification
 on:
   push:
     branches: [develop]
-    paths: [.github/workflows/macos-memory-probe.yml, src/host_platform_cpu.blood, tests/verify_desktop_cpu_topology.py]
+    paths: [.github/workflows/macos-memory-probe.yml, src/host_platform_cpu.blood, tests/verify_desktop_cpu_topology.py, tests/verify_installed_platform_smoke.py]
   workflow_dispatch:
 permissions:
   contents: read
@@ -66,6 +66,7 @@ jobs:
           cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"
           python3 tests/verify_portable_package.py --packager scripts/package-portable.py --binary "$bin" --model "$model" --output "$RUNNER_TEMP/portable.json"
           python3 tests/verify_portable_installer.py "$bin" "$model"
+          python3 tests/verify_installed_platform_smoke.py --binary "$bin" --tiny "$model" --output "$RUNNER_TEMP/installed-platform-smoke.json"
           "$bin" host-memory-probe
       - name: Installed session regression and direct native host tests
         shell: bash

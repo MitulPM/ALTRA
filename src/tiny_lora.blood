@@ -18,7 +18,7 @@ priv fn fields(n:std.json.DocNode,allowed:[str])->bool{
 }
 priv fn stxt(n:std.json.DocNode,k:str)->Option<str>{let .Some(x)=n.get(k) else{return .None};x.as_str()}
 priv fn uint(n:std.json.DocNode,k:str)->Option<u64>{let .Some(x)=n.get(k) else{return .None};x.as_u64()}
-priv fn read_pin(path:str,sha:str,cap:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+pub fn read_pin(path:str,sha:str,cap:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
     if !altra.local_artifact.valid_sha(sha){return .None}
     let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None};defer{std.sys.Fs.close_quiet(move fd)}
     let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
@@ -53,6 +53,11 @@ priv fn adapter(path:str,sha:str,scale:u64)->Option<Adapter> needs {std.sys.Fs}{
     for x in a{if !std.f32.is_finite(x)||std.f32.abs(x)>16.0{return .None}}
     for x in b{if !std.f32.is_finite(x)||std.f32.abs(x)>16.0{return .None}}
     .Some(Adapter{sha:sha.clone(),rank,alpha,scale,a:move a,b:move b})
+}
+// Compatibility query uses the same decoder/geometry/bounds as execution.
+pub fn eligibility(path:str,sha:str)->Option<str> needs {std.sys.Fs}{
+    let .Some(a)=adapter(path,sha,10000) else{return .None}
+    .Some("{\"target\":\"output.weight\",\"rank\":${a.rank},\"alpha\":${a.alpha},\"dtype\":\"F32\",\"scale_bp_range\":[0,20000]}")
 }
 priv fn requests(path:str,sha:str)->Option<Vec<Request>> needs {std.sys.Fs}{
     let .Some(raw)=read_pin(path,sha,32*1024) else{return .None}

@@ -68,3 +68,27 @@ negative identity/configuration. Real HTTP queue behavior, official model
 quality, physical GPU/CPU hybrid, power, thermal and matched competitor
 performance are separate qualification cells. Existing frozen `bench`,
 `external-bench` and comparator profiles remain unchanged.
+
+## Opt-in observed process telemetry
+
+Use `json-telemetry` instead of `json` to add read-only sampling at before,
+loaded-after-warm (once per completed repeat, while the model is retained),
+and after-close boundaries. The default JSON and CSV wire contracts are
+unchanged. Sampling is deliberately outside the timed graph intervals.
+Linux observations come from procfs/sysfs: RSS, peak RSS, PSS, swap PSS,
+allowed logical CPUs, conservative available RAM, process read and context
+switch counters, and **main-thread** scheduler runtime/wait/timeslices.
+They are not estimates of physical CPU utilization or storage device latency.
+RSS and VmHWM are raw kernel observations, not exact allocator counters;
+raw decreases are preserved rather than silently clamped.
+Top-level powercap domains remain separate; ambiguous/reset/wrapped readings
+are null, never added together. Thermal zones are raw OS-reported observations;
+missing energy/noise/GPU transfer or isolated kernel timing is explicitly null.
+Graph counters aggregate completed samples only, with actual prompt/decode
+operations and real queue delays; no persistent prefix cache exists in this
+benchmark. This is neither a device energy claim nor model speed victory.
+
+`tests/verify_benchmark_telemetry.py` independently observes the actual
+child process mapping and RSS, compares ordinary model output, validates
+counter and timing conservation and sensor unknown semantics. Physical
+laptop, GPU, acoustic and hardware-counter qualification are separate.

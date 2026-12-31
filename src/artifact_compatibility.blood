@@ -1,0 +1,69 @@
+namespace altra.artifact_compatibility
+// An explicit observation, not activation. Every input is independently
+// pinned; graph classification precedes candidate admission. Unknown graphs
+// and roles cannot be made executable by filenames, declarations or a hash.
+priv const BASE:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+priv struct BaseCheck{family:altra.unified.Family,arch:str,bytes:u64}
+priv fn allowed(role:str,format:str)->bool{
+    if role=="lora"{return format=="safetensors"||format=="gguf"}
+    if role=="separate-draft"{return format=="gguf"}
+    if role=="ple"{return format=="opaque-table"||format=="safetensors"||format=="gguf"}
+    (role=="adapter"||role=="draft-head"||role=="vision-projector"||role=="audio-projector")&&(format=="safetensors"||format=="gguf")
+}
+priv fn verified_base(path:str,sha:str)->Option<BaseCheck> needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None};defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>64*1024*1024*1024||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(prefix)=try std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024)) else{return .None}
+    let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{return .None}
+    let .Ok(arch)=altra.gguf.metadata_string(prefix,h,"general.architecture") else{return .None}
+    let family=altra.unified.classify(prefix,h)
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{return .None}
+    if std.enc.hex_str(hash)!=sha||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    .Some(BaseCheck{family,arch:move arch,bytes:st.len})
+}
+priv fn full_tiny(path:str,sha:str)->Option<altra.unified.Header> needs {std.sys.Fs}{
+    let .Some(raw)=altra.tiny_lora.read_pin(path,sha,64*1024*1024) else{return .None}
+    let .Ok(h)=altra.gguf.inspect(raw) else{return .None}
+    let family=altra.unified.classify(raw,h)
+    if family!=.Tiny||!altra.architecture_registry.core_roles(raw,h,family)||!(try altra.reference.validate_model(raw,h)).is_ok(){return .None}
+    let size=raw.len()
+    .Some(altra.unified.Header{bytes:move raw,model:move h,size,family})
+}
+pub fn run(base:str,bsha:str,role:str,format:str,artifact:str,asha:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if !allowed(role,format)||!altra.local_artifact.valid_sha(bsha)||!altra.local_artifact.valid_sha(asha)||base==artifact||bsha==asha||!altra.model_catalog.plain_ancestors(base)||!altra.model_catalog.plain_ancestors(artifact){return 2}
+    let .Some(b)=verified_base(base,bsha) else{std.sys.Stdio.eprintln("Artifact compatibility refused: exact base identity/header.");return 2}
+    let .Ok(ast)=try std.sys.Fs.lstat(artifact) else{return 2}
+    if ast.kind!=.File||ast.len==0||ast.len>64*1024*1024{return 2}
+    // For held roles only identity is independently checked; no parser
+    // or structural role compatibility is implied over opaque payloads.
+    let .Some(a)=altra.local_artifact.fingerprint(artifact) else{return 2}
+    if a.sha256!=asha||a.bytes!=ast.len||(try std.sys.Fs.lstat(artifact))!=.Ok(ast){return 2}
+    let graph_validated=false;let eligible=false;let role_validated=false
+    let reason="base-architecture-or-variant-not-admitted-for-external-artifacts"
+    let details="null"
+    if b.family==.Tiny&&bsha==BASE{
+        let .Some(t)=full_tiny(base,bsha) else{return 2}
+        graph_validated=true
+        reason="external-role-not-implemented-for-reference-dense-text-graph"
+        if role=="lora"&&format=="safetensors"{
+            if altra.tiny_lora.eligibility(artifact,asha) is .Some(d){
+                eligible=true;role_validated=true;reason="exact-output-head-f32-lora";details=d
+            }else{reason="lora-schema-base-binding-target-geometry-or-payload-refused"}
+        }else if role=="separate-draft"{
+            if full_tiny(artifact,asha) is .Some(d){
+                if altra.separate_draft.compatible(t,d,true){
+                    eligible=true;role_validated=true;reason="exact-separate-tiny-draft-tokenizer-graph"
+                    details="{\"semantic_metadata_and_tensor_geometry_exact\":true,\"tokenizer_values_exact\":true,\"full_separate_draft_model\":true,\"draft_head\":false}"
+                }else{reason="draft-semantic-metadata-or-tensor-geometry-refused"}
+            }else{reason="draft-full-reference-graph-refused"}
+        }
+    }
+    std.sys.Stdio.write_out("{\"schema\":1,\"base_sha256\":\"$bsha\",\"base_bytes\":${b.bytes},\"base_architecture\":${std.json.encode(b.arch)},\"base_family\":${std.json.encode(altra.unified.family_name(b.family))},\"base_identity_verified\":true,\"base_graph_validated\":$graph_validated,\"artifact_sha256\":\"$asha\",\"artifact_bytes\":${a.bytes},\"artifact_identity_verified\":true,\"role\":${std.json.encode(role)},\"declared_format\":${std.json.encode(format)},\"role_geometry_validated\":$role_validated,\"eligible\":$eligible,\"reason\":${std.json.encode(reason)},\"details\":$details,\"activated\":false,\"runtime_executed\":false,\"source_modified\":false,\"qualification_scope\":\"exact-reference-dense-text-graph\"}\n")?
+    if eligible{0}else{2}
+}
+test "external artifact eligibility role and format bindings are explicit"{
+    assert allowed("lora","safetensors")&&allowed("separate-draft","gguf")
+    assert allowed("ple","opaque-table")&&allowed("draft-head","gguf")
+    assert !allowed("separate-draft","safetensors")&&!allowed("base","gguf")&&!allowed("unknown","gguf")
+}

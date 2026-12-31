@@ -1,0 +1,112 @@
+namespace altra.bench_telemetry
+
+// Opt-in read-only snapshots at benchmark boundaries. These are process and
+// OS-visible measurements, never estimates of a whole laptop or accelerator.
+pub struct Observation {
+    pub phase:str
+    pub repeat:Option<u64>
+    pub stamp:u64
+    pub memory:altra.telemetry.MemorySample
+    pub logical:Option<u64>
+    pub available:Option<u64>
+    pub thermal:Vec<altra.host.ThermalZone>
+    pub thermal_listing:bool
+    pub power:Vec<altra.power.Domain>
+    pub read_bytes:Option<u64>
+    pub read_chars:Option<u64>
+    pub voluntary:Option<u64>
+    pub involuntary:Option<u64>
+    pub main_runtime:Option<u64>
+    pub main_wait:Option<u64>
+    pub main_slices:Option<u64>
+}
+
+priv fn counter(raw:str,key:str)->Option<u64>{
+    let value:Option<u64>=.None
+    for line in raw.lines(){
+        if (try line.find(":")).ok() is .Some(i){
+            if line[0..i].trim()==key{
+                if value.is_some(){return .None}
+                let n:Option<u64>=try std.num.parse_u64(line[i+1..line.len()].trim())
+                if n.is_none(){return .None}
+                value=n
+            }
+        }
+    }
+    value
+}
+priv fn sched(raw:str)->(Option<u64>,Option<u64>,Option<u64>){
+    let vals=Vec.new<u64>()
+    for part in raw.trim().split(" "){
+        if part.len()==0{continue}
+        let .Some(n):Option<u64>=try std.num.parse_u64(part) else{return (.None,.None,.None)}
+        vals.push(n)
+    }
+    if vals.len()!=3{return (.None,.None,.None)}
+    (.Some(vals[0]),.Some(vals[1]),.Some(vals[2]))
+}
+priv fn text(path:str)->str needs {std.sys.Fs}{
+    let raw:Option<str>=try std.sys.Fs.read_text(path)
+    raw??""
+}
+pub fn sample(phase:str,repeat:Option<u64>)->Observation
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    let hw=altra.host.discover()
+    let mem=altra.telemetry.memory()
+    let domains=altra.power.sample()
+    let io=if std.os.linux(){text("/proc/self/io")}else{""}
+    let status=if std.os.linux(){text("/proc/self/status")}else{""}
+    let (running,waiting,slices)=sched(if std.os.linux(){text("/proc/self/schedstat")}else{""})
+    Observation{phase:phase.clone(),repeat:repeat,stamp:std.perf.now_ns(),memory:move mem,
+        logical:hw.logical_cpus,available:hw.available_ram_upper_bound_bytes,
+        thermal:move hw.thermal_zones,thermal_listing:hw.thermal_listing_read,power:move domains,
+        read_bytes:counter(io,"read_bytes"),read_chars:counter(io,"rchar"),
+        voluntary:counter(status,"voluntary_ctxt_switches"),involuntary:counter(status,"nonvoluntary_ctxt_switches"),
+        main_runtime:running,main_wait:waiting,main_slices:slices}
+}
+priv fn n(x:Option<u64>)->str{if x is .Some(v){"$v"}else{"null"}}
+priv fn signed(x:Option<i64>)->str{if x is .Some(v){"$v"}else{"null"}}
+priv fn label(x:Option<str>)->str{if x is .Some(s){std.json.encode(s.trim())}else{"null"}}
+priv fn delta(a:Option<u64>,b:Option<u64>)->Option<u64>{
+    if a is .Some(x){if b is .Some(y){if y>=x{return .Some(y-x)}}}
+    .None
+}
+pub fn render(rows:[Observation])->str{
+    let out="{\"schema\":1,\"measurement_scope\":\"native-process-and-os-visible-boundaries\",\"sampling_inside_graph_timing\":false,\"gpu_transfer_ns\":null,\"noise_db\":null,\"whole_device_energy_uj\":null,\"physical_energy_claimed\":false,\"snapshots\":["
+    for i in 0..rows.len(){
+        let r=rows[i]
+        if i>0{out.push(",")}
+        out.push("{\"phase\":${std.json.encode(r.phase)},\"repeat\":${n(r.repeat)},\"monotonic_ns\":${r.stamp},\"memory_stamp_ns\":${r.memory.monotonic_ns},\"rss_bytes\":${n(r.memory.rss_bytes)},\"peak_rss_bytes\":${n(r.memory.peak_rss_bytes)},\"pss_bytes\":${n(r.memory.pss_bytes)},\"swap_pss_bytes\":${n(r.memory.swap_pss_bytes)},\"logical_cpus\":${n(r.logical)},\"available_ram_upper_bound_bytes\":${n(r.available)},\"process_read_bytes\":${n(r.read_bytes)},\"process_read_chars\":${n(r.read_chars)},\"process_voluntary_context_switches\":${n(r.voluntary)},\"process_involuntary_context_switches\":${n(r.involuntary)},\"main_thread_runtime_ns\":${n(r.main_runtime)},\"main_thread_wait_ns\":${n(r.main_wait)},\"main_thread_timeslices\":${n(r.main_slices)},\"thermal_listing_read\":${r.thermal_listing},\"thermal_zones\":[")
+        for z in 0..r.thermal.len(){
+            let t=r.thermal[z];if z>0{out.push(",")}
+            out.push("{\"name\":${std.json.encode(t.name)},\"kind\":${label(t.kind)},\"temperature_millideg_c\":${signed(t.temperature_millideg_c)}}")
+        }
+        out.push("],\"powercap_top_level\":[")
+        for p in 0..r.power.len(){
+            let d=r.power[p];if p>0{out.push(",")}
+            out.push("{\"id\":${std.json.encode(d.id)},\"name\":${std.json.encode(d.name)},\"stamp_ns\":${d.stamp_ns},\"energy_uj\":${n(d.energy_uj)},\"range_uj\":${n(d.range_uj)},\"max_power_uw\":${n(d.max_power_uw)}}")
+        }
+        out.push("]}")
+    }
+    out.push("],\"interval\":")
+    if rows.len()<2{out.push("null}");return out}
+    let a=rows[0];let b=rows[rows.len()-1]
+    out.push("{\"elapsed_ns\":${n(delta(.Some(a.stamp),.Some(b.stamp)))},\"process_read_bytes_delta\":${n(delta(a.read_bytes,b.read_bytes))},\"main_thread_runtime_ns_delta\":${n(delta(a.main_runtime,b.main_runtime))},\"main_thread_wait_ns_delta\":${n(delta(a.main_wait,b.main_wait))},\"powercap_same_domain_deltas\":[")
+    let first=true
+    for x in a.power{
+        for y in b.power{
+            if x.id!=y.id{continue}
+            if !first{out.push(",")};first=false
+            out.push("{\"id\":${std.json.encode(x.id)},\"delta_uj\":${n(altra.power.delta(x,y,false))}}")
+        }
+    }
+    out.push("]}}");out
+}
+test "benchmark counter sampling rejects malformed duplicate and reversed observations" {
+    assert counter("rchar: 12\nread_bytes: 0\n","read_bytes")==.Some(0)
+    assert counter("read_bytes: 1\nread_bytes: 2","read_bytes").is_none()
+    assert counter("read_bytes: -1","read_bytes").is_none()
+    assert sched("10 5 2\n")==(.Some(10),.Some(5),.Some(2))
+    assert sched("1 2")==(.None,.None,.None)
+    assert delta(.Some(3),.Some(2)).is_none()
+}
