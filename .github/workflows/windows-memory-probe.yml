@@ -81,7 +81,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Native model generation failed" }
           if (($tokens -join ',') -ne '263,931,29892,727,471,263,2217,7826') { throw "Model tokens differ" }
           python tests/verify_portable_package.py --packager scripts/package-portable.py --binary $bin --model $model --output (Join-Path $env:RUNNER_TEMP "portable.json")
-          if ($LASTEXITCODE -ne 0) { throw "Native portable archive failed" }
+          if ($LASTEXITCODE -ne 0) { throw "Portable archive check failed" }
+          python tests/verify_portable_installer.py $bin $model
+          if ($LASTEXITCODE -ne 0) { throw "Portable installation check failed" }
           & $blood test 'ordinary session refuses workspace beyond physical RAM and recovers' --engine native
           if ($LASTEXITCODE -ne 0) { throw "Native memory refusal/recovery test failed" }
 # CPU reference qualification only. No full platform matrix, package, GPU or release is claimed.

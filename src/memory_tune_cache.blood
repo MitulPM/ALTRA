@@ -1,0 +1,43 @@
+namespace altra.tune
+priv fn cache_guard(min_free:u64,max_temp:u64,claim:u64)->str needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    let host=altra.host.discover()
+    let .Some(available)=host.available_ram_upper_bound_bytes else{return "available-memory-unobserved"}
+    if claim>available||min_free>available-claim{return "live-memory-pressure"}
+    if max_temp>0{
+        if !host.thermal_listing_read||host.thermal_zones.len()==0{return "thermal-sensors-unobserved"}
+        for z in host.thermal_zones{
+            let .Some(t)=z.temperature_millideg_c else{return "thermal-sensors-incomplete"}
+            if t<0||t>150000{return "thermal-sensor-invalid"}
+            if t.to_u64()>max_temp{return "thermal-limit"}
+        }
+    }
+    ""
+}
+priv fn cache_report(c:MemoryCert,reason:str,requalified:bool,max_temp:u64)->str{
+    "{\"schema\":1,\"kind\":\"altra-calibrated-cpu-selection\",\"selected\":${reason==""},\"selected_backend\":${if reason==""{"\"cpu\""}else{"null"}},\"selected_mode\":${if reason==""{"\"q8zen4\""}else{"null"}},\"context\":${c.plan.target},\"model_sha256\":${std.json.encode(c.plan.model)},\"binary_sha256\":${std.json.encode(c.plan.binary)},\"hardware_sha256\":${std.json.encode(c.plan.hardware)},\"rejected_reason\":${std.json.encode(reason)},\"rejected_paths\":[\"accelerator: not independently qualified\",\"different arithmetic: exact state/logit parity not certified by this certificate\",\"larger context: outside requested reservation envelope\"],\"fresh_requalification\":$requalified,\"thermal_limit_requested_millideg_c\":$max_temp,\"thermal_enforced\":${max_temp>0&&reason==""},\"thermal_unlimited_explicitly_requested\":${max_temp==0},\"os_settings_changed\":false,\"profile_mutated\":false,\"runtime_admission_rechecked_at_generation\":true,\"fallback\":false}\n"
+}
+pub fn memory_cache_run(command:str,args:[str])->u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Signals,std.sys.Stdio,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    // Explicit manual placement, exact profile revision and workload limits.
+    // No implicit GPU or worker substitution; cache reuse is planning only.
+    if args.len()!=12{return 2}
+    let .Some(c)=mem_load(args[0],args[1]) else{std.sys.Stdio.eprintln("Calibration cache refused: invalid certificate or digest.");return 2}
+    let context=std.num.parse_u64(args[7])??0;let workers=std.num.parse_u64(args[8])??0
+    let prompt=std.num.parse_u64(args[9])??0;let floor=std.num.parse_u64(args[10])??std.u64.MAX;let temp=std.num.parse_u64(args[11])??std.u64.MAX
+    let reason=""
+    if args[6]!="cpu"||context!=c.plan.target||workers!=1||prompt==0||prompt>context||c.plan.steps>context-prompt||floor>1099511627776||temp>150000{reason="manual-placement-or-workload-constraint"}
+    else if !mem_benefit(c)||!mem_identity(c,args[2]){reason="stale-model-build-host-or-unqualified"}
+    else if !altra.profile_registry.memory_cache_matches(args[3],args[4],args[5],c.plan.revision,c.plan.config_sha,c.plan.base,c.plan.target){reason="profile-revision-not-exact-calibrated-child"}
+    else{
+        let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(args[2],context) else{return 2}
+        if f.workspace_bytes!=c.candidate.workspace||f.state_bytes!=c.candidate.kv_reserved{reason="stale-allocation-plan"}
+        else{reason=cache_guard(floor,temp,c.candidate.lease_ready+256*1024*1024)}
+    }
+    let fresh=false
+    if reason==""&&command=="tune-memory-cache-requalify"{
+        let .Some(measured)=mem_measure_guarded(args[2],c.plan,floor,temp)? else{std.sys.Stdio.write_out(cache_report(c,"retuning-refused-pressure-thermal-or-observation",false,temp))?;return 2}
+        if mem_certificate(measured)!=mem_certificate(c){reason="fresh-quality-or-benefit-mismatch"}else{fresh=true}
+    }
+    std.sys.Stdio.write_out(cache_report(c,reason,fresh,temp))?;if reason==""{0}else{2}
+}

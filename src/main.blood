@@ -56,6 +56,7 @@ Usage:
   altra serve-local-tokenizer <model> <expected-sha256> <port> <max-connections>  # metadata only, no inference
   altra serve-local-prefix <catalog-dir> <alias> <tiny-sha> <port> <max-connections>
   altra serve-local-queue <catalog-dir> <alias> <sha> <port> <max-connections> <queue-capacity> <queue-wait-ms>
+  altra serve-local-multi-queue <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <queue-capacity-a> <queue-capacity-b> <queue-wait-ms>
   altra serve-local-router-scoped <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms> <rate-window-ms> <admin-limit> <inference-limit>
   altra serve-local-router <catalog-dir> <alias-a> <sha-a> <alias-b> <sha-b> <port> <max-connections> <idle-ttl-ms>
   altra serve-local-catalog <catalog-dir> <alias> <port> <max-connections> <idle-ttl-ms> <lazy|startup> [expected SHA-256]
@@ -122,6 +123,7 @@ Usage:
   altra tokenizer-special-policy <model.gguf> <tokenizer-revision> <describe|encode|decode> [policy data...]
   altra tokenizer-info <model.gguf>
   altra token-count-model <model.gguf> <prompt>
+  altra prompt-mode <model> <SHA> <auto|completion|instruction|chat|fim> <inspect|run> <context> <steps> <text|ids|roles|fim-files> <data...>
   altra prompt-inspect <model.gguf> <context> <max-output-tokens> <raw|raw-ids|chat|chat-complete> <prompt|IDs|role message pairs...>
   altra detokenize-stream <model.gguf> <token IDs...>  # JSONL UTF-8 & exact bytes
   altra tokenize-model <model.gguf> <prompt>
@@ -219,6 +221,8 @@ Usage:
   altra power-profile
   altra calibrate
   altra calibrate-certificate <model> <expected SHA> <new absolute .altra-calibration.json>
+  altra tune-memory-cache-select <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
+  altra tune-memory-cache-requalify <cert> <cert-sha> <model> <registry> <name> <current-revision> cpu <context> <workers> <prompt-tokens> <min-free-bytes> <max-temp-millideg-C-or-0>
   altra tune-memory-plan <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3
   altra tune-memory-run <registry> <name> <revision-sha> <Qwen model> <model-sha> <required-total-context> 3 <new.altra-memory-tune.json>
   altra tune-memory-compare <certificate> <certificate-sha> <Qwen model>
@@ -872,6 +876,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="serve-local-q8a" && args.len()==4{return provide {std.os.Libc}{altra.http_cli.run_mode(args[1],std.num.parse_u64(args[2])??65536,std.num.parse_u64(args[3])??0,.X86Q8Activation)?}}
         if args[0]=="serve-local-tokenizer"&&args.len()==5{return altra.http_cli.run_metadata(args[1],args[2],std.num.parse_u64(args[3])??65536,std.num.parse_u64(args[4])??0)?}
         if args[0]=="serve-local-prefix"&&args.len()==6{return altra.http_cli.run_prefix_server(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0)?}
+        if args[0]=="serve-local-multi-queue"&&args.len()==11{return altra.http_cli.run_multi_queue(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0)?}
         if args[0]=="serve-local-queue"&&args.len()==8{return altra.http_cli.run_job_queue(args[1],args[2],args[3],std.num.parse_u64(args[4])??65536,std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0,std.num.parse_u64(args[7])??0)?}
         if args[0]=="serve-local-router-scoped"&&args.len()==12{return altra.http_cli.run_scoped_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0,std.num.parse_u64(args[9])??0,std.num.parse_u64(args[10])??0,std.num.parse_u64(args[11])??0)?}
         if args[0]=="serve-local-router"&&args.len()==9{return altra.http_cli.run_local_router(args[1],args[2],args[3],args[4],args[5],std.num.parse_u64(args[6])??65536,std.num.parse_u64(args[7])??0,std.num.parse_u64(args[8])??0)?}
@@ -977,6 +982,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if (args[0]=="qwen-tokenize" || args[0]=="qwen-token-count" || args[0]=="qwen-tokenize-batch") && args.len()>=4 {return altra.qwentokenizer_cli.encode(args[1],args[2],args[3..args.len()],args[0]=="qwen-token-count",args[0]=="qwen-tokenize-batch")?}
         if args[0]=="smol-detokenize" && args.len()>=3{return altra.smoltokenizer_cli.decode(args[1],args[2],args[3..args.len()])?}
         if args[0]=="qwen-detokenize" && args.len()>=3{return altra.qwentokenizer_cli.decode(args[1],args[2],args[3..args.len()])?}
+        if args[0]=="prompt-mode"&&args.len()>=9{return altra.prompt_mode.run(args[1],args[2],args[3],args[4],std.num.parse_u64(args[5])??0,std.num.parse_u64(args[6])??0,args[7],args[8..args.len()])?}
         if args[0]=="prompt-inspect" && args.len()>=6{return altra.prompt_inspect.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??8193,args[4],args[5..args.len()])?}
         if args[0]=="tokenizer-info" && args.len()==2{return altra.token_api.describe(args[1])?}
         if args[0]=="token-count-model" && args.len()==3{return altra.token_api.count(args[1],args[2])?}
@@ -1128,6 +1134,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             return altra.batch_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[5..args.len()],args[4]=="fast")?
         }
         if args[0]=="power-profile" && args.len()==1 {std.sys.Stdio.write_out(altra.power.format_sample(altra.power.sample()))?; return 0}
+        if args[0]=="tune-memory-cache-select"||args[0]=="tune-memory-cache-requalify"{return altra.tune.memory_cache_run(args[0],args[1..args.len()])?}
         if args[0]=="tune-memory-plan"||args[0]=="tune-memory-run"||args[0]=="tune-memory-compare"||args[0]=="tune-memory-apply"||args[0]=="tune-memory-rollback"{return altra.tune.memory_run(args[0],args[1..args.len()])?}
         if args[0]=="tune-plan"||args[0]=="tune-run"||args[0]=="tune-compare"||args[0]=="tune-apply"||args[0]=="tune-rollback"{return altra.tune.run(args[0],args[1..args.len()])?}
         if args[0]=="calibrate-certificate"&&args.len()==4{return altra.calibration_certificate.create(args[1],args[2],args[3])?}

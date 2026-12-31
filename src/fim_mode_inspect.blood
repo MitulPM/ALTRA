@@ -1,0 +1,9 @@
+namespace altra.qwen_fim
+pub fn mode_inspect(args:[str],steps:u64,requested:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=5||steps==0||steps>MAX_TOKENS{return 2}
+    let .Some(context)=cap(args[2]) else{return 2}
+    let .Some(p)=prepared_args(args) else{return 2}
+    if p.ids.len()>=context||steps>context-p.ids.len(){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"requested_mode\":${std.json.encode(requested)},\"effective_mode\":\"fim\",\"profile\":\"coder\",\"model_sha256\":${std.json.encode(args[1])},\"header_sha256\":${std.json.encode(p.header_sha)},\"template_sha256\":null,\"rendered_text\":${std.json.encode(p.rendered)},\"token_ids\":${array(p.ids)},\"context\":$context,\"max_tokens\":$steps,\"automatic_fallback\":false,\"truncated\":false,\"publisher_base_recommended\":true,\"instruct_experimental\":true}\n")?
+    0
+}

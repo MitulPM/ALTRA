@@ -1,0 +1,15 @@
+namespace altra.profile_registry
+pub fn memory_cache_matches(dir:str,name:str,current:str,parent:str,config_sha:str,base:u64,target:u64)->bool needs {std.sys.Fs}{
+    let .Some(s)=load(dir) else{return false}
+    if !unsealed(dir)&&!sealed(dir,s){return false}
+    let .Some(i)=latest(s.rows,name) else{return false};let row=s.rows[i].clone()
+    if row.status!="active"||digest(row)!=current||row.name_parent!=parent{return false}
+    for old in s.rows{
+        if old.name!=name||old.status!="active"||digest(old)!=parent{continue}
+        if std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(old.config)))!=config_sha{return false}
+        let .Some(p)=altra.config_file.parse(old.config) else{return false}
+        if p.context!=.Some(base)||p.mode!=.Some("q8zen4")||p.threads!=.Some(1)||p.scope_model!=.Some(altra.llama_dense.qwen_official_sha()){return false}
+        p.context=.Some(target)
+        return altra.profile_store.canonical(p)==row.config
+    };false
+}

@@ -60,6 +60,62 @@ priv fn physical(ids:[u64])->Option<u64> needs {std.sys.Fs}{
     }
     .Some(seen.len())
 }
+// Fallback only for a complete processor/package/core observation. These
+// are kernel-visible topology IDs (including virtual CPUs), not bare-metal
+// physical identity. Do not infer one core per logical CPU.
+priv fn field(raw:str,key:str)->Option<str>{
+    for line in raw.lines(){
+        let .Ok(at)=try line.find(":") else{continue}
+        if line[0..at].trim()==key{return .Some(line[at+1..line.len()].trim())}
+    }
+    .None
+}
+pub fn proc_physical(raw:str,ids:[u64])->Option<u64>{
+    if raw.len()>8*1024*1024||ids.len()==0{return .None}
+    let encountered=Vec.new<u64>();let pairs=Vec.new<str>()
+    for stanza in raw.split("\n\n"){
+        let .Some(cpu_raw)=field(stanza,"processor") else{continue}
+        let .Some(cpu):Option<u64>=try std.num.parse_u64(cpu_raw) else{return .None}
+        let match_cpu=false;for id in ids{if id==cpu{match_cpu=true}};if !match_cpu{continue}
+        if encountered.contains(cpu){return .None}
+        encountered.push(cpu)
+        let .Some(package_raw)=field(stanza,"physical id") else{return .None}
+        let .Some(core_raw)=field(stanza,"core id") else{return .None}
+        let .Some(package):Option<u64>=try std.num.parse_u64(package_raw) else{return .None}
+        let .Some(core):Option<u64>=try std.num.parse_u64(core_raw) else{return .None}
+        let key="${package}:${core}"
+        if !pairs.contains(key){pairs.push(key)}
+    }
+    if encountered.len()!=ids.len(){return .None}
+    .Some(pairs.len())
+}
+priv fn hypervisor(raw:str)->str{
+    let .Some(flags)=field(raw,"flags") else{return "null"}
+    if flags.split(" ").contains("hypervisor"){"true"}else{"false"}
+}
+priv fn energy_presence()->str needs {std.sys.Fs}{
+    let .Ok(entries)=try std.sys.Fs.list("/sys/class/powercap") else{return "null"}
+    let out="["
+    let count:u64=0
+    for entry in entries{
+        let name=entry.name
+        let prefix=if name.starts_with("intel-rapl:"){"intel-rapl:"}else if name.starts_with("amd-rapl:"){"amd-rapl:"}else{continue}
+        let suffix=name[prefix.len()..name.len()]
+        if suffix.len()==0||suffix.len()>4{continue}
+        let .Some(id):Option<u64>=try std.num.parse_u64(suffix) else{continue}
+        if "${id}"!=suffix{continue}
+        if count>=16{return "null"}
+        let base="/sys/class/powercap/${name}"
+        let range=number("$base/max_energy_range_uj")
+        // Presence and readability, never a whole-machine energy estimate.
+        let energy=number("$base/energy_uj")
+        let valid=if energy.is_some()&&range.is_some(){(energy??0)<(range??0)}else{false}
+        if count>0{out.push(",")}
+        out.push("{\"domain\":${std.json.encode(name)},\"counter_readable\":${energy.is_some()},\"range_uj\":${num(range)},\"within_range\":$valid}")
+        count+=1
+    }
+    out.push("]");out
+}
 priv fn hetero(ids:[u64])->str needs {std.sys.Fs}{
     let out="["
     for i in 0..ids.len(){
@@ -95,18 +151,87 @@ priv fn cg()->Cgroup needs {std.sys.Fs}{
     let budget=altra.host.parse_cpu_budget(read("/sys/fs/cgroup/cpu.max")??"")
     Cgroup{cpuset:move cpuset,budget:budget,known:budget.period_us.is_some()}
 }
+// Map the process cgroup path only through a matching cgroup2 mount.
+// Reject escaped or ambiguous paths rather than guessing a host location.
+priv fn safe_path(raw:str)->bool{
+    if raw.len()==0||raw.len()>4096||!raw.starts_with("/"){return false}
+    if raw=="/"{return true}
+    let rest=raw[1..raw.len()].clone()
+    for part in rest.split("/"){
+        if part==""||part=="."||part==".."{return false}
+        for c in std.bytes.of_str(part){if c<=32||c==92||c==127{return false}}
+    }
+    true
+}
+priv struct Location{mount:str,leaf:str}
+priv fn resolve_cgroup(groups:str,mounts:str)->Option<Location>{
+    let path:Option<str>=.None
+    for line in groups.lines(){
+        if line.starts_with("0::"){
+            if path.is_some(){return .None}
+            let value=line[3..line.len()].trim()
+            if !safe_path(value){return .None}
+            path=.Some(value.clone())
+        }
+    }
+    let .Some(c)=path else{return .None}
+    let found:Option<Location>=.None
+    for line in mounts.lines(){
+        let fields=line.split(" ")
+        if fields.len()<10{continue}
+        let marker:u64=0
+        for i in 6..fields.len(){if fields[i]=="-"{marker=i;break}}
+        if marker==0||marker+3>=fields.len()||fields[marker+1]!="cgroup2"{continue}
+        let root=fields[3].clone();let mount=fields[4].clone()
+        if !safe_path(root)||!safe_path(mount){continue}
+        let suffix=if root=="/"{if c=="/"{""}else{c.clone()}}else if c==root{""}else if c.starts_with("$root/"){c[root.len()..c.len()].clone()}else{continue}
+        if found.is_some(){return .None}
+        let leaf=if mount=="/"{if suffix==""{"/"}else{suffix.clone()}}else{"$mount$suffix"}
+        found=.Some(Location{mount:mount.clone(),leaf:leaf})
+    }
+    found
+}
+priv fn cgroup_ancestry()->str needs {std.sys.Fs}{
+    let .Some(location)=resolve_cgroup(read("/proc/self/cgroup")??"",read("/proc/self/mountinfo")??"") else{return "null"}
+    let out="["
+    let at=location.leaf.clone()
+    for depth in 0..64{
+        if depth>0{out.push(",")}
+        let budget=altra.host.parse_cpu_budget(read("$at/cpu.max")??"")
+        let unlimited=if budget.unlimited is .Some(v){"$v"}else{"null"}
+        let memory_max=read("$at/memory.max")
+        let memory_raw=memory_max??""
+        let limit:Option<u64>=try std.num.parse_u64(memory_raw)
+        let memory_unlimited=if memory_raw=="max"{"true"}else if limit.is_some(){"false"}else{"null"}
+        let current=number("$at/memory.current")
+        let cpuset:Option<Vec<u64>>=if read("$at/cpuset.cpus.effective") is .Some(s){cpu_ids(s)}else{.None}
+        out.push("{\"ancestor_depth\":$depth,\"quota_us\":${num(budget.quota_us)},\"period_us\":${num(budget.period_us)},\"quota_unlimited\":$unlimited,\"cpuset_effective\":${list_json(cpuset)},\"memory_limit_bytes\":${num(limit)},\"memory_unlimited\":$memory_unlimited,\"memory_current_bytes\":${num(current)}}")
+        if at==location.mount{out.push("]");return out}
+        let parts=at.split("/")
+        if parts.len()<2{return "null"}
+        let last=parts[parts.len()-1]
+        at=if at.len()==last.len()+1{"/"}else{at[0..at.len()-last.len()-1].clone()}
+    }
+    "null"
+}
 pub fn observe()->str needs {std.sys.Fs}{
-    if !std.os.linux(){return "{\"schema\":1,\"platform_supported\":false,\"allowed_cpus\":null,\"allowed_logical_cores\":null,\"online_logical_cores\":null,\"allowed_physical_cores\":null,\"cgroup_cpuset\":null,\"quota_us\":null,\"period_us\":null,\"quota_unlimited\":null,\"numa_nodes\":null,\"heterogeneous_kernel_values\":null,\"energy_uj\":null}\n"}
+    if !std.os.linux(){return "{\"schema\":1,\"platform_supported\":false,\"allowed_cpus\":null,\"allowed_logical_cores\":null,\"online_logical_cores\":null,\"allowed_physical_cores\":null,\"physical_core_source\":\"unavailable\",\"hypervisor_flag_observed\":null,\"host_available_bytes\":null,\"host_total_bytes\":null,\"cgroup2_ancestry\":null,\"powercap_domains\":null,\"cgroup_cpuset\":null,\"quota_us\":null,\"period_us\":null,\"quota_unlimited\":null,\"numa_nodes\":null,\"heterogeneous_kernel_values\":null,\"energy_uj\":null}\n"}
     let a=allowed()
     let online:Option<Vec<u64>>=if read("/sys/devices/system/cpu/online") is .Some(s){cpu_ids(s)}else{.None}
     let c=cg()
     let logical:Option<u64>=if a is .Some(xs){.Some(xs.len())}else{.None}
     let on:Option<u64>=if online is .Some(xs){.Some(xs.len())}else{.None}
-    let phys:Option<u64>=if a is .Some(xs){physical(xs)}else{.None}
+    let sys_phys:Option<u64>=if a is .Some(xs){physical(xs)}else{.None}
+    let raw_cpu:Option<str>=try std.sys.Fs.read_text("/proc/cpuinfo")
+    let proc_phys:Option<u64>=if a is .Some(xs){proc_physical(raw_cpu??"",xs)}else{.None}
+    let phys=if sys_phys.is_some(){sys_phys}else{proc_phys}
+    let physical_source=if sys_phys.is_some(){"sysfs-thread-siblings"}else if proc_phys.is_some(){"proc-package-core-pairs"}else{"unavailable"}
+    let raw_mem:Option<str>=try std.sys.Fs.read_text("/proc/meminfo")
+    let memory=altra.host.parse_meminfo(raw_mem??"")
     let nodes=if a is .Some(xs){numa(xs)}else{"null"}
     let het=if a is .Some(xs){hetero(xs)}else{"null"}
     let unlimited=if c.budget.unlimited is .Some(v){"$v"}else{"null"}
-    "{\"schema\":1,\"platform_supported\":true,\"allowed_cpus\":${list_json(a)},\"allowed_logical_cores\":${num(logical)},\"online_logical_cores\":${num(on)},\"allowed_physical_cores\":${num(phys)},\"cgroup_cpuset\":${list_json(c.cpuset)},\"quota_us\":${num(c.budget.quota_us)},\"period_us\":${num(c.budget.period_us)},\"quota_unlimited\":$unlimited,\"numa_nodes\":$nodes,\"heterogeneous_kernel_values\":$het,\"energy_uj\":null,\"scope\":\"linux-kernel-visible; no physical hardware or VM identity inference\"}\n"
+    "{\"schema\":1,\"platform_supported\":true,\"allowed_cpus\":${list_json(a)},\"allowed_logical_cores\":${num(logical)},\"online_logical_cores\":${num(on)},\"allowed_physical_cores\":${num(phys)},\"physical_core_source\":${std.json.encode(physical_source)},\"hypervisor_flag_observed\":${hypervisor(raw_cpu??"")},\"host_available_bytes\":${num(memory.available_bytes)},\"host_total_bytes\":${num(memory.total_bytes)},\"cgroup2_ancestry\":${cgroup_ancestry()},\"powercap_domains\":${energy_presence()},\"cgroup_cpuset\":${list_json(c.cpuset)},\"quota_us\":${num(c.budget.quota_us)},\"period_us\":${num(c.budget.period_us)},\"quota_unlimited\":$unlimited,\"numa_nodes\":$nodes,\"heterogeneous_kernel_values\":$het,\"energy_uj\":null,\"scope\":\"linux-kernel-visible; no physical hardware or VM identity inference\"}\n"
 }
 pub fn run_observe()->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     std.sys.Stdio.write_out(observe())?;0
@@ -161,4 +286,24 @@ test "real inherited CPU affinity and fail-closed policy use kernel observations
             if a.len()==1{assert !validate_policy("inherit",2,"inherit","inherit","cpu","cpu",2)}
         }
     }
+}
+
+test "hardware discovery fallback requires complete distinct package core pairs" {
+    let raw="processor : 0\nphysical id : 1\ncore id : 2\n\nprocessor : 1\nphysical id : 1\ncore id : 2\n\nprocessor : 2\nphysical id : 2\ncore id : 2"
+    assert proc_physical(raw,[0u64,1,2])==.Some(2u64)
+    assert proc_physical(raw,[0u64,3]).is_none()
+    assert proc_physical("${raw}\n\nprocessor : 0\nphysical id : 1\ncore id : 2",[0u64]).is_none()
+    assert proc_physical("processor : 0\ncore id : 0",[0u64]).is_none()
+    assert hypervisor("flags : fpu hypervisor avx")=="true"
+    assert hypervisor("flags : fpu avx")=="false"
+    assert hypervisor("features : asimd")=="null"
+}
+test "hardware discovery cgroup mount resolution rejects ambiguous and unsafe paths" {
+    let m="1 2 0:1 /a /sys/fs/cgroup rw - cgroup2 cgroup rw"
+    let .Some(loc)=resolve_cgroup("0::/a/b/c",m) else{assert false;return}
+    assert loc.mount=="/sys/fs/cgroup"&&loc.leaf=="/sys/fs/cgroup/b/c"
+    assert resolve_cgroup("0::/ab/c",m).is_none()
+    assert resolve_cgroup("0::/a/../c",m).is_none()
+    assert resolve_cgroup("0::/a/b","${m}\n${m}").is_none()
+    assert resolve_cgroup("0::/a/b","1 2 0:1 /a /escaped\\040name rw - cgroup2 cgroup rw").is_none()
 }

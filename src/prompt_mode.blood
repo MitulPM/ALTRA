@@ -1,0 +1,90 @@
+namespace altra.prompt_mode
+// Explicit pinned-model prompt intent. No filename guessing or generic
+// template execution. A text input auto-selects instruction on qualified
+// instructed models; role pairs use chat; raw IDs always mean completion.
+priv fn known(sha:str)->str{
+    if sha==altra.openai_subset.official_sha(){return "tiny"}
+    if sha=="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"{return "lfm"}
+    if sha==altra.llama_dense.qwen_official_sha(){return "qwen"}
+    if sha=="a98d3857b95b96c156d954780d28f39dcb35b642e72892ee08ddff70719e6220"{return "smol"}
+    if sha==altra.llama_dense.qwen_coder_fim_sha(){return "coder"}
+    ""
+}
+priv fn choose(model:str,requested:str,input:str)->str{
+    if model==""{return ""}
+    let mode=requested.clone()
+    if mode=="auto"{
+        mode=match input{"ids"=>"completion","roles"=>"chat","fim-files"=>"fim","text"=>if model=="tiny"{"completion"}else{"instruction"},_=>""}
+    }
+    if mode=="fim"{return if model=="coder"&&input=="fim-files"{"fim"}else{""}}
+    if model=="coder"{return ""} // Only actual explicit FIM adapter is qualified.
+    if mode=="completion"{return if input=="text"||input=="ids"{mode}else{""}}
+    if model=="tiny"{return ""}
+    if mode=="instruction"{return if input=="text"{mode}else{""}}
+    if mode=="chat"{return if input=="roles"{mode}else{""}}
+    ""
+}
+priv fn ids_json(ids:[u64])->str{
+    let text="["
+    for i in 0..ids.len(){if i>0{text.push(",")};text.push("${ids[i]}")}
+    text.push("]");text
+}
+pub fn run(path:str,sha:str,requested:str,action:str,capacity:u64,steps:u64,input:str,raw:[str])->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if action!="inspect"&&action!="run"{return 2}
+    if capacity==0||capacity>8192||steps==0||steps>16||steps>=capacity{return 2}
+    let profile=known(sha)
+    let effective=choose(profile,requested,input)
+    if effective==""{return 2}
+    if input=="text"&&raw.len()!=1{return 2}
+    if input=="ids"&&(raw.len()==0||raw.len()>capacity-steps){return 2}
+    if input=="roles"&&(raw.len()==0||raw.len()%2!=0||raw.len()>64){return 2}
+    if input=="fim-files"&&raw.len()!=2{return 2}
+    if profile=="tiny"&&capacity>128{return 2}
+    if profile=="lfm"&&capacity>128{return 2}
+    let .Ok(snapshot)=try std.sys.Fs.lstat(path) else{return 2}
+    let .Some(fp)=altra.local_artifact.fingerprint(path) else{return 2}
+    if fp.sha256!=sha||(try std.sys.Fs.lstat(path))!=.Ok(snapshot){return 2}
+    if effective=="fim"{
+        if capacity>1024{return 2}
+        // Existing FIM adapter repeats exact retained map hash/admission and
+        // validates raw prefix/suffix file contents and actual model markers.
+        std.sys.Stdio.eprintln("ALTRA prompt-mode requested=$requested effective=fim profile=coder")
+        let args=[path.clone(),sha.clone(),"${capacity}",raw[0].clone(),raw[1].clone()]
+        if action=="inspect"{return altra.qwen_fim.mode_inspect(args,steps,requested)?}
+        return altra.qwen_fim.run([args[0].clone(),args[1].clone(),args[2].clone(),"${steps}",args[3].clone(),args[4].clone()],false)?
+    }
+    let .Some(h)=altra.unified.read_header(path) else{return 2}
+    let prepared:Option<altra.prompt_inspect.Prepared>=.None
+    if effective=="completion"{prepared=altra.prompt_inspect.raw_prompt(path,if input=="ids"{"raw-ids"}else{"raw"},raw)}
+    else if effective=="instruction"{
+        let msg=[altra.lfmtokenizer.ChatMessage{role:.User,content:raw[0].clone()}]
+        prepared=altra.prompt_inspect.chat(path,msg,true,h.family)
+    }else{
+        let .Some(msg)=altra.prompt_inspect.messages(raw) else{return 2}
+        prepared=altra.prompt_inspect.chat(path,msg,true,h.family)
+    }
+    let .Some(p)=prepared else{return 2}
+    if !altra.prompt_inspect.fits(p,capacity,steps)||(try std.sys.Fs.lstat(path))!=.Ok(snapshot){return 2}
+    if effective!="completion"&&p.template_sha.is_none(){return 2}
+    let template=if p.template_sha is .Some(t){std.json.encode(t)}else{"null"}
+    let render=if p.rendered is .Some(t){std.json.encode(t)}else{"null"}
+    let receipt="{\"schema\":1,\"requested_mode\":${std.json.encode(requested)},\"effective_mode\":${std.json.encode(effective)},\"profile\":${std.json.encode(profile)},\"model_sha256\":${std.json.encode(sha)},\"header_sha256\":${std.json.encode(p.header_sha)},\"template_sha256\":$template,\"rendered_text\":$render,\"token_ids\":${ids_json(p.ids)},\"context\":$capacity,\"max_tokens\":$steps,\"automatic_fallback\":false,\"truncated\":false}"
+    if action=="inspect"{std.sys.Stdio.write_out("$receipt\n")?;return 0}
+    // The ordinary generator re-admits exact full digest (including header
+    // and template). Do not use unchecked raw chat/generation entry points.
+    std.sys.Stdio.eprintln("ALTRA prompt-mode requested=$requested effective=$effective profile=$profile model_sha256=$sha header_sha256=${p.header_sha}")
+    let mode=if profile=="lfm"{altra.unified.Mode.Compat}else if profile=="qwen"||profile=="smol"{altra.unified.Mode.Q8Zen4}else{altra.unified.Mode.Scalar}
+    altra.unified.generate(altra.unified.Config{model:path.clone(),expected_sha:.Some(sha.clone()),steps:steps,context:capacity,workers:1,mode:mode,k_precision:.F32,v_precision:.F32,rope:.Original,ids:p.ids.clone()})?
+}
+test "explicit auto prompt intent refuses incompatible typed model requests"{
+    assert choose("tiny","auto","text")=="completion"
+    assert choose("qwen","auto","text")=="instruction"
+    assert choose("qwen","auto","roles")=="chat"
+    assert choose("qwen","completion","text")=="completion"
+    assert choose("coder","auto","fim-files")=="fim"
+    assert choose("coder","auto","text")==""
+    assert choose("tiny","chat","roles")==""
+    assert choose("qwen","fim","fim-files")==""
+}

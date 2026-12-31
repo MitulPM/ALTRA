@@ -36,22 +36,32 @@ priv fn mem_certificate(c:MemoryCert)->str{
     let savings:u64=if c.candidate.workspace<c.baseline.workspace{c.baseline.workspace-c.candidate.workspace}else{0}
     "{\"schema\":1,\"kind\":\"altra-qwen-context-memory-tune-certificate\",\"plan\":${mem_plan_json(c.plan)},\"baseline\":${mem_obs_json(c.baseline)},\"candidate\":${mem_obs_json(c.candidate)},\"all_paired_observations_repeatable\":true,\"exact_initialized_state_logits_and_output\":${mem_exact(c)},\"workspace_reservation_reduction_bytes\":$savings,\"decision\":${std.json.encode(if !mem_exact(c){"quality-mismatch"}else if mem_benefit(c){"verified-benefit"}else{"no-verified-benefit"})},\"rss_measured\":false,\"speed_claimed\":false,\"automatic_context_truncation\":false,\"whole_model_quality_certified\":false,\"auto_apply\":false}\n"
 }
-priv fn mem_measure(path:str,p:MemoryPlan)->Option<MemoryCert>
+priv fn mem_measure_guarded(path:str,p:MemoryPlan,floor:u64,temp:u64)->Option<MemoryCert>
     needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Signals,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
     let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)};let start=std.sys.Clock.now()
     let baseline:Option<altra.llama_dense.MemoryTuneObservation>=.None;let candidate:Option<altra.llama_dense.MemoryTuneObservation>=.None
     for i in 0..p.trials{
         let first=if i%2==0{p.base}else{p.target};let second=if i%2==0{p.target}else{p.base}
+        let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,first) else{return .None}
+        let .Some(h)=altra.unified.read_header(path) else{return .None}
+        if (floor>0||temp>0)&&cache_guard(floor,temp,h.size+f.workspace_bytes+256*1024*1024)!=""{return .None}
         let .Some(a)=altra.llama_dense.memory_tune_observe(path,p.model,first,p.steps,watch,start,MEM_LIMIT)? else{return .None}
+        let .Some(f2):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,second) else{return .None}
+        if (floor>0||temp>0)&&cache_guard(floor,temp,h.size+f2.workspace_bytes+256*1024*1024)!=""{return .None}
         let .Some(b)=altra.llama_dense.memory_tune_observe(path,p.model,second,p.steps,watch,start,MEM_LIMIT)? else{return .None}
         let x=if i%2==0{a.clone()}else{b.clone()};let y=if i%2==0{b.clone()}else{a.clone()}
-        if !mem_obs_valid(x)||!mem_obs_valid(y){return .None}
+        if !mem_obs_valid(x)||!mem_obs_valid(y){return .None};if (floor>0||temp>0)&&cache_guard(floor,temp,b.lease_ready+256*1024*1024)!=""{return .None}
         if i==0{baseline=.Some(x);candidate=.Some(y)}
         else{let .Some(old)=baseline else{return .None};let .Some(alt)=candidate else{return .None};if mem_obs_json(old)!=mem_obs_json(x)||mem_obs_json(alt)!=mem_obs_json(y){return .None}}
     }
     if altra.calibration_certificate.current_identity()!=.Some(p.hardware.clone())||altra.calibration_certificate.self_digest()!=.Some(p.binary.clone())||(altra.cancel.inspect(watch,start,MEM_LIMIT)?).is_some(){return .None}
     let .Some(b)=baseline else{return .None};let .Some(c)=candidate else{return .None};.Some(MemoryCert{plan:p.clone(),baseline:b,candidate:c})
+}
+priv fn mem_measure(path:str,p:MemoryPlan)->Option<MemoryCert>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Signals,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    mem_measure_guarded(path,p,0,0)?
 }
 priv fn mem_parse_obs(c:std.json.Cursor)->Option<altra.llama_dense.MemoryTuneObservation>{
     let .Some(w)=number(c,"workspace_reserved_bytes") else{return .None};let .Some(k)=number(c,"kv_reserved_bytes") else{return .None};let .Some(l)=number(c,"actual_ready_lease_bytes") else{return .None};let .Some(m)=number(c,"mapped_model_bytes") else{return .None};let .Some(a)=number(c,"allocated_kv_peak_payload_bytes") else{return .None};let .Some(s)=text(c,"initialized_state_logits_sha256") else{return .None};let .Some(o)=text(c,"output_sha256") else{return .None}

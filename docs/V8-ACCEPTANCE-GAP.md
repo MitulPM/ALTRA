@@ -1,0 +1,188 @@
+# Frozen v8 independent acceptance gap audit
+
+Exact committed develop: `2bb18e6717b3102f0c365881e50a10296c724c00`; worktree changes excluded. Original spec hashes independently matched the trace, not modified. Read-only audit of actual retained evidence and source trace; **no new native build or hardware experiment**.
+
+A = documentary evidence supports the criterion as written within the frozen selected-model scope; P = partial or missing complete proof; X = actual hardware/target witness required (may also involve unfinished source); Q = explicit failed/held quality gate. A is a provisional audit determination, not a rerun on this commit, target laptop certification, or addition to the separate 180 ledger.
+
+| Status | Count |
+|---|---:|
+| A: Documentary qualified scoped criterion | 46 |
+| P: Partial / combined evidence missing | 31 |
+| X: External target-hardware qualification required | 30 |
+| Q: Numerical/quality gate held | 5 |
+
+**46/112 documentary scoped criteria, 66 held; no claim that the v8 product is 100% accepted.**
+
+| Spec | A | P | X | Q |
+|---|---:|---:|---:|---:|
+| 01 | 4 | 1 | 1 | 0 |
+| 02 | 0 | 3 | 3 | 0 |
+| 03 | 5 | 1 | 0 | 0 |
+| 04 | 4 | 0 | 0 | 2 |
+| 05 | 2 | 1 | 3 | 0 |
+| 06 | 4 | 1 | 0 | 1 |
+| 07 | 0 | 0 | 6 | 0 |
+| 08 | 2 | 3 | 1 | 0 |
+| 09 | 1 | 1 | 3 | 0 |
+| 10 | 1 | 1 | 3 | 0 |
+| 11 | 2 | 3 | 1 | 0 |
+| 12 | 0 | 4 | 2 | 0 |
+| 13 | 4 | 1 | 1 | 0 |
+| 14 | 3 | 1 | 1 | 2 |
+| 15 | 3 | 2 | 1 | 0 |
+| 16 | 3 | 2 | 2 | 0 |
+| 17 | 5 | 2 | 1 | 0 |
+| 18 | 3 | 4 | 1 | 0 |
+
+## Criterion-level disposition
+
+Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C trace is preserved as a separate column. Shorthand evidence titles refer to docs/ or docs/expansion/ documents, named JSON to docs/evidence/, C IDs to the 180 acceptance ledger.
+
+| Criterion | Status | Evidence | Acceptance or specific blocker |
+|---|---|---|---|
+| S01-AC01 | A | QUALIFICATION-MATRIX; frozen benchmark_profiles.json | Versioned strict/best track, hashes, flags and pinned comparator recorded. |
+| S01-AC02 | A | QUALIFICATION-MATRIX; independent benchmark parser tests | Outcome taxonomy and explicit unknown units tested; no novel platform claim. |
+| S01-AC03 | X | QUALIFICATION-MATRIX; sprint-13-moe-five-pair.json | Actual controlled CPU reference exists; target laptop and all supported competitor baselines not qualified. |
+| S01-AC04 | P | evidence/sprint-05.md; qualify_sustained.py | Short actual pressure smoke, raw repeats; sustained >=600s actual condition not retained. |
+| S01-AC05 | A | QUALIFICATION-MATRIX; sprint-06-tiny-quality.json; sprint-06-dense-quality.json | Quality and incomparable timing tracks explicitly separate; failures retained. |
+| S01-AC06 | A | QUALIFICATION-MATRIX; qualify_model_matrix.py | Manifest command and deterministic summaries; actual repeated raw receipts. |
+| S02-AC01 | X | PORTABILITY; CPU-TOPOLOGY; DESKTOP-OPENCL | Actual CPU host; no independent physical dGPU and UMA classification. |
+| S02-AC02 | P | CPU-TOPOLOGY; CPU-RESOURCE-REFUSAL; IMMUTABLE-PLAN-RECEIPT | CPU calibration/profiles exist; durable raw repeated per-ISA/shape/workers/quant/phase evidence needs consolidated qualification. |
+| S02-AC03 | X | DESKTOP-OPENCL; evidence/sprint-05.md | No actual physical GPU concurrent transfer/kernel timeline and driver identity. |
+| S02-AC04 | P | CPU-RESOURCE-REFUSAL; SAMPLER-PREFLIGHT; evidence/sprint-05.md | CPU pressure/absence/refusal proven; stale sensor/profile and real attached GPU calibration failures need combined runtime witness. |
+| S02-AC05 | P | IMMUTABLE-PLAN-RECEIPT; READ-ONLY-MONITOR; MEMORY-TUNE | Actual immutable plan and measured CPU calibration; full reused raw profile/cost provenance and confidence across backend absent. |
+| S02-AC06 | X | evidence/sprint-05.md; QUALIFICATION-MATRIX | Cloud isolated timing exists; matched setup/idle/hot-path coarse polling on laptop not measured. |
+| S03-AC01 | A | C01-R1/R3/R4/R6; ARCHITECTURE-REGISTRY | Actual selected checkpoint exact tensor descriptors, explicit version/shard scope, scoped split staging. |
+| S03-AC02 | A | C01-R1/R2/R3/R6; GGUF-DEFENSIVE-ADMISSION; FUZZ-QUALIFICATION | Actual malformed refusal, typed bounds, legacy/unqualified formats fail. |
+| S03-AC03 | A | IMMUTABLE-SEALED-MAPPING; C01-R4/R5; evidence/sprint-05.md | Ordinary cooperative read-only mapped exact packed ranges and bounded sparse reader; malicious active truncation of large mapping unqualified but not this AC's ordinary contract. |
+| S03-AC04 | A | C03-R6; IMMUTABLE-PLAN-RECEIPT; CHECKPOINTS | Exact hash/provenance and stale checkpoint/alias model invalidation demonstrated. |
+| S03-AC05 | P | C01-R5; IMMUTABLE-SEALED-MAPPING; evidence/sprint-06-cancel.json | Actual cancellation/source replacement/lease mechanics; hostile/default active truncation and combined map-failure/unload pressure recovery not fully qualified. |
+| S03-AC06 | A | evidence/sprint-05.md; PORTABILITY; C01-R6 | Actual CPU parse/hash measurements and independent tensor identity qualified; no laptop claim. |
+| S04-AC01 | A | C03-R1/R6; MOE-RESIDENT-WITNESS; QWEN2-PINNED-WITNESS | Exact selected architecture roles and full pinned CPU runs; unknown architectures refused. |
+| S04-AC02 | A | evidence/sprint-05.md; SPECIAL-TOKEN-POLICY; sprint-36-special-tokens.json | 127 reference Unicode/template comparisons plus current pinned token policy witness. |
+| S04-AC03 | Q | DENSE-REFERENCE-DIAGNOSTIC; sprint-36-dense-reference.json; sprint-13-moe-five-pair.json | Full MoE exact frozen tokens and independent selected layer; dense fast LP/greedy divergence; whole-model intermediate/logit contract not universally proven. |
+| S04-AC04 | A | sprint-06-tiny-quality.json; sprint-13-moe-five-pair.json; QWEN2-PINNED-WITNESS | Actual full selected CPU generation with scoped explicit arithmetic and terminal limits; no speculation implied. |
+| S04-AC05 | A | CHECKPOINTS; CONTEXT-RANGE-CERTIFICATION; sprint-06-cancel.json | Actual CPU committed-state cancellation and mismatch/restart tests. |
+| S04-AC06 | Q | sprint-36-dense-reference.json; sprint-17-moe-simd-five-pair.json; QUALIFICATION-MATRIX | Explicit qualified modes pass narrow comparisons; default/fast dense divergent and held task-quality gate. |
+| S05-AC01 | P | RESOURCE-ESTIMATE; sprint-35-cpu-resource.json; MOE-RESIDENT-WITNESS | Actual CPU accounting and pinned range; physical shared pool/pin bounds not established on dGPU/UMA. |
+| S05-AC02 | A | CPU-RESOURCE-REFUSAL; sprint-36-cpu-resource.json | Actual native mapped model/context admission, bounded memory and pressure refusal before allocation. |
+| S05-AC03 | X | DESKTOP-OPENCL; evidence/sprint-05.md | No actual physical GPU fence/generation lifetime proof. |
+| S05-AC04 | X | DESKTOP-OPENCL; CPU-RESOURCE-REFUSAL | CPU failure/cleanup proven; physical GPU device loss/migration and reservations unknown. |
+| S05-AC05 | A | CPU-RESOURCE-REFUSAL; CHECKPOINTS; evidence/sprint-05.md | Actual CPU pressure refusal and state-preserving recovery; no omitted expert/context claim. |
+| S05-AC06 | X | sprint-36-cpu-resource.json; QUALIFICATION-MATRIX | Cloud byte ledger measured; actual target laptop memory/GPU high-water and overhead absent. |
+| S06-AC01 | A | C02-R1/R2/R4; Q8-SIMD-WITNESS | Required selected CPU packed shape kernels available; unsupported modes reject. Not every expansion architecture. |
+| S06-AC02 | A | C02-R2/R4; MIXED-QUANTIZATION; LOWBIT-SCOPED-GRAPH | Independent full row and logits oracles, exact packed/finite values, malformed/role rejections. |
+| S06-AC03 | Q | sprint-36-dense-reference.json; QUALIFICATION-MATRIX | S04 held quality; optimized CPU cannot inherit narrow exact token acceptance for broad logit/task contract. |
+| S06-AC04 | A | CPU-RESOURCE-REFUSAL; sprint-06-cancel.json; sprint-36-cpu-resource.json | Cooperative actual worker/scratch refusal and repeated clean CPU restart. |
+| S06-AC05 | P | Q8-SIMD-WITNESS; PREFILL-OPT-WITNESS; CPU-TOPOLOGY | Actual paired shape/whole-model narrow ablations; complete repeatable selected ISA/thread/fusion matrix and whole-token impacts incomplete. |
+| S06-AC06 | A | QUALIFICATION-MATRIX; FEATURE-SCHEMA; CLI-CONTRACT | Selectable CPU baseline, explicit arithmetic; cloud/laptop labeled. |
+| S07-AC01 | X | DESKTOP-OPENCL; PORTABILITY | Actual laptop GPU/backend not available; loader/IR is not a GPU run. |
+| S07-AC02 | X | DESKTOP-OPENCL | No real-device allocations/fences/failure/cache reuse witness. |
+| S07-AC03 | X | DESKTOP-OPENCL; Q8-SIMD-WITNESS | No physical GPU format-aware reference outputs or full graph. |
+| S07-AC04 | X | DESKTOP-OPENCL; Actual CPU trace in evidence/sprint-05.md | Source resident/streamed paths and CPU refusal exist, no actual GPU residence/transfer timeline. |
+| S07-AC05 | X | DESKTOP-OPENCL; CPU-RESOURCE-REFUSAL | No device-loss/cancel/fallback qualification on actual accelerator. |
+| S07-AC06 | X | DESKTOP-OPENCL; QUALIFICATION-MATRIX | No real transfer/shape profiles or whole-token GPU ablation. |
+| S08-AC01 | A | C03-R1/R6; ARCHITECTURE-REGISTRY; sprint-36-dense-reference.json | CPU graph validates roles/edges and scoped correct reference outputs. |
+| S08-AC02 | A | CPU-RESOURCE-REFUSAL; IMMUTABLE-SEALED-MAPPING; TYPED-PAGED-KV | Actual bounded CPU state scratch/lease proof; physical GPU ownership separate S08-AC03. |
+| S08-AC03 | X | DESKTOP-OPENCL | No real qualified GPU fence and numerical gate. |
+| S08-AC04 | P | CHECKPOINTS; CPU-RESOURCE-REFUSAL; sprint-06-cancel.json | CPU transaction/retry/recovery proven; integrated GPU fallback/device failure not verified. |
+| S08-AC05 | P | PREFILL-OPT-WITNESS; NEGATIVE-RESULTS | Optional capture absent/refused; measured cloud fused/prefill evidence, repeatable whole-token fusion benefit/disable decision not complete for enabled methods. |
+| S08-AC06 | P | sprint-23 redacted trace in SPRINT-17; NATIVE-BENCHMARK | Actual redacted CPU trace and timings; bounded profiling overhead/critical path reconstruction full evidence pending. |
+| S09-AC01 | X | DESKTOP-OPENCL; QUALIFICATION-MATRIX | CPU path exists, actual physical GPU/offload template qualification absent. |
+| S09-AC02 | A | MOE-RESIDENT-WITNESS; evidence/sprint-05.md; sprint-13-moe-five-pair.json | Selected actual sublayer all 2048 outputs plus actual full CPU model and mixed route fixture; no GPU numeric qualification implied. |
+| S09-AC03 | X | DESKTOP-OPENCL; QUALIFICATION-MATRIX | No actual laptop concurrent CPU/GPU contention timeline. |
+| S09-AC04 | X | DESKTOP-OPENCL; CHECKPOINTS | CPU safe failures exist; real physical device/transfer failure cannot be inferred. |
+| S09-AC05 | P | QUALIFICATION-MATRIX; NAMED-PROFILES | Static/serial explicit source/flags; matched short/long measurements absent. |
+| S10-AC01 | A | IMMUTABLE-PLAN-RECEIPT; SAMPLER-PREFLIGHT; CPU-RESOURCE-REFUSAL | Finite candidate constraints and actual unknown/over-budget refusal; route preserved. |
+| S10-AC02 | X | DESKTOP-OPENCL; evidence/sprint-06-overlap-dense.txt | Host overlap witness only; actual concurrent GPU interference cost prediction/observed gate absent. |
+| S10-AC03 | P | IMMUTABLE-PLAN-RECEIPT; READ-ONLY-MONITOR; evidence/sprint-05.md | Actual CPU candidate decisions and bounds; per-layer calibrated cost provenance and measured hot-path overhead incomplete. |
+| S10-AC04 | X | CPU-RESOURCE-REFUSAL; DESKTOP-OPENCL | CPU pressure/profile refusal exists; actual device failure preserves transactional state not verified. |
+| S10-AC05 | X | QUALIFICATION-MATRIX | Required actual laptop adaptive vs strongest qualified static matched ablations absent. |
+| S11-AC01 | A | MOE-RESIDENT-WITNESS; C03-R6; evidence/sprint-05.md | Actual selected ranges/full CPU MoE, exact route/cache cold/hot contract; real GPU cache separate. |
+| S11-AC02 | P | MOE-RESIDENT-WITNESS; CPU-RESOURCE-REFUSAL | CPU lease/cache accounting tests, actual in-flight physical device eviction/fence lifecycle not covered. |
+| S11-AC03 | A | CPU-RESOURCE-REFUSAL; evidence/sprint-05.md | Synthetic pressure specifically permitted; bounded refusal and ordinary CPU memory guard. |
+| S11-AC04 | P | replay_cli.blood; QUALIFICATION-MATRIX | Capacity-matched replay implementation; independently retained calibration/evaluation provenance and all baseline trace receipts needed. |
+| S11-AC05 | X | QUALIFICATION-MATRIX; MOE-RESIDENT-WITNESS | No actual supported laptop comparison latency/memory/quality. |
+| S11-AC06 | P | MOE-RESIDENT-WITNESS; CHECKPOINTS | Explicit policy/off and CPU failure tests; real failed migration with fence/rollover remains separate. |
+| S12-AC01 | P | evidence/sprint-05.md; MOE-RESIDENT-WITNESS | Actual exact selected CPU work and forecast path; real model on/off numerical whole-route/consumer transfer proof incomplete. |
+| S12-AC02 | P | CPU-RESOURCE-REFUSAL; IMMUTABLE-SEALED-MAPPING | Range/digest and CPU bounds; actual in-flight accelerator generation/fence/duplicate proof outstanding. |
+| S12-AC03 | P | evidence/sprint-05.md; src/transfer.blood | Source precedence and native fixtures; retained runtime saturation/starvation/cancel receipt under real speculative backlog needed. |
+| S12-AC04 | X | DESKTOP-OPENCL; CPU-RESOURCE-REFUSAL | CPU safe failures; real device loss path unqualified. |
+| S12-AC05 | X | evidence/sprint-06-overlap-dense.txt; QUALIFICATION-MATRIX | Warm host cache+foreground overlap actual; cannot infer cold SSD/GPU laptop benefit. |
+| S12-AC06 | P | NEGATIVE-RESULTS; evidence/sprint-06-overlap-dense.txt | Demand-only and host overlap witness; predictor depth/buffer read-ahead physical cold/warm selection not established; leave disabled. |
+| S13-AC01 | A | PREFILL-OPT-WITNESS; sprint-17-prefill-frozen.json; sprint-17-prefill-state.json | Actual frozen native prefill/serial state and output parity with scoped mode. |
+| S13-AC02 | A | evidence/sprint-05.md; MOE-RESIDENT-WITNESS | Explicit exact route grouping/scatter fixtures and native selected output; whole GPU grouped optional. |
+| S13-AC03 | A | PREFILL-OPT-WITNESS; CPU-RESOURCE-REFUSAL | Actual bounded chunks, measured crossover and safe pressure/refusal no truncation. |
+| S13-AC04 | A | CHECKPOINTS; CONTEXT-RANGE-CERTIFICATION; sprint-36-context-range.json | Actual prefix state and mismatch/restart exact native graph. |
+| S13-AC05 | P | sprint-06-cancel.json; CHECKPOINTS | CPU cancellation zero partial prompt output proven; real device failure case absent. |
+| S13-AC06 | X | QUALIFICATION-MATRIX; PREFILL-OPT-WITNESS | Cloud prefill data not laptop held-out paired crossover. |
+| S14-AC01 | Q | CONTEXT-RANGE-CERTIFICATION; sprint-36-dense-reference.json | Native exact state and copied prefix proof; broad actual reference logits/tolerance still held S04. |
+| S14-AC02 | A | CHECKPOINTS; PRIVATE-CONVERSATION; CONTEXT-RANGE-CERTIFICATION | Actual revision/model/mode/token mismatch, private isolated session/restart. |
+| S14-AC03 | A | TYPED-PAGED-KV; CONTEXT-RANGE-CERTIFICATION; evidence/sprint-05.md | Actual page boundaries, recurrent restore and grouped rejected-tail parity. |
+| S14-AC04 | P | TYPED-PAGED-KV; CPU-RESOURCE-REFUSAL | CPU committed state and pressure; physical device fence generation unqualified. |
+| S14-AC05 | A | CHECKPOINTS; evidence/sprint-05.md | Explicit local optional persistence actual process restart with exact prefix, no truncation. GPU host-tier not enabled. |
+| S14-AC06 | Q | TYPED-PAGED-KV; PRECISION-FIDELITY; NEGATIVE-RESULTS | Actual Q4 trial greedy divergence and Q8 narrow evidence; enabled quantized mode broad quality/performance gate not proved, F32 selectable. |
+| S14-AC07 | X | QUALIFICATION-MATRIX | Actual matched laptop enabled-state acceleration cost/benefit absent. |
+| S15-AC01 | A | evidence/sprint-05.md; src/speculate_cli.blood | Actual greedy accepted/rejected state parity and explicit bounded EOS/limit fixtures. |
+| S15-AC02 | P | NATIVE-STOCHASTIC; REQUIREMENT-TRACE | Native serial stochastic law and both acceptance/rejection actual; model workload broader distribution proof held, unqualified optional grouped/draft/MTP refused. |
+| S15-AC03 | A | CHECKPOINTS; NATIVE-STOCHASTIC; evidence/sprint-05.md | Actual state transaction rollback and restart, explicit stochastic mode boundary. |
+| S15-AC04 | P | src/speculate_cli.blood; CPU-RESOURCE-REFUSAL | CPU bounded depth/refusal; MoE cold expert scattering disables speculative path, actual memory-scattering evaluation missing. |
+| S15-AC05 | X | QUALIFICATION-MATRIX | Actual matched laptop end-to-end valid generation cost absent. |
+| S15-AC06 | A | CLI-CONTRACT; REQUIREMENT-TRACE; NEGATIVE-RESULTS | Explicit off/fixed/adaptive and unsupported draft restrictions; no synthetic or GPU claim. |
+| S16-AC01 | A | READ-ONLY-MONITOR; src/power.blood; evidence/sprint-05.md | Read-only provenance and unknown/stale, no privileged writes. |
+| S16-AC02 | A | src/power.blood; native unit tests; evidence/sprint-05.md | Explicit domain units/wrap/unknown unit criteria tested; no real-energy claim. |
+| S16-AC03 | P | src/thermal.blood; QUALIFICATION-MATRIX | Hysteresis/controller fixture and actual boundary policy; sustained measured real laptop regime lacks evidence. |
+| S16-AC04 | P | CPU-RESOURCE-REFUSAL; src/thermal_cli.blood | CPU state invariants preserved, real GPU active fence across modes not qualified. |
+| S16-AC05 | X | QUALIFICATION-MATRIX; sprint-06-cancel.json | Actual CPU cancellation/pressure; true device idle/resume proof absent. |
+| S16-AC06 | X | QUALIFICATION-MATRIX; qualify_sustained.py | Physical paired sustained laptop thermal/energy experiment unavailable. |
+| S16-AC07 | A | NEGATIVE-RESULTS; QUALIFICATION-MATRIX | Conservative controller no unmeasured energy/thermal claim; no unqualified optimized policy promotion. |
+| S17-AC01 | P | PORTABLE-PACKAGES; C-ABI; PORTABILITY | Compiler pin/native ABI actual, same-binary reproducible packaging; independent compiler/build reproducibility unproved. |
+| S17-AC02 | A | IMMUTABLE-SEALED-MAPPING; CLI-CONTRACT; C01-R5 | Immutable ordinary model policy with explicit hostile default limitation, safe scoped sealed option/early refusals. |
+| S17-AC03 | A | sprint-06-cancel.json; CHECKPOINTS; CPU-RESOURCE-REFUSAL | Actual loading/prefill/decode signal, exact committed IDs, clean restart and explicit CPU release. |
+| S17-AC04 | A | DESKTOP-OPENCL; CPU-RESOURCE-REFUSAL; SUPPORT-MATRIX | Spec allows unsupported fallback clearly reported; actual CPU resource refusal and no unqualified GPU recovery promotion; not device qualification. |
+| S17-AC05 | A | CLI-CONTRACT; THREAT-MODEL; LOCAL-LOGGING | Actual semantic output/exit and privacy; optional acquisition explicit only. |
+| S17-AC06 | A | PORTABLE-PACKAGES; sprint-36-portable-install.json; PORTABILITY | Actual disposable Linux x64 installation and genuine generation, dependencies/checksums; earlier ARM64 package proof. |
+| S17-AC07 | X | QUALIFICATION-MATRIX; PORTABILITY | Actual physical laptop install/force CPU/GPU not done; hosted OS smoke not laptop. |
+| S17-AC08 | P | PORTABLE-PACKAGES; NATIVE-BENCHMARK; sprint-36-portable-install.json | Actual local size/startup/resource and cancel, integrated idle/repeated invocation target laptop profile not retained. |
+| S18-AC01 | A | QUALIFICATION-MATRIX; benchmark_profiles.json; sprint-06-tiny-quality.json | Pinned manifests, artifact/workload identities, actual baseline outputs before tuning. |
+| S18-AC02 | A | sprint-36-portable-install.json; sprint-06-cancel.json; CHECKPOINTS | Actual installed CPU generation and clean recovery; no laptop claim. |
+| S18-AC03 | X | DESKTOP-OPENCL; QUALIFICATION-MATRIX | Physical laptop cooperative GPU full-model gate missing. |
+| S18-AC04 | P | QUALIFICATION-MATRIX; sprint-13-moe-five-pair.json; sprint-17-moe-simd-five-pair.json | Frozen narrow matched IDs and all raw samples, but timing boundaries differ and all competitor comparisons not executed. |
+| S18-AC05 | P | evidence/sprint-05.md; sprint-13-moe-five-pair.json; qualify_sustained.py | Actual five-pair short repeats and pressure smoke; sustained run >=600s plus diverse context absent. |
+| S18-AC06 | P | QUALIFICATION-MATRIX; Q8-SIMD-WITNESS; PREFILL-OPT-WITNESS | Some actual cloud ablations, no integrated full end-to-end backend/planner/speculation/thermal matrix. |
+| S18-AC07 | A | QUALIFICATION-MATRIX; SUPPORT-MATRIX; sprint-36-portable-install.json | Exact build/artifact/hardware evidence and reproduction instructions with missing hardware explicit. |
+| S18-AC08 | P | NEGATIVE-RESULTS; QUALIFICATION-MATRIX | Explicit held quality/non-comparability and no false claims; comparative final recommendation by workload requires matched competitor runs. |
+
+## Highest-leverage native engineering clusters
+
+1. Correct actual dense arithmetic semantics before optimizing: retain default/fast discrepancy (reference 22 vs fast 1278); use existing full aligned log-prob/teacher-forced diagnostic plus pinned upstream to isolate attention, rotary, softmax and quant accumulation independently. Closes shared held quality chain S04/S06/S14 only after broader predeclared numerical gates pass, not a one-off token.
+2. Turn CPU calibration and adaptive planner provenance into one immutable demonstrated record: raw repeated timing/phase/shape/quant/ISA/worker rows, invalidation and overhead; reconstruct consumed costs and fixed/serial short/long ablations. Reuse existing profile registry, plan receipts and native benchmark, avoid new subsystem.
+3. One native recovery/pressure adversity matrix: mapping failure, lease/unload, priority backlog, cancellation, stale generation, exact output/source preservation, controlled fault injection. Distinguish actual CPU/native runtime from simulated or actual device fault. No hostile large mmap guarantee until kernel-enforced path or safe redesign.
+4. Existing exact CPU model lanes can run longer frozen workloads and confirm actual grouped/prefill/speculation/typed KV settings. Record full logits/quality, all failed settings and feature-off decisions; this closes software/evidence gaps but not hardware-required v8 gates.
+5. Reproducible compiler+ABI and packaging: two isolated builds of identical commit/toolchain, record binary/IR and deterministic archive manifests separately; if nonreproducible, locate build ID/debug metadata. Current same-binary archive reproducibility is not independent compiler reproducibility.
+
+## External target requirements
+
+- A supported real laptop dGPU with pinned OpenCL driver/backend plus real iGPU/UMA classification where independently available, host RAM/VRAM/PCIe, exclusive bounded test session. Record driver/device, kernel/fence and complete transfer/timestamp, actual isolated failures and safe recovery, resident/streamed and CPU-only baselines. No cloud CPU or IR substitution.
+- Sustained paired laptop >=600s tests per condition: comparable phase boundaries, exact same artifact/revision/flags/tokenization/quality, cold/warm storage, temperatures and energy where exposed, no privileged controller changes. Include five alternating pairs, context sweep and pressure/restart/failure.
+- Pinned current competitor binaries and executable adapters must use matched process/resident timing boundaries; where alternate libraries cannot match, report incomparable rather than rank.
+- Windows x64 native shared ABI and CPU proof, Linux x64/ARM64 installed CPU proof and macOS ARM64 native smoke are narrower than general OS or laptop support. Windows native static library blocked by compiler v0.0.28; macOS session/packaging and Windows/macOS lifecycle/permission semantics need actual operating-system qualification. Windows ARM64 and macOS x64 are IR only. These OS breadth items largely belong to the separate 180 expansion, not all mandatory frozen v8 criteria.
+- Full original spec hashes audited:
+  - `docs/specs/01-competitive-benchmark-harness.md`: `7f4bb5a89279a08bccacf9040c2d82e7878d65cbe75aea89bdfc779bf7b0194c`
+  - `docs/specs/02-hardware-discovery-calibration.md`: `d1b768607066a61c42353609401d139bd567b0126e030343ce863dcf758db9fe`
+  - `docs/specs/03-gguf-model-loader.md`: `1d54333a96760f734201d4ee8929f83ee83697641c857037ffaea1071e06cd01`
+  - `docs/specs/04-model-architecture-tokenizer.md`: `443a37e13e522e4ed078f4bc797c7c67cc23173222e0f1735050f27231cae10d`
+  - `docs/specs/05-unified-memory-manager.md`: `b39cc82cc8531605be54a2058b927ddf053547c8f870a37b451b3a4470e1c691`
+  - `docs/specs/06-cpu-kernel-engine.md`: `b6f1be6b49ed49ed30fde652bb24eedcae6e9efca1bba89479dc43e3e1790a02`
+  - `docs/specs/07-gpu-kernel-engine.md`: `6b940f45d2fb70139c6b9fb375cdcf4877d8f49bbd70c4f7b1ef7d8db9d80143`
+  - `docs/specs/08-graph-execution-runtime.md`: `deee97177dfaa1e615dfb65e08d1f112e2baac356f73143d624c30db0f9e5d8d`
+  - `docs/specs/09-hybrid-cpu-gpu-execution.md`: `525ff67d284471719d135bdc344a277eee4d963be17e2c6fd65a52a1007e8238`
+  - `docs/specs/10-adaptive-execution-planner.md`: `98a6e419f7e4dbdb54f29c40685f913142ae686c393e33b3460442a819d27f54`
+  - `docs/specs/11-expert-cache-memory-placement.md`: `d9b2b28509427f868f15c872392dc16999e5d1af3c3df480713b5912dba15515`
+  - `docs/specs/12-predictive-data-movement.md`: `f64f3e72d51e47b1b5edfdd961d9836fb17a7b84749862a23b1764b8b36586ad`
+  - `docs/specs/13-prefill-optimization.md`: `ec12131ea0665cc7ec6113766766306b3160723f4bcf1956f11743defb5503ce`
+  - `docs/specs/14-attention-context-management.md`: `b1e378d85cb11c45cc804b905bc6bf018b07a833a61b9fe3d9591981def30ca5`
+  - `docs/specs/15-speculative-decoding.md`: `a0b394247a4ea9b58ff542db3b1b77b4eb42506dbabe5ec038c1ece16d14b339`
+  - `docs/specs/16-thermal-power-optimization.md`: `127305742a3ea4267390a5cea829d937e9be8f4810b8ad6d7253eaa555cda95b`
+  - `docs/specs/17-runtime-reliability-distribution.md`: `e3b50aeb9dd2a60d910b331e79138d0f4d421efe375336e1a4a3d8d5d1ac6ba4`
+  - `docs/specs/18-integrated-performance-qualification.md`: `3186ed35da12dea4384f65af968931954c7353fc61bf33bd919fa98b64f49867`
