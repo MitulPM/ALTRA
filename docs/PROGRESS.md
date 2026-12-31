@@ -1,9 +1,9 @@
-# Current development acceptance (S71)
+# Current development acceptance (S72)
 
-- Expansion: **127/180 accepted (70.6%)**, 38 partial, 15 open; original 83-partial cohort 35 remain. Advanced UI moved open→partial, not accepted.
-- Frozen v8: **61/112 scoped criteria**; 18 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
-- S71: 554 native and 62 independent tests plus package policy checks; actual post-reservation ENOMEM/recovery/lease retirement, exact measured Tiny calibrated graph, paired LFM fusion gate (automatic promotion rejected), actual advanced local UI. S70 hosted whole official GPTQ conversion independently checked494,032,768 values and three raw comparator pairs; actual Nix package lifecycle and native macOS Accelerate output head all28 independent rows passed.
-- Full official AWQ conversion, broader quantized formats, static MoE matched CPU scheduling, agent interoperability and active thermal controls remain unqualified. Real physical laptop GPU/driver/thermal qualification and competitive performance remain external. No release claim.
+- Expansion: **130/180 accepted (72.2%)**, 35 partial, 15 open; 33 of the original 83-partial cohort remain.
+- Frozen v8: **62/112 scoped criteria**; 17 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
+- S72: 558 native and 66 independent checks. Actual budgeted dynamic importance recipe under exact file size, three native external typed architecture graph topologies and worker recovery, verified owner-run advanced CPU resource plans, measured finite calibrated selector at median277ppm of ordinary scalar step. Actual official FP8 bounded projection independently checked1,048,576 values. S71 hosted whole official AWQ conversion independently matched630,167,424 values and three exact raw reference pairs.
+- No proprietary UD recipe generation, general FP8 inference, unrestricted architecture plugin, OS power mutation, active thermal actuation, or real physical laptop GPU/driver/thermal/competitive-performance claim. The named-host OpenCode integration remains held despite a real forwarded native request and diagnosed deadline.
 
 # Historical frozen v8 source-scope reconciliation
 

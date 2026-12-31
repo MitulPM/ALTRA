@@ -223,7 +223,7 @@ pub fn step_trace_scalar(data:[u8],header:altra.gguf.ModelHeader,mut state:State
 }
 priv fn step_body(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64,
     arithmetic:Arithmetic,emit_logits:bool,collect:bool,activation_only:bool,mut trace:Vec<Vec<f32>>,mut graph:altra.graph_trace.Trace)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
-    let plan=CpuRolePlan{costs:[],calls:[],simd_calls:[],elapsed:[]}
+    let plan=CpuRolePlan{costs:[],calls:[],simd_calls:[],elapsed:[],slots:[],lookup_counts:[],selection_ns:[],numeric_audit_ns:[]}
     step_body_calibrated(data,header,mut state,token,arithmetic,emit_logits,collect,activation_only,mut trace,mut graph,mut plan)?
 }
 priv fn step_body_calibrated(data:[u8],header:altra.gguf.ModelHeader,mut state:State,token:u64,
@@ -241,9 +241,9 @@ priv fn step_body_calibrated(data:[u8],header:altra.gguf.ModelHeader,mut state:S
         let prefix = "blk.${layer}"
         stamp=altra.graph_trace.begin(graph)
         let z = norm(data, header, "${prefix}.attn_norm.weight", x)?
-        let q = planned_multiply(data,header,"${prefix}.attn_q.weight",z,288,arithmetic,mut plan)?
-        let k = planned_multiply(data,header,"${prefix}.attn_k.weight",z,288,arithmetic,mut plan)?
-        let v = planned_multiply(data,header,"${prefix}.attn_v.weight",z,288,arithmetic,mut plan)?
+        let q = planned_multiply(data,header,"${prefix}.attn_q.weight",z,288,arithmetic,layer*7+0,mut plan)?
+        let k = planned_multiply(data,header,"${prefix}.attn_k.weight",z,288,arithmetic,layer*7+1,mut plan)?
+        let v = planned_multiply(data,header,"${prefix}.attn_v.weight",z,288,arithmetic,layer*7+2,mut plan)?
         rotate(mut q, pos)?
         rotate(mut k, pos)?
         let offset = layer * capacity * 288 + pos * 288
@@ -254,15 +254,15 @@ priv fn step_body_calibrated(data:[u8],header:altra.gguf.ModelHeader,mut state:S
         altra.graph_trace.finish(mut graph,stamp,pos,layer,1,288*4+3*288*9*34,0,288*8,288*4)
         stamp=altra.graph_trace.begin(graph)
         let a = attention(q, state.keys, state.values, layer, pos)?
-        let ao = planned_multiply(data,header,"${prefix}.attn_output.weight",a,288,arithmetic,mut plan)?
+        let ao = planned_multiply(data,header,"${prefix}.attn_output.weight",a,288,arithmetic,layer*7+3,mut plan)?
         for d in 0..288 { x[d] += ao[d] }
         altra.graph_trace.finish(mut graph,stamp,pos,layer,2,288*9*34,(pos+1)*288*8,0,288*4)
         stamp=altra.graph_trace.begin(graph)
         let zz = norm(data, header, "${prefix}.ffn_norm.weight", x)?
-        let gate = planned_multiply(data,header,"${prefix}.ffn_gate.weight",zz,768,arithmetic,mut plan)?
-        let up = planned_multiply(data,header,"${prefix}.ffn_up.weight",zz,768,arithmetic,mut plan)?
+        let gate = planned_multiply(data,header,"${prefix}.ffn_gate.weight",zz,768,arithmetic,layer*7+4,mut plan)?
+        let up = planned_multiply(data,header,"${prefix}.ffn_up.weight",zz,768,arithmetic,layer*7+5,mut plan)?
         for d in 0..768 { gate[d] = gate[d] / (1.0 + std.f32.exp(-gate[d])) * up[d] }
-        let down = planned_multiply(data,header,"${prefix}.ffn_down.weight",gate,288,arithmetic,mut plan)?
+        let down = planned_multiply(data,header,"${prefix}.ffn_down.weight",gate,288,arithmetic,layer*7+6,mut plan)?
         for d in 0..288 { x[d] += down[d] }
         altra.graph_trace.finish(mut graph,stamp,pos,layer,3,288*4+2*768*9*34+288*24*34,0,0,288*4)
         if collect{trace.push(x.clone())}

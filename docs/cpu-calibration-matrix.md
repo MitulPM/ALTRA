@@ -83,3 +83,28 @@ The duplicate whole-graph scalar and per-operator audit paths add deliberate
 verification cost; neither their total wall time nor selected operator timing
 certifies faster ordinary generation. No GPU, other model family, whole
 hardware matrix or automatic default policy is claimed.
+
+### Bounded selector timing
+
+The validated roles compile into a 42-slot table, keyed by the actual fixed
+six-layer graph and seven matrix roles per layer. Each decode position
+performs exactly one bounded lookup for each role, with no candidate search,
+allocation, or profile reads in the lookup. A missing role uses the
+ordinary scalar baseline; a cost tie or insufficient 5% margin likewise
+selects scalar. Invalid, duplicate, stale, wrong-host or wrong-shape
+profile pins refuse before or at a safe decode boundary, not silent
+extrapolation. The ordinary no-profile graph does not run the selector or
+measurement clocks.
+
+The audited command reports per-layer lookup counts and selector times,
+profile revalidation time, the extra actual SIMD-versus-scalar verification
+time, scalar valid-step duration, planned audited-step duration, and the
+whole state/logit comparison time separately. The two independent graph
+steps alternate order. For each valid position the measured selector
+duration is divided by the actual ordinary scalar step duration, retaining
+the raw pair and integer parts-per-million. The provisional criterion is a
+median strictly below 10,000 ppm (1%). The receipt recommends retaining the
+fixed default if that criterion fails; neither passing it nor the
+operator costs promotes a new default or establishes a production speedup.
+No subtraction for timer overhead, no GPU claim, and no implication of a
+complete multi-backend adaptive search is made.

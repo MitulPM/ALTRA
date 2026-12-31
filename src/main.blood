@@ -49,6 +49,7 @@ Usage:
   altra quantize-iq2-importance <absolute input> <new output> <trusted model SHA> allow-lossy <16|17|22> <matrix> <trusted matrix SHA>
   altra quantize-iq3s-importance <absolute input> <new output> <trusted model SHA> allow-lossy 21 <matrix> <trusted matrix SHA>
   altra quantize-iq4-importance <absolute input> <new output> <trusted model SHA> allow-lossy <20|23> <matrix> <trusted matrix SHA>
+  altra quantize-dynamic-importance <absolute input> <new output> <trusted model SHA> allow-lossy <max GGUF bytes> <matrix> <trusted matrix SHA>
   altra quantize-importance-matrix <absolute input> <new output> <trusted model SHA> allow-lossy <matrix> <trusted matrix SHA>
   altra importance-measure <absolute model> <trusted SHA> <raw calibration IDs...>
   altra quantize-importance <absolute input> <new output> <trusted SHA> allow-lossy <raw calibration IDs...>
@@ -83,6 +84,8 @@ Usage:
   altra extension-catalog-run <catalog> <id> <trusted module SHA> <model> <trusted model SHA> <timeout-ms>
   altra extension-api-run <manifest> <SHA> <request> <SHA> <timeout-ms>
   altra extension-backend-run <manifest> <SHA> <pinned Tiny model> <ram-cap> <steps> <timeout-ms> <IDs...>
+  altra extension-architecture-run <typed graph manifest> <SHA> <pinned Tiny model> <ram-cap> <timeout-ms> <IDs...>
+  altra extension-architecture-worker <manifest> <SHA> <pinned Tiny model> <ram-cap> <IDs...> # internal fixed worker
   altra extension-api-worker <manifest> <SHA> <request> <SHA> # internal worker
   altra extension-adapter-register <absolute manifest> <trusted SHA>
   altra extension-adapter-run <manifest> <trusted SHA> <model> <trusted model SHA> <timeout-ms>
@@ -325,6 +328,9 @@ Usage:
   altra verify-split <first shard.gguf>
   altra inspect-safetensors <model.safetensors>
   altra inspect-hf-import <absolute local bundle directory> <absolute manifest JSON> <expected manifest SHA> <max total bytes>
+  altra fp8-inspect <publisher header prefix> <publisher config>
+  altra fp8-sample <header prefix> <config> <weight range> <scale range> <new partial.gguf>
+  altra fp8-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
   altra awq-inspect <publisher header prefix> <publisher config>
   altra awq-sample <header prefix> <config> <packed range> <scale range> <new partial.gguf>
   altra awq-project <official full safetensors> <publisher SHA> <config> <GGUF role> <new partial.gguf>
@@ -1068,6 +1074,8 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="extension-catalog-run"{return altra.extension_adapter.catalog_run(args[1..args.len()])?}
         if args[0]=="extension-api-run"{return altra.extension_adapter.api_run(args[1..args.len()])?}
         if args[0]=="extension-backend-run"{return altra.extension_adapter.backend_run(args[1..args.len()])?}
+        if args[0]=="extension-architecture-run"{return altra.reference.arch_run(args[1..args.len()])?}
+        if args[0]=="extension-architecture-worker"{return altra.reference.arch_worker(args[1..args.len()])?}
         if args[0]=="extension-api-worker"{return altra.extension_adapter.api_worker(args[1..args.len()])?}
         if args[0]=="extension-adapter-register"{return altra.extension_adapter.register(args[1..args.len()])?}
         if args[0]=="extension-adapter-run"{return altra.extension_adapter.run(args[1..args.len()])?}
@@ -1455,6 +1463,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="quantize-iq2-importance"{return altra.llama_dense_cli.importance_iq2(args[1..args.len()])?}
         if args[0]=="quantize-iq3s-importance"{return altra.llama_dense_cli.importance_iq3s(args[1..args.len()])?}
         if args[0]=="quantize-iq4-importance"{return altra.llama_dense_cli.importance_iq4(args[1..args.len()])?}
+        if args[0]=="quantize-dynamic-importance"{return altra.llama_dense_cli.importance_dynamic(args[1..args.len()])?}
         if args[0]=="quantize-importance-matrix"{return altra.llama_dense_cli.importance_reuse(args[1..args.len()])?}
         if args[0]=="importance-measure"{return altra.llama_dense_cli.importance_measure(args[1..args.len()])?}
         if args[0]=="quantize-importance"{return altra.llama_dense_cli.importance_convert(args[1..args.len()])?}
@@ -1480,6 +1489,9 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
         if args[0]=="llama-model-probe" && args.len()==3{return altra.llama_dense_cli.probe(args[1],std.num.parse_u64(args[2])??0)?}
+        if args[0]=="fp8-inspect"{return altra.hf_import.fp8_inspect(args[1..args.len()])?}
+        if args[0]=="fp8-sample"{return altra.hf_import.fp8_sample(args[1..args.len()])?}
+        if args[0]=="fp8-project"{return altra.hf_import.fp8_project(args[1..args.len()])?}
         if args[0]=="awq-inspect"{return altra.hf_import.awq_inspect(args[1..args.len()])?}
         if args[0]=="awq-sample"{return altra.hf_import.awq_sample(args[1..args.len()])?}
         if args[0]=="awq-project"{return altra.hf_import.awq_project(args[1..args.len()])?}

@@ -302,3 +302,23 @@ pub fn ud_candidate(path:str,expected:str,capacity:u64,steps:u64,raw:[str],audit
     for t in emitted{std.sys.Stdio.write_out("$t\n")?}
     0
 }
+
+
+pub fn importance_dynamic(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=7||args[3]!="allow-lossy"||args[0]==args[1]||args[2]!=altra.openai_subset.official_sha()||!altra.model_catalog.plain_ancestors(args[1]){return 2}
+    match (try std.sys.Fs.lstat(args[1])){.Ok(_)=>return 2,.Err(e)=>{if e.kind!=.NotFound{return 2}}}
+    let budget=std.num.parse_u64(args[4])??0
+    let .Some(m)=altra.importance_store.read(args[5],args[6]) else{return 2}
+    if m.source!=args[2]||m.layers!=6||m.cols!=768{return 2}
+    let .Some(p)=altra.importance_store.profile(m,args[6]) else{return 2}
+    let .Some(x):Option<altra.gguf_merge.DynamicImportanceResult>=try altra.gguf_merge.dynamic_importance(args[0],args[1],args[2],mut p,budget) else{return 2}
+    let r=x.result
+    let out="{\"schema\":1,\"recipe\":\"ALTRA-DYNAMIC-IMATRIX-v1\",\"input_sha256\":${std.json.encode(r.input_sha256)},\"output_sha256\":${std.json.encode(r.sha256)},\"output_bytes\":${r.output_bytes},\"budget_bytes\":${x.budget},\"fixed_bytes\":${x.fixed_bytes},\"importance_sha256\":${std.json.encode(p.sha256)},\"calibration_matrix_sha256\":${std.json.encode(args[6])},\"recipe_sha256\":${std.json.encode(r.recipe_sha256)},\"objective\":${x.objective},\"candidate_codes\":[21,23,14],\"selected_codes\":["
+    for i in 0..x.codes.len(){if i>0{out.push(",")};out.push("${x.codes[i]}")}
+    out.push("],\"candidate_bytes\":[")
+    for i in 0..x.candidate_bytes.len(){if i>0{out.push(",")};out.push("${x.candidate_bytes[i]}")}
+    out.push("],\"candidate_weighted_squared_errors\":[")
+    for i in 0..x.candidate_errors.len(){if i>0{out.push(",")};out.push("${x.candidate_errors[i]}")}
+    out.push("],\"changed_tensors\":${r.changed_tensors},\"preserved_tensors\":${r.preserved_tensors},\"durable\":${r.durable},\"temp_clean\":${r.temp_clean},\"output_verified\":true,\"quality_validated\":false,\"official_ud_recipe\":false}\n")
+    std.sys.Stdio.write_out(out)?;0
+}

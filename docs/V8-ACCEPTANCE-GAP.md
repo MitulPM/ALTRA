@@ -1,17 +1,17 @@
 # Frozen v8 independent acceptance gap audit
 
-Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. S47-final independent matched-serial raw reference evidence advances S04-AC03 and S14-AC01 within the frozen selected CPU architecture scope; the distinct batch32 quality gate remains held. Actual S64 full official MoE prediction on/off matched every committed route and raw F32 state/logit, with verified ready cache consumption, advancing S12-AC01 in admitted native CPU scope. Actual S67 pinned MoE saturation and precedence with mandatory reserve, cancelled and expired speculative work, exact consumer identity and eventual speculative service advances S12-AC03. S69 exact ordinary stochastic-law model tests and explicit unsupported combinations advance S15-AC02 within frozen CPU scope. Actual S69 archived native MoE routes, separate calibration and held-out bounded native capacity replay advance S11-AC04 with independently checked all baselines/oracle. S70 actual Tiny scalar/fast critical path, independent byte/stall reconstruction, cap and paired profiling timings advance S08-AC06. S71 actual post-reservation native ENOMEM, recovery and active lease retirement advances S03-AC05. S71 actual paired LFM fusion/no-fusion resident workload gate and explicit nonpromotion/capture refusal advances S08-AC05. S71 actual six-profile Tiny scalar-checked decoder consumes measured per-role costs and advances S02-AC05. This is not a fresh target-laptop or all-criteria rerun.
+Original independent audit exact committed develop `2bb18e6717b3102f0c365881e50a10296c724c00`; original spec hashes independently matched the trace. Subsequent actual 600-second normal and bounded pressure CPU witness on exact committed S38 `367c645ad0c1fce279d39d66de30fc615b636d96` advances two previously partial documentary criteria. Subsequent S42 independent empty-cache native rebuild matched exact executable bytes and separate native ABI builds, advancing S17-AC01. Actual installed resource cycle advances S17-AC08. S43 actual CPU calibration matrix advances S02-AC02. S47-final independent matched-serial raw reference evidence advances S04-AC03 and S14-AC01 within the frozen selected CPU architecture scope; the distinct batch32 quality gate remains held. Actual S64 full official MoE prediction on/off matched every committed route and raw F32 state/logit, with verified ready cache consumption, advancing S12-AC01 in admitted native CPU scope. Actual S67 pinned MoE saturation and precedence with mandatory reserve, cancelled and expired speculative work, exact consumer identity and eventual speculative service advances S12-AC03. S69 exact ordinary stochastic-law model tests and explicit unsupported combinations advance S15-AC02 within frozen CPU scope. Actual S69 archived native MoE routes, separate calibration and held-out bounded native capacity replay advance S11-AC04 with independently checked all baselines/oracle. S70 actual Tiny scalar/fast critical path, independent byte/stall reconstruction, cap and paired profiling timings advance S08-AC06. S71 actual post-reservation native ENOMEM, recovery and active lease retirement advances S03-AC05. S71 actual paired LFM fusion/no-fusion resident workload gate and explicit nonpromotion/capture refusal advances S08-AC05. S71 actual six-profile Tiny scalar-checked decoder consumes measured per-role costs and advances S02-AC05. S72 exact actual 42-slot per-layer bounded profile selection and measured hot-path overhead advances S10-AC03. This is not a fresh target-laptop or all-criteria rerun.
 
 A = documentary evidence supports the criterion as written within the frozen selected-model scope; P = partial or missing complete proof; X = actual hardware/target witness required (may also involve unfinished source); Q = explicit failed/held quality gate. A is a provisional audit determination, not a rerun on this commit, target laptop certification, or addition to the separate 180 ledger.
 
 | Status | Count |
 |---|---:|
-| A: Documentary qualified scoped criterion | 61 |
-| P: Partial / combined evidence missing | 18 |
+| A: Documentary qualified scoped criterion | 62 |
+| P: Partial / combined evidence missing | 17 |
 | X: External target-hardware qualification required | 30 |
 | Q: Numerical/quality gate held | 3 |
 
-**61/112 documentary scoped criteria, 51 held; no claim that the v8 product is 100% accepted.**
+**62/112 documentary scoped criteria, 50 held; no claim that the v8 product is 100% accepted.**
 
 | Spec | A | P | X | Q |
 |---|---:|---:|---:|---:|
@@ -24,7 +24,7 @@ A = documentary evidence supports the criterion as written within the frozen sel
 | 07 | 0 | 0 | 6 | 0 |
 | 08 | 4 | 1 | 1 | 0 |
 | 09 | 1 | 1 | 3 | 0 |
-| 10 | 1 | 1 | 3 | 0 |
+| 10 | 2 | 0 | 3 | 0 |
 | 11 | 3 | 2 | 1 | 0 |
 | 12 | 2 | 2 | 2 | 0 |
 | 13 | 4 | 1 | 1 | 0 |
@@ -95,7 +95,7 @@ Full frozen wording and source paths are in `v8-gap-matrix.csv`. Original I/G/C 
 | S09-AC05 | P | QUALIFICATION-MATRIX; NAMED-PROFILES | Static/serial explicit source/flags; matched short/long measurements absent. |
 | S10-AC01 | A | IMMUTABLE-PLAN-RECEIPT; SAMPLER-PREFLIGHT; CPU-RESOURCE-REFUSAL | Finite candidate constraints and actual unknown/over-budget refusal; route preserved. |
 | S10-AC02 | X | DESKTOP-OPENCL; evidence/sprint-06-overlap-dense.txt | Host overlap witness only; actual concurrent GPU interference cost prediction/observed gate absent. |
-| S10-AC03 | P | IMMUTABLE-PLAN-RECEIPT; READ-ONLY-MONITOR; evidence/sprint-05.md | Actual CPU candidate decisions and bounds; per-layer calibrated cost provenance and measured hot-path overhead incomplete. |
+| S10-AC03 | A | docs/evidence/calibrated-selector-s72-local.json; docs/cpu-calibration-matrix.md | Actual finite precompiled42-slot native Tiny decoder, deterministic tie-to-scalar tests, current-hour/affinity/shape/identity refusals, 18 actual valid steps/756 role lookups and 90 SIMD calls, independent exact scalar IDs and quality/state. Median selector4.1605us versus scalar step14.324225ms, observed277ppm <1% target; audited graph, revalidation, numeric and full-quality comparison separately timed. Scoped CPU selector only; no general adaptive device or speed/default claim. |
 | S10-AC04 | X | CPU-RESOURCE-REFUSAL; DESKTOP-OPENCL | CPU pressure/profile refusal exists; actual device failure preserves transactional state not verified. |
 | S10-AC05 | X | QUALIFICATION-MATRIX | Required actual laptop adaptive vs strongest qualified static matched ablations absent. |
 | S11-AC01 | A | MOE-RESIDENT-WITNESS; C03-R6; evidence/sprint-05.md | Actual selected ranges/full CPU MoE, exact route/cache cold/hot contract; real GPU cache separate. |

@@ -318,3 +318,13 @@ pub fn graph_cost(path:str,pin:str,model:str,hardware:str,binary:str,isa:str,now
     .Some(GraphCost{role:k.tensor.clone(),width:k.width,rows:k.rows,use_simd:simd,provenance:provenance,stamp:k.stamp.clone()})
 }
 pub fn graph_cost_current(cost:GraphCost,now:str)->bool{current_hour(cost.stamp,now)}
+
+ test "graph cost ties conservatively prefer reference"{
+    let h="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let k=Key{model_sha:h.clone(),binary_sha:h.clone(),host_sha:h.clone(),isa:"avx2",tensor:"blk.0.attn_q.weight",width:288,rows:288,quant:8,workers:1,phase:"decode-matvec",mode:"simd",stamp:"2026-01-01T00:00:00Z"}
+    let r=Receipt{key:k,reference:[100,100,100,100,100],candidate:[100,100,100,100,100],numeric_match:true}
+    assert selected(r)=="scalar"
+    let k2=Key{model_sha:h.clone(),binary_sha:h.clone(),host_sha:h.clone(),isa:"avx2",tensor:"blk.0.attn_q.weight",width:288,rows:288,quant:8,workers:1,phase:"decode-matvec",mode:"simd",stamp:"2026-01-01T00:00:00Z"}
+    let edge=Receipt{key:k2,reference:[100,100,100,100,100],candidate:[90,91,92,93,95],numeric_match:true}
+    assert selected(edge)=="scalar"
+}

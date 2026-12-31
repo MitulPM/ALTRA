@@ -41,7 +41,7 @@ def run(binary,tiny,qwen,browser):
                 script=re.search(rb"<script>(.*?)</script>",html,re.S)[1]
                 assert "sha256-"+base64.b64encode(hashlib.sha256(script).digest()).decode() in h["Content-Security-Policy"]
                 assert h["X-Frame-Options"]=="DENY" and b"story.gguf" not in html and TINY_SHA.encode() not in html and QWEN_SHA.encode() not in html
-                for route in ("/ui/fit","/ui/presets","/ui/logs","/ui/preset-plans","/ui/advanced",B+"status"):
+                for route in ("/ui/fit","/ui/presets","/ui/logs","/ui/preset-plans","/ui/advanced","/ui/resource-plans",B+"status"):
                     req(route,auth=False,status=401);req(route,origin="https://evil.invalid",status=403)
                 req("/ui",auth=False,host="evil.invalid",status=400)
                 j(B+"select",{"alias":"story","sha256":QWEN_SHA},status=400,origin=base)
@@ -104,6 +104,42 @@ def run(binary,tiny,qwen,browser):
                 assert payload["key"]["model_sha256"]==TINY_SHA and payload["key"]["binary_sha256"]==sha(binary) and payload["repeats"]==5
                 assert all(x>0 for x in payload["reference_ns"]+payload["candidate_ns"])
                 assert sha(sample)==TINY_SHA and j(B+"status")==before_plan
+
+                resources_raw,_=req("/ui/resource-plans");assert str(d).encode() not in resources_raw and str(qwen).encode() not in resources_raw
+                modes=json.loads(resources_raw)
+                assert modes["schema"]==1 and modes["scope"]=="standalone-owner-local-resource-policy" and modes["server_unchanged"] is True and modes["execution_started"] is False and modes["power_policy"]=="inherit-only"
+                assert len(modes["plans"])==1
+                mode=modes["plans"][0];assert mode["alias"]=="story" and mode["sha256"]==TINY_SHA and mode["background_nice_increase"]==5
+                prefix=["--model","./local-model.gguf","--sha256",TINY_SHA,"--context","128","--max-tokens","3","--threads","1","--mode","scalar"]
+                inherit=["altra","generate",*prefix,"--power-profile","inherit","--thermal-limit","0","--ids","1"]
+                assert shlex.split(mode["inherit"])==inherit
+                inherited=subprocess.run([str(binary),*inherit[1:]],cwd=d,capture_output=True,timeout=30)
+                assert inherited.returncode==0 and list(map(int,inherited.stdout.split()))==[9038,2501,263]
+                opt=json.loads(next(x.removeprefix("ALTRA optimization-state ") for x in inherited.stderr.decode().splitlines() if x.startswith("ALTRA optimization-state ")))
+                assert opt["power_profile"]=="inherit" and opt["thermal_limit_millideg_c"]==0 and opt["fallback"] is False
+                owner_nice=os.getpriority(os.PRIO_PROCESS,0)
+                bg=["altra","cpu-policy-run","inherit","1","inherit","nice+5","cpu","cpu",*prefix,"--ids","1"]
+                assert shlex.split(mode["background"])==bg
+                background=subprocess.run([str(binary),*bg[1:]],cwd=d,capture_output=True,timeout=30)
+                assert background.returncode==0 and list(map(int,background.stdout.split()))==[9038,2501,263]
+                lines=background.stderr.decode().splitlines()
+                applied=json.loads(next(x.removeprefix("ALTRA cpu-priority-applied ") for x in lines if x.startswith("ALTRA cpu-priority-applied ")))
+                done=json.loads(next(x.removeprefix("ALTRA cpu-priority-complete ") for x in lines if x.startswith("ALTRA cpu-priority-complete ")))
+                assert applied["before_nice"]==owner_nice and applied["effective_nice"]==owner_nice+5 and applied["getpriority_and_proc_verified"] is True and applied["host_settings_changed"] is False and applied["other_threads_or_processes_changed"] is False and done["effective_nice"]==owner_nice+5 and done["verified_after_generation"] is True and done["expires_with_cli_process"] is True
+                assert os.getpriority(os.PRIO_PROCESS,0)==owner_nice
+                assert [x["limit_millideg_c"] for x in mode["thermal"]]==[60000,70000,80000]
+                held_thermal=[x for x in mode["thermal"] if not x["admitted_at_observation"]]
+                for t in mode["thermal"]:
+                    expect_cmd=["altra","generate",*prefix,"--power-profile","inherit","--thermal-limit",str(t["limit_millideg_c"]),"--ids","1"]
+                    if t["admitted_at_observation"]:assert shlex.split(t["command_template"])==expect_cmd
+                    else:assert t["command_template"] is None
+                if resources["max_observed_zone_mC"] is None:assert len(held_thermal)==3
+                if held_thermal:
+                    # Real local native guard: the same declined ceiling, not a fake sensor.
+                    positive=inherit.copy();positive[positive.index("--thermal-limit")+1]=str(held_thermal[0]["limit_millideg_c"])
+                    refused=subprocess.run([str(binary),*positive[1:]],cwd=d,capture_output=True,timeout=30)
+                    assert refused.returncode==2 and not refused.stdout and b"thermal-limit-unobserved-or-exceeded" in refused.stderr
+                assert sha(sample)==TINY_SHA and j(B+"status")==before_plan
                 sample.unlink()
 
                 from playwright.sync_api import sync_playwright,expect
@@ -142,11 +178,26 @@ def run(binary,tiny,qwen,browser):
                         page.get_by_role("button",name="Show calibration plan").click()
                         expect(page.locator("#advanced-command")).to_have_text(ap["story"]["calibration"])
                         expect(page.locator("#copy-advanced")).to_be_enabled()
+                        page.get_by_role("button",name="Prepare resource policies").click()
+                        expect(page.locator("#resource-result")).to_be_visible()
+                        page.get_by_label("Resource policy").select_option("background")
+                        expect(page.locator("#resource-command")).to_have_text(mode["background"])
+                        expect(page.locator("#resource-effect")).to_contain_text("new CLI calling thread only")
+                        expect(page.locator("#resource-copy")).to_be_enabled()
+                        if held_thermal:
+                            page.get_by_label("Resource policy").select_option(str(held_thermal[0]["limit_millideg_c"]))
+                            expect(page.locator("#resource-command")).to_be_hidden()
+                            expect(page.locator("#resource-effect")).to_contain_text("No command prepared")
+                            expect(page.locator("#resource-copy")).to_be_disabled()
+                        assert j(B+"status")["status"]=="unselected"
+
                         page.get_by_label("Model to load").select_option("assistant")
                         expect(page.locator("#advanced-result")).to_be_hidden()
                         page.get_by_role("button",name="Inspect runtime").click()
                         expect(page.locator("#advanced-model")).to_contain_text("Calibration unavailable")
                         expect(page.get_by_role("button",name="Show calibration plan")).to_be_disabled()
+                        page.get_by_role("button",name="Prepare resource policies").click();expect(page.locator("#notice")).to_have_text("No qualified resource policy for this model")
+                        expect(page.locator("#resource-result")).to_be_hidden()
                         assert j(B+"status")["status"]=="unselected"
 
                         def choose(alias,expected):
@@ -178,6 +229,7 @@ def run(binary,tiny,qwen,browser):
                         expect(page.locator("#notice")).to_have_text("Selection refused (HTTP 503)",timeout=60000)
                         assert j(B+"status")["selected_alias"]=="assistant"
                         req("/ui/preset-plans",status=503)
+                        req("/ui/resource-plans",status=503)
                         held={x["alias"]:x for x in j("/ui/advanced")["plans"]};assert held["story"]["benchmark"] is None and held["story"]["calibration"] is None and held["assistant"]["benchmark"] is not None
                         expect(page.locator("#alias")).to_have_text("assistant")
                         shutil.copyfile(tiny,replacement);os.replace(replacement,source)
@@ -195,7 +247,7 @@ def run(binary,tiny,qwen,browser):
                 j(B+"stop",{});assert child.wait(timeout=10)==0
                 assert before=={str(x.relative_to(cat)):sha(x) for x in cat.rglob("*") if x.is_file()}
                 assert sha(tiny)==TINY_SHA and sha(qwen)==QWEN_SHA
-                return {"schema":1,"status":"passed","binary_sha256":sha(binary),"actual_sandboxed_chromium":True,"actual_browser_switch_tiny_qwen_tiny":True,"actual_native_selected_generations":[[9038,2501,263],[271,40,1079]],"actual_inactive_stale_source_refusal_preserved_resident":True,"actual_unload_and_reselect_recovery":True,"exact_csp_and_bearer_origin":True,"fixed_presets_and_redacted_native_logs":True,"standalone_preset_plan_actual_cli":[9038,2501,263],"standalone_preset_context_requested":64,"advanced_actual_runtime_observation":True,"advanced_native_benchmark_samples":2,"advanced_native_calibration_pairs":5,"advanced_no_server_mutation":True,"server_unchanged_by_preset_plan":True,"no_secret_storage_or_off_origin":True,"catalog_unchanged":True,"no_physical_gpu_claim":True}
+                return {"schema":1,"status":"passed","binary_sha256":sha(binary),"actual_sandboxed_chromium":True,"actual_browser_switch_tiny_qwen_tiny":True,"actual_native_selected_generations":[[9038,2501,263],[271,40,1079]],"actual_inactive_stale_source_refusal_preserved_resident":True,"actual_unload_and_reselect_recovery":True,"exact_csp_and_bearer_origin":True,"fixed_presets_and_redacted_native_logs":True,"standalone_preset_plan_actual_cli":[9038,2501,263],"standalone_preset_context_requested":64,"advanced_actual_runtime_observation":True,"advanced_native_benchmark_samples":2,"advanced_native_calibration_pairs":5,"advanced_no_server_mutation":True,"resource_native_inherited_and_background_exact":True,"resource_background_nice_increase":5,"resource_thermal_native_refusal_observed":bool(held_thermal),"resource_os_power_unchanged":True,"server_unchanged_by_preset_plan":True,"no_secret_storage_or_off_origin":True,"catalog_unchanged":True,"no_physical_gpu_claim":True}
             finally:
                 if child.poll() is None:child.terminate();child.wait(timeout=5)
 if __name__=="__main__":

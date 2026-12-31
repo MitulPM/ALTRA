@@ -28,7 +28,7 @@ def verify(binary,model):
         assert any(p["payload"]["selected"]=="simd" for p in profiles),"No SIMD profile passed conservative measured selection; no affirmative candidate closure."
         def cmd(pins,ids):return ("tiny-calibrated-run",model,SHA,4,len(pins)//2,*pins,"--ids",*ids)
         cases=[]
-        for ids in ([1],[1,9038,2501]):
+        for ids in ([1],[1,9038,2501],[1,9038,2501],[1],[1],[1,9038,2501]):
             r=json.loads(call(*cmd(pins,ids)))
             baseline=list(map(int,call("generate","--model",model,"--sha256",SHA,"--mode","scalar","--context",128,"--max-tokens",4,"--ids",*ids).split()))
             assert r["binary_sha256"]==bd and r["model_sha256"]==SHA and r["output_ids"]==baseline
@@ -48,6 +48,20 @@ def verify(binary,model):
             for v in r["position_checks"]:
                 assert all(0<=v[k]<=.002 for k in ("max_abs_logits_error","max_abs_keys_error","max_abs_values_error"))
                 assert len(v["scalar_logits_sha256"])==len(v["planned_logits_sha256"])==64
+                assert v["actual_layer_lookups"]==[7]*6
+                assert len(v["selection_ns_by_layer"])==len(v["numeric_audit_ns_by_layer"])==6
+                assert all(type(x) is int and x>=0 for x in v["selection_ns_by_layer"]+v["numeric_audit_ns_by_layer"])
+                assert sum(v["selection_ns_by_layer"])==v["selector_ns"]>0
+                assert v["scalar_valid_step_ns"]>0 and v["planned_audited_step_ns"]>0
+                assert sum(v["numeric_audit_ns_by_layer"])>0 and v["profile_revalidation_ns"]>0 and v["whole_quality_compare_ns"]>0
+                assert v["selector_ppm_of_scalar_step"]==v["selector_ns"]*1000000//v["scalar_valid_step_ns"]
+                assert v["selector_ns"]+sum(v["numeric_audit_ns_by_layer"])<=v["planned_audited_step_ns"]
+            assert [v["ordering"] for v in r["position_checks"]]==["scalar-first","planned-first","scalar-first"]
+            ratios=[v["selector_ppm_of_scalar_step"] for v in r["position_checks"]]
+            assert r["selector_median_ppm"]==int(statistics.median(ratios))
+            assert r["selector_target_ppm_exclusive"]==10000 and r["selector_within_target"]==(r["selector_median_ppm"]<10000)
+            assert r["max_role_lookups_per_layer"]==7
+            assert r["selector_candidate"]==("bounded-lookup-qualified-local-audit" if r["selector_within_target"] else "reject-dynamic-selector-retain-fixed-default")
             cases.append(r)
         wrong=list(pins);wrong[1]="0"*64;call(*cmd(wrong,[1]),refuse=True)
         call(*cmd(pins+[pins[0],pins[1]],[1]),refuse=True)
@@ -61,8 +75,18 @@ def verify(binary,model):
         if len(os.sched_getaffinity(0))>1:call(*cmd(pins,[1]),refuse=True,affinity=True)
         else:raise AssertionError("Need actual restricted affinity witness")
         assert digest(model)==SHA
+    allsteps=[v for x in cases for v in x["position_checks"]];median=int(statistics.median(v["selector_ppm_of_scalar_step"] for v in allsteps))
     return {"schema":1,"binary_sha256":bd,"model_sha256":SHA,"source_unchanged":True,
             "actual_profile_count":len(roles),"actual_native_samples":10*len(roles),"actual_full_graph_cases":cases,
             "actual_calibrated_simd_calls":sum(x["actual_calibrated_simd_calls"] for x in cases),
-            "refusal_count":5,"physical_gpu_claimed":False,"scope":"Tiny full graph, selected complete Q8 decode roles only, per-op scalar tolerance and actual full scalar graph IDs/logits/KV; scalar prefill/head"}
+            "refusal_count":5,"actual_selector_steps":len(allsteps),"actual_role_lookups":sum(sum(v["actual_layer_lookups"]) for v in allsteps),
+            "actual_selector_p50_ns":statistics.median(v["selector_ns"] for v in allsteps),
+            "actual_scalar_step_p50_ns":statistics.median(v["scalar_valid_step_ns"] for v in allsteps),
+            "actual_planned_audited_step_p50_ns":statistics.median(v["planned_audited_step_ns"] for v in allsteps),
+            "actual_revalidation_p50_ns":statistics.median(v["profile_revalidation_ns"] for v in allsteps),
+            "actual_numeric_audit_p50_ns":statistics.median(sum(v["numeric_audit_ns_by_layer"]) for v in allsteps),
+            "actual_full_quality_compare_p50_ns":statistics.median(v["whole_quality_compare_ns"] for v in allsteps),
+            "selector_median_ppm":median,"selector_target_ppm_exclusive":10000,"selector_within_target":median<10000,
+            "selector_candidate":"bounded-lookup-qualified-local-audit" if median<10000 else "reject-dynamic-selector-retain-fixed-default",
+            "default_changed":False,"physical_gpu_claimed":False,"scope":"Tiny full graph, selected complete Q8 decode roles only, per-op scalar tolerance and actual full scalar graph IDs/logits/KV; scalar prefill/head"}
 if __name__=="__main__":print(json.dumps(verify(*map(Path,sys.argv[1:])),indent=2))

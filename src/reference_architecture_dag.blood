@@ -1,0 +1,129 @@
+namespace altra.reference
+// Bounded external typed dataflow graph: real new non-autoregressive
+// operator composition over exact pinned Tiny tensor roles. Not a trained
+// alternate model or a general architecture/decoder plugin.
+priv const ARCH_MAGIC:str="ALTRA_ARCH_GRAPH_V1:tiny-token-head"
+priv const ARCH_WORK:u64=16*1024*1024
+priv const ARCH_CAPTURE:u64=524288
+@derive(Copy,Eq) priv enum ArchShape{Batch,Vector,Logits}
+priv struct ArchNode{name:str,op:str,a:u64,b:u64,shape:ArchShape}
+priv struct ArchGraph{ns:str,id:str,build:str,nodes:Vec<ArchNode>}
+priv fn arch_label(s:str)->bool{if s.len()==0||s.len()>32||s=="ids"{return false};let b=std.bytes.of_str(s);if b[0]<97||b[0]>122{return false};for c in b{if !((c>=97&&c<=122)||(c>=48&&c<=57)||c==95){return false}};true}
+priv fn arch_find(nodes:[ArchNode],name:str)->Option<u64>{for i in 0..nodes.len(){if nodes[i].name==name{return .Some(i)}};.None}
+priv fn arch_shape(s:ArchShape)->str{match s{.Batch=>"batch-f32x288",.Vector=>"vector-f32x288",.Logits=>"logits-f32x32000"}}
+priv fn arch_count(s:ArchShape,n:u64)->u64{match s{.Batch=>n*288,.Vector=>288,.Logits=>32000}}
+priv fn arch_parse(s:str)->Option<ArchGraph>{
+    let lines=s.split("\n");if lines.len()<12||lines.len()>16||lines[0]!=ARCH_MAGIC||!lines[1].starts_with("namespace=")||!lines[2].starts_with("id=")||!lines[3].starts_with("build_sha256=")||lines[4]!="model_sha256=${altra.openai_subset.official_sha()}"||lines[5]!="input=raw-ids-1..8-v1"||!lines[lines.len()-2].starts_with("output=")||lines[lines.len()-1]!=""{return .None}
+    let ns=lines[1][10..lines[1].len()].clone();let id=lines[2][3..lines[2].len()].clone();let build=lines[3][13..lines[3].len()].clone()
+    if !arch_label(ns)||!arch_label(id)||!altra.local_artifact.valid_sha(build){return .None}
+    let nodes=Vec.new<ArchNode>();let lookups:u64=0;let linears:u64=0
+    for i in 6..lines.len()-2{
+        if !lines[i].starts_with("node="){return .None};let line=lines[i][5..lines[i].len()].clone();let p=line.split(":")
+        if p.len()<3||p.len()>4||!arch_label(p[0])||arch_find(nodes,p[0]).is_some(){return .None}
+        let op=p[1].clone();let a:u64=0;let b:u64=0;let shape:ArchShape=.Batch
+        if op=="lookup"{if p.len()!=3||p[2]!="ids"||lookups!=0{return .None};lookups+=1}
+        else{
+            let .Some(j)=arch_find(nodes,p[2]) else{return .None};a=j
+            if op=="mean"{if p.len()!=3||nodes[a].shape!=.Batch{return .None};shape=.Vector}
+            else if op=="rms"{if p.len()!=3||nodes[a].shape==.Logits{return .None};shape=nodes[a].shape}
+            else if op=="mix"{if p.len()!=4||nodes[a].shape!=.Vector{return .None};let .Some(k)=arch_find(nodes,p[3]) else{return .None};if nodes[k].shape!=.Vector||k==a{return .None};b=k;shape=.Vector}
+            else if op=="linear"{if p.len()!=3||nodes[a].shape!=.Vector||linears!=0{return .None};shape=.Logits;linears+=1}
+            else{return .None}
+        }
+        nodes.push(ArchNode{name:p[0].clone(),op:op,a:a,b:b,shape:shape})
+    }
+    if nodes.len()<4||nodes.len()>8||lookups!=1||linears!=1||nodes[nodes.len()-1].shape!=.Logits||lines[lines.len()-2]!="output=${nodes[nodes.len()-1].name}"{return .None}
+    // Topological references were checked above; require every node to
+    // reach the sole actual output (no hidden dead computations or inputs).
+    let live=Vec.filled<bool>(nodes.len(),false);live[nodes.len()-1]=true;let at=nodes.len()
+    while at>0{at-=1;if live[at]&&nodes[at].op!="lookup"{live[nodes[at].a]=true;if nodes[at].op=="mix"{live[nodes[at].b]=true}}}
+    for v in live{if !v{return .None}}
+    .Some(ArchGraph{ns:ns,id:id,build:build,nodes:nodes})
+}
+priv fn arch_manifest(path:str,sha:str)->Option<ArchGraph> needs {std.sys.Fs}{
+    if !altra.model_catalog.plain_ancestors(path)||!altra.local_artifact.valid_sha(sha){return .None}
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else{return .None};defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    if st.kind!=.File||st.len==0||st.len>4096||st.mode&18!=0||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(raw)=try std.sys.Fs.read_exact_at(fd,0,st.len) else{return .None}
+    if std.enc.hex_str(std.crypto.sha256(raw))!=sha||(try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(path))!=.Ok(st){return .None}
+    let .Ok(s)=try std.bytes.to_str(raw) else{return .None};arch_parse(s)
+}
+priv fn arch_input(args:[str])->Option<Vec<u64>>{if args.len()==0||args.len()>8{return .None};let ids=Vec.new<u64>();for t in args{let id=std.num.parse_u64(t)??32000;if id>=32000{return .None};ids.push(id)};.Some(ids)}
+priv fn arch_input_sha(ids:[u64])->str{let b=std.bytes.Bytes.with_capacity(ids.len()*8);for id in ids{b.push_u64_le(id)};std.enc.hex_str(std.crypto.sha256(b.view_of()))}
+priv fn arch_eval(data:[u8],h:altra.gguf.ModelHeader,n:ArchNode,values:[Vec<f32>],ids:[u64])->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
+    let out=Vec.new<f32>()
+    if n.op=="lookup"{for id in ids{let row=embed(data,h,id)?;for x in row{out.push(x)}}}
+    else if n.op=="mean"{let x=values[n.a];for i in 0..288{let sum:f64=0.0;for j in 0..ids.len(){sum+=x[j*288+i].to_f64()};out.push((sum/ids.len().to_f64()).to_f32())}}
+    else if n.op=="rms"{let x=values[n.a];for at in 0..x.len()/288{let row=norm(data,h,"output_norm.weight",x[at*288..(at+1)*288])?;for v in row{out.push(v)}}}
+    else if n.op=="mix"{let a=values[n.a];let b=values[n.b];for i in 0..288{out.push(((a[i].to_f64()+b[i].to_f64())*0.5).to_f32())}}
+    else if n.op=="linear"{out=multiply(data,h,"output.weight",values[n.a],32000,.F32Scalar)?}
+    else{fail .UnsupportedShape}
+    if out.len()!=arch_count(n.shape,ids.len()){fail .UnsupportedShape};for x in out{if !std.f32.is_finite(x){fail .NonFinite}};out
+}
+priv fn arch_refuse(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Architecture graph extension refused: $reason; no fallback.");2}
+pub fn arch_worker(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,altra.host.MemoryIo} fails {std.sys.IoError,altra.policy.AdmissionError,ReferenceError,altra.cpu.CpuError}{
+    if !std.os.linux()||std.os.host_cpu()!=.X86_64||args.len()<5{return arch_refuse("platform-or-shape")}
+    let .Some(g)=arch_manifest(args[0],args[1]) else{return arch_refuse("manifest")}
+    if altra.calibration_certificate.self_digest()!=.Some(g.build.clone())||!altra.model_catalog.plain_ancestors(args[2]){return arch_refuse("build-or-model-path")}
+    let cap=std.num.parse_u64(args[3])??0;let .Some(ids)=arch_input(args[4..args.len()]) else{return arch_refuse("input")}
+    let .Some(h)=altra.unified.read_header(args[2]) else{return arch_refuse("model-header")}
+    if h.family!=.Tiny||!(try validate_model(h.bytes,h.model)).is_ok(){return arch_refuse("model-role-shape")}
+    let total=h.size+ARCH_WORK+256*1024*1024
+    if cap<total||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return arch_refuse("memory-admission")}
+    let m=altra.session.open(args[2],h.size,ARCH_WORK)?;defer{let _:Option<()>=try altra.session.close(move m)}
+    let .Some(hash)=altra.session.digest(m) else{return arch_refuse("model-digest")};if std.enc.hex_str(hash)!=altra.openai_subset.official_sha(){return arch_refuse("model-digest")}
+    let data=altra.session.view_of(m);let .Ok(header)=altra.gguf.inspect(data) else{return 2};validate_model(data,header)?
+    if tensor(header,"output.weight",288,32000)?.type_code!=8{return arch_refuse("exact-q8-head")}
+    let account=altra.session.accounting(m)?;if account.workspace_reserved!=ARCH_WORK||account.ledger.ready.host+256*1024*1024!=total{return 2}
+    let values=Vec.new<Vec<f32>>();let trace="["
+    for i in 0..g.nodes.len(){
+        if !altra.session.unchanged(m)||std.tasks.scope_cancelled(){return arch_refuse("source-changed-or-cancelled")}
+        let n=g.nodes[i];let v=arch_eval(data,header,n,values,ids)?;let raw=f32_bytes(v)
+        if i>0{trace.push(",")};trace.push("{\"name\":${std.json.encode(n.name)},\"op\":${std.json.encode(n.op)},\"shape\":${std.json.encode(arch_shape(n.shape))},\"count\":${v.len()},\"sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(raw.view_of())))},\"f32le_hex\":${std.json.encode(std.enc.hex_str(raw.view_of()))}}")
+        values.push(v)
+    }
+    trace.push("]");let argmax=greedy(values[values.len()-1])?
+    if !altra.session.unchanged(m)||arch_manifest(args[0],args[1]).is_none()||altra.calibration_certificate.self_digest()!=.Some(g.build.clone()){return arch_refuse("authority-changed")}
+    std.sys.Stdio.write_out("{\"schema\":1,\"architecture_abi\":1,\"namespace\":${std.json.encode(g.ns)},\"graph_id\":${std.json.encode(g.id)},\"manifest_sha256\":${std.json.encode(args[1])},\"build_sha256\":${std.json.encode(g.build)},\"model_sha256\":${std.json.encode(altra.openai_subset.official_sha())},\"input_count\":${ids.len()},\"input_sha256\":${std.json.encode(arch_input_sha(ids))},\"workspace_reserved_bytes\":$ARCH_WORK,\"joint_admitted_bytes\":$total,\"nodes\":$trace,\"logits_argmax\":$argmax,\"autoregressive\":false,\"transformer_layers_executed\":0,\"trained_architecture_claimed\":false,\"fallback\":false}\n")?;0
+}
+priv fn arch_json_str(j:std.json.Value,k:str)->Option<str>{let .Ok(v)=try j.get(k) else{return .None};v.as_str()}
+priv fn arch_json_uint(j:std.json.Value,k:str)->Option<u64>{let .Ok(v)=try j.get(k) else{return .None};v.as_u64()}
+priv fn arch_json_bool(j:std.json.Value,k:str)->Option<bool>{let .Ok(v)=try j.get(k) else{return .None};v.as_bool()}
+priv fn arch_valid_response(raw:[u8],g:ArchGraph,sha:str,ids:[u64],total:u64)->bool{
+    let .Ok(j)=try std.json.Value.parse_bytes(raw) else{return false}
+    if !j.is_object()||j.len()!=17||arch_json_uint(j,"schema")!=.Some(1)||arch_json_uint(j,"architecture_abi")!=.Some(1)||arch_json_str(j,"namespace")!=.Some(g.ns.clone())||arch_json_str(j,"graph_id")!=.Some(g.id.clone())||arch_json_str(j,"manifest_sha256")!=.Some(sha.clone())||arch_json_str(j,"build_sha256")!=.Some(g.build.clone())||arch_json_str(j,"model_sha256")!=.Some(altra.openai_subset.official_sha())||arch_json_uint(j,"input_count")!=.Some(ids.len())||arch_json_str(j,"input_sha256")!=.Some(arch_input_sha(ids))||arch_json_uint(j,"workspace_reserved_bytes")!=.Some(ARCH_WORK)||arch_json_uint(j,"joint_admitted_bytes")!=.Some(total)||arch_json_bool(j,"autoregressive")!=.Some(false)||arch_json_uint(j,"transformer_layers_executed")!=.Some(0)||arch_json_bool(j,"trained_architecture_claimed")!=.Some(false)||arch_json_bool(j,"fallback")!=.Some(false){return false}
+    let .Ok(trace)=try j.get("nodes") else{return false};if !trace.is_array()||trace.len()!=g.nodes.len(){return false}
+    for i in 0..g.nodes.len(){let n=g.nodes[i];let .Ok(row)=try trace.at(i) else{return false};let count=arch_count(n.shape,ids.len())
+        if !row.is_object()||row.len()!=6||arch_json_str(row,"name")!=.Some(n.name.clone())||arch_json_str(row,"op")!=.Some(n.op.clone())||arch_json_str(row,"shape")!=.Some(arch_shape(n.shape))||arch_json_uint(row,"count")!=.Some(count){return false}
+        let .Some(hex)=arch_json_str(row,"f32le_hex") else{return false};if hex.len()!=count*8{return false}
+        let .Ok(bytes)=try std.enc.hex_decode_vec(hex) else{return false};if bytes.len()!=count*4||arch_json_str(row,"sha256")!=.Some(std.enc.hex_str(std.crypto.sha256(bytes))){return false}
+        let v=Vec.new<f32>();for k in 0..count{let a=k*4;let bits=bytes[a].to_u32()|(bytes[a+1].to_u32()<<8)|(bytes[a+2].to_u32()<<16)|(bytes[a+3].to_u32()<<24);let x=std.f32.from_bits(bits);if !std.f32.is_finite(x){return false};v.push(x)}
+        if i+1==g.nodes.len(){let .Ok(best)=try greedy(v) else{return false};if arch_json_uint(j,"logits_argmax")!=.Some(best){return false}}
+    }
+    true
+}
+pub fn arch_run(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    if !std.os.linux()||std.os.host_cpu()!=.X86_64||args.len()<6{return arch_refuse("platform-or-shape")}
+    let .Some(g)=arch_manifest(args[0],args[1]) else{return arch_refuse("manifest")}
+    if altra.calibration_certificate.self_digest()!=.Some(g.build.clone())||!altra.model_catalog.plain_ancestors(args[2]){return arch_refuse("build-or-model-path")}
+    let cap=std.num.parse_u64(args[3])??0;let ms=std.num.parse_u64(args[4])??0;let .Some(ids)=arch_input(args[5..args.len()]) else{return arch_refuse("input")}
+    if ms==0||ms>120000{return arch_refuse("deadline")}
+    let .Some(f)=altra.local_artifact.fingerprint(args[2]) else{return arch_refuse("model")}
+    if f.sha256!=altra.openai_subset.official_sha()||f.bytes>64*1024*1024||cap<f.bytes+ARCH_WORK+256*1024*1024{return arch_refuse("model-or-cap")}
+    let cmd=std.sys.command("/proc/self/exe");cmd.env=.Some(["LC_ALL=C","PATH="]);std.sys.arg(mut cmd,"extension-architecture-worker")
+    for i in 0..4{std.sys.arg(mut cmd,args[i])};for t in args[5..args.len()]{std.sys.arg(mut cmd,t)};std.sys.timeout(mut cmd,ms*1000000)
+    let r=try std.sys.run_bytes(cmd,ARCH_CAPTURE);if r is .Err(e){return arch_refuse(if e.kind==.TimedOut{"timeout"}else{"worker-io"})}
+    let .Ok(child)=r else{return 2};if child.timed_out{return arch_refuse("timeout")}
+    if child.truncated||child.spawn.is_some()||child.status!=(.Code{code:0}){return arch_refuse("worker-exit-or-truncation")}
+    if !arch_valid_response(child.stdout,g,args[1],ids,f.bytes+ARCH_WORK+256*1024*1024){return arch_refuse("worker-typed-abi")}
+    let .Some(after)=altra.local_artifact.fingerprint(args[2]) else{return 2};if after.sha256!=f.sha256||after.bytes!=f.bytes||arch_manifest(args[0],args[1]).is_none()||altra.calibration_certificate.self_digest()!=.Some(g.build.clone()){return arch_refuse("authority-changed")}
+    let .Ok(s)=try std.text.from_utf8_slice(child.stdout) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"fixed_worker\":true,\"process_isolated\":true,\"worker_stdout_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(child.stdout)))},\"worker\":${s.trim()},\"fallback\":false,\"persistent_request_state\":false}\n")?;0
+}
+test "external architecture graph rejects forward references dead branches and wrong typed edges"{
+    let prefix="$ARCH_MAGIC\nnamespace=local\nid=head\nbuild_sha256=0000000000000000000000000000000000000000000000000000000000000000\nmodel_sha256=${altra.openai_subset.official_sha()}\ninput=raw-ids-1..8-v1\n"
+    assert arch_parse("${prefix}node=e:lookup:ids\nnode=m:mean:e\nnode=n:rms:m\nnode=o:linear:n\noutput=o\n").is_some()
+    assert arch_parse("${prefix}node=e:lookup:ids\nnode=m:mean:n\nnode=n:rms:m\nnode=o:linear:n\noutput=o\n").is_none()
+    assert arch_parse("${prefix}node=e:lookup:ids\nnode=m:mean:e\nnode=n:rms:m\nnode=o:linear:m\noutput=o\n").is_none()
+}

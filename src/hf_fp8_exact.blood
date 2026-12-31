@@ -1,0 +1,95 @@
+// Exact Qwen3-0.6B-FP8 author artifact, dynamic E4M3FN weights with
+// BF16 inverse weight multipliers for 128x128 blocks, no activation quant
+// execution and no generalized FP8 inference admission.
+namespace altra.hf_import
+priv const FP8_SHA:str="0ea0df1b2e16e0039d33f7381a47a157735963ac201e9dc4780be174a2283510"
+priv const FP8_HEAD_SHA:str="6c61d25928876bbb8b072ab675642cee8c5acdaf7f47d69e4536fdefbbc4663d"
+priv const FP8_PREFIX_SHA:str="1ca46361687921d2fb459f7d9208b67ed8bd36fda39a2efd6c6a64b0dd3a97c8"
+priv const FP8_CFG_SHA:str="06cfd761f687dc74c366a546949c2896b18854a647dac9ea6e43b849d57dbd47"
+priv const FP8_WEIGHT_SHA:str="e8a5c192d9022b50330c3f119358eccabee5897c2d61b04bea2fcc60c1242856"
+priv const FP8_SCALE_SHA:str="80343773949e81e372a2ec1b0db00d7507ef007551e2571fc7be9ac39188be28"
+priv struct FP8Role{name:str,target:str,cols:u64,rows:u64}
+priv fn fp8_roles()->Vec<FP8Role>{
+    let out=Vec.new<FP8Role>()
+    for i in 0..28{for role in ["self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj","mlp.gate_proj","mlp.up_proj","mlp.down_proj"]{
+        let cols:u64=if role=="mlp.down_proj"{3072}else if role=="self_attn.o_proj"{2048}else{1024}
+        let rows:u64=if role=="self_attn.q_proj"{2048}else if role=="mlp.gate_proj"||role=="mlp.up_proj"{3072}else{1024}
+        let to=match role{"self_attn.q_proj"=>"attn_q","self_attn.k_proj"=>"attn_k","self_attn.v_proj"=>"attn_v","self_attn.o_proj"=>"attn_output","mlp.gate_proj"=>"ffn_gate","mlp.up_proj"=>"ffn_up",_=>"ffn_down"}
+        out.push(FP8Role{name:"model.layers.$i.$role",target:"blk.$i.$to.weight",cols:cols,rows:rows})
+    }};out
+}
+priv fn fp8_header(raw:[u8])->altra.safetensors.ModelInfo fails {Error}{
+    if raw.len()<59136||std.enc.hex_str(std.crypto.sha256(raw[0..59136]))!=FP8_HEAD_SHA{fail .Identity}
+    let .Ok(h)=altra.safetensors.inspect_header(raw[0..59136],1062975744) else{fail .Shard}
+    if h.tensors.len()!=507||h.data_offset!=59136{fail .Architecture}
+    let _=gptq_tensor(h,"model.embed_tokens.weight","BF16",[151936u64,1024])?
+    let _=gptq_tensor(h,"lm_head.weight","BF16",[151936u64,1024])?
+    let _=gptq_tensor(h,"model.norm.weight","BF16",[1024u64])?
+    for i in 0..28{for n in ["input_layernorm.weight","post_attention_layernorm.weight"]{let _=gptq_tensor(h,"model.layers.$i.$n","BF16",[1024u64])?};for n in ["self_attn.q_norm.weight","self_attn.k_norm.weight"]{let _=gptq_tensor(h,"model.layers.$i.$n","BF16",[128u64])?}}
+    for r in fp8_roles(){let _=gptq_tensor(h,"${r.name}.weight","F8_E4M3",[r.rows,r.cols])?;let _=gptq_tensor(h,"${r.name}.weight_scale_inv","BF16",[r.rows/128,r.cols/128])?}
+    h
+}
+priv fn fp8_config(path:str)->bool needs {std.sys.Fs}{
+    let .Some(raw)=gptq_read(path,FP8_CFG_SHA,894) else{return false}
+    let .Some(doc)=json_doc(raw) else{return false};let n=doc.root();let .Some(q)=n.get("quantization_config") else{return false}
+    let .Some(block)=q.get("weight_block_size") else{return false};let .Some(x)=block.at(0) else{return false};let .Some(y)=block.at(1) else{return false}
+    field(q,"quant_method")==.Some("fp8")&&field(q,"fmt")==.Some("e4m3")&&field(q,"activation_scheme")==.Some("dynamic")&&block.len()==2&&x.as_u64()==.Some(128)&&y.as_u64()==.Some(128)
+}
+priv fn e4m3fn_exact(v:u8)->f32 fails {Error}{
+    let e=((v>>3)&15).to_u32();let f=(v&7).to_u32()
+    if e==15&&f==7{fail .Quantization}
+    let positive=if e==0{f.to_f32()/512.0}else{std.f32.from_bits(((e+120)<<23)|(f<<20))}
+    if v&128!=0{-positive}else{positive}
+}
+priv fn fp8_weights(cols:u64,rows:u64,w:[u8],scale:[u8])->Vec<u8> fails {Error}{
+    if cols==0||rows==0||cols>3072||rows>3072||cols%128!=0||rows%128!=0||w.len()!=cols*rows||scale.len()!=2*(rows/128)*(cols/128){fail .Shard}
+    let groups=cols/128;let s=Vec.filled<f32>(scale.len()/2,0.0)
+    for i in 0..s.len(){let bits=scale[2*i].to_u32()|(scale[2*i+1].to_u32()<<8);let v=std.f32.from_bits(bits<<16);if !std.f32.is_finite(v)||v<=0.0{fail .Quantization};s[i]=v}
+    let out=std.bytes.Bytes.with_capacity(cols*rows*4)
+    for r in 0..rows{for c in 0..cols{let v=e4m3fn_exact(w[r*cols+c])?*s[(r/128)*groups+c/128];if !std.f32.is_finite(v){fail .Quantization};out.push_u32_le(std.f32.to_bits(v))}}
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn fp8_partial(r:FP8Role,raw:[u8],scope:str)->Vec<u8> fails {Error}{
+    let head=std.bytes.Bytes.new();head.push_str("GGUF");head.push_u32_le(3);head.push_u64_le(1);head.push_u64_le(6)
+    lineage(mut head,"general.architecture","qwen3");lineage(mut head,"general.name","Qwen3 FP8 verified projection only; not a model")
+    uint_wire(mut head,"general.alignment",32);lineage(mut head,"altra.import.scope",scope);lineage(mut head,"altra.import.hf_source_sha256",FP8_SHA)
+    lineage(mut head,"altra.import.source_revision","e5be08033360965ceca7b0ffd72d521a51331ce0")
+    string_wire(mut head,r.target);head.push_u32_le(2);head.push_u64_le(r.cols);head.push_u64_le(r.rows);head.push_u32_le(0);head.push_u64_le(0)
+    while head.len()%32!=0{head.push_byte(0)};head.push_bytes(raw)
+    let complete=std.bytes.Bytes.into_vec(move head);let .Ok(h)=altra.gguf.inspect(complete) else{fail .Architecture}
+    if h.tensor_count!=1||h.tensors[0].type_code!=0||h.tensors[0].dims!=[r.cols,r.rows]||h.tensors[0].byte_len!=raw.len(){fail .Architecture};complete
+}
+pub fn fp8_inspect(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=2||!fp8_config(args[1]){return 2};let .Some(raw)=gptq_read(args[0],FP8_PREFIX_SHA,131072) else{return 2};let .Ok(h)=try fp8_header(raw) else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"exact-publisher-fp8-header-only\",\"publisher_source_sha256\":\"$FP8_SHA\",\"header_sha256\":\"$FP8_HEAD_SHA\",\"model_bytes\":1062975744,\"tensor_roles\":${h.tensors.len()},\"quantized_projection_roles\":196,\"block_size\":[128,128],\"full_source_verified\":false,\"generation_qualified\":false}\n")?;0
+}
+pub fn fp8_sample(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=5||!fp8_config(args[1]){return 2};let .Some(prefix)=gptq_read(args[0],FP8_PREFIX_SHA,131072) else{return 2};let .Ok(h)=try fp8_header(prefix) else{return 2}
+    let .Some(w)=gptq_read(args[2],FP8_WEIGHT_SHA,1048576) else{return 2};let .Some(s)=gptq_read(args[3],FP8_SCALE_SHA,128) else{return 2}
+    let r=fp8_roles()[1];let .Ok(wt)=try gptq_tensor(h,"${r.name}.weight","F8_E4M3",[1024u64,1024]) else{return 2};let .Ok(sc)=try gptq_tensor(h,"${r.name}.weight_scale_inv","BF16",[8u64,8]) else{return 2}
+    if h.data_offset+wt.begin!=632011008||h.data_offset+wt.end!=633059584||h.data_offset+sc.begin!=622394496||h.data_offset+sc.end!=622394624{return 2}
+    let .Ok(raw)=try fp8_weights(r.cols,r.rows,w,s) else{return 2};let .Ok(out)=try fp8_partial(r,raw,"publisher-fp8-range-projection-only") else{return 2}
+    let result:Option<str>=try gptq_publish(args[4],out);let .Some(sha)=result else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"publisher-fp8-range-projection-only\",\"output_sha256\":\"$sha\",\"float32_sha256\":\"${std.enc.hex_str(std.crypto.sha256(raw))}\",\"tensor\":\"blk.0.attn_k.weight\",\"values\":1048576,\"full_source_verified\":false,\"generation_qualified\":false}\n")?;0
+}
+priv fn fp8_project_full(path:str,role:str,config_path:str,output:str)->str needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    if path==output||!fp8_config(config_path)||!altra.model_catalog.plain_ancestors(path){fail Error.Path}
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move fd)};let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.len!=1062975744||!same_path(path,st){fail Error.Identity}
+    let h=fp8_header(std.sys.Fs.read_exact_at(fd,0,59136)?)?;let chosen:Option<FP8Role>=.None;for r in fp8_roles(){if role==r.target{chosen=.Some(r.clone())}};let .Some(r)=chosen else{fail Error.Architecture}
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{fail Error.Identity};if std.enc.hex_str(hash)!=FP8_SHA{fail Error.Identity}
+    let wt=gptq_tensor(h,"${r.name}.weight","F8_E4M3",[r.rows,r.cols])?;let sc=gptq_tensor(h,"${r.name}.weight_scale_inv","BF16",[r.rows/128,r.cols/128])?
+    let raw=fp8_weights(r.cols,r.rows,gptq_slice(fd,h,wt)?,gptq_slice(fd,h,sc)?)?;let out=fp8_partial(r,raw,"full-source-verified-fp8-projection-only")?
+    let .Some(after)=altra.local_artifact.digest_fd(fd,st) else{fail Error.Changed};if std.enc.hex_str(after)!=FP8_SHA||!same_path(path,st){fail Error.Changed}
+    gptq_publish(output,out)?
+}
+pub fn fp8_project(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=5||args[1]!=FP8_SHA{return 2}
+    let result:Option<str>=try fp8_project_full(args[0],args[3],args[2],args[4]);let .Some(sha)=result else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"full-source-verified-fp8-projection-only\",\"sha256\":\"$sha\",\"full_source_verified\":true,\"generation_qualified\":false}\n")?;0
+}
+test "finite E4M3FN boundary values and nonfinite codes exact"{
+    assert e4m3fn_exact(0x01)?==0.001953125;assert e4m3fn_exact(0x38)?==1.0;assert e4m3fn_exact(0x7e)?==448.0;assert e4m3fn_exact(0xfe)?==-448.0
+    assert std.f32.to_bits(e4m3fn_exact(0x80)?)==0x80000000
+    assert (try e4m3fn_exact(0x7f)).is_err();assert (try e4m3fn_exact(0xff)).is_err()
+}
