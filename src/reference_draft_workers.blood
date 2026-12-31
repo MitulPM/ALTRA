@@ -1,0 +1,84 @@
+namespace altra.reference
+// Actual joined scalar row partitions: no SIMD arithmetic substitution or
+// host tuning. A row keeps the exact ordinary reduction and GGUF codec.
+// The target verifier never invokes this path.
+pub struct DraftDispatch{
+    pub positions:u64
+    pub matvecs:u64
+    pub rows:u64
+    pub joined:u64
+    pub q8:u64
+    pub q4:u64
+    pub f32:u64
+    priv observed_tids:Vec<u64>
+    priv sample_count:u64
+    priv unknown_samples:u64
+}
+pub fn draft_dispatch_new()->DraftDispatch{DraftDispatch{positions:0,matvecs:0,rows:0,joined:0,q8:0,q4:0,f32:0,observed_tids:[],sample_count:0,unknown_samples:0}}
+pub fn draft_extra_workspace(workers:u64)->Option<u64>{
+    if workers==1{return .Some(0)}
+    if workers==2{return .Some(512*1024)}
+    .None
+}
+pub fn draft_dispatch_valid(d:DraftDispatch,workers:u64)->bool{
+    if workers==1{return d.positions==0&&d.matvecs==0&&d.rows==0&&d.joined==0}
+    workers==2&&d.positions>0&&d.matvecs==43*d.positions&&d.rows==49856*d.positions&&d.joined==2*d.matvecs&&d.q8+d.q4+d.f32==d.matvecs
+}
+pub fn draft_dispatch_json(d:DraftDispatch,workers:u64,extra:u64,pool:u64)->str{
+    "{\"schema\":1,\"draft_workers\":$workers,\"target_workers\":1,\"task_pool_width\":$pool,\"successful_draft_positions\":${d.positions},\"actual_projection_matvecs\":${d.matvecs},\"actual_projection_rows\":${d.rows},\"actual_joined_partitions\":${d.joined},\"actual_q8_matvecs\":${d.q8},\"actual_q4_k_matvecs\":${d.q4},\"actual_f32_matvecs\":${d.f32},\"extra_draft_workspace_reserved_bytes\":$extra,\"sampled_partition_thread_observations\":${d.sample_count},\"unknown_partition_thread_observations\":${d.unknown_samples},\"distinct_observed_os_worker_threads\":${d.observed_tids.len()},\"physical_simultaneity_measured\":false,\"host_settings_changed\":false,\"speed_claimed\":false,\"fallback\":false}"
+}
+priv struct DraftChunk{values:Vec<f32>,tid:Option<u64>}
+priv fn draft_parallel_projection(data:[u8],header:altra.gguf.ModelHeader,name:str,input:[f32],rows:u64,workers:u64,mut metrics:DraftDispatch)->Vec<f32>
+ needs {std.tasks.Tasks,std.sys.Fs} fails {ReferenceError,altra.cpu.CpuError}{
+    if workers==1{return multiply(data,header,name,input,rows,.F32Scalar)?}
+    if workers!=2||std.tasks.Tasks.width()<2||rows<2{fail .UnsupportedShape}
+    let t=tensor(header,name,input.len(),rows)?
+    let weights=span(data,t)?
+    if weights.len()%rows!=0||weights.len()==0{fail .BadTensor}
+    let row_bytes=weights.len()/rows
+    if std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
+    let sample=rows==32000||metrics.matvecs==0
+    let chunks=std.tasks.all_n<DraftChunk,altra.cpu.CpuError>(2,2){worker=>
+        try{
+            let base=rows/2;let extra=rows%2
+            let first=worker*base+std.num.min(worker,extra)
+            let count=base+if worker<extra{1}else{0}
+            let chunk=Vec.filled<f32>(count,0.0)
+            if std.tasks.scope_cancelled(){fail .Cancelled}
+            altra.cpu.matvec_gguf(t.type_code,weights[first*row_bytes..(first+count)*row_bytes],input,mut chunk)?
+            if std.tasks.scope_cancelled(){fail .Cancelled}
+            let tid:Option<u64>=.None
+            if sample{
+                let seen:Option<str>=try std.sys.Fs.read_text("/proc/thread-self/stat")
+                if seen is .Some(raw){
+                    if altra.cpu_priority.parse_stat(raw) is .Some(obs){tid=.Some(obs.tid)}
+                }
+            }
+            DraftChunk{values:move chunk,tid:tid}
+        }
+    }
+    let parts=match move chunks{.Ok(xs)=>xs,.Err(e)=>fail e}
+    if parts.len()!=2||std.tasks.scope_cancelled(){fail altra.cpu.CpuError.Cancelled}
+    let result=Vec.with_capacity<f32>(rows)
+    for chunk in parts{
+        for value in chunk.values{result.push(value)}
+        if sample{
+            metrics.sample_count+=1
+            if chunk.tid is .Some(tid){if !metrics.observed_tids.contains(tid){metrics.observed_tids.push(tid)}}
+            else{metrics.unknown_samples+=1}
+        }
+    }
+    if result.len()!=rows{fail .UnsupportedShape}
+    metrics.matvecs+=1;metrics.rows+=rows;metrics.joined+=2
+    match t.type_code{0=>{metrics.f32+=1},8=>{metrics.q8+=1},12=>{metrics.q4+=1},_=>{fail .BadTensor}}
+    result
+}
+test "draft two-worker receipt geometry and explicit reservation"{
+    assert draft_extra_workspace(1)==.Some(0)&&draft_extra_workspace(2)==.Some(524288)&&draft_extra_workspace(3).is_none()
+    let d=draft_dispatch_new()
+    assert draft_dispatch_valid(d,1)&&!draft_dispatch_valid(d,2)
+    d.positions=1;d.matvecs=43;d.rows=49856;d.joined=86;d.q8=37;d.q4=6
+    assert draft_dispatch_valid(d,2)&&!draft_dispatch_valid(d,1)
+    d.joined=85
+    assert !draft_dispatch_valid(d,2)
+}

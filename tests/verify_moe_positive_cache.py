@@ -17,16 +17,37 @@ def main():
         x=re.search(prefix+r" (.*)",line);assert x,line[-2000:]
         return dict(v.split("=",1) for v in x.group(1).split("; "))
     try:
-        ids=None
+        ids=None; exact_trace=None
         # Same bounded repeated pattern both paths; 8 prefill positions permit
         # six post-minimum observations rather than the one in the earlier test.
         for cap,prefetch in [(0,0),(256*1024*1024,1)]:
             r=run("moe-run-mode",m,8,"cache","--expert-cache",cap,"--prefetch",prefetch,
                   "--expert-cpu-share",100,"--ram-limit",1024**3,"--vram-limit",0,"--fit","true","--load-mode","read",
-                  "--placement","fixed","--overlap","false","--fallback","refuse","--ids",1,10,1,10,1,10,1,10)
+                  "--placement","fixed","--overlap","false","--fallback","refuse","--audit-equivalence",1,"--ids",1,10,1,10,1,10,1,10)
             assert r.returncode==0,(r.returncode,r.stderr[-3000:])
             result=[int(t) for t in r.stdout.splitlines()];assert result and len(result)<=8
             req=extract(r.stderr,"ALTRA expert-controls");obs=extract(r.stderr,"ALTRA expert-observed")
+            proof_lines=[line.removeprefix("ALTRA expert-step-proof ") for line in r.stderr.splitlines() if line.startswith("ALTRA expert-step-proof ")]
+            trace=[json.loads(line) for line in proof_lines]
+            prompt=[1,10,1,10,1,10,1,10]
+            assert len(trace)==len(prompt)+len(result)
+            for j,row in enumerate(trace):
+                assert set(row)=={"position","token","route_ids","hidden_f32le_sha256","logits_f32le_sha256"}
+                assert type(row["position"]) is int and row["position"]==j and row["token"]==(prompt+result)[j]
+                route=row["route_ids"];assert len(route)==22*4
+                assert all(type(x) is int and 0<=x<32 for x in route)
+                assert all(len(set(route[k:k+4]))==4 for k in range(0,len(route),4))
+                assert re.fullmatch(r"[0-9a-f]{64}",row["hidden_f32le_sha256"])
+                needs_logits=j==len(prompt)-1 or (len(prompt)<=j<len(trace)-1 and row["token"]!=7)
+                assert (row["logits_f32le_sha256"] is not None)==needs_logits
+                if needs_logits:assert re.fullmatch(r"[0-9a-f]{64}",row["logits_f32le_sha256"])
+            assert sum(line.startswith("ALTRA expert-consumer-proof ") for line in r.stderr.splitlines())==1
+            consumer=extract(r.stderr,"ALTRA expert-consumer-proof")
+            assert set(consumer)=={"verified_reads","verified_bytes"}
+            assert int(consumer["verified_reads"])==int(obs["cache_reads"])
+            assert (int(consumer["verified_bytes"])>0)==bool(int(obs["cache_reads"]))
+            if not prefetch:exact_trace=trace
+            else:assert trace==exact_trace
             assert int(req["effective_cache_limit_bytes"])==cap and int(obs["resident_cache_bytes"])<=cap
             assert int(obs["gpu_pairs"])==0 and obs["cpu_share_percent"]=="100" and int(obs["direct_reads"])>0
             assert int(obs["forecast_eligible_parts"])==sum(int(obs[k]) for k in ("forecast_unprofiled","forecast_nonpositive_read_savings","forecast_policy_denied","forecast_already_ready","prefetch_queued"))
@@ -38,7 +59,7 @@ def main():
                 assert result==ids
                 assert int(obs["forecast_windows"])>0 and int(obs["forecast_experts"])>0 and int(obs["forecast_eligible_parts"])>0
                 receipt["positive_predictive_cache"]=all(int(obs[k])>0 for k in ("prefetch_queued","prefetch_bytes","cache_reads","queue_completed","queue_moved_bytes"))
-            receipt["actual_full_model_cases"].append({"prompt_ids":[1,10,1,10,1,10,1,10],"output_ids":result,"requested":req,"observed":obs})
+            receipt["actual_full_model_cases"].append({"prompt_ids":[1,10,1,10,1,10,1,10],"output_ids":result,"requested":req,"observed":obs,"step_proof":trace,"consumer_proof":consumer})
         # Separately: warm a real range chosen by the actual native router for
         # a deterministic repeated layer input. Every planned repeat is executed.
         p=run("moe-cache-probe",m,2,16,256*1024*1024,1024**3)
@@ -54,6 +75,8 @@ def main():
         receipt["known_routed_warm_probe"]=probe;receipt["positive_known_demand_cache"]=positive
         assert m.stat().st_ino==start.st_ino and m.stat().st_size==start.st_size and m.stat().st_mtime_ns==start.st_mtime_ns and digest(m)==SHA
         receipt["source_unchanged"]=True
+        receipt["route_and_raw_f32_prediction_parity"]=True
+        receipt["cache_consumption_verified_before_return"]=True
         receipt["status"]="pass" if receipt["positive_predictive_cache"] and positive else "held"
         return 0 if receipt["status"]=="pass" else 2
     finally:

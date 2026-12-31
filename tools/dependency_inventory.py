@@ -43,6 +43,7 @@ ARTIFACTS = {
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/config.json": ("18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45","Apache-2.0","qualification metadata only"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer.json": ("c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539","Apache-2.0","qualification metadata only"),
     "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer_config.json": ("5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583","Apache-2.0","qualification metadata only"),
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/model.safetensors": ("fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe","Apache-2.0; no bundled weights","optional hosted official source conversion qualification weight"),
 }
 # Separate Mac compiler digest is populated from reviewed workflow below.
 ACTIONS = {
@@ -97,6 +98,51 @@ ARCH_OCI = {
     "archive_sha256":None,"advisory_coordinate":None,"advisory_coverage_guaranteed":False,
     "script":"tests/verify_arch_pacman.py","workflows":[".github/workflows/candidate-lifecycle-qualification.yml"],
 }
+OPENCODE_OCI = {
+    "name":"Docker Official Image Python 3.12.16 slim-trixie (linux/amd64)",
+    "image":"docker.io/library/python@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd",
+    "manifest_sha256":"c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd",
+    "config_sha256":"723f5e668f1236dad0dddf33cafd94cf6761ae91d42885cc04213133fb41d6d9",
+    "platform":"linux/amd64", "version_label":"3.12.16-slim-trixie",
+    "license":"Python PSF license; Debian base OS packages have individual licenses; no redistribution or bundled image",
+    "identity_source":"https://github.com/docker-library/repo-info/blob/master/repos/python/remote/3.12-slim-trixie.md",
+    "upstream":"https://github.com/docker-library/python",
+    "scope":"optional hosted disposable nonroot network-none OpenCode qualification only; not a bundled runtime",
+    "archive_sha256":None,"advisory_coordinate":None,"advisory_coverage_guaranteed":False,
+    "script":"tests/verify_opencode_docker.py","workflows":[".github/workflows/opencode-docker-qualification.yml"],
+}
+FEDORA_OCI = {
+    "name":"Docker Official Image Fedora 44 (linux/amd64)",
+    "image":"docker.io/library/fedora@sha256:b189269dfee735c54ebcd3b4e43ff2dc0d4a4b07855468970217c9df57968eb0",
+    "manifest_sha256":"b189269dfee735c54ebcd3b4e43ff2dc0d4a4b07855468970217c9df57968eb0",
+    "config_sha256":"6e30e4af8c68a6f52124e211a25334562455e368db32f53ac4cdf361a75b3b26",
+    "platform":"linux/amd64","version_label":"44; DISTTAG=f44container",
+    "license":"Fedora base and tool packages have individual licenses; rpm-build/rpm-sign GPL-2.0-or-later, GnuPG mixed licenses from official package metadata; no redistribution",
+    "identity_source":"https://github.com/docker-library/repo-info/blob/master/repos/fedora/remote/44.md",
+    "upstream":"https://fedoraproject.org/",
+    "scope":"optional hosted disposable RPM build/sign/install qualification only; no ALTRA bundled image, tools or release",
+    "archive_sha256":None,"advisory_coordinate":None,"advisory_coverage_guaranteed":False,
+    "script":"tests/verify_rpm_local.py","workflows":[".github/workflows/rpm-local-qualification.yml"],
+    "provisioned_direct_nevras":["rpm-build-6.0.2-1.fc44.x86_64","rpm-sign-6.0.2-1.fc44.x86_64","gnupg2-2.4.9-16.fc44.x86_64","gnupg2-gpg-agent-2.4.9-16.fc44.x86_64","gnupg2-gpgconf-2.4.9-16.fc44.x86_64","gnupg2-keyboxd-2.4.9-16.fc44.x86_64"],
+    "provisioning":"official Fedora 44 fedora/updates GPG-checked packages in isolated builder; exact direct NEVRA and observed resolved package inventory, transitive package hashes not pre-pinned",
+    "package_metadata_sources":["https://packages.fedoraproject.org/pkgs/rpm/rpm-build/","https://packages.fedoraproject.org/pkgs/rpm/rpm-sign/","https://packages.fedoraproject.org/pkgs/gnupg2/gnupg2/"],
+}
+def reviewed_fedora_oci(root):
+    path=root/FEDORA_OCI["script"]
+    parsed=ast.parse(path.read_text(encoding="utf-8"),filename=str(path));values={}
+    for node in parsed.body:
+        if isinstance(node,ast.Assign):
+            for target in node.targets:
+                if isinstance(target,ast.Name) and target.id in ("FEDORA_IMAGE","FEDORA_IMAGE_ID","DIRECT_TOOLS"):
+                    if target.id in values:raise ValueError("Review changed Fedora qualification pin")
+                    try:values[target.id]=ast.literal_eval(node.value)
+                    except (ValueError,TypeError):raise ValueError("Review changed Fedora qualification pin") from None
+    if values!={"FEDORA_IMAGE":FEDORA_OCI["image"],"FEDORA_IMAGE_ID":"sha256:"+FEDORA_OCI["config_sha256"],"DIRECT_TOOLS":FEDORA_OCI["provisioned_direct_nevras"]}:
+        raise ValueError("Review changed Fedora qualification pin")
+    for workflow in FEDORA_OCI["workflows"]:
+        if not re.search(r"(?m)^\s*python3\s+tests/verify_rpm_local\.py\s+--source\s",(root/workflow).read_text()):
+            raise ValueError("Review changed hosted Fedora RPM qualification invocation")
+    return FEDORA_OCI.copy()
 def reviewed_oci_images(root):
     path=root/ARCH_OCI["script"]
     source=ast.parse(path.read_text(encoding="utf-8"),filename=str(path))
@@ -113,7 +159,22 @@ def reviewed_oci_images(root):
     for workflow in ARCH_OCI["workflows"]:
         if not re.search(r"(?m)^\s*python3\s+tests/verify_arch_pacman\.py\s+--packager\s",(root/workflow).read_text()):
             raise ValueError("Review changed hosted Arch qualification invocation")
-    return [ARCH_OCI.copy()]
+    path=root/OPENCODE_OCI["script"]
+    source=ast.parse(path.read_text(encoding="utf-8"),filename=str(path))
+    constants={}
+    for node in source.body:
+        if isinstance(node,ast.Assign):
+            for target in node.targets:
+                if isinstance(target,ast.Name) and target.id in ("IMAGE","IMAGE_ID"):
+                    if target.id in constants or not isinstance(node.value,ast.Constant) or not isinstance(node.value.value,str):
+                        raise ValueError("Review changed official OpenCode qualification OCI pin")
+                    constants[target.id]=node.value.value
+    if constants!={"IMAGE":OPENCODE_OCI["image"],"IMAGE_ID":"sha256:"+OPENCODE_OCI["config_sha256"]}:
+        raise ValueError("Review changed official OpenCode qualification OCI pin")
+    for workflow in OPENCODE_OCI["workflows"]:
+        if not re.search(r"(?m)^\s*python3\s+tests/verify_opencode_docker\.py\s+--inputs\s",(root/workflow).read_text()):
+            raise ValueError("Review changed hosted OpenCode Docker qualification invocation")
+    return [ARCH_OCI.copy(),OPENCODE_OCI.copy(),reviewed_fedora_oci(root)]
 
 def inventory(root):
     root = pathlib.Path(root)

@@ -5,7 +5,7 @@ Explicit native Tiny raw-ID CPU separate draft generation now supports
 `tiny-draft-verify` argument also accepts those names. Both draft K and V use
 the selected precision. The target always retains its original flat F32 state
 and independently verifies each committed greedy token. The draft's context
-and memory reservation, weight identity, one-worker policy, confidence limit,
+and memory reservation, weight identity, explicit worker policy (default one), confidence limit,
 depth, deadline and reject-only fallback remain explicit. A reduced-precision
 draft may make different proposals and be rejected; its results never override
 the target.
@@ -30,7 +30,7 @@ whole-process RSS or physical memory savings.
 The ordinary CLI remains exact pinned Tiny target, separately verified
 Tiny-compatible draft header and weight SHA. Independently verified converted
 Q4_K FFN-down and exact Q8 variants are supported on this narrow path. Any
-unsupported device, threads, dtype, shape/tokenizer or inconsistent context
+unsupported device, worker policy, dtype, shape/tokenizer or inconsistent context
 is refused. The independent pinned GGML + NumPy full-graph oracle verifies
 proposals and confidence within a predeclared absolute probability tolerance,
 actual target commits, page crossing, deliberately mismatched proposals,

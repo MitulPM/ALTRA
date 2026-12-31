@@ -84,15 +84,16 @@ pub fn run_text(path:str,steps:u64,prompt:str) -> u8
 
 // An explicit CPU-only expert cache control surface. Legacy modes retain
 // historical defaults; flags cannot silently enable hybrid/GPU execution.
-priv struct CpuControls {cache:u64,prefetch:bool,ram:u64,refuse:bool,start:u64}
+priv struct CpuControls {cache:u64,prefetch:bool,ram:u64,refuse:bool,start:u64,audit:bool}
 priv fn parse_cpu_controls(mode:str,args:[str])->Option<CpuControls>{
     let cache:u64=32*1024*1024
     let prefetch=true
     let ram:u64=0
     let refuse=false
+    let audit=false
     let at:u64=0
     if args.len()==0{return .None}
-    if !args[0].starts_with("--"){return .Some(CpuControls{cache,prefetch,ram,refuse,start:0})}
+    if !args[0].starts_with("--"){return .Some(CpuControls{cache,prefetch,ram,refuse,start:0,audit:false})}
     if mode!="cache"{return .None}
     let seen=Vec.new<str>()
     while at<args.len() && args[at]!="--ids" {
@@ -111,13 +112,14 @@ priv fn parse_cpu_controls(mode:str,args:[str])->Option<CpuControls>{
             "--load-mode"=>{if v!="read"{return .None}},
             "--placement"=>{if v!="fixed"{return .None}},
             "--overlap"=>{if v!="false"{return .None}},
+            "--audit-equivalence"=>{if v!="1"{return .None};audit=true},
             "--fallback"=>{if v!="refuse"&&v!="cpu"{return .None};refuse=v=="refuse"},
             _=>{return .None}
         }
         at+=2
     }
     if at+1>=args.len() || args[at]!="--ids" || (cache==0 && prefetch){return .None}
-    .Some(CpuControls{cache,prefetch,ram,refuse,start:at+1})
+    .Some(CpuControls{cache,prefetch,ram,refuse,start:at+1,audit})
 }
 test "MoE CPU controls explicitly reject incompatible and duplicate flags" {
     assert parse_cpu_controls("cache",["1"]).is_some()
@@ -127,6 +129,8 @@ test "MoE CPU controls explicitly reject incompatible and duplicate flags" {
     assert parse_cpu_controls("cache",["--expert-cpu-share","99","--ids","1"]).is_none()
     assert parse_cpu_controls("cache",["--prefetch","1","--prefetch","0","--ids","1"]).is_none()
     assert parse_cpu_controls("hybrid",["--prefetch","0","--ids","1"]).is_none()
+    assert parse_cpu_controls("cache",["--audit-equivalence","0","--ids","1"]).is_none()
+    assert parse_cpu_controls("cache",["--audit-equivalence","1","--ids","1"]).is_some()
 }
 
 // Explicit modes. grouped = layer-major 4-token CPU prefill. cache = measured
@@ -142,6 +146,8 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     let .Some(control)=parse_cpu_controls(mode,ids) else {return 2}
     let raw=ids[control.start..ids.len()]
     if steps==0 || steps>4096 || raw.len()==0 || raw.len()>4096 || raw.len()+steps>4096 {return 2}
+    // Diagnostic transcript is bounded and not a benchmark mode.
+    if control.audit && raw.len()+steps>32{return 2}
     let prompt=Vec.with_capacity<u64>(raw.len())
     for id in raw {
         let n=std.num.parse_u64(id) ?? std.u64.MAX
@@ -171,6 +177,7 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
     let source=altra.moerun.open_runtime_source(p,path)?
     defer {altra.transfer.close_source(move source)}
     let rt=altra.moerun.runtime_new(p,source,control.cache,available,control.prefetch)?
+    if control.audit{altra.expert_runtime.set_consumer_audit(mut rt,true)}
     let auto=mode=="hybrid-auto"
     let qualified=false
     if auto && (altra.gpu.probe().state is .Available) {
@@ -198,7 +205,7 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
         if cleanup.is_err(){std.sys.Stdio.eprintln("Warning: GPU cleanup failure.")}
     }
     let r=altra.moerun.generate_runtime_planned(p,prompt,steps,16*1024*1024,2*1024*1024*1024,0,
-       128*1024*1024,source,mut rt,mut gpu,mut placement,control.prefetch)?
+       128*1024*1024,source,mut rt,mut gpu,mut placement,control.prefetch,control.audit)?
     let ps=altra.moe_placement.stats(placement)
     if auto {
        std.sys.Stdio.eprintln("Adaptive receipts: trials=${ps.trials}; physical trials=${ps.physical_trials}; rejected=${ps.rejected}; GPU commits=${ps.gpu_commits}; CPU commits=${ps.cpu_commits}; explicit fallback commits=${ps.fallback_commits}")
@@ -210,6 +217,12 @@ pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
         let q=altra.expert_runtime.queue_stats(rt)
         if resident>control.cache || (!control.prefetch && (r.prefetch_bytes!=0 || c.prefetch_queued!=0)) || r.gpu_pairs!=0 || r.gpu_fallbacks!=0 || !altra.moerun.program_unchanged(p,path){return 2}
         std.sys.Stdio.eprintln("ALTRA expert-observed resident_cache_bytes=${resident}; cache_limit_bytes=${control.cache}; direct_reads=${c.direct_reads}; cache_reads=${c.cache_reads}; prefetch_queued=${c.prefetch_queued}; prefetch_bytes=${r.prefetch_bytes}; gpu_pairs=${r.gpu_pairs}; cpu_share_percent=100; forecast_windows=${c.forecast_windows}; forecast_experts=${c.forecast_experts}; forecast_eligible_parts=${c.forecast_eligible_parts}; forecast_unprofiled=${c.forecast_unprofiled}; forecast_nonpositive_read_savings=${c.forecast_nonpositive_read_savings}; forecast_policy_denied=${c.forecast_policy_denied}; forecast_already_ready=${c.forecast_already_ready}; prefetch_refused=${c.prefetch_refused}; wrong_loaded_bytes=${f.loaded_not_needed_bytes}; queue_completed=${q.completed}; queue_expired=${q.expired_pending}; queue_cancelled=${q.cancelled_pending}; queue_moved_bytes=${q.moved_bytes}")
+    }
+    if control.audit{
+        if r.proofs.len()!=r.committed||c.verified_consumer_reads!=c.cache_reads||
+           c.verified_consumer_bytes!=c.logical_cache_bytes||!altra.moerun.program_unchanged(p,path){return 2}
+        for proof in r.proofs{std.sys.Stdio.eprintln("ALTRA expert-step-proof $proof")}
+        std.sys.Stdio.eprintln("ALTRA expert-consumer-proof verified_reads=${c.verified_consumer_reads}; verified_bytes=${c.verified_consumer_bytes}")
     }
     std.sys.Stdio.eprintln("Mode=${mode}; committed=${r.committed}; actual bytes=${r.actual_bytes}; logical bytes=${r.logical_bytes}; prefetched bytes=${r.prefetch_bytes}; GPU pairs=${r.gpu_pairs}; fallback pairs=${r.gpu_fallbacks}; cache hits=${c.cache_reads}; predictions queued=${c.prefetch_queued}; matched parts=${f.matched_parts}; wrong loaded bytes=${f.loaded_not_needed_bytes}")
     for id in r.emitted {std.sys.Stdio.write_out("${id}\n")?}

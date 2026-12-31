@@ -49,36 +49,45 @@ priv fn draft_typed_attention(q:[f32],k:altra.kv.Store,layer:u64,pos:u64)->Vec<f
     }
     out
 }
-pub fn draft_step(data:[u8],header:altra.gguf.ModelHeader,mut state:DraftState,token:u64)->Vec<f32> fails {ReferenceError,altra.cpu.CpuError}{
-    if state.precision==.F32{return step_mode(data,header,mut state.flat,token,.F32Scalar)?}
-    let pos=state.pos
+pub fn draft_step(data:[u8],header:altra.gguf.ModelHeader,mut state:DraftState,token:u64,workers:u64,mut metrics:DraftDispatch)->Vec<f32>
+ needs {std.tasks.Tasks,std.sys.Fs} fails {ReferenceError,altra.cpu.CpuError}{
+    let flat=state.precision==.F32
+    if flat&&workers==1{return step_mode(data,header,mut state.flat,token,.F32Scalar)?}
+    if workers!=1&&workers!=2{fail .UnsupportedShape}
+    let pos=if flat{state.flat.position}else{state.pos}
     if pos>=state.capacity{fail .ContextFull}
-    let made:Option<()>=try altra.kv.ensure(mut state.typed,pos)
-    if made.is_none(){fail .UnsupportedShape}
+    if !flat{let made:Option<()>=try altra.kv.ensure(mut state.typed,pos);if made.is_none(){fail .UnsupportedShape}}
     let x=embed(data,header,token)?
     for layer in 0..6{
         let prefix="blk.$layer"
         let z=norm(data,header,"${prefix}.attn_norm.weight",x)?
-        let q=multiply(data,header,"${prefix}.attn_q.weight",z,288,.F32Scalar)?
-        let k=multiply(data,header,"${prefix}.attn_k.weight",z,288,.F32Scalar)?
-        let v=multiply(data,header,"${prefix}.attn_v.weight",z,288,.F32Scalar)?
+        let q=draft_parallel_projection(data,header,"${prefix}.attn_q.weight",z,288,workers,mut metrics)?
+        let k=draft_parallel_projection(data,header,"${prefix}.attn_k.weight",z,288,workers,mut metrics)?
+        let v=draft_parallel_projection(data,header,"${prefix}.attn_v.weight",z,288,workers,mut metrics)?
         rotate(mut q,pos)?;rotate(mut k,pos)?
-        let written:Option<()>=try altra.kv.write(mut state.typed,layer,pos,k,v)
-        if written.is_none(){fail .NonFinite}
-        let a=draft_typed_attention(q,state.typed,layer,pos)?
-        let ao=multiply(data,header,"${prefix}.attn_output.weight",a,288,.F32Scalar)?
+        let a=if flat{
+            let offset=layer*state.capacity*288+pos*288
+            for d in 0..288{state.flat.keys[offset+d]=k[d];state.flat.values[offset+d]=v[d]}
+            attention(q,state.flat.keys,state.flat.values,layer,pos)?
+        }else{
+            let written:Option<()>=try altra.kv.write(mut state.typed,layer,pos,k,v)
+            if written.is_none(){fail .NonFinite}
+            draft_typed_attention(q,state.typed,layer,pos)?
+        }
+        let ao=draft_parallel_projection(data,header,"${prefix}.attn_output.weight",a,288,workers,mut metrics)?
         for d in 0..288{x[d]+=ao[d]}
         let zz=norm(data,header,"${prefix}.ffn_norm.weight",x)?
-        let gate=multiply(data,header,"${prefix}.ffn_gate.weight",zz,768,.F32Scalar)?
-        let up=multiply(data,header,"${prefix}.ffn_up.weight",zz,768,.F32Scalar)?
+        let gate=draft_parallel_projection(data,header,"${prefix}.ffn_gate.weight",zz,768,workers,mut metrics)?
+        let up=draft_parallel_projection(data,header,"${prefix}.ffn_up.weight",zz,768,workers,mut metrics)?
         for d in 0..768{gate[d]=gate[d]/(1.0+std.f32.exp(-gate[d]))*up[d]}
-        let down=multiply(data,header,"${prefix}.ffn_down.weight",gate,288,.F32Scalar)?
+        let down=draft_parallel_projection(data,header,"${prefix}.ffn_down.weight",gate,288,workers,mut metrics)?
         for d in 0..288{x[d]+=down[d]}
     }
     let final_x=norm(data,header,"output_norm.weight",x)?
-    let logits=multiply(data,header,"output.weight",final_x,32000,.F32Scalar)?
+    let logits=draft_parallel_projection(data,header,"output.weight",final_x,32000,workers,mut metrics)?
     for value in logits{if !std.f32.is_finite(value){fail .NonFinite}}
-    state.pos+=1
+    if flat{state.flat.position+=1}else{state.pos+=1}
+    if workers==2{metrics.positions+=1}
     logits
 }
 test "draft actual typed page geometry versus flat independent capacity"{

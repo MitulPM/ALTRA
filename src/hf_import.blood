@@ -64,7 +64,7 @@ priv fn shard_file(name:str)->Option<Part>{
 priv fn allowed_file(name:str)->bool{
     name=="config.json"||name=="tokenizer.json"||name=="tokenizer_config.json"||name=="model.safetensors.index.json"||shard_file(name).is_some()
 }
-priv fn parse_manifest(raw:[u8],budget:u64)->Vec<Entry> fails {Error}{
+priv fn parse_manifest(raw:[u8],budget:u64,allow_single_unindexed:bool)->Vec<Entry> fails {Error}{
     let .Some(doc)=json_doc(raw) else{fail .Manifest};let root=doc.root()
     if !keys(root,["schema","artifacts"])||number(root,"schema")!=.Some(1){fail .Manifest}
     let .Some(rows)=root.get("artifacts") else{fail .Manifest}
@@ -82,7 +82,7 @@ priv fn parse_manifest(raw:[u8],budget:u64)->Vec<Entry> fails {Error}{
         }else{if size>(if name=="config.json"||name=="tokenizer_config.json"{MAX_CONFIG}else{MAX_JSON}){fail .Budget}}
         names.push(name.clone());out.push(Entry{file:name,bytes:size,sha:sha})
     }
-    if count==0||parts.len()!=count||!names.contains("config.json")||!names.contains("tokenizer.json")||!names.contains("model.safetensors.index.json"){fail .Manifest}
+    if count==0||parts.len()!=count||!names.contains("config.json")||!names.contains("tokenizer.json")||(!names.contains("model.safetensors.index.json")&&!(allow_single_unindexed&&count==1&&names.contains("model.safetensors"))){fail .Manifest}
     out.sort_by_key{e=>e.file.clone()};out
 }
 priv fn same_path(path:str,st:std.sys.Stat)->bool needs {std.sys.Fs}{(try std.sys.Fs.lstat(path))==.Ok(st)&&altra.model_catalog.plain_ancestors(path)}
@@ -241,11 +241,14 @@ priv fn get_json(dir:str,entries:[Snapshot],name:str)->Vec<u8> needs {std.sys.Fs
     let .Some(s)=find(entries,name) else{fail .Manifest};let .Some(raw)=raw_verified(std.path.join(dir,name),s.stat,s.entry.sha,MAX_JSON) else{fail .Identity};raw
 }
 priv fn verify_bundle(dir:str,manifest_path:str,manifest_sha:str,budget:u64,template:Option<Template>)->CheckedBundle needs {std.sys.Fs} fails {Error}{
+    verify_bundle_mode(dir,manifest_path,manifest_sha,budget,template,false)?
+}
+priv fn verify_bundle_mode(dir:str,manifest_path:str,manifest_sha:str,budget:u64,template:Option<Template>,allow_single_unindexed:bool)->CheckedBundle needs {std.sys.Fs} fails {Error}{
     if budget==0||budget>std.sys.MAX_FILE_LEN||!altra.local_artifact.valid_sha(manifest_sha)||!altra.model_catalog.plain_ancestors(dir)||!altra.model_catalog.plain_ancestors(manifest_path){fail .Path}
     let .Ok(anchor)=try std.sys.Fs.lstat(dir) else{fail .Path};if anchor.kind!=.Dir{fail .Path}
     let .Ok(mstat)=try std.sys.Fs.lstat(manifest_path) else{fail .Path}
     let .Some(raw)=raw_verified(manifest_path,mstat,manifest_sha,MAX_MANIFEST) else{fail .Identity}
-    let entries=parse_manifest(raw,budget)?
+    let entries=parse_manifest(raw,budget,allow_single_unindexed)?
     let .Ok(files)=try std.sys.Fs.list(dir) else{fail .Path};if files.len()!=entries.len(){fail .Manifest}
     let snapshots=Vec.new<Snapshot>();let total:u64=0
     for e in entries{
@@ -258,20 +261,23 @@ priv fn verify_bundle(dir:str,manifest_path:str,manifest_sha:str,budget:u64,temp
     let token_raw=get_json(dir,snapshots,"tokenizer.json")?
     let t=if template is .Some(a){template_config(cfg,c,a)?;template_tokenizer(token_raw,c,a)?}else{tokenizer(token_raw,c)?}
     if find(snapshots,"tokenizer_config.json").is_some(){if template.is_some()||!tokenizer_config_ok(get_json(dir,snapshots,"tokenizer_config.json")?){fail .Tokenizer}}
-    let ix=index(get_json(dir,snapshots,"model.safetensors.index.json")?,entries)?
+    let ix:Option<Index>=if find(snapshots,"model.safetensors.index.json").is_some(){.Some(index(get_json(dir,snapshots,"model.safetensors.index.json")?,entries)?)}else{if !allow_single_unindexed{fail .Index};.None}
     let matched=std.BTreeMap.new<str,bool>();let payload:u64=0;let shards:u64=0
     let bound=Vec.new<BoundTensor>()
     for s in snapshots{
         if shard_file(s.entry.file).is_none(){continue};shards+=1
         let h=shard_info(std.path.join(dir,s.entry.file),s,c)?
-        if h.payload_bytes>ix.total-payload||h.tensors.len()>MAX_TENSORS-matched.len(){fail .Index};payload+=h.payload_bytes
+        if h.payload_bytes>budget-payload||h.tensors.len()>MAX_TENSORS-matched.len(){fail .Index}
+        if ix is .Some(indexed){if payload>indexed.total||h.payload_bytes>indexed.total-payload{fail .Index}}
+        payload+=h.payload_bytes
         for tensor in h.tensors{
-            if matched.contains(tensor.name)||ix.map.get_cloned(tensor.name)!=.Some(s.entry.file.clone()){fail .Index}
+            if matched.contains(tensor.name){fail .Index}
+            if ix is .Some(indexed){if indexed.map.get_cloned(tensor.name)!=.Some(s.entry.file.clone()){fail .Index}}
             matched.insert(tensor.name.clone(),true)
             bound.push(BoundTensor{tensor:tensor.clone(),shard:s.entry.file.clone(),absolute:h.data_offset+tensor.begin})
         }
     }
-    if matched.len()!=ix.map.len()||payload!=ix.total{fail .Index}
+    if ix is .Some(indexed){if matched.len()!=indexed.map.len()||payload!=indexed.total{fail .Index}}else if shards!=1{fail .Index}
     for s in snapshots{if !same_path(std.path.join(dir,s.entry.file),s.stat){fail .Changed}}
     if !same_path(dir,anchor)||!same_path(manifest_path,mstat){fail .Changed}
     CheckedBundle{config:c,tokens:t,entries:entries,snapshots:snapshots,bound:bound,total:total,payload:payload,shards:shards,anchor:anchor,manifest_stat:mstat}

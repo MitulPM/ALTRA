@@ -1,0 +1,60 @@
+name: Official OpenCode isolated Docker qualification
+on:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/opencode-docker-qualification.yml
+      - tests/verify_opencode_docker.py
+      - tests/verify_opencode_hosted.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verified inputs (no agent invocation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19
+          dpkg-query -W clang-19
+          td="$RUNNER_TEMP/altra-opencode-docker"
+          mkdir -p "$td/toolchain" "$td/inputs"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$td/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $td/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
+          "$td/toolchain/blood" build -o "$td/inputs/altra"
+          q="$td/inputs/qwen.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf -o "$q"
+          test "$(stat -c %s "$q")" = 675710816
+          echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $q" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/opencode/releases/download/v2.7.0/opencode-linux-x64.tar.gz -o "$td/opencode.tar.gz"
+          test "$(stat -c %s "$td/opencode.tar.gz")" = 131118988
+          echo "da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60  $td/opencode.tar.gz" | sha256sum -c -
+          python3 - "$td/opencode.tar.gz" "$td/inputs/opencode" <<'PY'
+          import pathlib,sys,tarfile,shutil
+          with tarfile.open(sys.argv[1],"r:gz") as f:
+              candidates=[m for m in f.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name=="opencode"]
+              assert len(candidates)==1 and candidates[0].size<=512*1024*1024
+              with f.extractfile(candidates[0]) as src,open(sys.argv[2],"xb") as dst:shutil.copyfileobj(src,dst)
+          pathlib.Path(sys.argv[2]).chmod(0o755)
+          PY
+          cp tests/verify_opencode_hosted.py "$td/inputs/verify.py"
+          cp tests/verify_opencode_docker.py "$td/inputs/docker_verify.py"
+          chmod 755 "$td/inputs" "$td/inputs/altra" "$td/inputs/opencode"
+          chmod 644 "$td/inputs/qwen.gguf" "$td/inputs/verify.py" "$td/inputs/docker_verify.py"
+          sha256sum "$td/inputs/altra" "$td/inputs/opencode"
+      - name: Isolated pinned image witness (never fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_opencode_docker.py --inputs "$RUNNER_TEMP/altra-opencode-docker/inputs" | tee "$RUNNER_TEMP/altra-opencode-docker/receipt.json"

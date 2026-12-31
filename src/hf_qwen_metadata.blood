@@ -17,7 +17,7 @@ priv fn qwen_selected_role(t:BoundTensor,c:Config)->Option<str>{
     let role=match p[3]{"input_layernorm"=>"attn_norm","post_attention_layernorm"=>"ffn_norm",_=>return .None}
     .Some("blk.$l.$role.weight")
 }
-priv fn qwen_metadata(b:CheckedBundle,dir:str,msha:str,map_sha:str)->Vec<u8> needs {std.sys.Fs} fails {Error}{
+priv fn qwen_metadata(b:CheckedBundle,dir:str,msha:str,map_sha:str,full:bool)->Vec<u8> needs {std.sys.Fs} fails {Error}{
     let c=b.config
     if c.family!="qwen2"||c.hidden!=896||c.intermediate!=4864||c.layers!=24||c.heads!=14||c.kv_heads!=2||c.vocab!=151936||c.context!=32768||c.head_dim!=64{fail .Architecture}
     let .Some(a)=find(b.snapshots,"config.json") else{fail .Manifest}
@@ -51,7 +51,7 @@ priv fn qwen_metadata(b:CheckedBundle,dir:str,msha:str,map_sha:str)->Vec<u8> nee
     let .Some(add_bos)=tcr.get("add_bos_token") else{fail .Tokenizer}
     if add_bos.as_bool()!=.Some(false)||field(tcr,"eos_token")!=.Some("<|im_end|>")||field(tcr,"pad_token")!=.Some("<|endoftext|>"){fail .Tokenizer}
     let out=std.bytes.Bytes.new()
-    lineage(mut out,"general.architecture","qwen2");lineage(mut out,"general.name","Qwen2.5-0.5B-Instruct partial HF norm/tokenizer conversion");uint_wire(mut out,"general.alignment",32)
+    lineage(mut out,"general.architecture","qwen2");lineage(mut out,"general.name",if full{"Qwen2.5-0.5B-Instruct exact HF BF16 tied conversion"}else{"Qwen2.5-0.5B-Instruct partial HF norm/tokenizer conversion"});uint_wire(mut out,"general.alignment",32)
     uint_wire(mut out,"qwen2.block_count",c.layers);uint_wire(mut out,"qwen2.context_length",c.context);uint_wire(mut out,"qwen2.embedding_length",c.hidden);uint_wire(mut out,"qwen2.feed_forward_length",c.intermediate)
     uint_wire(mut out,"qwen2.attention.head_count",c.heads);uint_wire(mut out,"qwen2.attention.head_count_kv",c.kv_heads)
     float_wire(mut out,"qwen2.rope.freq_base",1000000.0);float_wire(mut out,"qwen2.attention.layer_norm_rms_epsilon",0.000001)
@@ -66,7 +66,8 @@ priv fn qwen_metadata(b:CheckedBundle,dir:str,msha:str,map_sha:str)->Vec<u8> nee
     string_wire(mut out,"tokenizer.ggml.add_bos_token");out.push_u32_le(7);out.push_byte(0)
     lineage(mut out,"tokenizer.chat_template",template)
     lineage(mut out,"altra.import.manifest_sha256",msha);lineage(mut out,"altra.import.config_sha256",HF_CONFIG);lineage(mut out,"altra.import.tokenizer_sha256",HF_TOKENIZER);lineage(mut out,"altra.import.tokenizer_config_sha256",HF_TOKENIZER_CONFIG)
-    lineage(mut out,"altra.import.role_map_sha256",map_sha);lineage(mut out,"altra.import.scope","partial-selected-norms-no-generation");lineage(mut out,"altra.import.hf_normalization","NFC-present-native-GGUF-tokenizer-does-not-claim-HF-normalization-parity")
+    lineage(mut out,"altra.import.role_map_sha256",map_sha);lineage(mut out,"altra.import.scope",if full{"full-pinned-hf-bf16-tied"}else{"partial-selected-norms-no-generation"});lineage(mut out,"altra.import.hf_normalization","NFC-present-native-GGUF-tokenizer-does-not-claim-HF-normalization-parity")
+    if full{lineage(mut out,"altra.import.hf_source_sha256","fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe");lineage(mut out,"altra.import.hf_source_revision","7ae557604adf67be50417f59c2c2f167def9a775")}
     std.bytes.Bytes.into_vec(move out)
 }
 priv fn qwen_plan(b:CheckedBundle,dir:str,msha:str,budget:u64)->Conversion needs {std.sys.Fs} fails {Error}{
@@ -81,7 +82,7 @@ priv fn qwen_plan(b:CheckedBundle,dir:str,msha:str,budget:u64)->Conversion needs
         payload=add(payload,n)?;transcript.push("${source.tensor.name}:$name:F32:$n\n")
     }
     let map=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(transcript)))
-    let meta=qwen_metadata(b,dir,msha,map)?
+    let meta=qwen_metadata(b,dir,msha,map,false)?
     let out=std.bytes.Bytes.new()
     out.push_str("GGUF");out.push_u32_le(3);out.push_u64_le(plans.len());out.push_u64_le(28);out.push_bytes(meta)
     for p in plans{string_wire(mut out,p.gguf);out.push_u32_le(p.dims.len().to_u32());for d in p.dims{out.push_u64_le(d)};out.push_u32_le(p.code);out.push_u64_le(p.relative)}

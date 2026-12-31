@@ -713,10 +713,10 @@ test "complete synthetic hybrid graph two tokens match independent NumPy oracle;
             let rt=state_for(p,observed,3)?
             let placement=altra.moe_placement.new(.Adaptive,false,8)
             let rb=Budget{used:0,max_range:64,max_total:8192,largest:0}
-            let ra=execute_runtime(fd,observed,g,mut rt,0,0,true,mut rb,source,mut runtime,mut gpu,mut placement,1,.Prefill,false)?
+            let ra=execute_runtime(fd,observed,g,mut rt,0,0,true,mut rb,source,mut runtime,mut gpu,mut placement,1,.Prefill,false,false)?
             assert ra.logits==a.logits && ra.gpu_pairs==0 && ra.gpu_fallbacks==0
             let rb2=Budget{used:0,max_range:64,max_total:8192,largest:0}
-            let rr=execute_runtime(fd,observed,g,mut rt,1,0,true,mut rb2,source,mut runtime,mut gpu,mut placement,1,.Prefill,false)?
+            let rr=execute_runtime(fd,observed,g,mut rt,1,0,true,mut rb2,source,mut runtime,mut gpu,mut placement,1,.Prefill,false,false)?
             assert rr.logits==r.logits && rt.position==2
             assert altra.expert_runtime.counters(runtime).direct_reads==6
         }
@@ -835,7 +835,19 @@ priv fn check_compat_deadline(deadline:u64)
     if deadline!=0 && std.perf.now_ns()>=deadline {fail RunError.Deadline}
 }
 
+priv fn raw_f32_sha(values:[f32])->str{
+    let bytes=std.bytes.Bytes.with_capacity(values.len()*4)
+    for v in values{bytes.push_u32_le(std.f32.to_bits(v))}
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+priv fn runtime_step_proof(pos:u64,token:u64,routes:[u64],hidden:[f32],logits:[f32])->str{
+    let ids="["
+    for i in 0..routes.len(){if i>0{ids.push(",")};ids.push("${routes[i]}")}
+    ids.push("]")
+    "{\"position\":$pos,\"token\":$token,\"route_ids\":$ids,\"hidden_f32le_sha256\":${std.json.encode(raw_f32_sha(hidden))},\"logits_f32le_sha256\":${if logits.len()==0{"null"}else{std.json.encode(raw_f32_sha(logits))}}}"
+}
 pub struct RuntimeStepResult {
+    pub proof:Option<str>
     pub logits:Vec<f32>
     pub actual_bytes:u64
     pub logical_bytes:u64
@@ -849,7 +861,7 @@ pub struct RuntimeStepResult {
 priv fn execute_runtime(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:State,token:u64,
     workers:u64,need_logits:bool,mut b:Budget,source:altra.transfer.Source,
     mut runtime:altra.expert_runtime.Runtime,mut gpu:altra.gpu.Q8GraphRuntime,
-    mut placement:altra.moe_placement.Planner, scope:u64,phase:altra.policy.CachePhase,predict:bool) -> RuntimeStepResult
+    mut placement:altra.moe_placement.Planner, scope:u64,phase:altra.policy.CachePhase,predict:bool,audit:bool) -> RuntimeStepResult
     needs {std.sys.Fs,std.tasks.Tasks,std.os.Libc,std.sys.Clock,altra.gpu.Loader,altra.gpu.CL}
     fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError,
            altra.expert_runtime.RuntimeError,altra.transfer.TransferError,altra.policy.AdmissionError,
@@ -959,7 +971,8 @@ priv fn execute_runtime(fd:std.os.Fd,observed:std.sys.Stat,g:Graph,mut state:Sta
     }
     state.position+=1
     actual_read=b.used-logical_expert+expert_actual
-    RuntimeStepResult {logits:move logits,actual_bytes:actual_read,logical_bytes:b.used,
+    let proof:Option<str>=if audit{.Some(runtime_step_proof(pos,token,routes,x,logits))}else{.None}
+    RuntimeStepResult {proof,logits:move logits,actual_bytes:actual_read,logical_bytes:b.used,
         largest_range:b.largest,routed_count:routes.len(),gpu_pairs:gpu_pairs,gpu_fallbacks:gpu_fallbacks,prefetch_bytes:prefetch_bytes}
 }
 
@@ -1099,7 +1112,7 @@ pub fn run_cache_probe(path:str,layer:u64,repeats:u64,cache:u64,ram:u64)->u8
 pub fn step_runtime_planned(program:Program,mut state:State,token:u64,max_range:u64,max_total:u64,
     workers:u64,need_logits:bool,source:altra.transfer.Source,
     mut runtime:altra.expert_runtime.Runtime,mut gpu:altra.gpu.Q8GraphRuntime,
-    mut placement:altra.moe_placement.Planner,phase:altra.policy.CachePhase,predict:bool) -> RuntimeStepResult
+    mut placement:altra.moe_placement.Planner,phase:altra.policy.CachePhase,predict:bool,audit:bool) -> RuntimeStepResult
     needs {std.sys.Fs,std.tasks.Tasks,std.os.Libc,std.sys.Clock,altra.gpu.Loader,altra.gpu.CL}
     fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError,
            altra.expert_runtime.RuntimeError,altra.transfer.TransferError,altra.policy.AdmissionError,
@@ -1116,10 +1129,11 @@ pub fn step_runtime_planned(program:Program,mut state:State,token:u64,max_range:
     }
     let b=Budget{used:0,max_range:max_range,max_total:max_total,largest:0}
     execute_runtime(program.fd,program.observed,program.graph,mut state,token,workers,
-        need_logits,mut b,source,mut runtime,mut gpu,mut placement,runtime_scope(),phase,predict)?
+        need_logits,mut b,source,mut runtime,mut gpu,mut placement,runtime_scope(),phase,predict,audit)?
 }
 
 pub struct RuntimeGeneration {
+    pub proofs:Vec<str>
     pub emitted:Vec<u64>
     pub committed:u64
     pub actual_bytes:u64
@@ -1132,7 +1146,7 @@ pub struct RuntimeGeneration {
 pub fn generate_runtime_planned(program:Program,prompt:[u64],steps:u64,max_range:u64,max_total:u64,
     workers:u64,max_state_bytes:u64,source:altra.transfer.Source,
     mut runtime:altra.expert_runtime.Runtime,mut gpu:altra.gpu.Q8GraphRuntime,
-    mut placement:altra.moe_placement.Planner,predict:bool) -> RuntimeGeneration
+    mut placement:altra.moe_placement.Planner,predict:bool,audit:bool) -> RuntimeGeneration
     needs {std.sys.Fs,std.tasks.Tasks,std.os.Libc,std.sys.Clock,altra.gpu.Loader,altra.gpu.CL}
     fails {RunError,std.sys.IoError,altra.cpu.CpuError,altra.moe.MoeError,altra.lfm.LfmError,
            altra.expert_runtime.RuntimeError,altra.transfer.TransferError,altra.policy.AdmissionError,
@@ -1142,11 +1156,12 @@ pub fn generate_runtime_planned(program:Program,prompt:[u64],steps:u64,max_range
     for token in prompt {if token>=65536 {fail RunError.InvalidToken}}
     let s=state_new(program,prompt.len()+steps,max_state_bytes)?
     let logits=Vec.new<f32>()
-    let output=RuntimeGeneration{emitted:Vec.with_capacity<u64>(steps),committed:0,actual_bytes:0,
+    let output=RuntimeGeneration{proofs:Vec.new<str>(),emitted:Vec.with_capacity<u64>(steps),committed:0,actual_bytes:0,
         logical_bytes:0,routed_count:0,gpu_pairs:0,gpu_fallbacks:0,prefetch_bytes:0}
     for i in 0..prompt.len() {
         let r=step_runtime_planned(program,mut s,prompt[i],max_range,max_total,workers,i+1==prompt.len(),
-            source,mut runtime,mut gpu,mut placement,.Prefill,predict)?
+            source,mut runtime,mut gpu,mut placement,.Prefill,predict,audit)?
+        if r.proof is .Some(proof){output.proofs.push(proof.clone())}
         output.actual_bytes+=r.actual_bytes
         output.logical_bytes+=r.logical_bytes
         output.routed_count+=r.routed_count
@@ -1158,7 +1173,8 @@ pub fn generate_runtime_planned(program:Program,prompt:[u64],steps:u64,max_range
     for i in 0..steps {
         let .Ok(next)=altra.model.greedy_argmax(logits) else {fail RunError.NonFinite}
         let r=step_runtime_planned(program,mut s,next,max_range,max_total,workers,next!=7 && i+1<steps,
-            source,mut runtime,mut gpu,mut placement,.Decode,predict)?
+            source,mut runtime,mut gpu,mut placement,.Decode,predict,audit)?
+        if r.proof is .Some(proof){output.proofs.push(proof.clone())}
         output.actual_bytes+=r.actual_bytes
         output.logical_bytes+=r.logical_bytes
         output.routed_count+=r.routed_count
@@ -1418,7 +1434,7 @@ pub fn step_runtime(program:Program,mut state:State,token:u64,max_range:u64,max_
     let mode:altra.moe_placement.Mode=if hybrid {.FixedHybrid}else{.Cpu}
     let placement=altra.moe_placement.new(mode,false,0)
     step_runtime_planned(program,mut state,token,max_range,max_total,workers,need_logits,source,
-        mut runtime,mut gpu,mut placement,phase,predict)?
+        mut runtime,mut gpu,mut placement,phase,predict,false)?
 }
 pub fn generate_runtime(program:Program,prompt:[u64],steps:u64,max_range:u64,max_total:u64,
     workers:u64,max_state_bytes:u64,source:altra.transfer.Source,
@@ -1431,7 +1447,7 @@ pub fn generate_runtime(program:Program,prompt:[u64],steps:u64,max_range:u64,max
     let mode:altra.moe_placement.Mode=if hybrid {.FixedHybrid}else{.Cpu}
     let placement=altra.moe_placement.new(mode,false,0)
     generate_runtime_planned(program,prompt,steps,max_range,max_total,workers,max_state_bytes,
-        source,mut runtime,mut gpu,mut placement,predict)?
+        source,mut runtime,mut gpu,mut placement,predict,false)?
 }
 
 // Real positional Q8 bytes on a small synthetic two-layer graph. The
@@ -1513,4 +1529,10 @@ pub fn resource_state_preflight(data:[u8],h:altra.gguf.ModelHeader,size:u64,capa
     let g=compile(data,h,size)?
     let p=g.profile
     (2*p.attention_count*capacity*(p.hidden/p.heads)*p.kvheads+2*p.moe.layers*p.hidden)*4
+}
+
+test "Runtime audit preserves raw F32 signed zero and route ordering"{
+    assert raw_f32_sha([0.0])!=raw_f32_sha([std.f32.from_bits(0x80000000)])
+    assert runtime_step_proof(1,4,[2,3],[1.0],[2.0])!=runtime_step_proof(1,4,[3,2],[1.0],[2.0])
+    assert runtime_step_proof(1,4,[2,3],[1.0],[])!=runtime_step_proof(1,4,[2,3],[1.0],[2.0])
 }

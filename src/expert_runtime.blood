@@ -43,6 +43,8 @@ pub struct Counters {
     pub cache_reads:u64
     pub direct_actual_bytes:u64
     pub logical_cache_bytes:u64
+    pub verified_consumer_reads:u64
+    pub verified_consumer_bytes:u64
     pub prefetch_queued:u64
     pub prefetch_refused:u64
     pub forecast_windows:u64
@@ -81,6 +83,7 @@ pub struct Runtime {
     priv mandatory_bytes:u64
     priv predictions_enabled:bool
     priv pressure_refused:bool
+    priv audit_consumer:bool
     priv counters:Counters
     priv forecast_outcome:ForecastOutcome
     priv predictions:Vec<PendingPrediction>
@@ -125,8 +128,8 @@ pub fn new(config:altra.forecast.Config,move options:Options,move budget:altra.p
         options.mandatory_slots,options.mandatory_bytes,options.read_limits)?
     let predictor=altra.forecast.new(config)?
     Runtime {options:move options,forecast_config:config,forecast:move predictor,executor:move exec,
-        registry:[],mandatory_bytes:claim,predictions_enabled:true,pressure_refused:false,
-        counters:Counters {direct_reads:0,cache_reads:0,direct_actual_bytes:0,logical_cache_bytes:0,
+        registry:[],mandatory_bytes:claim,predictions_enabled:true,pressure_refused:false,audit_consumer:false,
+        counters:Counters {direct_reads:0,cache_reads:0,direct_actual_bytes:0,logical_cache_bytes:0,verified_consumer_reads:0,verified_consumer_bytes:0,
                            prefetch_queued:0,prefetch_refused:0,forecast_windows:0,forecast_experts:0,forecast_eligible_parts:0,forecast_unprofiled:0,forecast_nonpositive_read_savings:0,forecast_policy_denied:0,forecast_already_ready:0},
         forecast_outcome:ForecastOutcome {matched_parts:0,cancelled_wrong_parts:0,loaded_not_needed_bytes:0},
         predictions:[]}
@@ -270,6 +273,14 @@ pub fn read_expert(mut r:Runtime,source:altra.transfer.Source,key:altra.policy.E
             return AccessReport {report:altra.transfer.ReadReport {status:.ChangedSource,actual_bytes:0},
                 elapsed_ns:elapsed(start,std.sys.Clock.now()),cache_hit:true,logical_bytes:0}}
         let duration=elapsed(start,std.sys.Clock.now())
+        // Checkout is possible only after exact transfer completion and a
+        // published payload under the active generation. Audit the actual
+        // bytes delivered to this consumer against its registered digest.
+        if r.audit_consumer{
+            if std.crypto.sha256(dest)!=r.registry[i].range.digest{clear(mut dest);fail .Identity}
+            r.counters.verified_consumer_reads=altra.policy.add_checked(r.counters.verified_consumer_reads,1)?
+            r.counters.verified_consumer_bytes=altra.policy.add_checked(r.counters.verified_consumer_bytes,dest.len())?
+        }
         publish_cost(mut r.registry[i],phase,.None,duration,.None)
         r.counters.cache_reads=altra.policy.add_checked(r.counters.cache_reads,1)?
         r.counters.logical_cache_bytes=altra.policy.add_checked(r.counters.logical_cache_bytes,dest.len())?
@@ -419,6 +430,7 @@ pub fn pump(mut r:Runtime,source:altra.transfer.Source,phase:altra.policy.CacheP
     prune_predictions(mut r.predictions,r.executor)
     timed
 }
+pub fn set_consumer_audit(mut r:Runtime,enabled:bool){r.audit_consumer=enabled}
 pub fn set_predictions(mut r:Runtime,enabled:bool) fails {altra.policy.AdmissionError} {
     r.predictions_enabled=enabled
     if !enabled{let _cancelled=altra.transfer.cancel_speculation(mut r.executor)?
@@ -509,13 +521,16 @@ test "S11 S12 native online exact provider and calibrated placement or refusal" 
             }
         }
         observe_routes(mut r,3,2,.Decode,[3])?
+        set_consumer_audit(mut r,true)
         let report=read_expert(mut r,source,selected,.Decode,mut dest,false)?
         if cached {
+            assert counters(r).verified_consumer_reads==1 && counters(r).verified_consumer_bytes==65536
             assert forecast_outcome(r).matched_parts==1
             assert report.report.status==.Exact && report.cache_hit && report.report.actual_bytes==0
             assert queue_stats(r).moved_bytes==65536
         } else {
             assert report.report.status==.Exact && !report.cache_hit && report.report.actual_bytes==65536
+            assert counters(r).verified_consumer_reads==0 && counters(r).verified_consumer_bytes==0
         }
         assert dest.view_of()==bytes[0..65536]
         std.sys.Stdio.write_out("SYNTHETIC FILE witness: exact native reads= ${counters(r).direct_reads}; physical_read_bytes=${counters(r).direct_actual_bytes}; cache_reads=${counters(r).cache_reads}; admitted_prefetch_parts=${schedule.queued_parts}; moved_bytes=${queue_stats(r).moved_bytes}; initial_direct_ns=${profile.direct_ns??0}; initial_copy_ns=${profile.resident_ns??0}; no overlap/GPU/model speed claim\n")?

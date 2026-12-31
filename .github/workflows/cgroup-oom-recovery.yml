@@ -1,0 +1,71 @@
+name: Disposable Linux cgroup native OOM recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/cgroup-oom-recovery.yml
+      - tests/verify_cgroup_oom_recovery.py
+permissions:
+  contents: read
+jobs:
+  dedicated-oom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build exact native binary and verify pinned read-only model inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          td="$RUNNER_TEMP/altra-cgroup-oom"
+          mkdir -p "$td/toolchain" "$td/inputs" "$td/evidence"
+          git rev-parse HEAD > "$td/evidence/commit.txt"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$td/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $td/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
+          "$td/toolchain/blood" check
+          "$td/toolchain/blood" build -o "$td/inputs/altra"
+          sha256sum "$td/inputs/altra" > "$td/evidence/binary.sha"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf -o "$td/inputs/tiny.gguf"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $td/inputs/tiny.gguf" | sha256sum -c -
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf -o "$td/inputs/qwen.gguf"
+          test "$(stat -c %s "$td/inputs/qwen.gguf")" = 675710816
+          echo "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e  $td/inputs/qwen.gguf" | sha256sum -c -
+      - name: Isolated actual cgroup OOM-kill and native durable recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-cgroup-oom"
+          image=docker.io/library/python@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
+          docker pull --platform linux/amd64 "$image"
+          test "$(docker image inspect "$image" --format '{{.Id}}')" = sha256:723f5e668f1236dad0dddf33cafd94cf6761ae91d42885cc04213133fb41d6d9
+          docker info --format '{{.CgroupVersion}}' | grep -x 2
+          # Never run outside this private finite container; no host cgroup writes,
+          # no privileged mode, no network, no swap, only disposable output writable.
+          docker run --rm --platform linux/amd64 --network none --cgroupns private \
+            --memory 2g --memory-swap 2g --pids-limit 128 --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,size=32m \
+            --mount "type=bind,source=$td/inputs,target=/inputs,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly" \
+            --mount "type=bind,source=$td/evidence,target=/evidence" \
+            --env PYTHONDONTWRITEBYTECODE=1 --env HOME=/tmp \
+            "$image" python3 -u /repo/tests/verify_cgroup_oom_recovery.py /inputs/altra /inputs/tiny.gguf /inputs/qwen.gguf /evidence/result.json \
+            2> >(tee "$td/evidence/stderr.log" >&2) | tee "$td/evidence/stdout.log"
+      - name: Preserve exact successful or negative proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-disposable-cgroup-oom-evidence
+          path: ${{ runner.temp }}/altra-cgroup-oom/evidence/
+          if-no-files-found: warn

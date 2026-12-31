@@ -180,6 +180,7 @@ priv struct Graph {
     tied:bool
     q8_only:bool
     qwen2:bool
+    qwen_hf:bool
     qwen3:bool
     rope_factor:u64
     rope_original_context:u64
@@ -232,6 +233,9 @@ priv fn compile_graph(data:[u8],h:altra.gguf.ModelHeader,file_len:u64)->Graph fa
     compile_graph_policy(data,h,file_len,.Original)?
 }
 priv fn compile_graph_policy(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,policy:RopePolicy)->Graph fails {Error}{
+    compile_graph_scoped(data,h,file_len,policy,false)?
+}
+priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,policy:RopePolicy,hf:bool)->Graph fails {Error}{
     let dims=dimensions_policy(data,h,policy)?
     let .Ok(arch)=altra.gguf.metadata_string(data,h,"general.architecture") else{fail .UnsupportedArchitecture}
     let rope=checked_rope(data,h,arch,policy)?
@@ -246,12 +250,14 @@ priv fn compile_graph_policy(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
     // ignored (bias, rope factors, alternate norms, projectors, etc.).
     // Qwen's explicit Q/K/V F32 biases are required in every layer.
     // All other extra tensors remain rejected, including output bias.
-    if (qwen && tied)||(qwen3 && !tied){fail .UnexpectedTensor}
+    if hf&&(!qwen||!tied||policy!=.Original||altra.gguf.metadata_string(data,h,"altra.import.scope")!=.Ok("full-pinned-hf-bf16-tied")||altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")!=.Ok("fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe")){fail .UnexpectedTensor}
+    if (qwen && tied&&!hf)||(qwen3 && !tied){fail .UnexpectedTensor}
     if h.tensor_count!=dims.layers*(if qwen{12}else if qwen3{11}else{9}) + if tied{2}else{3}{fail .UnexpectedTensor}
     let embedding=resolve(h,file_len,"token_embd.weight",emb,dims.vocab,false)?
     let final_norm=resolve(h,file_len,"output_norm.weight",emb,1,true)?
     let output=if tied{embedding}else{resolve(h,file_len,"output.weight",emb,dims.vocab,false)?}
     let q8=embedding.code==8 && output.code==8
+    if hf&&(embedding.code!=30||output.code!=30){fail .UnsupportedEncoding}
     let layers=Vec.with_capacity<Layer>(dims.layers)
     for i in 0..dims.layers {
         let p="blk.$i"
@@ -271,12 +277,13 @@ priv fn compile_graph_policy(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
             q_norm:if qwen3{.Some(resolve(h,file_len,"$p.attn_q_norm.weight",dims.head_dim,1,true)?)}else{.None},
             k_norm:if qwen3{.Some(resolve(h,file_len,"$p.attn_k_norm.weight",dims.head_dim,1,true)?)}else{.None}
         }
+        if hf&&(layer.q.code!=30||layer.k.code!=30||layer.v.code!=30||layer.out.code!=30||layer.gate.code!=30||layer.up.code!=30||layer.down.code!=30){fail .UnsupportedEncoding}
         q8=q8 && layer.q.code==8 && layer.k.code==8 && layer.v.code==8 && layer.out.code==8 &&
             layer.gate.code==8 && layer.up.code==8 && layer.down.code==8
         layers.push(move layer)
     }
-    if (qwen||qwen3) && !q8{fail .UnsupportedEncoding}
-    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,qwen2:qwen,qwen3:qwen3,rope_factor:rope.factor,rope_original_context:rope.original,layers:move layers}
+    if (qwen||qwen3) && !q8&&!hf{fail .UnsupportedEncoding}
+    Graph{dims:move dims,embedding:embedding,final_norm:final_norm,output:output,tied:tied,q8_only:q8,qwen2:qwen,qwen_hf:hf,qwen3:qwen3,rope_factor:rope.factor,rope_original_context:rope.original,layers:move layers}
 }
 
 pub struct Fit { pub state_bytes:u64, pub scratch_bytes:u64, pub workspace_bytes:u64 }
@@ -344,12 +351,31 @@ priv fn compile_bound(move model:altra.session.MappedModel,capacity:u64,policy:R
     if !altra.session.unchanged(model){fail .StaleModel}
     Program{model:move model,header:move h,graph:move g,identity:hash,capacity:capacity,fit:move f}
 }
+// Only the explicit HF source-backed verifier calls these functions; no
+// default Qwen admission/official digest or quantized arithmetic is widened.
+pub fn preflight_verified_hf(header:[u8],h:altra.gguf.ModelHeader,size:u64,capacity:u64)->Fit fails {Error}{
+    let g=compile_graph_scoped(header,h,size,.Original,true)?
+    fit(g.dims,capacity)?
+}
+pub fn compile_verified_hf(move model:altra.session.MappedModel,capacity:u64,expected:str)->Program
+    needs {std.sys.Fs} fails {Error,altra.policy.AdmissionError}{
+    errdefer{let _:Option<()>=try altra.session.close(move model)}
+    if !altra.local_artifact.valid_sha(expected)||!altra.session.unchanged(model){fail .StaleModel}
+    let data=altra.session.view_of(model)
+    if data.len()==0||data.len()>2*1024*1024*1024{fail .Budget}
+    let .Ok(h)=altra.gguf.inspect(data) else{fail .BadTensor}
+    let g=compile_graph_scoped(data,h,data.len(),.Original,true)?
+    let f=fit(g.dims,capacity)?;if f.workspace_bytes>altra.session.accounting(model)?.workspace_reserved{fail .Budget}
+    let hash=std.crypto.sha256(data)
+    if std.enc.hex_32(hash)!=expected||!altra.session.unchanged(model){fail .StaleModel}
+    Program{model:move model,header:move h,graph:move g,identity:hash,capacity:capacity,fit:move f}
+}
 pub fn close(move p:Program) needs {std.sys.Fs} fails {std.os.Errno,altra.policy.AdmissionError} {
     let Program{model,header:_,graph:_,identity:_,capacity:_,fit:_}=move p
     altra.session.close(move model)?
 }
 pub fn shape(p:Program)->view Dimensions from {p} {p.graph.dims}
-pub fn architecture(p:Program)->str {if p.graph.qwen2{"qwen2-pinned-reference"}else if p.graph.qwen3{"qwen3-pinned-reference"}else{"llama-dense-reference"}}
+pub fn architecture(p:Program)->str {if p.graph.qwen_hf{"qwen2-pinned-hf-derived-bf16-reference"}else if p.graph.qwen2{"qwen2-pinned-reference"}else if p.graph.qwen3{"qwen3-pinned-reference"}else{"llama-dense-reference"}}
 pub fn weight_tied(p:Program)->bool {p.graph.tied}
 pub fn q8_activation_eligible(p:Program)->bool {p.graph.q8_only}
 pub fn model_sha256(p:Program)->[u8;32] {p.identity}
@@ -374,6 +400,7 @@ priv fn state_for(g:Graph,identity:[u8;32],capacity:u64,mode:Mode)->State fails 
 }
 priv fn state_for_precision(g:Graph,identity:[u8;32],capacity:u64,mode:Mode,kt:altra.kv.Precision,vt:altra.kv.Precision)->State fails {Error,altra.kv.Error} {
     let _=fit(g.dims,capacity)?
+    if g.qwen_hf&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedEncoding}
     if g.rope_factor!=1&&(mode!=.Scalar||kt!=.F32||vt!=.F32){fail .UnsupportedMetadata}
     if (mode==.Q8Activation || mode==.Q8Compat || mode==.Q8Zen4) && !g.q8_only{fail Error.UnsupportedEncoding}
     if mode==.Q8Zen4 && g.dims.head_dim!=64 && !g.qwen3{fail Error.UnsupportedMetadata}
