@@ -12,25 +12,25 @@ priv fn report(p:altra.llama_dense.Program)->str {
     "{\"schema\":1,\"architecture\":\"llama-dense-reference\",\"sha256\":\"${std.enc.hex_32(altra.llama_dense.model_sha256(p))}\",\"embedding\":${d.embedding},\"ffn\":${d.feed_forward},\"layers\":${d.layers},\"heads\":${d.heads},\"kv_heads\":${d.kv_heads},\"head_dim\":${d.head_dim},\"rotary_dim\":${d.rotary_dim},\"model_context\":${d.context},\"vocab\":${d.vocab},\"eos\":${d.eos},\"tied\":${if altra.llama_dense.weight_tied(p) {"true"}else{"false"}},\"q8_activation_eligible\":${if altra.llama_dense.q8_activation_eligible(p) {"true"}else{"false"}},\"state_reserved_bytes\":${f.state_bytes},\"workspace_reserved_bytes\":${f.workspace_bytes},\"graph_validated\":true,\"weights_all_read\":true,\"numeric_execution_verified\":false}"
 }
 priv fn admit(path:str,capacity:u64)->altra.llama_dense.Program
-    needs {std.sys.Fs,std.sys.Clock} fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError} {
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo} fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError} {
     let fit=altra.llama_dense.preflight(path,capacity)?
     let map=altra.session.open(path,3*1024*1024*1024,fit.workspace_bytes)?
     altra.llama_dense.compile(move map,capacity)?
 }
 pub fn probe(path:str,capacity:u64)->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError} {
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError} {
     let p=admit(path,capacity)?
     defer{let closed:Option<()>=try altra.llama_dense.close(move p);if closed.is_none(){std.sys.Stdio.eprintln("Llama mapping close failed.")}}
     std.sys.Stdio.write_out("${report(p)}\n")?
     0
 }
 pub fn run(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_only:bool)->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
     fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError} {
     run_verified(path,capacity,steps,rawmode,raw,score_only,.None)?
 }
 pub fn run_verified(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],score_only:bool,expected:Option<str>)->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
     fails {altra.llama_dense.Error,std.sys.IoError,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError} {
     if raw.len()==0 || raw.len()>8192 || capacity==0 || capacity>8192 || steps>8192 ||
         raw.len()>capacity || (!score_only && (steps==0 || steps-1>capacity-raw.len())){return 2}

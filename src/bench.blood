@@ -141,16 +141,16 @@ priv fn percentile(samples: [u64], rank: u64) -> Option<u64> {
 }
 
 pub fn run(executable:str, model:str, steps:u64, ids:[str], repeats:u64, timeout_ns:u64, lfm:bool)
-    -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo} {
     run_mode(executable,model,steps,ids,repeats,timeout_ns,lfm,false)
 }
 pub fn run_prefill(executable:str,model:str,steps:u64,ids:[str],repeats:u64,timeout_ns:u64)
-    -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo} {
     if ids.len()<2 {return .None}
     run_mode(executable,model,steps,ids,repeats,timeout_ns,true,true)
 }
 priv fn run_mode(executable:str,model:str,steps:u64,ids:[str],repeats:u64,timeout_ns:u64,lfm:bool,prefill:bool)
-    -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    -> Option<BenchmarkReport> needs {std.sys.Fs,std.sys.Clock,std.sys.Process,altra.host.MemoryIo} {
     if !absolute_path(executable) || !absolute_path(model) || repeats < 5 || repeats > 20 ||
         steps == 0 || steps > 128 || ids.len() == 0 || ids.len() > 128 ||
         steps+ids.len() > 129 || timeout_ns < 1000000 || timeout_ns > 180000000000 { return .None }

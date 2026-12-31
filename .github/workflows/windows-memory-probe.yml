@@ -1,0 +1,68 @@
+name: Experimental Windows x64 native memory probe
+on:
+  push:
+    branches: [develop]
+    paths: [.github/workflows/windows-memory-probe.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-memory-probe-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_WIN_DIRECT_LLD: '1'
+    steps:
+      - name: Preserve LF and native paths
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned official BLOOD and locate runner native SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "Not x64" }
+          $archive = Join-Path $env:RUNNER_TEMP "blood-win.zip"
+          $root = Join-Path $env:RUNNER_TEMP "blood-win"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip' -o $archive
+          if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b") { throw "Compiler archive hash mismatch" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $blood = Join-Path $root "bin\blood.exe"
+          if (-not (Test-Path $blood)) { throw "Missing official compiler" }
+          & $blood --version
+          if ($LASTEXITCODE -ne 0) { throw "Compiler startup failed" }
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Missing native SDK" }
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $clang = Get-Command clang.exe -ErrorAction Stop
+          $lld = Get-Command lld-link.exe -ErrorAction Stop
+          $env:BLOOD_CC = $clang.Source
+          & $clang.Source --version
+          if ($LASTEXITCODE -ne 0) { throw "LLVM unavailable" }
+          & $lld.Source --version
+          if ($LASTEXITCODE -ne 0) { throw "LLD unavailable" }
+          $bin = Join-Path $env:RUNNER_TEMP "altra.exe"
+          & $blood check
+          if ($LASTEXITCODE -ne 0) { throw "Source check failed" }
+          & $blood build -o $bin
+          if ($LASTEXITCODE -ne 0) { throw "Native link failed" }
+          $json = & $bin host-memory-probe
+          if ($LASTEXITCODE -ne 0) { throw "Native probe failed" }
+          $json | Write-Output
+          $d = $json | ConvertFrom-Json
+          if ($d.status -ne "observed" -or $d.method -ne "windows-physical-commit-virtual" -or $d.total_bytes -le 0 -or $d.available_bytes -lt 0 -or $d.available_bytes -gt $d.total_bytes -or $d.admission_upper_bound_bytes -lt 0 -or $d.admission_upper_bound_bytes -gt $d.available_bytes -or $d.runtime_admitted -ne $false -or $d.reservation_guaranteed -ne $false) {
+            throw "Invalid observation"
+          }
+# Probe only. No Windows model admission, package, GPU or release is claimed.

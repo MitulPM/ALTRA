@@ -135,7 +135,7 @@ pub fn fit(f:Family,model_bytes:u64,context:u64)->Option<Fit> {
     .Some(Fit{state_bytes:state,workspace_bytes:scratch,headroom_bytes:head,total_bytes:model_bytes+state+scratch+head})
 }
 
-pub fn plan(path:str,context:u64)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError} {
+pub fn plan(path:str,context:u64)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError} {
     let .Some(h)=read_header(path) else{return 2}
     let p:Fit=if h.family==.LlamaExperimental {
         let .Some(f):Option<altra.llama_dense.Fit>=try altra.llama_dense.preflight(path,context) else{std.sys.Stdio.eprintln("Experimental Llama graph preflight refused.");return 2}
@@ -196,7 +196,7 @@ pub fn detokenize(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails
 
 // CPU-only explicit policy. No silent unsupported flag, model or backend fallback.
 // Output IDs are written as real committed tokens; model bytes stay mapped once.
-pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error} {
     let .Some(h)=read_header(config.model) else{return 2}
     if h.family==.LlamaExperimental {

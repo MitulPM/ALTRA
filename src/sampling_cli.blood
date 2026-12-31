@@ -116,7 +116,7 @@ priv fn cancelled(w:std.sys.SignalWatcher,start:u64,limit:u64,phase:str,committe
 }
 
 priv fn run_tiny(path:str,steps:u64,o:Options)->u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.sampling.SamplingError} {
     let watch=std.sys.Signals.open([.Int,.Term])?
     defer{let _=try std.sys.Signals.close(move watch)}
@@ -164,7 +164,7 @@ priv fn run_tiny(path:str,steps:u64,o:Options)->u8
 }
 
 priv fn run_lfm(path:str,steps:u64,o:Options)->u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError,altra.sampling.SamplingError} {
     let watch=std.sys.Signals.open([.Int,.Term])?
     defer{let _=try std.sys.Signals.close(move watch)}
@@ -212,7 +212,7 @@ priv fn run_lfm(path:str,steps:u64,o:Options)->u8
 }
 
 pub fn run(kind:str,path:str,steps:u64,raw:[str])->u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.lfm.LfmError,altra.sampling.SamplingError} {
     if kind!="tiny" && kind!="lfm" {std.sys.Stdio.eprintln("Unsupported model kind.");return 2}
     let .Some(o)=parse(raw,if kind=="tiny" {32000} else {128000},steps) else {

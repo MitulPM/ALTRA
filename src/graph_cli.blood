@@ -2,7 +2,7 @@ namespace altra.graph_cli
 // Explicit graph mode and separate resident/stream budgets. A nonzero GPU
 // percentage is never treated as qualification. Forced serial is an ablation.
 pub fn run(path:str,steps:u64,pct:u64,budget_mib:u64,resident_mib:u64,order:str,fallback:str,raw:[str],trace:bool)->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
     if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps ||
        pct>100 || budget_mib==0 || budget_mib>512 || resident_mib>=budget_mib ||
@@ -55,7 +55,7 @@ pub fn run(path:str,steps:u64,pct:u64,budget_mib:u64,resident_mib:u64,order:str,
 // projection inventory and actual device limits; each real driver admission
 // still must succeed, with explicit failure and no CPU substitution.
 pub fn run_resident(path:str,steps:u64,device_mib:u64,host_mib:u64,raw:[str])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
     if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps ||
        device_mib==0 || device_mib>16384 || host_mib==0 || host_mib>512{return 2}

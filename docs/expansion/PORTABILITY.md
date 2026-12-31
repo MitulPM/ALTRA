@@ -67,3 +67,10 @@ linked and executed the memory probe; native total equaled system
 `hw.memsize`, and available and admission bounds were consistent. This is
 actual native OS execution, but not model admission, inference, packaging,
 GPU or a general macOS support claim. Windows remains IR-only.
+
+The seventh pass connects only the now-observed macOS memory service to
+ordinary resource admission, preserving the existing capacity and headroom
+checks. Windows ordinary admission remains disabled, including on a platform
+where the standalone probe can observe a value, until actual native proof
+and fail-closed installed admission are verified. The Mac native generation
+workflow and Windows native probe are separate platform qualifications.

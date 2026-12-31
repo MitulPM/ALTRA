@@ -17,7 +17,7 @@ priv fn emit_ids(ids:[u64],ended_eos:bool) needs {std.sys.Stdio} fails {std.sys.
     std.sys.Stdio.write_out(body)?
 }
 priv fn run_tiny(path:str,g:altra.constraint.Grammar,prompt:[u64],literals:[str],options:[Vec<u64>])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError}{
     let map=altra.session.open(path,64*1024*1024,32*1024*1024)?
     defer{let cleanup:Option<()>=try altra.session.close(move map);if cleanup.is_none(){std.sys.Stdio.eprintln("Mapping cleanup failed.")}}
@@ -67,7 +67,7 @@ priv fn run_tiny(path:str,g:altra.constraint.Grammar,prompt:[u64],literals:[str]
     0
 }
 priv fn run_lfm(path:str,g:altra.constraint.Grammar,prompt:[u64])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError}{
     let capacity=prompt.len()+altra.constraint.max_depth(g)
     let budget=altra.lfm.state_payload_bytes(capacity)?+256*1024*1024
@@ -97,7 +97,7 @@ priv fn run_lfm(path:str,g:altra.constraint.Grammar,prompt:[u64])->u8
     0
 }
 pub fn raw(kind:str,path:str,grammar_json:str,raw_ids:[str])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError,altra.lfm.LfmError}{
     if kind!="tiny"&&kind!="lfm"{return 2}
     let vocab:u64=if kind=="tiny"{32000}else{128000}
@@ -110,7 +110,7 @@ pub fn raw(kind:str,path:str,grammar_json:str,raw_ids:[str])->u8
     run_lfm(path,g,prompt)?
 }
 pub fn json(path:str,schema:str,raw_ids:[str])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.tokenizer.TokenizerError}{
     // Reject an unsupported or ambiguous schema prior to touching model I/O.
     let .Some(literals)=altra.constraint.parse_json_schema(std.bytes.of_str(schema)) else{

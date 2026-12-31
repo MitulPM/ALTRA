@@ -1,4 +1,4 @@
-name: Experimental macOS ARM64 native memory probe
+name: Experimental macOS ARM64 native CPU qualification
 on:
   push:
     branches: [develop]
@@ -50,4 +50,19 @@ jobs:
           assert 0 <= d["admission_upper_bound_bytes"] <= d["available_bytes"] <= physical
           assert d["runtime_admitted"] is False and d["reservation_guaranteed"] is False
           PY
-# Probe-only; not Windows, macOS model admission, GPU, packaging or platform acceptance.
+      - name: Ordinary model admission and real CPU generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood test 'altra.session' --engine native
+          blood test 'altra.host' --engine native
+          bin="$RUNNER_TEMP/altra"
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | shasum -a 256 -c -
+          "$bin" verify-model "$model" 2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6
+          "$bin" doctor --json | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["host"]["available_ram_upper_bound_bytes"] is not None'
+          "$bin" run-ids "$model" 8 1 9038 2501 > "$RUNNER_TEMP/tokens"
+          printf '%s\n' 263 931 29892 727 471 263 2217 7826 > "$RUNNER_TEMP/expected"
+          cmp "$RUNNER_TEMP/expected" "$RUNNER_TEMP/tokens"
+# Model admission/CPU reference only, not full platform coverage or GPU qualification.

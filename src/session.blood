@@ -16,7 +16,7 @@ pub linear struct MappedModel {
 }
 
 pub fn open(path: str, limit: u64, workspace: u64) -> MappedModel
-    needs { std.sys.Fs, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Clock ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.policy.AdmissionError} {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     errdefer { std.sys.Fs.close_quiet(move fd) }
@@ -69,7 +69,7 @@ pub fn close(move model: MappedModel)
 }
 
 test "mapped source replacement is invalidated without touching the original mapped bytes" {
-    provide {std.sys.Host} {
+    provide {std.sys.Host,altra.host.MemoryIo,std.Unsafe} {
         let d=std.test.TempDir.new()?
         defer {std.test.TempDir.close_quiet(move d)}
         let a=d.join("model.bin")?
@@ -105,4 +105,32 @@ pub struct ModelAccounting {
 }
 pub fn accounting(model:MappedModel)->ModelAccounting fails {altra.policy.AdmissionError} {
     ModelAccounting{mapped_bytes:model.map.len(),workspace_reserved:model.workspace,ledger:altra.policy.ledger_summary(model.ledger)?}
+}
+
+// Same ordinary session admission path: prove that a valid mapped file can
+// be opened but a workspace bigger than all observed physical RAM refuses
+// before mmap. The host observation is required, not an estimated fallback.
+test "ordinary session refuses workspace beyond physical RAM and recovers" {
+    provide {std.sys.Host,std.Unsafe,altra.host.MemoryIo} {
+        if std.os.target() is .Linux || std.os.target() is .MacOs {
+            let profile=altra.host.discover()
+            let .Some(total)=profile.host_memory.total_bytes else{assert false;return}
+            assert total>0 && total<std.u64.MAX-256*1024*1024-4
+            let dir=std.test.TempDir.new()?
+            defer{std.test.TempDir.close_quiet(move dir)}
+            let path=dir.join("capacity.bin")?
+            std.sys.Fs.write_durable(path,[1u8,2,3,4],.Stable)?
+            let accepted=open(path,16,0)?
+            assert view_of(accepted)==[1u8,2,3,4]
+            close(move accepted)?
+            let refused:Option<MappedModel>=try open(path,16,total+1)
+            match move refused {
+                .Some(unexpected)=>{close(move unexpected)?;assert false}
+                .None=>{}
+            }
+            let recovered=open(path,16,0)?
+            assert view_of(recovered)==[1u8,2,3,4]
+            close(move recovered)?
+        }
+    }
 }

@@ -193,7 +193,7 @@ priv fn print_ids(ids: [u64]) needs { std.sys.Stdio } fails { std.sys.IoError } 
 }
 
 priv fn reference_run(path: str, steps: u64, ids: [str], arithmetic: altra.reference.Arithmetic) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError} {
     let tokens = Vec.with_capacity<u64>(ids.len())
     for id in ids {
@@ -219,7 +219,7 @@ priv fn reference_run(path: str, steps: u64, ids: [str], arithmetic: altra.refer
 }
 
 priv fn reference_text(path: str, steps: u64, prompt: str, only_tokenize: bool, fast: bool, auto: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.reference.ReferenceError, altra.cpu.CpuError, altra.policy.AdmissionError, altra.tokenizer.TokenizerError} {
     let data = altra.session.open(path, 64 * 1024 * 1024, 16 * 1024 * 1024)?
     defer {
@@ -247,7 +247,7 @@ priv fn reference_text(path: str, steps: u64, prompt: str, only_tokenize: bool, 
 }
 
 priv fn lfm_run(path: str, steps: u64, ids: [str], fast: bool, workers: u64, prefill: bool, fused:bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.lfm.LfmError, altra.cpu.CpuError, altra.policy.AdmissionError} {
     if steps == 0 || steps > 128 || ids.len() == 0 || ids.len() > 128 || ids.len() + steps > 129 {
         std.sys.Stdio.eprintln("LFM reference requires a bounded 128-position prompt and generation budget.")
@@ -294,7 +294,7 @@ priv fn lfm_run(path: str, steps: u64, ids: [str], fast: bool, workers: u64, pre
 }
 
 priv fn lfm_compat_run(path:str,steps:u64,ids:[str])->u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
     if steps==0 || steps>128 || ids.len()==0 || ids.len()>128 || ids.len()+steps>129 {return 2}
     let tokens=Vec.with_capacity<u64>(ids.len())
@@ -321,7 +321,7 @@ priv fn lfm_compat_run(path:str,steps:u64,ids:[str])->u8
 }
 
 priv fn lfm_offload(path:str,steps:u64,gpu_percent:u64,budget_mib:u64,ids:[str]) -> u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError} {
     if steps==0 || steps>128 || ids.len()==0 || ids.len()+steps>128 || gpu_percent==0 || gpu_percent>100 || budget_mib==0 || budget_mib>512 {return 2}
     if !(altra.gpu.probe().state is .Available) {
@@ -363,7 +363,7 @@ priv fn lfm_offload(path:str,steps:u64,gpu_percent:u64,budget_mib:u64,ids:[str])
 }
 
 priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool, auto: bool, chat: bool, system: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.lfm.LfmError, altra.cpu.CpuError, altra.policy.AdmissionError} {
     let data = altra.session.open(path, 3 * 1024 * 1024 * 1024, 256 * 1024 * 1024)?
     let program = altra.lfm.program_compile(move data)?
@@ -443,7 +443,7 @@ priv fn lfm_text(path: str, steps: u64, prompt: str, only_tokenize: bool, auto: 
 
 // At committed token boundaries, refresh only coarse read-only pressure telemetry.
 // No physical temperature thresholds are invented for unknown sensors.
-priv fn worker_boundary(mut control: altra.thermal.Controller) -> u64 needs {std.sys.Fs,std.sys.Clock} {
+priv fn worker_boundary(mut control: altra.thermal.Controller) -> u64 needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo} {
     let now=std.sys.Clock.now()
     if control.last_sample_ns.is_none() || now >= (control.last_sample_ns ?? 0)+control.config.sample_period_ns {
         let profile=altra.host.discover()
@@ -457,7 +457,7 @@ priv fn worker_boundary(mut control: altra.thermal.Controller) -> u64 needs {std
 // Phase-separated real native inference without per-layer logging in the hot path.
 // VmHWM covers the whole process (including setup), not device allocations.
 priv fn lfm_profile_run(path:str,steps:u64,requested:u64,ids:[str]) -> u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError} {
     if steps==0 || steps>128 || requested>64 || ids.len()==0 || ids.len()+steps>128 {return 2}
     let tokens=Vec.with_capacity<u64>(ids.len())
@@ -510,7 +510,7 @@ priv fn lfm_profile_run(path:str,steps:u64,requested:u64,ids:[str]) -> u8
 }
 
 priv fn lfm_trace(path:str,steps:u64,ids:[str]) -> u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError} {
     if steps==0 || steps>8 || ids.len()==0 || ids.len()>32 {return 2}
     let tokens=Vec.with_capacity<u64>(ids.len())
@@ -558,7 +558,7 @@ priv fn lfm_trace(path:str,steps:u64,ids:[str]) -> u8
 }
 
 priv fn lfm_context(path: str, steps: u64, ids: [str]) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,std.sys.Process, std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock,std.sys.Process, std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.policy.AdmissionError, altra.lfm.LfmError, altra.cpu.CpuError, altra.context.ContextError} {
     if steps == 0 || ids.len() == 0 || steps > 128 || ids.len() > 128 || ids.len()+steps > 128 { return 2 }
     let prompt = Vec.with_capacity<u64>(ids.len())

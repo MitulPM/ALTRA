@@ -2,7 +2,7 @@ namespace altra.thermal_cli
 // Read-only application control with explicit optional named sensor thresholds.
 // Thresholds never alter OS power, clocks, voltage, fan or protection settings.
 pub fn run(path:str,steps:u64,ceiling:u64,sensor:str,hot:i64,cool:i64,raw:[str])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.lfm.LfmError,altra.cpu.CpuError,altra.policy.AdmissionError} {
     if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps || ceiling==0 || ceiling>64{return 2}
     let profile=altra.host.discover()
@@ -43,7 +43,7 @@ pub fn run(path:str,steps:u64,ceiling:u64,sensor:str,hot:i64,cool:i64,raw:[str])
     }
     0
 }
-priv fn refresh(mut c:altra.thermal.Controller)->u64 needs {std.sys.Fs,std.sys.Clock} {
+priv fn refresh(mut c:altra.thermal.Controller)->u64 needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo} {
     let now=std.sys.Clock.now()
     if c.last_sample_ns.is_none() || now-(c.last_sample_ns ?? 0)>=c.config.sample_period_ns{
         let p=altra.host.discover()

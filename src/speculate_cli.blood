@@ -1,7 +1,7 @@
 namespace altra.speculate_cli
 
 pub fn run(path:str,steps:u64,mode_text:str,depth:u64,raw:[str])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.lfm.LfmError,altra.context.ContextError,altra.cpu.CpuError,altra.policy.AdmissionError} {
     let mode:altra.speculate.Mode=match mode_text { "off"=>.Off,"fixed"=>.Fixed,"adaptive"=>.Adaptive,_=>return 2 }
     if steps==0 || steps>altra.kv.MAX_CONTEXT || raw.len()==0 || raw.len()>altra.kv.MAX_CONTEXT-steps || depth>8{return 2}
@@ -59,7 +59,7 @@ pub fn run(path:str,steps:u64,mode_text:str,depth:u64,raw:[str])->u8
 // Diagnostic: caller supplies an explicit proposal instead of n-gram lookup.
 // The target still verifies all positions; output is committed target law only.
 pub fn witness(path:str,prompt_count:u64,remaining:u64,raw:[str])->u8
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.lfm.LfmError,altra.context.ContextError,altra.cpu.CpuError,altra.policy.AdmissionError} {
     if prompt_count==0 || prompt_count>raw.len() || raw.len()-prompt_count>8 || remaining==0 || remaining>16 || prompt_count+remaining>128{return 2}
     let ids=Vec.with_capacity<u64>(raw.len())

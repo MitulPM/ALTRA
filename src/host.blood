@@ -241,8 +241,9 @@ priv fn unavailable(now:u64)->HardwareProfile {
 /// Read-only profile. GPU nodes are presence evidence, never a qualified backend.
 /// cgroup root counters only when self identifies the root; nested/unknown cgroups
 /// are not guessed. Observed host RAM remains only an upper bound, never authorization.
-pub fn discover() -> HardwareProfile needs { std.sys.Fs, std.sys.Clock } {
+pub fn discover() -> HardwareProfile needs { std.sys.Fs, std.sys.Clock, MemoryIo } {
     let now = std.sys.Clock.now()
+    if std.os.target() is .MacOs{return platform_profile(now)}
     if !std.os.linux(){return unavailable(now)}
     let cpuinfo = read_text_optional("/proc/cpuinfo") ?? ""
     let memory = parse_meminfo(read_text_optional("/proc/meminfo") ?? "")

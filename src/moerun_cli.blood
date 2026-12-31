@@ -3,7 +3,7 @@ namespace altra.moerun_cli
 // CLI entry points restricted to the exact pinned official Q8_0 artifact.
 // Structural inspect is separate from full-file SHA qualification.
 pub fn run_ids(path:str,steps:u64,ids:[str]) -> u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.moerun.RunError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError} {
     if steps==0 || steps>4096 || ids.len()==0 || ids.len()>4096 || ids.len()+steps>4096 {return 2}
     let prompt=Vec.with_capacity<u64>(ids.len())
@@ -27,7 +27,7 @@ pub fn run_ids(path:str,steps:u64,ids:[str]) -> u8
 }
 
 pub fn run_compat_ids(path:str,steps:u64,ids:[str]) -> u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.moerun.RunError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError} {
     if steps==0 || steps>4096 || ids.len()==0 || ids.len()>4096 || ids.len()+steps>4096 {return 2}
     let prompt=Vec.with_capacity<u64>(ids.len())
@@ -51,7 +51,7 @@ pub fn run_compat_ids(path:str,steps:u64,ids:[str]) -> u8
 }
 
 pub fn run_text(path:str,steps:u64,prompt:str) -> u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.moerun.RunError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError} {
     if steps==0 || steps>4096 {return 2}
     let available=altra.host.discover().available_ram_upper_bound_bytes ?? 0
@@ -81,7 +81,7 @@ pub fn run_text(path:str,steps:u64,prompt:str) -> u8
 // pair with GPU attempt and explicit CPU fallback; hybrid-strict refuses if
 // device execution cannot complete. None is an automatic speed claim.
 pub fn run_mode(path:str,steps:u64,mode:str,ids:[str]) -> u8
-    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process,std.os.Libc,altra.gpu.Loader,altra.gpu.CL}
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,std.sys.Process,std.os.Libc,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.moerun.RunError,altra.moe.MoeError,altra.cpu.CpuError,altra.lfm.LfmError,
            altra.expert_runtime.RuntimeError,altra.transfer.TransferError,altra.policy.AdmissionError,
            altra.forecast.ForecastError,altra.gpu.KernelError} {
