@@ -1,0 +1,9 @@
+# Exact native T5-small bounded raw encoder-decoder
+
+Publisher google-t5/t5-small revision df1b051c49625cf57a3d0d8d3863ed4d13564fe4, Apache-2.0 external checkpoint. Exact model.safetensors 242,043,056 bytes and SHA256 bd944e5f1b3ad9b70dd9d00010a517059e19265671076b8b0a4a58d9491842bc. No weights bundled.
+
+Explicit t5-raw route checks retained FD length and identity using streaming digest before reading private owned snapshot, verifies snapshot/header SHA and 132 exact F32 roles. A historical cross-attention relative-bias tensor is validated but not active. Native BLOOD encoder/decoder implements six layers on each side, T5 pre-RMS, ReLU, unscaled attention with exact bounded relative buckets, causal decoder and encoder cross-attention, tied shared output embedding scaled by model width. Source raw IDs 1–8 unpadded, decoder raw prefix 1–4 begins with pad0; greedy generation ≤4 steps. No KV cache or text/tokenizer/GPU support asserted.
+
+Hosted independent NumPy oracle compares full encoder hidden arrays and all 32,128 logits at each position to native, exact greedy IDs, changed-source effect, strict predeclared max absolute error <0.003, wrong digest/shape/IDs and same-size authentic-header counterfeit refusal. Actual full checkpoint acceptance requires successful hosted evidence; no benchmark, default change or broader model-family support claimed.
+
+Actual S76 recovered final binary passed an authentic-header sparse counterfeit witness: exact 15,536-byte header, 132 F32 structural roles, logical 242,043,056-byte source with 16,384 actual allocated bytes, untrusted and generation unsupported. Both native raw score/generate refused exit2 with zero output, above observed admission RAM floor, unchanged file and exact SHA. [Receipt](../evidence/t5-s76r-sparse-local.json). Reproduce with `tests/verify_sparse_t5.py` and the independently SHA-pinned header. Full official weights and hosted native graph still pending.

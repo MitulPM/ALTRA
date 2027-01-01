@@ -617,6 +617,26 @@
           },
           "persistent_kv": {
             "const": false
+          },
+          "plain_input_modalities": {
+            "type": "array",
+            "items": {
+              "const": "text"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "plain_content_block_limit": {
+            "const": 16
+          },
+          "plain_chat_message_byte_limit": {
+            "enum": [
+              1024,
+              2048
+            ]
+          },
+          "image_context_budget": {
+            "type": "null"
           }
         },
         "required": [
@@ -638,7 +658,11 @@
           "persistent_kv",
           "tokenizer_routes",
           "tokenizer_special_decode",
-          "apply_template"
+          "apply_template",
+          "plain_input_modalities",
+          "plain_content_block_limit",
+          "plain_chat_message_byte_limit",
+          "image_context_budget"
         ],
         "additionalProperties": true
       },
@@ -663,9 +687,35 @@
                   ]
                 },
                 "content": {
-                  "type": "string",
-                  "maxLength": 1024,
-                  "description": "Maximum 1024 UTF-8 bytes; NUL/control literals refused. Alternating roles ending user; exact rendered prompt limited to 64 IDs."
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 1024
+                    },
+                    {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 16,
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "type",
+                          "text"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "type": {
+                            "const": "text"
+                          },
+                          "text": {
+                            "type": "string",
+                            "maxLength": 1024
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "description": "Maximum 1024 UTF-8 bytes; NUL/control literals refused. Alternating roles ending user; exact rendered prompt limited to 64 IDs. Optional 1–16 text blocks are concatenated exactly, with no inserted separators; aggregate bytes use the same bound. Image/audio/video/file/document blocks are refused without decoding."
                 }
               },
               "required": [

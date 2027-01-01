@@ -130,7 +130,7 @@ def verify(binary,model):
         assert req("/v1/responses",dict(bad,model="wrong"),404)["error"]["code"]=="model_not_found"
         assert req("/v1/responses",bad,401,auth="api-key")["error"]["type"]=="authentication_error"
         assert req("/v1/responses",dict(bad,input=[{"type":"function_call_output","call_id":"x","output":"y"}]),400)["error"]["code"]=="invalid_messages"
-        assert req("/v1/responses",dict(bad,input=[{"role":"user","content":[{"type":"input_image","image_url":"https://invalid.example"}]}]),400)["error"]["code"]=="invalid_messages"
+        assert req("/v1/responses",dict(bad,input=[{"role":"user","content":[{"type":"input_image","image_url":"https://invalid.example"}]}]),400)["error"]["code"]=="unsupported_modality"
         a={"model":MODEL,"messages":[{"role":"user","content":"Hi"}],"max_tokens":2}
         for extra in [{"stream":1},{"tools":[]},{"thinking":{"type":"enabled"}},{"temperature":.2},{"max_tokens":17},{"messages":[{"role":"user","content":[{"type":"image","source":{}}]}]}]:
             assert req("/v1/messages",dict(a,**extra),400)["error"]["type"]=="invalid_request_error"

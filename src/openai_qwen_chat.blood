@@ -2,7 +2,7 @@ namespace altra.openai_qwen_chat
 
 pub fn model_id()->str{"qwen25-pinned-q8"}
 pub struct Request {pub messages:Vec<altra.lfmtokenizer.ChatMessage>,pub steps:u64,pub stream:bool,pub include_usage:bool}
-pub enum Error {Malformed,Unknown,Duplicate,ModelRequired,ModelNotFound,InvalidMessages,Limit,Stream,StreamOptions,Greedy,Single}
+pub enum Error {Malformed,Unknown,Duplicate,ModelRequired,ModelNotFound,InvalidMessages,Media,Limit,Stream,StreamOptions,Greedy,Single}
 
 pub fn parse(bytes:[u8])->Request fails {Error}{parse_bounded(bytes,altra.local_http.GENERATION_LIMIT)?}
 pub fn parse_bounded(bytes:[u8],max_output:u64)->Request fails {Error}{
@@ -29,7 +29,7 @@ pub fn parse_bounded_text(bytes:[u8],max_output:u64,message_bytes:u64)->Request 
             if value!=model_id(){fail .ModelNotFound}
             model=true
         }else if key=="messages"{
-            let .Some(m)=altra.http_tokens.parse_messages_bounded(field.value,message_bytes) else{fail .InvalidMessages}
+            let parsed=try altra.http_tokens.parse_chat_messages(field.value,message_bytes);if parsed is .Err(.Media){fail .Media};let .Ok(m)=parsed else{fail .InvalidMessages}
             messages=.Some(move m)
         }else if key=="max_tokens"||key=="max_completion_tokens"{
             if limit_seen{fail .Duplicate};limit_seen=true
@@ -73,6 +73,7 @@ pub fn request_error_bounded(e:Error,max_output:u64)->altra.local_http.Reply{
         .ModelRequired=>altra.openai_subset.error(400,"model_required","Supply the listed model ID.",.Some("model"))
         .ModelNotFound=>altra.openai_subset.error(404,"model_not_found","This service does not serve that model.",.Some("model"))
         .InvalidMessages=>altra.openai_subset.error(400,"invalid_messages","Supply plain system/user/assistant messages; final role must be user.",.Some("messages"))
+        .Media=>altra.openai_subset.error(400,"unsupported_modality","Only text content blocks are supported; media is not loaded or decoded.",.Some("messages"))
         .Limit=>altra.openai_subset.error(400,"max_tokens_out_of_range","max_tokens or max_completion_tokens must be an integer from 1 through $max_output.",.Some("max_tokens"))
         .Stream=>altra.openai_subset.error(400,"invalid_stream_parameter","stream must be a Boolean.",.Some("stream"))
         .StreamOptions=>altra.openai_subset.error(400,"invalid_stream_options","Only include_usage Boolean is allowed, with stream=true.",.Some("stream_options"))
@@ -115,4 +116,11 @@ test "Qwen host plain text expands only explicit byte limit"{
     assert (try parse_bounded(std.bytes.of_str(raw),32)) is .Err(.InvalidMessages)
     assert parse_bounded_text(std.bytes.of_str(raw),32,2048)?.messages.len()==2
     assert (try parse_bounded_text(std.bytes.of_str(raw),32,2049)) is .Err(.InvalidMessages)
+}
+test "Qwen chat strict typed text blocks normalize without changing other roles"{
+    let a=parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"é\"},{\"text\":\" hello\",\"type\":\"text\"}]}]}"))?
+    assert a.messages[0].content=="é hello"
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"https://invalid.example\"},\"type\":\"image_url\"}]}]}"))) is .Err(.Media)
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"developer\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}]}"))) is .Err(.InvalidMessages)
+    assert (try parse(std.bytes.of_str("{\"model\":\"qwen25-pinned-q8\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\",\"text\":\"dup\"}]}]}"))) is .Err(.InvalidMessages)
 }

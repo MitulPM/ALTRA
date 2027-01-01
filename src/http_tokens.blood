@@ -90,6 +90,30 @@ pub fn parse_messages_bounded(value:std.json.Cursor,text_limit:u64)->Option<Vec<
     if out.len()==0{return .None}
     .Some(move out)
 }
+pub fn parse_chat_messages(value:std.json.Cursor,text_limit:u64)->Vec<altra.lfmtokenizer.ChatMessage> fails {altra.http_content.Error}{
+    if text_limit!=TEXT_LIMIT&&text_limit!=2048{fail .Invalid}
+    let array=value
+    if (try std.json.Cursor.kind(array))!=.Ok(.Array){fail .Invalid}
+    let out=Vec.new<altra.lfmtokenizer.ChatMessage>()
+    while true{
+        let .Ok(elem)=try std.json.Cursor.next_elem(mut array) else{fail .Invalid}
+        let .Some(item)=elem else{break}
+        if out.len()>=MESSAGE_LIMIT||(try std.json.Cursor.kind(item))!=.Ok(.Object){fail .Invalid}
+        let role:Option<altra.lfmtokenizer.ChatRole>=.None;let content:Option<str>=.None
+        while true{
+            let .Ok(field_next)=try std.json.Cursor.next_field(mut item) else{fail .Invalid}
+            let .Some(f)=field_next else{break}
+            let .Ok(k)=try std.json.Field.key_str(f) else{fail .Invalid}
+            if k=="role"&&role.is_none(){let .Ok(v)=try std.json.Cursor.as_str(f.value) else{fail .Invalid};role=match v{"system"=>.Some(.System),"user"=>.Some(.User),"assistant"=>.Some(.Assistant),_=>fail .Invalid}}
+            else if k=="content"&&content.is_none(){let v=altra.http_content.blocks(f.value,false,false,text_limit)?;content=.Some(move v)}
+            else{fail .Invalid}
+        }
+        let .Some(r)=role else{fail .Invalid};let .Some(c)=content else{fail .Invalid}
+        out.push(altra.lfmtokenizer.ChatMessage{role:r,content:move c})
+    }
+    if out.len()==0{fail .Invalid}
+    out
+}
 pub fn parse_template(bytes:[u8])->Option<Template>{
     if bytes.len()==0||bytes.len()>altra.local_http.BODY_LIMIT{return .None}
     let stream=std.json.Cursor.new(bytes)

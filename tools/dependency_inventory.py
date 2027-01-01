@@ -13,6 +13,7 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/google-t5/t5-small/resolve/df1b051c49625cf57a3d0d8d3863ed4d13564fe4/model.safetensors": ("bd944e5f1b3ad9b70dd9d00010a517059e19265671076b8b0a4a58d9491842bc","Apache-2.0 publisher model card; no bundled weights","exact T5-small F32 bounded raw encoder-decoder qualification"),
     "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/model.safetensors": ("74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e","Apache-2.0 publisher model card; no bundled weights","optional exact publisher BF16 auxiliary connector qualification, not VLM inference"),
     "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/config.json": ("b70fb4bfde88df9eeebc9d8ff523733b8bf70d6c9b06c610325960e06ae9db52","Apache-2.0 publisher model card","qualification metadata only"),
     "https://huggingface.co/allenai/OLMo-2-0425-1B-GGUF/resolve/d4cd762e4f991e42421f5340290afeff8c5ff146/OLMo-2-0425-1B-Q4_K_M.gguf": ("ba60879f11e0beeea54027ba1ccb9cd1485aa0d822f563cc611b48a53e227c0d","Apache-2.0 publisher model card; no bundled weights","exact official OLMo2 1B native raw CPU qualification"),

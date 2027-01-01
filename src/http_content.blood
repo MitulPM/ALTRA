@@ -1,0 +1,55 @@
+namespace altra.http_content
+
+@derive(Copy,Eq)
+pub enum Error{Invalid,Media}
+priv fn media(k:str)->bool{
+    k=="image_url"||k=="input_image"||k=="image"||k=="input_audio"||k=="audio"||k=="input_video"||k=="video"||k=="input_file"||k=="file"||k=="document"
+}
+priv fn empty_array(c:std.json.Cursor)->bool{
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){return false}
+    let value=c
+    (try std.json.Cursor.next_elem(mut value)) is .Ok(.None)
+}
+pub fn blocks(c:std.json.Cursor,responses:bool,assistant:bool,limit:u64)->str fails {Error}{
+    if limit!=1024&&limit!=2048{fail .Invalid}
+    if (try std.json.Cursor.kind(c))==.Ok(.Str){
+        let .Ok(text)=try std.json.Cursor.as_str(c) else{fail .Invalid}
+        if text.len()>limit||text.contains("\0"){fail .Invalid}
+        return move text
+    }
+    if (try std.json.Cursor.kind(c))!=.Ok(.Array){fail .Invalid}
+    let items=c;let out="";let count:u64=0
+    while true{
+        let .Ok(next)=try std.json.Cursor.next_elem(mut items) else{fail .Invalid}
+        let .Some(item)=next else{break}
+        if count>=16||(try std.json.Cursor.kind(item))!=.Ok(.Object){fail .Invalid}
+        let kind:Option<str>=.None;let content:Option<str>=.None;let annotated=false;let extra=false
+        while true{
+            let .Ok(f)=try std.json.Cursor.next_field(mut item) else{fail .Invalid}
+            let .Some(field)=f else{break}
+            let .Ok(key)=try std.json.Field.key_str(field) else{fail .Invalid}
+            if key=="type"&&kind.is_none(){
+                let .Ok(v)=try std.json.Cursor.as_str(field.value) else{fail .Invalid}
+                kind=.Some(move v)
+            }else if key=="text"&&content.is_none(){
+                let .Ok(v)=try std.json.Cursor.as_str(field.value) else{fail .Invalid}
+                if v.len()>limit||v.contains("\0"){fail .Invalid}
+                content=.Some(move v)
+            }else if responses&&assistant&&key=="annotations"&&!annotated&&empty_array(field.value){
+                annotated=true
+            }else{extra=true}
+        }
+        let .Some(k)=kind else{fail .Invalid}
+        if media(k){fail .Media}
+        if extra{fail .Invalid}
+        let .Some(t)=content else{fail .Invalid}
+        if responses{
+            if k!="input_text"&&!(assistant&&k=="output_text"){fail .Invalid}
+            if annotated&&k!="output_text"{fail .Invalid}
+        }else if k!="text"{fail .Invalid}
+        if t.len()>limit-out.len(){fail .Invalid}
+        out.push(t);count+=1
+    }
+    if count==0{fail .Invalid}
+    out
+}
