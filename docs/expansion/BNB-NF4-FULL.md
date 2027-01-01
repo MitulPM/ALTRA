@@ -95,3 +95,5 @@ focused native and VM NF4 test passed. Exact compiler/archive/wheel identities
 and limits are retained in the compact evidence.
 
 The integrated hosted independent test uses `tests/verify_bnb_full.py ... --source-revision <exact checkout SHA>` and retains its own complete per-tensor receipt. The separately verified worker receipt identifies prior baseline/build; no exact integrated result inferred until this hosted witness completes.
+
+Actual [integrated S79 hosted run](https://github.com/MitulPM/ALTRA/actions/runs/53183220647) independently verified complete derived official NF4 conversion, all 494,032,768 values exact across290 roles, official CPU and independent reference, six generated native/reference IDs exact,15 refusals and source unchanged. [Receipt](../evidence/bnb-nf4-full-s79-hosted.json). Whole FP8, generic/nested/FP4/int8 and publisher NF4 release remain outside this scope.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hosted disposable package-manager witness. Never run against an owner host."""
-import argparse,hashlib,json,os,platform,re,subprocess,tempfile
+import argparse,hashlib,json,os,platform,re,shutil,subprocess,tempfile
 from pathlib import Path
 from verify_deb_package import exact_tar,MODEL_SHA,IDS,DOC
 def digest(path):
@@ -37,11 +37,24 @@ def verify(a,out):
         assert hashlib.sha256(data['usr/bin/altra']).hexdigest()==a.binary_sha
         sums=dict((path,h) for h,path in (line.split('  ',1) for line in data[DOC+'/SHA256SUMS'].decode().splitlines()))
         assert set(data)==set(sums)|{DOC+'/SHA256SUMS'} and all(hashlib.sha256(data[p]).hexdigest()==h for p,h in sums.items())
-        apt=['/usr/bin/apt-get','-y','--no-download','--no-install-recommends','-o','Acquire::Retries=0','-o','APT::Get::List-Cleanup=0']
-        plan=cmd(*apt,'-s','install',a.package);steps=[x for x in plan.decode().splitlines() if x.startswith(('Inst ','Remv ','Conf '))]
+        # apt 3.0.4 with --no-download can retain only the canonical
+        # package basename unless the archive is already in its cache.
+        # Seed the exact verified bytes in a private absolute archives
+        # directory inside this disposable container. Keep no-download.
+        assert fields['Version']=='0.0.1~dev.1' and a.package.is_absolute()
+        archives=r/'apt-archives';archives.mkdir(mode=0o755)
+        canonical=archives/f"{fields['Package']}_{fields['Version']}_{fields['Architecture']}.deb"
+        assert canonical.is_absolute() and not canonical.exists()
+        with a.package.open('rb') as src,canonical.open('xb') as dst:shutil.copyfileobj(src,dst)
+        canonical.chmod(0o644);assert digest(canonical)==a.package_sha
+        assert sorted(p.name for p in archives.iterdir())==[canonical.name]
+        out.update(private_apt_archive_sha256=digest(canonical),private_apt_archive_name=canonical.name,apt_no_download=True)
+        apt=['/usr/bin/apt-get','-y','--no-download','--no-install-recommends','-o','Acquire::Retries=0','-o','APT::Get::List-Cleanup=0','-o','Dir::Cache::archives='+str(archives)+'/']
+        plan=cmd(*apt,'--no-remove','-s','install',canonical);steps=[x for x in plan.decode().splitlines() if x.startswith(('Inst ','Remv ','Conf '))]
         assert len(steps)==2 and steps[0].startswith('Inst altra-dev ') and steps[1].startswith('Conf altra-dev '),steps
         out.update(declared_libc_floor=floor,actual_installed_libc=libc,apt_plan=steps,package_version=fields['Version'],payload_count=len(data),apt_version=cmd('/usr/bin/apt-get','--version').decode().splitlines()[0],dpkg_version=cmd('/usr/bin/dpkg','--version').decode().splitlines()[0])
-        cmd(*apt,'install',a.package);installed=inventory();delta=set(installed)-set(before)
+        assert digest(canonical)==a.package_sha and digest(a.package)==a.package_sha
+        cmd(*apt,'--no-remove','install',canonical);installed=inventory();delta=set(installed)-set(before)
         assert not(set(before)-set(installed)) and len(delta)==1 and next(iter(delta)).startswith('altra-dev\t') and '\tii ' in next(iter(delta)),delta
         state=cmd('/usr/bin/dpkg-query','-W','-f=${Status}\t${Version}','altra-dev').decode();assert state=='install ok installed\t'+fields['Version']
         exe=Path('/usr/bin/altra');assert exe.stat().st_uid==0 and exe.stat().st_mode&0o777==0o755 and digest(exe)==a.binary_sha

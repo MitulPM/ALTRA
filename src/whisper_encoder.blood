@@ -1,0 +1,141 @@
+namespace altra.hf_import
+// Exact publisher Whisper-tiny encoder, explicit prefix-position attention scope.
+priv const WE_SHA:str="7ebd0e69e78190ffe1438491fa05cc1f5c1aa3a4c4db3bc1723adbb551ea2395"
+priv const WE_CFG:str="ffdccec4f3211f4c63310f2b7098f309fe70f3952cedc5e4d11e43f5b2379b98"
+priv const WE_HEAD:str="e348ef5fbec44e1f2cb8db08a7b5545757a6153bf6d0d230cdae04931239f4f2"
+@derive(Copy)
+priv struct WeSpan{start:u64,end:u64}
+@derive(Copy)
+priv struct WePair{w:WeSpan,b:WeSpan}
+priv struct WeLayer{ln1:WePair,ln2:WePair,q:WePair,k:WeSpan,v:WePair,o:WePair,up:WePair,down:WePair}
+priv struct WeGraph{c1:WePair,c2:WePair,pos:WeSpan,final:WePair,layers:Vec<WeLayer>}
+priv fn we_role(m:altra.safetensors.ModelInfo,name:str,shape:[u64],mut seen:Map<str,bool>)->WeSpan fails {Error}{
+    for t in m.tensors{if t.name==name{
+        if t.dtype!="F32"||t.shape.len()!=shape.len()||seen.contains(name){fail .Architecture}
+        for i in 0..shape.len(){if t.shape[i]!=shape[i]{fail .Architecture}}
+        seen.insert(name.clone(),true);return WeSpan{start:m.data_offset+t.begin,end:m.data_offset+t.end}
+    }};fail .Architecture
+}
+priv fn we_pair(m:altra.safetensors.ModelInfo,p:str,shape:[u64],mut seen:Map<str,bool>)->WePair fails {Error}{
+    WePair{w:we_role(m,"$p.weight",shape,mut seen)?,b:we_role(m,"$p.bias",[shape[0]],mut seen)?}
+}
+priv fn we_graph(raw:[u8])->WeGraph fails {Error}{
+    if raw.len()!=151061672||std.enc.hex_str(std.crypto.sha256(raw[0..19112]))!=WE_HEAD{fail .Identity}
+    let .Ok(m)=altra.safetensors.inspect_header(raw,raw.len()) else{fail .Shard}
+    if m.tensors.len()!=167||m.data_offset!=19112{fail .Architecture}
+    let seen=Map.new<str,bool>();let p="model.encoder"
+    let c1=we_pair(m,"$p.conv1",[384,80,3],mut seen)?;let c2=we_pair(m,"$p.conv2",[384,384,3],mut seen)?
+    let pos=we_role(m,"$p.embed_positions.weight",[1500,384],mut seen)?
+    let final=we_pair(m,"$p.layer_norm",[384],mut seen)?
+    let layers=Vec.new<WeLayer>()
+    for i in 0..4{let q="$p.layers.$i"
+        layers.push(WeLayer{ln1:we_pair(m,"$q.self_attn_layer_norm",[384],mut seen)?,ln2:we_pair(m,"$q.final_layer_norm",[384],mut seen)?,
+            q:we_pair(m,"$q.self_attn.q_proj",[384,384],mut seen)?,k:we_role(m,"$q.self_attn.k_proj.weight",[384,384],mut seen)?,
+            v:we_pair(m,"$q.self_attn.v_proj",[384,384],mut seen)?,o:we_pair(m,"$q.self_attn.out_proj",[384,384],mut seen)?,
+            up:we_pair(m,"$q.fc1",[1536,384],mut seen)?,down:we_pair(m,"$q.fc2",[384,1536],mut seen)?})
+    }
+    if seen.len()!=67{fail .Architecture};let count:u64=0
+    for t in m.tensors{if t.name.starts_with("model.encoder."){count+=1}}
+    if count!=67{fail .Architecture}
+    WeGraph{c1,c2,pos,final,layers:move layers}
+}
+priv fn we_row(raw:[u8],s:WeSpan,id:u64,width:u64)->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    let a=s.start+id*width*4;if a+width*4>s.end{fail Error.Architecture}
+    let v=Vec.filled<f32>(width,0.0);altra.cpu.decode_f32_row(raw[a..a+width*4],mut v)?;v
+}
+priv fn we_project(raw:[u8],s:WeSpan,x:[f32],cols:u64,rows:u64)->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    if s.end-s.start!=cols*rows*4||x.len()%cols!=0{fail Error.Architecture}
+    let y=Vec.filled<f32>(x.len()/cols*rows,0.0)
+    for i in 0..x.len()/cols{
+        if std.tasks.scope_cancelled(){fail Error.Budget}
+        altra.cpu.matvec_gguf(0,raw[s.start..s.end],x[i*cols..(i+1)*cols],mut y[i*rows..(i+1)*rows])?
+    };y
+}
+priv fn we_affine(raw:[u8],p:WePair,x:[f32],cols:u64,rows:u64)->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    let y=we_project(raw,p.w,x,cols,rows)?;let b=we_row(raw,p.b,0,rows)?
+    for i in 0..y.len(){y[i]+=b[i%rows]};y
+}
+priv fn we_norm(raw:[u8],p:WePair,x:[f32])->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    let w=we_row(raw,p.w,0,384)?;let b=we_row(raw,p.b,0,384)?;let y=Vec.filled<f32>(x.len(),0.0)
+    for t in 0..x.len()/384{
+        let mean:f64=0.0;for i in 0..384{mean+=x[t*384+i].to_f64()};mean/=384.0
+        let var:f64=0.0;for i in 0..384{let d=x[t*384+i].to_f64()-mean;var+=d*d}
+        let inv=1.0/std.f64.sqrt(var/384.0+0.00001)
+        for i in 0..384{let v=((x[t*384+i].to_f64()-mean)*inv*w[i].to_f64()+b[i].to_f64()).to_f32()
+            if !std.f32.is_finite(v){fail Error.Quantization};y[t*384+i]=v}
+    };y
+}
+// Same bounded erf approximation used by ALTRA MiniLM, independently
+// qualified against Python math.erf for this model's full encoder output.
+priv fn we_gelu(v:f32)->f32{
+    let z=v.to_f64()*0.7071067811865475;let a=std.f64.abs(z);let t=1.0/(1.0+0.3275911*a)
+    let e=1.0-(((((1.061405429*t-1.453152027)*t+1.421413741)*t-0.284496736)*t+0.254829592)*t)*std.f64.exp(-a*a)
+    (v.to_f64()*0.5*(1.0+if z<0.0{-e}else{e})).to_f32()
+}
+priv fn we_residual(mut x:[f32],y:[f32]) fails {Error}{
+    if x.len()!=y.len(){fail .Architecture}
+    for i in 0..x.len(){x[i]+=y[i];if !std.f32.is_finite(x[i]){fail .Quantization}}
+}
+priv fn we_conv(raw:[u8],p:WePair,x:[f32],channels:u64,input_n:u64,out_n:u64,stride:u64)->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    let patches=Vec.filled<f32>(out_n*channels*3,0.0)
+    for t in 0..out_n{for ch in 0..channels{for k in 0..3{
+        let pos=t*stride+k
+        if pos>0&&pos-1<input_n{patches[t*channels*3+ch*3+k]=x[(pos-1)*channels+ch]}
+    }}}
+    // [out,in,kernel] matches channel-major patches. Stride1/2, zero pad1.
+    let y=we_affine(raw,p,patches,channels*3,384)?
+    for i in 0..y.len(){y[i]=we_gelu(y[i])};y
+}
+priv fn we_attention(q:[f32],k:[f32],v:[f32],n:u64)->Vec<f32> fails {Error}{
+    let out=Vec.filled<f32>(n*384,0.0)
+    for t in 0..n{for h in 0..6{
+        let a=Vec.filled<f64>(n,0.0);let peak:f64=-1.0e300
+        for j in 0..n{let sum:f64=0.0
+            for d in 0..64{sum+=q[t*384+h*64+d].to_f64()*k[j*384+h*64+d].to_f64()}
+            a[j]=sum*0.125;peak=std.num.max(peak,a[j])}
+        let total:f64=0.0;for j in 0..n{a[j]=std.f64.exp(a[j]-peak);total+=a[j]}
+        if !std.f64.is_finite(total)||total<=0.0{fail .Quantization}
+        for d in 0..64{let sum:f64=0.0;for j in 0..n{sum+=a[j]/total*v[j*384+h*64+d].to_f64()};out[t*384+h*64+d]=sum.to_f32()}
+    }};out
+}
+priv fn we_encode(raw:[u8],g:WeGraph,features:[u8],n:u64)->Vec<u8> fails {Error,altra.cpu.CpuError}{
+    // Validate the entire artifact, then retain all convolution halo frames.
+    let x=Vec.filled<f32>((2*n+1)*80,0.0)
+    for ch in 0..80{for t in 0..3000{
+        let f=std.f32.from_bits(gptq_u32(features,4*(ch*3000+t)))
+        if !std.f32.is_finite(f)||std.f32.abs(f)>100.0{fail Error.Quantization}
+        if t<2*n+1{x[t*80+ch]=f}
+    }}
+    let a=we_conv(raw,g.c1,x,80,2*n+1,2*n,1)?
+    let z=we_conv(raw,g.c2,a,384,2*n,n,2)?
+    for t in 0..n{let p=we_row(raw,g.pos,t,384)?;for i in 0..384{z[t*384+i]+=p[i]}}
+    for l in g.layers{
+        let y=we_norm(raw,l.ln1,z)?
+        let q=we_affine(raw,l.q,y,384,384)?;let k=we_project(raw,l.k,y,384,384)?;let v=we_affine(raw,l.v,y,384,384)?
+        we_residual(mut z,we_affine(raw,l.o,we_attention(q,k,v,n)?,384,384)?)?
+        let f=we_affine(raw,l.up,we_norm(raw,l.ln2,z)?,384,1536)?
+        for i in 0..f.len(){f[i]=we_gelu(f[i])}
+        we_residual(mut z,we_affine(raw,l.down,f,1536,384)?)?
+    }
+    let y=we_norm(raw,g.final,z)?;let bytes=std.bytes.Bytes.with_capacity(n*384*4)
+    for v in y{bytes.push_u32_le(std.f32.to_bits(v))};std.bytes.Bytes.into_vec(move bytes)
+}
+pub fn whisper_encoder(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if args.len()!=7||args[1]!=WE_SHA||!args[6].ends_with(".f32le"){return 2}
+    let .Some(n):Option<u64>=try std.num.parse_u64(args[5]) else{return 2}
+    if n==0||n>32{return 2}
+    if (altra.host.discover().available_ram_upper_bound_bytes??0)<151061672+320*1024*1024{return 2}
+    let .Ok(ms)=try std.sys.Fs.lstat(args[0]) else{return 2}
+    let .Ok(cs)=try std.sys.Fs.lstat(args[2]) else{return 2}
+    let .Ok(fs)=try std.sys.Fs.lstat(args[3]) else{return 2}
+    if ms.len!=151061672||cs.len!=1983||fs.len!=960000{return 2}
+    let .Some(raw)=raw_verified(args[0],ms,WE_SHA,151061672) else{return 2}
+    let .Some(_)=raw_verified(args[2],cs,WE_CFG,1983) else{return 2}
+    let .Some(features)=raw_verified(args[3],fs,args[4],960000) else{return 2}
+    let .Ok(g)=try we_graph(raw) else{return 2}
+    let result:Option<Vec<u8>>=try we_encode(raw,g,features,n);let .Some(bytes)=result else{return 2}
+    if !same_path(args[0],ms)||!same_path(args[2],cs)||!same_path(args[3],fs){return 2}
+    let result:Option<str>=try publish_verified(args[6],bytes);let .Some(sha)=result else{return 2}
+    let input=args[4]
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"whisper-tiny-encoder-prefix-attention\",\"model_sha256\":\"$WE_SHA\",\"config_sha256\":\"$WE_CFG\",\"input_sha256\":\"$input\",\"output_sha256\":\"$sha\",\"shape\":[$n,384],\"dtype\":\"f32le\",\"encoder_roles\":67,\"full_1500_position_encoder_qualified\":false,\"asr_qualified\":false}\n")?;0
+}

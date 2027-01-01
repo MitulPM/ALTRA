@@ -13,6 +13,7 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af/model.safetensors": ("7ebd0e69e78190ffe1438491fa05cc1f5c1aa3a4c4db3bc1723adbb551ea2395","Apache-2.0 publisher model card; no bundled weights","exact bounded native Whisper-tiny prefix encoder qualification"),
     "https://huggingface.co/bigcode/tiny_starcoder_py/resolve/8547527bef0bc927268c1653cce6948c5c242dd1/model.safetensors": ("15fa942f055b618d5ca6283f5c27278a475ff12e53dc704b9658ffd5160d4021","BigCode OpenRAIL-M publisher terms; external model, no redistribution or bundled weights","optional exact native GPTBigCode MQA qualification"),
     "https://huggingface.co/bigcode/tiny_starcoder_py/resolve/8547527bef0bc927268c1653cce6948c5c242dd1/config.json": ("5961dd4e9a1f649c509cee1a4936cda489b165dc38b33127d39623a8f13490a5","BigCode OpenRAIL-M publisher metadata","qualification metadata only"),
     "https://raw.githubusercontent.com/openai/whisper/31243bad24cc746f07d4c8bfdd2d974872cb1803/whisper/assets/mel_filters.npz": ("7450ae70723a5ef9d341e3cee628c7cb0177f36ce42c44b7ed2bf3325f0f6d4c","MIT OpenAI Whisper; exact official filter table only","native audio frontend qualification only, no model weights"),

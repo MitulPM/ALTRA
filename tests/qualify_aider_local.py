@@ -25,10 +25,38 @@ def exact_dependencies(metadata):
         except importlib.metadata.PackageNotFoundError:v=None
         deps.append(dict(name=r.name,requirement=str(r.specifier),installed=v,exact=v is not None and r.specifier.contains(v)))
     return deps
+def write_denial_diagnostic(p,flags,disposable_root):
+    # Classify only fixed, known container path regions. Never disclose paths,
+    # basename, arbitrary traceback, environment values, or dependency text.
+    try:
+        dest=Path(os.fsdecode(p)).resolve()
+    except Exception:
+        return {'region':'unparseable','mode':'unknown','origin':'other'}
+    roots=(('/dev/null','dev_null'),('/dev/tty','dev_tty'),
+           ('/home/test','container_scratch_home'),('/work','container_scratch_work'),
+           ('/tmp','container_tmp_outside_case'),('/runtime','installed_runtime'),
+           ('/inputs','readonly_inputs'),('/dev','other_device'),('/proc','procfs'),
+           ('/sys','sysfs'),('/usr','system_usr'),('/etc','system_etc'),('/home','other_home'))
+    region='other'
+    for root,label in roots:
+        rp=Path(root)
+        if dest==rp or dest.is_relative_to(rp):
+            region=label;break
+    if dest.is_relative_to(disposable_root):region='disposable_case'
+    mode='+'.join(label for bit,label in ((os.O_WRONLY,'write'),(os.O_RDWR,'readwrite'),(os.O_CREAT,'create'),(os.O_TRUNC,'truncate'),(os.O_APPEND,'append')) if flags&bit) or 'other'
+    origin='other'
+    frame=sys._getframe(1)
+    while frame:
+        pkg=frame.f_globals.get('__name__','').split('.')[0]
+        if pkg in {'aider','litellm','diskcache','httpx','httpcore','requests','urllib3','git','gitdb','socks','prompt_toolkit','rich','watchfiles','platformdirs','importlib','tempfile','logging','webbrowser','click'}:
+            origin=pkg;break
+        frame=frame.f_back
+    return {'region':region,'mode':mode,'origin':origin}
+
 def child():
     # This audit guard is defense in depth, NOT an OS security boundary.
     cwd=Path(os.environ['AIDER_FIXTURE_ROOT']).resolve();port=int(os.environ['AIDER_LOCAL_PORT'])
-    blocked=[]
+    blocked=[];write_diagnostics=[]
     def inside(p):
         if isinstance(p,int):return True
         try:return Path(os.fsdecode(p)).resolve().is_relative_to(cwd)
@@ -43,7 +71,9 @@ def child():
         if event=='open':
             p,mode,flags=args
             if isinstance(flags,int) and flags&(os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND) and not inside(p):
-                blocked.append('write');raise RuntimeError('outside-fixture write refused')
+                blocked.append('write')
+                if len(write_diagnostics)<64:write_diagnostics.append(write_denial_diagnostic(p,flags,cwd))
+                raise RuntimeError('outside-fixture write refused')
         if event in ('os.remove','os.rmdir','os.mkdir','os.chmod','os.chown','os.utime','os.truncate') and not inside(args[0]):
             blocked.append('mutation');raise RuntimeError('outside-fixture mutation refused')
         if event in ('os.rename','os.link','os.symlink') and (not inside(args[0]) or not inside(args[1])):
@@ -53,7 +83,9 @@ def child():
         from aider.main import main
         sys.argv=['aider',*sys.argv[2:]]
         return main()
-    finally:print('ALTRA_AIDER_AUDIT_DENIAL_COUNTS='+json.dumps({x:blocked.count(x) for x in sorted(set(blocked))}),file=sys.stderr)
+    finally:
+        print('ALTRA_AIDER_AUDIT_DENIAL_COUNTS='+json.dumps({x:blocked.count(x) for x in sorted(set(blocked))}),file=sys.stderr)
+        print('ALTRA_AIDER_WRITE_DENIAL_DIAGNOSTICS='+json.dumps(write_diagnostics),file=sys.stderr)
 def main():
     if len(sys.argv)>1 and sys.argv[1]=='--child':raise SystemExit(child())
     root=Path(__file__).resolve().parent
@@ -142,6 +174,8 @@ def main():
             drain=proxy.drain(145);proxy.server_close();worker.join(5)
             audit=[x for x in err.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_AUDIT_DENIAL_COUNTS=')]
             denial=json.loads(audit[-1].split('=',1)[1]) if audit else None
+            diagnostic_lines=[x for x in err.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_WRITE_DENIAL_DIAGNOSTICS=')]
+            write_diagnostics=json.loads(diagnostic_lines[-1].split('=',1)[1]) if diagnostic_lines else None
             unchanged=digest(source)==before
             for x in calls:x['delivered_before_agent_exit']=x.get('delivery_complete_ns',agent_exit_ns+1)<=agent_exit_ns
             good=[x for x in calls if x.get('native') and x.get('status')==200 and x['delivered_before_agent_exit']]
@@ -150,8 +184,8 @@ def main():
             accepted=drain['all_handlers_joined'] and actual and len(calls)==1 and rc==0 and unchanged and denial=={} and len(answers)==1 and answers[0].strip()=='7' and agent_stdout_answer and good[0]['usage']['prompt_tokens']==good[0]['native_prompt_diagnostic'].get('rendered_prompt_tokens') and 0<good[0]['usage']['completion_tokens']<=16
             # Error category only, never retain arbitrary official stdout/stderr.
             low=err.lower()+out.lower()
-            error_categories=[tag for tag,needle in [('missing_abi',b'cannot load library'),('import_error',b'importerror'),('dependency_missing',b'modulenotfounderror'),('audit_process_refused',b'agent command execution refused'),('audit_network_refused',b'nonapproved'),('context_limit',b'context_limit'),('invalid_messages',b'invalid_messages'),('unsupported_parameter',b'unsupported_parameter')] if needle in low]
-            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':list(calls),'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'aider_exit':rc,'actual_answer_qualified':accepted,'actual_agent_stdout_answer':agent_stdout_answer,'agent_error_categories':error_categories,'output_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False,'native_prefill_mode':mode,'exact_native_prefill_proof_sha256':proof_sha,'agent_exit_monotonic_ns':agent_exit_ns,'active_handler_drain':drain}
+            error_categories=[tag for tag,needle in [('missing_abi',b'cannot load library'),('import_error',b'importerror'),('dependency_missing',b'modulenotfounderror'),('audit_write_refused',b'outside-fixture write refused'),('audit_process_refused',b'agent command execution refused'),('audit_network_refused',b'nonapproved'),('context_limit',b'context_limit'),('invalid_messages',b'invalid_messages'),('unsupported_parameter',b'unsupported_parameter')] if needle in low]
+            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':list(calls),'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'audit_write_diagnostics':write_diagnostics,'aider_exit':rc,'actual_answer_qualified':accepted,'actual_agent_stdout_answer':agent_stdout_answer,'agent_error_categories':error_categories,'output_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False,'native_prefill_mode':mode,'exact_native_prefill_proof_sha256':proof_sha,'agent_exit_monotonic_ns':agent_exit_ns,'active_handler_drain':drain}
         finally:
             if proxy and drain is None:drain=proxy.drain(145);proxy.server_close()
             if worker:worker.join(timeout=5)
