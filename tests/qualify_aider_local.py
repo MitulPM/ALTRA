@@ -63,10 +63,43 @@ def allowed_null_sink_open(p,flags):
     except OSError:return False
     return stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev)==1 and os.minor(st.st_rdev)==3
 
+def process_denial_diagnostic(event,args):
+    # Classification only: no raw argv, values, paths, environment or cwd.
+    # The finite command shapes below do not permit execution.
+    # subprocess.Popen: (executable, argv, cwd, env).
+    fixed={'event':'other-process','executable_category':'unclassified','argv_shape':'unclassified','flag_category':'other-or-ambiguous'}
+    if event!='subprocess.Popen':
+        for prefix,category in (('os.exec','exec'),('os.spawn','spawn'),('os.posix_spawn','spawn'),('os.system','system'),('os.fork','fork'),('pty.spawn','pty')):
+            if event.startswith(prefix):fixed['event']=category;break
+        return fixed
+    fixed['event']='subprocess-popen'
+    if len(args)<2:return fixed
+    exe,argv=args[0],args[1]
+    if not isinstance(exe,(str,bytes)):return fixed
+    exe=os.fsdecode(exe)
+    executables={'git','/usr/bin/git','/bin/git'}
+    if exe not in executables:return fixed
+    fixed['executable_category']='system-git-literal'
+    if not isinstance(argv,(list,tuple)) or not 1<=len(argv)<=8 or not all(isinstance(x,(str,bytes)) for x in argv):return fixed
+    values=tuple(os.fsdecode(x) for x in argv)
+    if values[0] not in executables:return fixed
+    reviewed={
+      ('version',):('git-version-command','no-options'),
+      ('--version',):('git-version-flag','version-flag'),
+      ('rev-parse','--show-toplevel'):('git-rev-parse-toplevel','known-probe-option'),
+      ('rev-parse','--git-dir'):('git-rev-parse-git-dir','known-probe-option'),
+      ('rev-parse','--is-inside-work-tree'):('git-rev-parse-work-tree','known-probe-option'),
+      ('config','--list'):('git-config-list','known-probe-option'),
+      ('status','--porcelain'):('git-status-porcelain','known-probe-option'),
+    }
+    shape=reviewed.get(values[1:])
+    if shape:fixed['argv_shape'],fixed['flag_category']=shape
+    return fixed
+
 def child():
     # This audit guard is defense in depth, NOT an OS security boundary.
     cwd=Path(os.environ['AIDER_FIXTURE_ROOT']).resolve();port=int(os.environ['AIDER_LOCAL_PORT'])
-    blocked=[];write_diagnostics=[];allowed_null_opens=0
+    blocked=[];write_diagnostics=[];process_diagnostics=[];allowed_null_opens=0
     def inside(p):
         if isinstance(p,int):return True
         try:return Path(os.fsdecode(p)).resolve().is_relative_to(cwd)
@@ -78,7 +111,9 @@ def child():
         if event=='socket.getaddrinfo' and (args[0] not in ('127.0.0.1',b'127.0.0.1') or args[1]!=port):
             blocked.append('DNS');raise RuntimeError('nonapproved lookup refused')
         if event.startswith(('subprocess.','os.exec','os.spawn','os.posix_spawn','os.system','os.fork','pty.spawn')):
-            blocked.append('process');raise RuntimeError('agent command execution refused')
+            blocked.append('process')
+            if len(process_diagnostics)<64:process_diagnostics.append(process_denial_diagnostic(event,args))
+            raise RuntimeError('agent command execution refused')
         if event=='open':
             p,mode,flags=args
             if isinstance(flags,int) and flags&(os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND) and not inside(p):
@@ -100,6 +135,7 @@ def child():
         print('ALTRA_AIDER_AUDIT_DENIAL_COUNTS='+json.dumps({x:blocked.count(x) for x in sorted(set(blocked))}),file=sys.stderr)
         print('ALTRA_AIDER_WRITE_DENIAL_DIAGNOSTICS='+json.dumps(write_diagnostics),file=sys.stderr)
         print('ALTRA_AIDER_ALLOWED_NULL_SINK_OPENS='+json.dumps(allowed_null_opens),file=sys.stderr)
+        print('ALTRA_AIDER_PROCESS_DENIAL_DIAGNOSTICS='+json.dumps(process_diagnostics),file=sys.stderr)
 def main():
     if len(sys.argv)>1 and sys.argv[1]=='--child':raise SystemExit(child())
     root=Path(__file__).resolve().parent
@@ -192,6 +228,8 @@ def main():
             write_diagnostics=json.loads(diagnostic_lines[-1].split('=',1)[1]) if diagnostic_lines else None
             null_lines=[x for x in err.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_ALLOWED_NULL_SINK_OPENS=')]
             null_opens=json.loads(null_lines[-1].split('=',1)[1]) if null_lines else None
+            proc_lines=[x for x in err.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_PROCESS_DENIAL_DIAGNOSTICS=')]
+            process_diagnostics=json.loads(proc_lines[-1].split('=',1)[1]) if proc_lines else None
             unchanged=digest(source)==before
             for x in calls:x['delivered_before_agent_exit']=x.get('delivery_complete_ns',agent_exit_ns+1)<=agent_exit_ns
             good=[x for x in calls if x.get('native') and x.get('status')==200 and x['delivered_before_agent_exit']]
@@ -201,7 +239,7 @@ def main():
             # Error category only, never retain arbitrary official stdout/stderr.
             low=err.lower()+out.lower()
             error_categories=[tag for tag,needle in [('missing_abi',b'cannot load library'),('import_error',b'importerror'),('dependency_missing',b'modulenotfounderror'),('audit_write_refused',b'outside-fixture write refused'),('audit_process_refused',b'agent command execution refused'),('audit_network_refused',b'nonapproved'),('context_limit',b'context_limit'),('invalid_messages',b'invalid_messages'),('unsupported_parameter',b'unsupported_parameter')] if needle in low]
-            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':list(calls),'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'audit_write_diagnostics':write_diagnostics,'audit_allowed_null_sink_opens':null_opens,'aider_exit':rc,'actual_answer_qualified':accepted,'actual_agent_stdout_answer':agent_stdout_answer,'agent_error_categories':error_categories,'output_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False,'native_prefill_mode':mode,'exact_native_prefill_proof_sha256':proof_sha,'agent_exit_monotonic_ns':agent_exit_ns,'active_handler_drain':drain}
+            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':list(calls),'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'audit_write_diagnostics':write_diagnostics,'audit_allowed_null_sink_opens':null_opens,'audit_process_diagnostics':process_diagnostics,'aider_exit':rc,'actual_answer_qualified':accepted,'actual_agent_stdout_answer':agent_stdout_answer,'agent_error_categories':error_categories,'output_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False,'native_prefill_mode':mode,'exact_native_prefill_proof_sha256':proof_sha,'agent_exit_monotonic_ns':agent_exit_ns,'active_handler_drain':drain}
         finally:
             if proxy and drain is None:drain=proxy.drain(145);proxy.server_close()
             if worker:worker.join(timeout=5)

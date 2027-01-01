@@ -1012,11 +1012,14 @@ priv fn norm_heads(data:[u8],weights:Option<Span>,mut values:[f32],head:u64,epsi
         for j in 0..head{values[h*head+j]=normalized[j]}
     }
 }
-priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64],need_logits:bool,mut trace:Vec<str>,trace_on:bool)->Vec<f32>
+priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64],need_logits:bool,mut trace:Vec<str>,trace_on:bool,mask:str)->Vec<f32>
     fails {Error,altra.cpu.CpuError,altra.kv.Error} {
     if !state.valid || state.identity!=identity||state.rope_factor!=g.rope_factor{fail Error.StateIdentity}
     if moments.len()!=0&&moments.len()!=g.layers.len()*g.dims.feed_forward{fail Error.Shape}
     let pos=state.position
+    // A nonempty positional visibility policy is only admitted by the
+    // isolated Tiny F32 command. No comparator/typed/scaled fallback.
+    if mask.len()!=0 && (state.mode!=.Scalar||state.ud_q8k||state.ud_haswell||state.comparator_swiglu||state.comparator_avx2||state.grouped_attention||g.rope_factor!=1||g.qwen2||g.qwen3||g.olmo||g.granite||altra.kv.key_precision(state.kv)!=.F32||altra.kv.value_precision(state.kv)!=.F32||!valid_causal_key_mask(mask,state.capacity)){fail Error.StateIdentity}
     if pos>=state.capacity{fail Error.ContextFull}
     if token>=g.dims.vocab{fail Error.TokenOutOfRange}
     let x=embedding(data,g.embedding,token)?
@@ -1049,7 +1052,7 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
         if g.rope_factor!=1{rotate_linear(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.rope_factor)?}else if math_mode==.Q8Zen4 {rotate_zen4(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3||g.olmo)?}else{rotate(mut k,g.dims.head_dim,g.dims.rotary_dim,pos,g.dims.theta,g.qwen2||g.qwen3||g.olmo)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"q-rope",q);avx2_trace_tensor(mut trace,i,"k-rope",k)}
         altra.kv.write(mut state.kv,i,pos,k,v)?
-        let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage,mut trace,trace_on)?}else if state.grouped_attention {attention_grouped_qwen(q,state.kv,i,pos,g.dims)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else{attention_scope(q,state.kv,i,pos,g.dims,g.granite)?}
+        let a=if state.comparator_avx2 {attention_avx2(q,state.kv,i,pos,g.dims,mut state.avx2_fault_stage,mut trace,trace_on)?}else if state.grouped_attention {attention_grouped_qwen(q,state.kv,i,pos,g.dims)?}else if state.mode==.Q8Zen4 {attention_zen4(q,state.kv,i,pos,g.dims)?}else if mask.len()!=0{attention_masked(q,state.kv,i,pos,g.dims,mask)?}else{attention_scope(q,state.kv,i,pos,g.dims,g.granite)?}
         let ao=multiply(data,g.layers[i].out,a,state.mode,state.ud_q8k,state.ud_haswell)?
         if g.olmo{ao=norm(data,g.layers[i].attn_norm,ao,g.dims.epsilon,math_mode)?}
         if trace_on{avx2_trace_tensor(mut trace,i,"attn-out",ao)}
@@ -1107,7 +1110,7 @@ priv fn graph_step_impl_trace(data:[u8],g:Graph,identity:[u8;32],mut state:State
 priv fn graph_step_impl(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64],need_logits:bool)->Vec<f32>
     fails {Error,altra.cpu.CpuError,altra.kv.Error}{
     let trace=Vec.new<str>()
-    graph_step_impl_trace(data,g,identity,mut state,token,mut moments,need_logits,mut trace,false)?
+    graph_step_impl_trace(data,g,identity,mut state,token,mut moments,need_logits,mut trace,false,"")?
 }
 priv fn graph_step_collect(data:[u8],g:Graph,identity:[u8;32],mut state:State,token:u64,mut moments:[f64])->Vec<f32>
     fails {Error,altra.cpu.CpuError,altra.kv.Error} {
@@ -1176,7 +1179,7 @@ pub fn qwen3_avx2_distinct_trace(path:str,expected:str)->u8
     let logits=Vec.new<f32>()
     for i in 0..ids.len(){
         if !qwen3_program_unchanged(r.program){return 2}
-        logits=graph_step_impl_trace(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,ids[i],mut empty,true,mut trace,i+1==ids.len())?
+        logits=graph_step_impl_trace(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,ids[i],mut empty,true,mut trace,i+1==ids.len(),"")?
         if !qwen3_program_unchanged(r.program){return 2}
     }
     if logits.len()!=151936||trace.len()==0||runtime_position(r)!=40{return 2}
@@ -1203,7 +1206,7 @@ pub fn ud_fixed_trace(path:str,expected:str,mode:str)->u8
     defer{let _:Option<()>=try runtime_close(move r)}
     let _:Vec<f32>=step(mut r,9707)?
     let trace=Vec.new<str>();let empty=Vec.new<f64>()
-    let logits=graph_step_impl_trace(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,45451,mut empty,true,mut trace,true)?
+    let logits=graph_step_impl_trace(altra.session.view_of(r.program.model),r.program.graph,r.program.identity,mut r.state,45451,mut empty,true,mut trace,true,"")?
     if !ud_runtime_current(r)||runtime_position(r)!=2||logits.len()!=151936||trace.len()==0{return 2}
     let .Ok(best)=altra.model.greedy_argmax(logits) else{return 2}
     let raw=std.bytes.Bytes.with_capacity(logits.len()*4)

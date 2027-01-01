@@ -90,6 +90,7 @@ jobs:
           python3 tests/verify_decision_score.py "$bin" "$model"
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_reference_score.py "$bin" "$model"
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_linear_rope.py "$bin" "$model"
+          "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_causal_key_mask.py "$bin" "$model" | tee "$RUNNER_TEMP/causal-key-mask.json"
           python3 tests/verify_local_logging.py "$bin" "$model" --expect-empty-env
           python3 tests/verify_generate_input.py --altra "$bin" --tiny "$model"
           python3 tests/verify_prompt_inspection.py --altra "$bin" --tiny "$model" --generate-real
@@ -261,4 +262,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pocl-opencl-icd=5.0-2.1build3 libpocl2t64=5.0-2.1build3 libpocl2-common=5.0-2.1build3 ocl-icd-libopencl1=2.3.2-1build1
           python3 tests/verify_opencl_cpu_icd.py "$RUNNER_TEMP/altra" "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/opencl-cpu-icd.json"
+      - name: Retain causal mask numeric witness
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: exact-tiny-causal-key-mask
+          path: ${{ runner.temp }}/causal-key-mask.json
+          if-no-files-found: ignore
 # No release publishing, hardware/OS claims or GPU passes inferred from this job.

@@ -1,9 +1,9 @@
-# Current development acceptance (S82)
+# Current development acceptance (S83)
 
-- Expansion: **132/180 accepted (73.3%)**, 37 partial, 11 open; 31 of the original 83-partial cohort remain.
+- Expansion: **133/180 accepted (73.9%)**, 36 partial, 11 open; 30 of the original 83-partial cohort remain.
 - Frozen v8: **65/112 scoped criteria**; 14 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
 - S81 exact full official FP8 conversion passed independent 751,632,384 values, 311 native roles and all three reference generation pairs. Combined with exact indexed Safetensors, GPTQ/AWQ/NF4 conversion evidence, closes scoped C04-R4. Direct packed FP8 and arbitrary formats remain unsupported.
-- S81 exact Debian full disposable apt/dpkg install, native unprivileged smoke, 16 payload digests and purge passed. Other package-manager gaps remain. S82 exact native local two-child result and cancellation/refusal/recovery passed; independent observer remains held, hosted qualification required. C10-R6 unified installed matrix and Aider narrow null-device audit repair pending hosted proof. No physical laptop GPU or general performance victory claim.
+- S81 exact Debian full disposable apt/dpkg install, native unprivileged smoke, 16 payload digests and purge passed. Other package-manager gaps remain. S82 exact hosted two-child native process overlap, active cancellation, reaping and recovery passed. Independent C02-R5 actual named-role and currently admitted CPU layout audit closes the scoped gate. C10-R6 Linux ARM64 and Windows lanes passed; remaining lanes pending. Aider null sink repair passed but process audit still held; diagnostics only. No physical laptop GPU or general performance victory claim.
 
 # Historical frozen v8 source-scope reconciliation
 

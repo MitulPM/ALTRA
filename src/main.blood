@@ -433,6 +433,7 @@ Usage:
   altra kv-block-codec <kv-q8-block32|kv-q4-block32|kv-q8-block8-mse> <f32-bits...>
   altra llama-kv-run-ids <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
   altra llama-kv-compare <model> <trusted-sha> <context 1..128> <steps 1..16> <K f32|f16|bf16> <V f32|f16|bf16> <IDs...>
+  altra llama-masked-run <Tiny GGUF> <SHA> <context> <steps> <prompt key mask> <IDs...>
   altra kv-precision-codec <f16|bf16> <decimal FP32 bit words...>
   altra lfm-kv-trial <model> <4|8> <prompt IDs...>
   altra lfm-thermal-run <model> <steps> <worker-cap> <sensor|none> <hot-mC> <cool-mC> <IDs...>
@@ -1381,6 +1382,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if (args[0]=="llama-kv-block-run"||args[0]=="llama-kv-block-compare"||args[0]=="llama-kv-block-range")&&args.len()>=8{return altra.kv_block_cli.run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5],args[6],args[7..args.len()],args[0]=="llama-kv-block-compare",args[0]=="llama-kv-block-range")?}
         if args[0]=="kv-block-codec"&&args.len()>=3{return altra.kv_block_cli.codec(args[1],args[2..args.len()])?}
         if (args[0]=="llama-kv-run-ids"||args[0]=="llama-kv-compare")&&args.len()>=8{return altra.kv_precision_cli.run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5],args[6],args[7..args.len()],args[0]=="llama-kv-compare")?}
+        if args[0]=="llama-masked-run"&&args.len()>=7{return altra.llama_mask_cli.run(args[1],args[2],std.num.parse_u64(args[3])??0,std.num.parse_u64(args[4])??0,args[5],args[6..args.len()])?}
         if args[0]=="kv-precision-codec"&&args.len()>=3{return altra.kv_precision_cli.codec(args[1],args[2..args.len()])?}
         if args[0]=="lfm-kv-trial" && args.len()>=4 {
             return altra.kvtrial_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,args[3..args.len()])?

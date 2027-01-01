@@ -18,8 +18,12 @@ class Cleanup(unittest.TestCase):
         raise AssertionError(args)
     def call(self,args,env,timeout=0):
         self.commands.append(args)
+        if args[1]=='search':
+            assert args==[m.BREW,'search','--formula','/^zlib$/'] and 'HOMEBREW_NO_INSTALL_FROM_API' not in env and env['HOMEBREW_NO_AUTOREMOVE']=='1' and 'HOMEBREW_NO_INSTALL_FROM_API' not in env
+            if self.mode=='metadata-timeout':raise subprocess.TimeoutExpired(args,timeout)
+            return subprocess.CompletedProcess(args,0,b'zlib\n',b'')
         if args[1]=='uninstall':
-            assert args==[m.BREW,'uninstall','--formula','--ignore-dependencies','--verbose',self.fq] and env['HOMEBREW_NO_AUTOREMOVE']=='1'
+            assert args==[m.BREW,'uninstall','--formula','--ignore-dependencies','--verbose',self.fq] and env['HOMEBREW_NO_AUTOREMOVE']=='1' and 'HOMEBREW_NO_INSTALL_FROM_API' not in env
             if self.mode=='timeout':raise subprocess.TimeoutExpired(args,timeout)
             import shutil;shutil.rmtree(self.keg);self.inventory=self.old[:]
         elif args[1]=='untap':
@@ -32,13 +36,18 @@ class Cleanup(unittest.TestCase):
         return {"type":"completed"}
     def cleanup(self):
         with patch.object(m,'text',self.text),patch.object(m,'call',self.call),patch.object(m,'uninstall_observed',self.uninstall):
-            m.cleanup_owned(self.keg,self.opt,self.fq,self.tap,self.old,self.oldt,self.sha,{})
+            m.cleanup_owned(self.keg,self.opt,self.fq,self.tap,self.old,self.oldt,self.sha,{'HOMEBREW_NO_INSTALL_FROM_API':'1','HOMEBREW_NO_AUTO_UPDATE':'1'})
     def test_own_only(self):
-        self.cleanup();self.assertEqual([x[1] for x in self.commands],['uninstall','untap'])
+        self.cleanup();self.assertEqual([x[1] for x in self.commands],['search','uninstall','untap'])
     def test_timeout_no_untap(self):
         self.mode='timeout'
         with self.assertRaises(subprocess.TimeoutExpired):self.cleanup()
-        self.assertEqual([x[1] for x in self.commands],['uninstall']);self.assertTrue(self.keg.exists())
+        self.assertEqual([x[1] for x in self.commands],['search','uninstall']);self.assertTrue(self.keg.exists())
+    def test_metadata_timeout_no_uninstall(self):
+        self.mode='metadata-timeout'
+        with self.assertRaises(subprocess.TimeoutExpired):self.cleanup()
+        self.assertEqual([x[1] for x in self.commands],['search'])
+        self.assertTrue(self.keg.exists())
     def test_other_inventory_refused(self):
         self.inventory.append('unexpected 1')
         with self.assertRaises(AssertionError):self.cleanup()
@@ -54,7 +63,7 @@ class Cleanup(unittest.TestCase):
     def test_stale_opt_no_untap(self):
         self.opt.symlink_to(self.keg/'0.0.1')
         with self.assertRaises(AssertionError):self.cleanup()
-        self.assertEqual([x[1] for x in self.commands],['uninstall'])
+        self.assertEqual([x[1] for x in self.commands],['search','uninstall'])
     def test_floor_observation_no_execution_below(self):
         model=self.root/'model';model.write_bytes(b'123')
         floor=m.native_admission_floor(model.stat().st_size);self.assertEqual(floor,3+272*1024**2)

@@ -1,0 +1,93 @@
+namespace altra.llama_dense
+
+// A fixed prompt key-visibility mask. Masked slots still retain their
+// original token/RoPE position and query computation. Each subsequent query
+// sees only visible prior/current keys, and generated positions are visible.
+priv fn valid_causal_key_mask(mask:str,capacity:u64)->bool{
+    if mask.len()==0||mask.len()>capacity||capacity>128||mask.byte(0)!=49{return false}
+    for i in 0..mask.len(){if mask.byte(i)!=48&&mask.byte(i)!=49{return false}}
+    true
+}
+priv fn visible_key(mask:str,pos:u64)->bool{pos>=mask.len()||mask.byte(pos)==49}
+priv fn attention_masked(q:[f32],store:altra.kv.Store,layer:u64,pos:u64,d:Dimensions,mask:str)->Vec<f32>
+ fails {Error,altra.kv.Error}{
+    if q.len()!=d.heads*d.head_dim||altra.kv.key_precision(store)!=.F32||altra.kv.value_precision(store)!=.F32{fail Error.Shape}
+    let keys=Vec.new<u64>()
+    for at in 0..pos+1{if visible_key(mask,at){keys.push(at)}}
+    if keys.len()==0{fail Error.Shape}
+    let out=Vec.filled<f32>(q.len(),0.0)
+    let group=d.heads/d.kv_heads
+    let scale=std.f32.sqrt(d.head_dim.to_f32())
+    for h in 0..d.heads{
+        let q0=h*d.head_dim;let k0=(h/group)*d.head_dim
+        let logits=Vec.filled<f32>(keys.len(),0.0)
+        for i in 0..keys.len(){
+            let key=altra.kv.key(store,layer,keys[i])?
+            let dot:f32=0.0
+            for j in 0..d.head_dim{dot+=q[q0+j]*key[k0+j]}
+            logits[i]=dot/scale
+        }
+        let .Ok(w)=altra.model.softmax(logits) else{fail Error.NonFinite}
+        for i in 0..keys.len(){
+            let value=altra.kv.value(store,layer,keys[i])?
+            for j in 0..d.head_dim{out[q0+j]+=w[i]*value[k0+j]}
+        }
+    }
+    for x in out{if !std.f32.is_finite(x){fail Error.NonFinite}}
+    out
+}
+// The policy and authoritative state are held together inside this private
+// one-shot runtime. A masked state cannot escape to ordinary or cached
+// generation, and no caller can replace the mask mid-sequence.
+priv struct MaskRuntime{inner:State,mask:str}
+priv fn mask_step(p:Program,mut r:MaskRuntime,id:u64)->Vec<f32>
+ needs {std.sys.Fs} fails {Error,altra.cpu.CpuError,altra.kv.Error}{
+    if !altra.session.unchanged(p.model){r.inner.valid=false;fail .StaleModel}
+    let moments:Vec<f64>=[];let trace=Vec.new<str>()
+    let out=graph_step_impl_trace(altra.session.view_of(p.model),p.graph,p.identity,mut r.inner,id,mut moments,true,mut trace,false,r.mask)?
+    if !altra.session.unchanged(p.model){r.inner.valid=false;fail .StaleModel}
+    out
+}
+pub fn masked_run(p:Program,mask:str,prompt:[u64],steps:u64)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals}
+ fails {Error,altra.cpu.CpuError,altra.kv.Error,std.sys.IoError}{
+    if std.enc.hex_32(p.identity)!=altra.openai_subset.official_sha()||p.graph.rope_factor!=1||mask.len()!=prompt.len()||!valid_causal_key_mask(mask,p.capacity)||!kv_run_valid(p,prompt,steps){return 2}
+    let state=state_for(p.graph,p.identity,p.capacity,.Scalar)?
+    let r=MaskRuntime{inner:move state,mask:mask.clone()}
+    let w=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move w)}
+    let started=std.sys.Clock.now()
+    let logits=Vec.new<f32>()
+    for id in prompt{
+        if (altra.cancel.inspect(w,started,0)?).is_some(){return 2}
+        logits=mask_step(p,mut r,id)?
+    }
+    let b=std.bytes.Bytes.with_capacity(logits.len()*4)
+    for x in logits{b.push_u32_le(std.f32.to_bits(x))}
+    let emitted=Vec.new<u64>()
+    for i in 0..steps{
+        if (altra.cancel.inspect(w,started,0)?).is_some(){return 2}
+        let id=kv_argmax(logits)?;emitted.push(id)
+        if id==p.graph.dims.eos||i+1==steps{break}
+        logits=mask_step(p,mut r,id)?
+    }
+    if (altra.cancel.inspect(w,started,0)?).is_some()||!altra.session.unchanged(p.model){return 2}
+    let allocated=altra.kv.allocated_payload_bytes(r.inner.kv)
+    if allocated!=altra.kv.resident_bytes(r.inner.kv){fail .StateIdentity}
+    std.sys.Stdio.write_out("{\"schema\":1,\"model_sha256\":${std.json.encode(std.enc.hex_32(p.identity))},\"mode\":\"scalar\",\"K_precision\":\"f32\",\"V_precision\":\"f32\",\"prompt_key_mask\":${std.json.encode(r.mask)},\"mask_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(r.mask))))},\"context\":${p.capacity},\"committed_positions\":${r.inner.position},\"allocated_kv_payload_bytes\":$allocated,\"reserved_kv_payload_bytes\":${altra.kv.reserved_bytes(r.inner.kv)},\"pages\":${altra.kv.page_count(r.inner.kv)},\"prompt_logits_f32le_hex\":${std.json.encode(std.enc.hex_str(b.view_of()))},\"prompt_logits_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(b.view_of())))},\"raw_kv_sha256\":${std.json.encode(altra.kv.raw_payload_digest(r.inner.kv))},\"token_ids\":${kv_ids_json(emitted)},\"position_preserved\":true,\"cache_export_supported\":false,\"masked_values_removed_from_storage\":false,\"privacy_redaction\":false}\n")?
+    0
+}
+
+test "bounded causal visibility refuses empty first key and nonbinary policy"{
+    assert valid_causal_key_mask("1010",4)
+    assert !valid_causal_key_mask("",4)
+    assert !valid_causal_key_mask("011",4)
+    assert !valid_causal_key_mask("1x1",4)
+    assert !valid_causal_key_mask("1111",3)
+    assert !valid_causal_key_mask("1",129)
+    assert visible_key("1010",0)
+    assert !visible_key("1010",1)
+    assert visible_key("1010",2)
+    assert !visible_key("1010",3)
+    assert visible_key("1010",4)
+}

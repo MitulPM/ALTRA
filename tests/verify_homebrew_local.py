@@ -227,7 +227,20 @@ def cleanup_owned(keg_root,opt_link,fq,tap,before_inventory,before_taps,binsha,e
         # dependencies for this exact owned keg transaction. The documented
         # HOMEBREW_NO_AUTOREMOVE control is independent of --ignore-dependencies.
         cleanup_env={**env,"HOMEBREW_NO_AUTOREMOVE":"1"}
+        # Upstream report_remaining_files calls Formula.names when local
+        # metadata mode is set, even after this keg is gone. That can trigger
+        # the full core-tap path on an ephemeral runner with no core checkout.
+        # Keep the exact private fully-qualified formula, archive and keg
+        # checks, but let Homebrew read its own signed public metadata for
+        # remaining-config-name disambiguation. No install, update, force,
+        # trust override, alternate API origin, or user system is involved.
+        cleanup_env.pop("HOMEBREW_NO_INSTALL_FROM_API",None)
+        names=call([BREW,"search","--formula","/^zlib$/"],cleanup_env,timeout=90).stdout
+        rows=names.splitlines()
+        assert rows and len(names)<=4096 and any(re.match(rb"^zlib(?:\s|$)",row) for row in rows)
+        metadata={"source":"official Homebrew API mode for name metadata","sha256":hashlib.sha256(names).hexdigest(),"search_result_count":len(rows)}
         observed=uninstall_observed([BREW,"uninstall","--formula","--ignore-dependencies","--verbose",fq],cleanup_env,keg_root,opt_link)
+        observed["public_formula_names_preflight"]=metadata
     assert not keg_root.exists() and not keg_root.is_symlink()
     assert not opt_link.exists() and not opt_link.is_symlink()
     assert text([BREW,"list","--formula","--versions"],env).splitlines()==before_inventory
@@ -333,7 +346,7 @@ def verify(a):
         if primary_error or cleanup_error:
             # Preserve independent failure and cleanup receipts rather than
             # masking initial admission with a later untap failure.
-            failed={"schema":1,"kind":"actual-local-homebrew-keg","passed":False,"binary_sha256":binsha,"model_sha256":SHA,"archive_sha256":archsha,"native_attempts":attempts,"primary_error":primary_error,"cleanup_error":cleanup_error,"cleanup_verified":cleanup_error is None,"cleanup_receipt":cleanup_receipt}
+            failed={"schema":1,"kind":"actual-local-homebrew-keg","passed":False,"binary_sha256":binsha,"model_sha256":SHA,"archive_sha256":archsha,"brew_version":version,"native_attempts":attempts,"primary_error":primary_error,"cleanup_error":cleanup_error,"cleanup_verified":cleanup_error is None,"cleanup_receipt":cleanup_receipt}
             with a.output.open("x") as f:json.dump(failed,f,indent=2);f.write("\n")
             raise AssertionError((primary_error,cleanup_error))
         assert text([BREW,"tap"],env).splitlines()==before_taps

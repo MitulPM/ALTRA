@@ -1,0 +1,21 @@
+namespace altra.llama_mask_cli
+pub fn run(path:str,sha:str,capacity:u64,steps:u64,mask:str,raw:[str])->u8
+ needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.host.MemoryIo}
+ fails {std.sys.IoError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError,altra.policy.AdmissionError}{
+    if sha!=altra.openai_subset.official_sha()||capacity==0||capacity>128||raw.len()==0||raw.len()>capacity||mask.len()!=raw.len()||steps==0||steps>16||steps-1>capacity-raw.len(){return 2}
+    if mask.byte(0)!=49{return 2}
+    for i in 0..mask.len(){if mask.byte(i)!=48&&mask.byte(i)!=49{return 2}}
+    let ids=Vec.new<u64>()
+    for t in raw{let .Some(n):Option<u64>=try std.num.parse_u64(t) else{return 2};if n>=32000{return 2};ids.push(n)}
+    if !altra.model_catalog.plain_ancestors(path){return 2}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return 2}
+    if st.kind!=.File||st.len!=26671328{return 2}
+    let .Some(exact)=altra.local_artifact.fingerprint(path) else{return 2}
+    if exact.bytes!=st.len||exact.sha256!=sha||(try std.sys.Fs.lstat(path))!=.Ok(st){return 2}
+    let f=altra.llama_dense.preflight(path,capacity)?
+    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes)?
+    let p=altra.llama_dense.compile(move map,capacity)?
+    defer{let _:Option<()>=try altra.llama_dense.close(move p)}
+    if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha{return 2}
+    altra.llama_dense.masked_run(p,mask,ids,steps)?
+}
