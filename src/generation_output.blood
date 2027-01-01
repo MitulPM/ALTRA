@@ -15,6 +15,20 @@ priv fn id_array(ids:[u64])->str{
     out.push("]")
     out
 }
+// Same ordinary output wire forms, rendered wholly from already verified
+// retained-model tokens. No file reopening or content publication here.
+pub fn buffered_payload(tokens:[u64],format:Format,eos:bool,decoded:Option<str>)->Option<str>{
+    if format==.Text{let .Some(text)=decoded else{return .None};return .Some("$text\n")}
+    let reason=if eos{"eos"}else{"length"}
+    if format==.Json{return .Some("{\"schema\":1,\"token_ids\":${id_array(tokens)},\"finish_reason\":\"$reason\"}\n")}
+    let out=""
+    if format==.Ids{for id in tokens{out.push("$id\n")}}
+    else{
+        for i in 0..tokens.len(){out.push("{\"schema\":1,\"event\":\"token\",\"index\":$i,\"id\":${tokens[i]}}\n")}
+        out.push("{\"schema\":1,\"event\":\"done\",\"generated_tokens\":${tokens.len()},\"finish_reason\":\"$reason\"}\n")
+    }
+    .Some(move out)
+}
 pub fn finish(path:str,expected:Option<str>,tokens:[u64],format:Format,eos:bool)->u8 needs {std.sys.Stdio,std.sys.Fs} fails {std.sys.IoError}{
     if format==.Ids{return 0}
     let reason=if eos{"eos"}else{"length"}
@@ -39,4 +53,12 @@ test "generation JSON preserves decimal token IDs and mode parser rejects unknow
     assert id_array([0,1,151645])=="[0,1,151645]"
     assert parse("jsonl")==.Some(.Jsonl)
     assert parse("yaml").is_none()
+}
+
+test "buffered native output preserves ordinary wire forms and refuses absent UTF-8"{
+    assert buffered_payload([1,2],.Ids,true,.None)==.Some("1\n2\n")
+    assert buffered_payload([1],.Json,false,.None)==.Some("{\"schema\":1,\"token_ids\":[1],\"finish_reason\":\"length\"}\n")
+    assert buffered_payload([2],.Text,true,.None).is_none()
+    assert buffered_payload([2],.Text,true,.Some(""))==.Some("\n")
+    assert buffered_payload([2],.Jsonl,true,.None)==.Some("{\"schema\":1,\"event\":\"token\",\"index\":0,\"id\":2}\n{\"schema\":1,\"event\":\"done\",\"generated_tokens\":1,\"finish_reason\":\"eos\"}\n")
 }

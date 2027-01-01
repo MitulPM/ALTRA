@@ -67,6 +67,37 @@ def main():
                 ("qwen-refuse-activation-requantization", qchange("--mode", "q8a"), "explicit-hybrid-configuration"),
                 ("qwen-refuse-unpinned-sha", qchange("--sha256", "0"*64), "explicit-hybrid-configuration"),
             ])
+            def text_command(command, prompt, output=None):
+                out = command[:command.index("--ids")]
+                out += ["--prompt", prompt]
+                if output is not None:
+                    out += ["--output", output]
+                return out
+            # Both exact model sizes remain counterfeit sparse sentinels.
+            for name, command in (("lfm", base), ("qwen", qbase)):
+                cases.extend([
+                    (f"{name}-text-default-no-gpu", text_command(command, "Hello"), "no-driver-reported-GPU-before-model-open"),
+                    (f"{name}-text-ids-no-gpu", text_command(command, "नमस्ते", "ids"), "no-driver-reported-GPU-before-model-open"),
+                    (f"{name}-text-json-no-gpu", text_command(command, "Hello", "json"), "no-driver-reported-GPU-before-model-open"),
+                    (f"{name}-raw-text-no-gpu", command[:command.index("--ids")]+["--output","text"]+command[command.index("--ids"):], "no-driver-reported-GPU-before-model-open"),
+                    (f"{name}-reject-empty-text", text_command(command, ""), "explicit-hybrid-configuration"),
+                    (f"{name}-reject-overlong-text", text_command(command, "x"*16385), "explicit-hybrid-configuration"),
+                    (f"{name}-reject-mixed-input", text_command(command, "hello")+["--ids","1"], "explicit-hybrid-configuration"),
+                    (f"{name}-reject-double-prompt", text_command(command, "first")+["--prompt","second"], "explicit-hybrid-configuration"),
+                    (f"{name}-reject-format", text_command(command, "hello", "yaml"), "explicit-hybrid-configuration"),
+                    (f"{name}-reject-double-format", text_command(command, "hello", "ids")+["--output","text"], "explicit-hybrid-configuration"),
+                    (f"{name}-reject-prompt-file", command[:command.index("--ids")]+["--prompt-file",str(model)], "explicit-hybrid-configuration"),
+                    (f"{name}-literal-option-text", text_command(command, "--backend", "jsonl"), "no-driver-reported-GPU-before-model-open"),
+                ])
+            # This explicit cap admits the same raw Qwen configuration but
+            # is deliberately below its conservative tokenizer reservation.
+            token_cap = 1400*1024**2
+            raw_limited = qchange("--ram-limit", str(token_cap))
+            cases.extend([
+                ("qwen-raw-cap-admitted", raw_limited, "no-driver-reported-GPU-before-model-open"),
+                ("qwen-tokenizer-cap-refused", text_command(raw_limited, "hello"), "joint-ram-cap-before-model-open"),
+                ("qwen-output-tokenizer-cap-refused", raw_limited[:raw_limited.index("--ids")]+["--output","text"]+raw_limited[raw_limited.index("--ids"):], "joint-ram-cap-before-model-open"),
+            ])
             for name, command, reason in cases:
                 process = subprocess.run(command, capture_output=True, timeout=15)
                 try:

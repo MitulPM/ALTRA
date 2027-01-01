@@ -1,0 +1,72 @@
+namespace altra.hybrid_text
+
+// Only exact pinned retained model mappings call prepare. No filesystem,
+// device discovery, network, profile expansion or alternate model access.
+pub const PROMPT_MAX:u64=16384
+pub const TOKENIZER_RESERVATION:u64=256*1024*1024
+priv enum Tokenizer {Dense(altra.lfmtokenizer.LfmTokenizer),Qwen(altra.lfmtokenizer.QwenTokenizer)}
+pub struct Prepared {
+    pub ids:Vec<u64>
+    priv tokenizer:Option<Tokenizer>
+    priv format:altra.generation_output.Format
+    priv source:str
+    priv reserved:u64
+}
+pub fn reservation(prompt:Option<str>,format:altra.generation_output.Format)->u64{
+    if prompt.is_some()||format==.Text{TOKENIZER_RESERVATION}else{0}
+}
+pub fn reserved(p:Prepared)->u64{p.reserved}
+pub fn prepare(data:[u8],h:altra.gguf.ModelHeader,qwen:bool,raw:[u64],prompt:Option<str>,
+    format:altra.generation_output.Format,context:u64,steps:u64)->Option<Prepared>{
+    if context==0||context>128||steps==0||steps>32||steps>=context{return .None}
+    if prompt.is_some()&&raw.len()!=0||prompt.is_none()&&raw.len()==0{return .None}
+    if prompt is .Some(text){if text.len()==0||text.len()>PROMPT_MAX{return .None}}
+    let cap=reservation(prompt,format)
+    let tok:Option<Tokenizer>=if cap==0{.None}else if qwen{
+        let .Ok(t)=altra.lfmtokenizer.load_qwen(data,h) else{return .None}
+        .Some(.Qwen(move t))
+    }else{
+        let .Ok(t)=altra.lfmtokenizer.load(data,h) else{return .None}
+        .Some(.Dense(move t))
+    }
+    let ids=if prompt is .Some(text){
+        let .Some(t)=tok else{return .None}
+        match t{
+            .Qwen(q)=>{let .Ok(out)=altra.lfmtokenizer.encode_qwen(q,text,.Model) else{return .None};out},
+            .Dense(d)=>{let .Ok(out)=altra.lfmtokenizer.encode_unicode(d,text,true) else{return .None};out}
+        }
+    }else{raw.to_vec()}
+    let vocab=if qwen{151936}else{128000}
+    if ids.len()==0||ids.len()+steps>context{return .None}
+    for id in ids{if id>=vocab{return .None}}
+    .Some(Prepared{ids:move ids,tokenizer:if format==.Text{move tok}else{.None},format,source:if prompt.is_some(){"argv-text"}else{"argv-ids"},reserved:cap})
+}
+pub fn source_name(p:Prepared)->str{p.source.clone()}
+pub fn format_name(p:Prepared)->str{
+    match p.format{.Ids=>"ids",.Text=>"text",.Json=>"json",.Jsonl=>"jsonl"}
+}
+pub fn receipt(p:Prepared)->str{
+    "{\"schema\":1,\"source\":${std.json.encode(source_name(p))},\"output\":${std.json.encode(format_name(p))},\"prompt_tokens\":${p.ids.len()},\"tokenizer_reserved_bytes\":${p.reserved},\"retained_model_tokenizer\":${p.reserved>0},\"input_values_logged\":false}"
+}
+// Construct every byte before final model digest/cancellation checks. Text is
+// strict UTF-8 with special tokens skipped, never silently converted to IDs.
+pub fn payload(p:Prepared,tokens:[u64],eos:bool)->Option<str>{
+    let decoded:Option<str>=if p.format==.Text{
+        let .Some(t)=p.tokenizer else{return .None}
+        let b=match t{
+            .Qwen(q)=>{let .Ok(raw)=altra.lfmtokenizer.decode_qwen(q,tokens,false) else{return .None};raw},
+            .Dense(d)=>{let .Ok(raw)=altra.lfmtokenizer.decode_bytes(d,tokens,false) else{return .None};raw}
+        }
+        let .Some(text):Option<str>=try std.bytes.to_str(b) else{return .None}
+        .Some(move text)
+    }else{.None}
+    altra.generation_output.buffered_payload(tokens,p.format,eos,decoded)
+}
+
+test "hybrid tokenizer memory charge is explicit before device/model admission"{
+    assert reservation(.None,.Ids)==0
+    assert reservation(.None,.Json)==0
+    assert reservation(.None,.Text)==TOKENIZER_RESERVATION
+    assert reservation(.Some("hello"),.Ids)==TOKENIZER_RESERVATION
+    assert reservation(.Some("hello"),.Text)==TOKENIZER_RESERVATION
+}

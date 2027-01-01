@@ -29,6 +29,10 @@ cases=(
     ("full-first-scalar-logits",["llama-score-ids",a.model,"1","scalar","151643"],151936),
     ("full-multi-position-scalar-logits",["llama-score-ids",a.model,"4","scalar","151643","9707"],151936),
     ("ordinary-scalar-ids",["generate","--model",a.model,"--sha256",PIN,"--context","8","--max-tokens","3","--mode","scalar","--ids","151643","9707"],None),
+    ("ordinary-text-as-ids",["generate","--model",a.model,"--sha256",PIN,"--context","12","--max-tokens","2","--mode","scalar","--output","ids","--prompt","Hello"],None),
+    ("ordinary-text-json",["generate","--model",a.model,"--sha256",PIN,"--context","12","--max-tokens","2","--mode","scalar","--output","json","--prompt","Hello"],None),
+    ("ordinary-text-utf8",["generate","--model",a.model,"--sha256",PIN,"--context","12","--max-tokens","2","--mode","scalar","--output","text","--prompt","Hello"],None),
+
 )
 for name,command,count in cases:
     old,t0=run(a.baseline,command);new,t1=run(a.candidate,command)
@@ -41,11 +45,17 @@ for name,command,count in cases:
         observed=new.stdout.splitlines()
         row["logit_count"]=len(observed)
         row["ordered_indices"]=len(observed)==count and all(int(line.split()[0])==i for i,line in enumerate(observed))
+    elif name=="ordinary-text-json":
+        row["generated_ids"]=json.loads(new.stdout)["token_ids"]
+    elif name=="ordinary-text-utf8":
+        row["text_sha256"]=hashlib.sha256(new.stdout).hexdigest()
+        new.stdout.decode("utf-8","strict")
     else:
         row["generated_ids"]=[int(line) for line in new.stdout.splitlines()]
     rows.append(row);save()
     assert old.returncode==new.returncode==0 and row["exact_stdout"] and old.stdout
     assert row.get("ordered_indices", True)
 assert digest(a.model)==PIN and digest(a.baseline)==a.baseline_sha and digest(a.candidate)==a.candidate_sha
+assert rows[-2]["generated_ids"]==rows[-3]["generated_ids"]
 report["qualified"]=True;report["source_unchanged"]=True;save()
-print(json.dumps({"status":"passed","cases":len(rows),"exact_full_printed_logits":303872,"ordinary_ids":rows[-1]["generated_ids"],"gpu_claimed":False}))
+print(json.dumps({"status":"passed","cases":len(rows),"exact_full_printed_logits":303872,"ordinary_ids":rows[2]["generated_ids"],"ordinary_typed_ids":rows[-3]["generated_ids"],"ordinary_utf8_sha256":rows[-1]["text_sha256"],"gpu_claimed":False}))

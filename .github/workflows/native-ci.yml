@@ -13,20 +13,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux-x64:
+  native-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       BLOOD_OFFLINE: '1'
       BLOOD_CC: /usr/bin/clang-19
+    outputs:
+      artifact_name: ${{ steps.candidate.outputs.artifact_name }}
+      source_sha: ${{ steps.candidate.outputs.source_sha }}
+      binary_sha: ${{ steps.candidate.outputs.binary_sha }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # pinned previous SDK consumer
-        with:
-          ref: 17c21e922246a944b84228d315b35d4dd43a36d4
-          path: sdk-compat-baseline
           persist-credentials: false
       - name: Pinned compiler and toolchain
         shell: bash
@@ -60,6 +61,97 @@ jobs:
           "$RUNNER_TEMP/altra" quant-formats | python3 -m json.tool
           python3 -m unittest discover -s tests -p 'test_*.py' -q
           bash tests/verify_extension_scaffolds.sh
+      - name: Bind exact native candidate to source and same run
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse HEAD)
+          test "$source_sha" = "$GITHUB_SHA"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          name="native-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          d="$RUNNER_TEMP/$name"
+          mkdir -m 700 "$d"
+          install -m 755 "$RUNNER_TEMP/altra" "$d/altra"
+          binary_sha=$(sha256sum "$d/altra" | cut -d' ' -f1)
+          [[ "$binary_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s\n' "$source_sha" > "$d/source.sha"
+          printf '%s  altra\n' "$binary_sha" > "$d/SHA256SUMS"
+          printf 'artifact_name=%s\nsource_sha=%s\nbinary_sha=%s\n' "$name" "$source_sha" "$binary_sha" >> "$GITHUB_OUTPUT"
+      - name: Share only the exact native executable and source hash
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ steps.candidate.outputs.artifact_name }}
+          path: ${{ runner.temp }}/${{ steps.candidate.outputs.artifact_name }}/
+          retention-days: 7
+          if-no-files-found: error
+
+  native-cpu:
+    needs: native-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # pinned previous SDK consumer
+        with:
+          ref: 17c21e922246a944b84228d315b35d4dd43a36d4
+          path: sdk-compat-baseline
+          persist-credentials: false
+      - name: Download the exact same-run native candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.native-build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/native-candidate
+      - name: Independently verify candidate source, binary and artifact identity
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.native-build.outputs.source_sha }}
+          EXPECTED_BINARY_SHA: ${{ needs.native-build.outputs.binary_sha }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.native-build.outputs.artifact_id }}
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.native-build.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$EXPECTED_BINARY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$EXPECTED_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+          d="$RUNNER_TEMP/native-candidate"
+          test "$(find "$d" -maxdepth 1 -mindepth 1 | wc -l)" = 3
+          for file in altra source.sha SHA256SUMS; do
+            if ! test -f "$d/$file" || test -L "$d/$file"; then exit 2; fi
+          done
+          printf '%s\n' "$EXPECTED_SOURCE_SHA" | cmp - "$d/source.sha"
+          printf '%s  altra\n' "$EXPECTED_BINARY_SHA" | cmp - "$d/SHA256SUMS"
+          (cd "$d" && sha256sum -c SHA256SUMS)
+          install -m 755 "$d/altra" "$RUNNER_TEMP/altra"
+          test "$(sha256sum "$RUNNER_TEMP/altra" | cut -d' ' -f1)" = "$EXPECTED_BINARY_SHA"
+          printf '{"schema":1,"source_commit":"%s","binary_sha256":"%s","same_run_artifact_id":"%s","uploaded_archive_sha256":"%s","binary_independently_verified":true}\n' "$EXPECTED_SOURCE_SHA" "$EXPECTED_BINARY_SHA" "$EXPECTED_ARTIFACT_ID" "$EXPECTED_ARTIFACT_DIGEST" > "$RUNNER_TEMP/native-candidate-identity.json"
+      - name: Pinned compiler and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          export TOOLCHAIN="$RUNNER_TEMP/altra-blood"
+          mkdir "$TOOLCHAIN"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' \
+            --output "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$TOOLCHAIN"
+          echo "$TOOLCHAIN" >> "$GITHUB_PATH"
+          "$TOOLCHAIN/blood" --version
+          "$BLOOD_CC" --version
       - name: Exact public CPU fixture and installed behavior
         shell: bash
         run: |
@@ -258,22 +350,13 @@ jobs:
           python3 tests/verify_c_abi_v2.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$model" "$bin"
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_abi.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$bin" "$mini" "$model"
           python3 tests/verify_provider_abi.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$bin" "$model" "$mini/model.safetensors"
-      - name: Explicit software CPU OpenCL ICD (never GPU qualification)
-        shell: bash
-        run: |
-          set -euo pipefail
-          # This is the disposable Ubuntu hosted runner only. Exact packages
-          # are resolved and authenticated by Ubuntu signed archive metadata.
-          # It runs after all mandatory normal no-ICD native tests.
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pocl-opencl-icd=5.0-2.1build3 libpocl2t64=5.0-2.1build3 libpocl2-common=5.0-2.1build3 ocl-icd-libopencl1=2.3.2-1build1
-          python3 tests/verify_opencl_cpu_icd.py "$RUNNER_TEMP/altra" "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/opencl-cpu-icd.json"
       - name: Retain causal mask, draft and target witnesses
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: exact-tiny-runtime-witnesses
           path: |
+            ${{ runner.temp }}/native-candidate-identity.json
             ${{ runner.temp }}/causal-key-mask.json
             ${{ runner.temp }}/draft-shape-preflight.json
             ${{ runner.temp }}/arm-isa-wrong-target.json
@@ -281,4 +364,102 @@ jobs:
             ${{ runner.temp }}/hybrid-generate-refusals.json
             ${{ runner.temp }}/hybrid-bench-refusals.json
           if-no-files-found: ignore
+
+  software-icd:
+    needs: native-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download the exact same-run native candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.native-build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/native-candidate
+      - name: Independently verify candidate source, binary and artifact identity
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.native-build.outputs.source_sha }}
+          EXPECTED_BINARY_SHA: ${{ needs.native-build.outputs.binary_sha }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.native-build.outputs.artifact_id }}
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.native-build.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$EXPECTED_BINARY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$EXPECTED_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+          d="$RUNNER_TEMP/native-candidate"
+          test "$(find "$d" -maxdepth 1 -mindepth 1 | wc -l)" = 3
+          for file in altra source.sha SHA256SUMS; do
+            if ! test -f "$d/$file" || test -L "$d/$file"; then exit 2; fi
+          done
+          printf '%s\n' "$EXPECTED_SOURCE_SHA" | cmp - "$d/source.sha"
+          printf '%s  altra\n' "$EXPECTED_BINARY_SHA" | cmp - "$d/SHA256SUMS"
+          (cd "$d" && sha256sum -c SHA256SUMS)
+          install -m 755 "$d/altra" "$RUNNER_TEMP/altra"
+          test "$(sha256sum "$RUNNER_TEMP/altra" | cut -d' ' -f1)" = "$EXPECTED_BINARY_SHA"
+          printf '{"schema":1,"source_commit":"%s","binary_sha256":"%s","same_run_artifact_id":"%s","uploaded_archive_sha256":"%s","binary_independently_verified":true}\n' "$EXPECTED_SOURCE_SHA" "$EXPECTED_BINARY_SHA" "$EXPECTED_ARTIFACT_ID" "$EXPECTED_ARTIFACT_DIGEST" > "$RUNNER_TEMP/native-candidate-identity.json"
+      - name: Exact public CPU fixture and pre-install physical-GPU refusals
+        shell: bash
+        run: |
+          set -euo pipefail
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | sha256sum -c -
+          bin="$RUNNER_TEMP/altra"
+          python3 tests/verify_hybrid_generate_refusals.py "$bin" --receipt "$RUNNER_TEMP/hybrid-generate-before-icd.json"
+          python3 tests/verify_lfm_hybrid_bench.py --binary "$bin" --no-device | tee "$RUNNER_TEMP/hybrid-bench-before-icd.json"
+      - name: Explicit software CPU OpenCL ICD (never GPU qualification)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This is the disposable Ubuntu hosted runner only. Exact packages
+          # are resolved and authenticated by Ubuntu signed archive metadata.
+          # This runner is separate from the mandatory no-ICD native CPU lane.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd=5.0-2.1build3 libpocl2t64=5.0-2.1build3 libpocl2-common=5.0-2.1build3 ocl-icd-libopencl1=2.3.2-1build1
+          python3 tests/verify_opencl_cpu_icd.py "$RUNNER_TEMP/altra" "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/opencl-cpu-icd.json"
+          python3 tests/verify_hybrid_generate_refusals.py "$RUNNER_TEMP/altra" --receipt "$RUNNER_TEMP/hybrid-generate-after-icd.json"
+          python3 tests/verify_lfm_hybrid_bench.py --binary "$RUNNER_TEMP/altra" --no-device | tee "$RUNNER_TEMP/hybrid-bench-after-icd.json"
+      - name: Retain software CPU ICD evidence and exact candidate identity
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: exact-software-cpu-icd-witnesses
+          path: |
+            ${{ runner.temp }}/native-candidate-identity.json
+            ${{ runner.temp }}/opencl-cpu-icd.json
+            ${{ runner.temp }}/hybrid-generate-before-icd.json
+            ${{ runner.temp }}/hybrid-bench-before-icd.json
+            ${{ runner.temp }}/hybrid-generate-after-icd.json
+            ${{ runner.temp }}/hybrid-bench-after-icd.json
+          if-no-files-found: warn
+
+  linux-x64:
+    name: linux-x64
+    needs: [native-build, native-cpu, software-icd]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require all original native CPU and software ICD gates
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.native-build.result }}
+          CPU_RESULT: ${{ needs.native-cpu.result }}
+          ICD_RESULT: ${{ needs.software-icd.result }}
+        run: |
+          set -euo pipefail
+          printf 'build=%s cpu=%s software-icd=%s\n' "$BUILD_RESULT" "$CPU_RESULT" "$ICD_RESULT"
+          test "$BUILD_RESULT" = success
+          test "$CPU_RESULT" = success
+          test "$ICD_RESULT" = success
 # No release publishing, hardware/OS claims or GPU passes inferred from this job.

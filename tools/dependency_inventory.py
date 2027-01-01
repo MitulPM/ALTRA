@@ -77,6 +77,7 @@ ARTIFACTS = {
 ACTIONS = {
     "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683":"MIT",
     "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02":"MIT",
+    "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093":"MIT",
 }
 
 # Hosted package-manager test-only Git source; never bundled or a runtime

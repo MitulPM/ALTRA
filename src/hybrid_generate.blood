@@ -5,7 +5,7 @@ priv const DENSE_SHA:str="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291
 priv const DENSE_BYTES:u64=2874779648
 priv const QWEN_BYTES:u64=675710816
 priv const MIB:u64=1024*1024
-priv struct Config{model:str,qwen:bool,pct:u64,placement:str,ram:u64,device:u64,stage:u64,context:u64,steps:u64,deadline:u64,overlap:bool,ids:Vec<u64>}
+priv struct Config{model:str,qwen:bool,pct:u64,placement:str,ram:u64,device:u64,stage:u64,context:u64,steps:u64,deadline:u64,overlap:bool,ids:Vec<u64>,prompt:Option<str>,format:altra.generation_output.Format}
 priv fn unique(seen:[str],k:str)->bool{for x in seen{if x==k{return false}};true}
 // Only explicit direct OpenCL/hybrid selector. Stop at literal prompt IDs;
 // do not mistake unknown CPU paths/configured prompts for a backend request.
@@ -22,7 +22,7 @@ pub fn requested(raw:[str])->bool{
     };false
 }
 priv fn parse(raw:[str])->Option<Config>{
-    let seen=Vec.new<str>();let ids=Vec.new<u64>()
+    let seen=Vec.new<str>();let ids=Vec.new<u64>();let prompt:Option<str>=.None;let format:Option<altra.generation_output.Format>=.None
     let model="";let sha="";let backend="";let device_name="";let fallback=""
     let pct:u64=0;let placement="";let ram:u64=0;let device:u64=0;let stage:u64=0
     let context:u64=0;let steps:u64=0;let deadline:u64=0;let overlap="";let mode=""
@@ -31,11 +31,14 @@ priv fn parse(raw:[str])->Option<Config>{
         let k=raw[i]
         if !unique(seen,k){return .None};seen.push(k.clone())
         if k=="--ids"{
+            if prompt.is_some()||i+1>=raw.len(){return .None}
             for j in i+1..raw.len(){let .Some(n):Option<u64>=try std.num.parse_u64(raw[j]) else{return .None};if n>=151936||ids.len()>=127{return .None};ids.push(n)}
             i=raw.len();break
         }
         if i+1>=raw.len(){return .None};let v=raw[i+1];i+=2
-        if k=="--model"{model=v.clone()}
+        if k=="--prompt"{if v.len()==0||v.len()>altra.hybrid_text.PROMPT_MAX{return .None};prompt=.Some(v.clone())}
+        else if k=="--output"{format=altra.generation_output.parse(v);if format.is_none(){return .None}}
+        else if k=="--model"{model=v.clone()}
         else if k=="--sha256"{sha=v.clone()}
         else if k=="--backend"{backend=v.clone()}
         else if k=="--device"{device_name=v.clone()}
@@ -57,19 +60,21 @@ priv fn parse(raw:[str])->Option<Config>{
     if model==""||(!qwen&&sha!=DENSE_SHA)||backend!="opencl"||device_name!="gpu"||fallback!="refuse"||mode!="scalar"||
        pct==0||pct>=100||(placement!="stream"&&placement!="resident")||ram==0||
        device<16*MIB||device>4096*MIB||stage<16*MIB||stage>512*MIB||
-       context==0||context>128||steps==0||steps>32||ids.len()==0||ids.len()+steps>context||
+       context==0||context>128||steps==0||steps>32||(prompt.is_none()&&ids.len()==0)||(prompt.is_some()&&ids.len()!=0)||ids.len()+steps>context||steps>=context||
        deadline==0||deadline>120000||(overlap!="true"&&overlap!="false"){return .None}
     if placement=="stream"&&(device>512*MIB||stage<device){return .None}
-    .Some(Config{model:move model,qwen,pct,placement:move placement,ram,device,stage,context,steps,deadline,overlap:overlap=="true",ids:move ids})
+    let resolved=format??(if prompt.is_some(){.Text}else{.Ids})
+    .Some(Config{model:move model,qwen,pct,placement:move placement,ram,device,stage,context,steps,deadline,overlap:overlap=="true",ids:move ids,prompt:move prompt,format:resolved})
 }
 priv fn reject(s:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Hybrid generate refused: $s; no fallback.");2}
 priv fn workspace(c:Config)->u64 fails {altra.lfm.LfmError,altra.llama_dense.Error}{
-    if c.qwen{return altra.llama_dense.qwen_hybrid_workspace(c.context,c.device,c.stage)?}
+    let tokenizer=altra.hybrid_text.reservation(c.prompt,c.format)
+    if c.qwen{return altra.llama_dense.qwen_hybrid_workspace(c.context,c.device,c.stage)?+tokenizer}
     // Conservative shared-system charge: mapping + complete device budget +
     // staging cap + actual F32 state, two 1-position quality-trial states
     // and encoded trial snapshots, graph scratch. No independent VRAM/UMA
     // capacity is added to host availability. Session reserves own 256MiB.
-    altra.lfm.state_payload_bytes(c.context)?+4*altra.lfm.state_payload_bytes(1)?+c.device+c.stage+128*MIB
+    altra.lfm.state_payload_bytes(c.context)?+4*altra.lfm.state_payload_bytes(1)?+c.device+c.stage+128*MIB+tokenizer
 }
 pub fn run(raw:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,std.sys.Process,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
  fails {std.sys.IoError,altra.policy.AdmissionError,altra.lfm.LfmError,altra.cpu.CpuError,altra.llama_dense.Error,altra.kv.Error}{
@@ -96,7 +101,9 @@ pub fn run(raw:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.
         let .Some(m):Option<altra.session.MappedModel>=try altra.session.open(c.model,QWEN_BYTES,work) else{return reject("model-reservation")}
         let p=altra.llama_dense.compile(move m,c.context)?
         defer{let _:Option<()>=try altra.llama_dense.close(move p)}
-        return altra.llama_dense.qwen_hybrid_generate(p,c.ids,c.steps,c.pct,c.placement,c.device,c.stage,c.overlap,work,total,signal,start,limit)?
+        let .Some(prepared)=altra.hybrid_text.prepare(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p),true,c.ids,c.prompt,c.format,c.context,c.steps) else{return reject("hybrid-prompt-tokenizer-or-context")}
+        if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"hybrid-tokenization",0)}
+        return altra.llama_dense.qwen_hybrid_generate(p,prepared,c.steps,c.pct,c.placement,c.device,c.stage,c.overlap,work,total,signal,start,limit)?
     }
     let .Some(m):Option<altra.session.MappedModel>=try altra.session.open(c.model,DENSE_BYTES,work) else{return reject("model-reservation")}
     // Always close mapped model on digest failure before graph admission.
@@ -107,6 +114,8 @@ pub fn run(raw:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.
     if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"hybrid-loading",0)}
     let mem=altra.lfm.program_accounting(p)?
     if mem.mapped_bytes!=DENSE_BYTES||mem.workspace_reserved!=work||mem.ledger.ready.host+256*MIB!=total{return reject("joint-accounting")}
+    let .Some(prepared)=altra.hybrid_text.prepare(altra.lfm.program_view(p),altra.lfm.program_header(p),false,c.ids,c.prompt,c.format,c.context,c.steps) else{return reject("hybrid-prompt-tokenizer-or-context")}
+    if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"hybrid-tokenization",0)}
     let runtime=altra.lfm.graph_runtime_open(p,c.pct,0,if c.placement=="stream"{c.device}else{64*MIB},!c.overlap,false)?
     defer{if !altra.lfm.graph_runtime_close(move runtime){std.sys.Stdio.eprintln("ALTRA hybrid driver teardown failed; process exits.")}}
     if c.placement=="resident"{
@@ -119,9 +128,9 @@ pub fn run(raw:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.
     // No assertion of general GPU quality, speed or physical topology.
     {
         let ref_state=altra.lfm.state_new(1)?;let trial_state=altra.lfm.state_new(1)?
-        let reference=altra.lfm.step_compiled(p,mut ref_state,c.ids[0],false,0)?
+        let reference=altra.lfm.step_compiled(p,mut ref_state,prepared.ids[0],false,0)?
         let trial_metrics=altra.lfm.graph_metrics_new()
-        let trial=altra.lfm.graph_step(p,mut trial_state,c.ids[0],true,mut runtime,mut trial_metrics)?
+        let trial=altra.lfm.graph_step(p,mut trial_state,prepared.ids[0],true,mut runtime,mut trial_metrics)?
         let a=Vec.new<u8>();let b=Vec.new<u8>()
         altra.lfm.state_encode(ref_state,mut a)?;altra.lfm.state_encode(trial_state,mut b)?
         if reference!=trial||a!=b||trial_metrics.gpu_rows==0||trial_metrics.cpu_rows==0||trial_metrics.fallbacks!=0{return reject("first-step-quality-or-nonhybrid")}
@@ -129,17 +138,17 @@ pub fn run(raw:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.
     }
     if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"hybrid-quality-trial",0)}
     let state=altra.lfm.state_new(c.context)?;let metrics=altra.lfm.graph_metrics_new();let logits=Vec.new<f32>()
-    for i in 0..c.ids.len(){
+    for i in 0..prepared.ids.len(){
         if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"hybrid-prefill",0)}
-        logits=altra.lfm.graph_step(p,mut state,c.ids[i],i+1==c.ids.len(),mut runtime,mut metrics)?
+        logits=altra.lfm.graph_step(p,mut state,prepared.ids[i],i+1==prepared.ids.len(),mut runtime,mut metrics)?
     }
-    let output=Vec.new<u64>()
+    let output=Vec.new<u64>();let ended=false
     for i in 0..c.steps{
         if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"hybrid-decode",0)}
         let .Ok(next)=altra.model.greedy_argmax(logits) else{return reject("invalid-logits")}
         if !altra.lfm.program_unchanged(p)||metrics.gpu_rows==0||metrics.cpu_rows==0||metrics.fallbacks!=0{return reject("unverified-work-or-source")}
         output.push(next)
-        if next==124900||i+1==c.steps{break}
+        if next==124900{ended=true;break};if i+1==c.steps{break}
         logits=altra.lfm.graph_step(p,mut state,next,true,mut runtime,mut metrics)?
     }
     if c.placement=="resident"{
@@ -147,10 +156,12 @@ pub fn run(raw:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.
         if stats.poisoned||stats.resident_count==0||stats.successful_dispatches==0||stats.device_reserved_bytes>c.device||stats.host_staging_reserved_bytes>c.stage{return reject("resident-driver-accounting")}
         std.sys.Stdio.eprintln("ALTRA hybrid-resident {\"schema\":1,\"resident_tensors\":${stats.resident_count},\"successful_admissions\":${stats.successful_admissions},\"successful_dispatches\":${stats.successful_dispatches},\"device_reserved_bytes\":${stats.device_reserved_bytes},\"host_staging_reserved_bytes\":${stats.host_staging_reserved_bytes},\"context_reuses\":${stats.context_reuses},\"program_reuses\":${stats.program_reuses}}")
     }
+    let .Some(payload)=altra.hybrid_text.payload(prepared,output,ended) else{return reject("hybrid-output-tokenizer-or-utf8")}
     let .Some(after)=altra.lfm.program_digest(p) else{return reject("source-reverify")};if std.enc.hex_str(after)!=DENSE_SHA{return reject("source-changed")}
     if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"hybrid-final-digest",0)}
     let committed=output.len()
-    for next in output{std.sys.Stdio.write_out("$next\n")?}
+    std.sys.Stdio.write_out(payload)?
+    std.sys.Stdio.eprintln("ALTRA hybrid-input-output ${altra.hybrid_text.receipt(prepared)}")
     std.sys.Stdio.eprintln("ALTRA hybrid-state {\"schema\":1,\"model_sha256\":\"${DENSE_SHA}\",\"backend\":\"opencl\",\"device\":\"gpu\",\"requested_gpu_percent\":${c.pct},\"placement\":${std.json.encode(c.placement)},\"overlap_requested\":${c.overlap},\"actual_gpu_rows\":${metrics.gpu_rows},\"actual_cpu_rows\":${metrics.cpu_rows},\"actual_matvecs\":${metrics.matvecs},\"actual_uploaded_bytes\":${metrics.uploaded_bytes},\"actual_downloaded_bytes\":${metrics.downloaded_bytes},\"device_event_samples\":${metrics.device_samples},\"sampled_kernel_ns\":${metrics.kernel_ns},\"sampled_h2d_ns\":${metrics.upload_ns},\"sampled_d2h_ns\":${metrics.download_ns},\"host_cpu_ns\":${metrics.cpu_ns},\"host_wait_ns\":${metrics.host_wait_ns},\"resident_hits\":${metrics.resident_hits},\"mapped_bytes\":${mem.mapped_bytes},\"workspace_reserved_bytes\":$work,\"joint_host_admitted_bytes\":$total,\"device_cap_bytes\":${c.device},\"staging_cap_bytes\":${c.stage},\"target_context\":${c.context},\"committed_tokens\":$committed,\"source_reverified\":true,\"fallback\":false,\"driver_reported_device_execution\":true,\"physical_gpu_qualified\":false,\"uma_qualified\":false,\"overlap_measured\":false,\"speed_claimed\":false}")
     0
 }
@@ -170,4 +181,19 @@ test "hybrid direct selector and scoped parser reject unsupported control combin
     let bad=good.clone();bad[31]="151643";assert parse(bad).is_none()
     let bad=qwen.clone();bad[31]="151936";assert parse(bad).is_none()
 
+}
+
+test "explicit hybrid argv text and format parsing does not touch model or device"{
+    let base:Vec<str>=["--model","/exact/model.gguf","--sha256",DENSE_SHA,"--backend","opencl","--device","gpu","--hybrid-percent","50","--hybrid-placement","stream","--ram-limit","6442450944","--vram-limit","134217728","--host-staging-limit","134217728","--context","32","--max-tokens","2","--deadline","120000","--overlap","true","--fallback","refuse","--mode","scalar"]
+    let text=base.clone();text.push("--prompt");text.push("नमस्ते")
+    let .Some(c)=parse(text) else{assert false;return};assert c.prompt.is_some()&&c.ids.len()==0&&c.format==.Text
+    let ids=text.clone();ids.push("--output");ids.push("ids")
+    let .Some(r)=parse(ids) else{assert false;return};assert r.format==.Ids
+    assert workspace(r)?==workspace(c)?
+    let raw=base.clone();raw.push("--ids");raw.push("1")
+    let .Some(raw_config)=parse(raw) else{assert false;return}
+    assert workspace(r)?==workspace(raw_config)?+altra.hybrid_text.TOKENIZER_RESERVATION
+    let mixed=text.clone();mixed.push("--ids");mixed.push("1");assert parse(mixed).is_none()
+    let twice=text.clone();twice.push("--prompt");twice.push("again");assert parse(twice).is_none()
+    let invalid=text.clone();invalid.push("--output");invalid.push("yaml");assert parse(invalid).is_none()
 }

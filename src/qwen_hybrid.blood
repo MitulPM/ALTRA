@@ -76,17 +76,18 @@ priv fn qwen_hybrid_logit_hash(a:[f32])->str{
 }
 priv fn hybrid_refusal(reason:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln("Hybrid generate refused: $reason; no fallback.");2}
 
-pub fn qwen_hybrid_generate(p:Program,ids:[u64],steps:u64,pct:u64,placement:str,device:u64,stage:u64,overlap:bool,
+pub fn qwen_hybrid_generate(p:Program,prepared:altra.hybrid_text.Prepared,steps:u64,pct:u64,placement:str,device:u64,stage:u64,overlap:bool,
     workspace:u64,total:u64,signal:std.sys.SignalWatcher,start:u64,limit:u64)->u8
     needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Signals,altra.gpu.Loader,altra.gpu.CL}
     fails {Error,altra.cpu.CpuError,altra.kv.Error,std.sys.IoError,altra.policy.AdmissionError}{
+    let ids=prepared.ids
     if !qwen_hybrid_current(p)||ids.len()==0||steps==0||steps>32||ids.len()+steps>p.capacity||pct==0||pct>=100||
        (placement!="stream"&&placement!="resident")||!std.os.linux()||std.os.host_cpu()!=.X86_64||
        !(altra.gpu.probe().state is .Available){return hybrid_refusal("qwen-hybrid-scope")}
     if placement=="stream"&&(device>512*QH_MIB||stage<device){return hybrid_refusal("qwen-stream-fit")}
     for id in ids{if id>=p.graph.dims.vocab{return hybrid_refusal("qwen-token")}}
     let mem=altra.session.accounting(p.model)?
-    if mem.mapped_bytes!=QH_BYTES||workspace!=qwen_hybrid_workspace(p.capacity,device,stage)?||
+    if mem.mapped_bytes!=QH_BYTES||workspace!=qwen_hybrid_workspace(p.capacity,device,stage)?+altra.hybrid_text.reserved(prepared)||
        mem.workspace_reserved!=workspace||mem.ledger.ready.host+256*QH_MIB!=total{return hybrid_refusal("qwen-joint-accounting")}
     let config=altra.gpu.Q8GraphConfig{model_id:1,generation:1,mode:.Hybrid(pct.to_u32()),fallback:.Refuse,
         resident_tensor_a:.None,resident_tensor_b:.None,resident_budget_bytes:0,stream_budget_bytes:if placement=="stream"{device}else{64*QH_MIB},forced_serial:!overlap}
@@ -118,14 +119,14 @@ pub fn qwen_hybrid_generate(p:Program,ids:[u64],steps:u64,pct:u64,placement:str,
         if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"qwen-hybrid-prefill",0)}
         logits=qwen_hybrid_step(p,mut state,ids[i],i+1==ids.len(),mut context)?
     }
-    let output=Vec.new<u64>()
+    let output=Vec.new<u64>();let ended=false
     for i in 0..steps{
         if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"qwen-hybrid-decode",0)}
         let .Ok(next)=altra.model.greedy_argmax(logits) else{return hybrid_refusal("invalid-logits")}
         let metrics=context.metrics
         if !qwen_hybrid_current(p)||metrics.gpu_rows==0||metrics.cpu_rows==0||metrics.fallbacks!=0{return hybrid_refusal("unverified-work-or-source")}
         output.push(next)
-        if qwen_end(next)||i+1==steps{break}
+        if qwen_end(next){ended=true;break};if i+1==steps{break}
         logits=qwen_hybrid_step(p,mut state,next,true,mut context)?
     }
     if placement=="resident"{
@@ -133,12 +134,14 @@ pub fn qwen_hybrid_generate(p:Program,ids:[u64],steps:u64,pct:u64,placement:str,
         if stats.poisoned||stats.resident_count!=QH_MATVECS||stats.successful_dispatches==0||stats.device_reserved_bytes>device||stats.host_staging_reserved_bytes>stage{return hybrid_refusal("resident-driver-accounting")}
         std.sys.Stdio.eprintln("ALTRA hybrid-resident {\"schema\":1,\"resident_tensors\":${stats.resident_count},\"successful_admissions\":${stats.successful_admissions},\"successful_dispatches\":${stats.successful_dispatches},\"device_reserved_bytes\":${stats.device_reserved_bytes},\"host_staging_reserved_bytes\":${stats.host_staging_reserved_bytes},\"context_reuses\":${stats.context_reuses},\"program_reuses\":${stats.program_reuses}}")
     }
+    let .Some(payload)=altra.hybrid_text.payload(prepared,output,ended) else{return hybrid_refusal("hybrid-output-tokenizer-or-utf8")}
     let .Some(after)=altra.session.digest(p.model) else{return hybrid_refusal("source-reverify")}
     if std.enc.hex_32(after)!=qwen_official_sha()||!qwen_hybrid_current(p){return hybrid_refusal("source-changed")}
     if altra.cancel.inspect(signal,start,limit)? is .Some(stop){return altra.cancel.cancelled(stop,"qwen-hybrid-final-digest",0)}
     let metrics=context.metrics
     let committed=output.len();let sha=qwen_official_sha()
-    for id in output{std.sys.Stdio.write_out("$id\n")?}
+    std.sys.Stdio.write_out(payload)?
+    std.sys.Stdio.eprintln("ALTRA hybrid-input-output ${altra.hybrid_text.receipt(prepared)}")
     std.sys.Stdio.eprintln("ALTRA hybrid-state {\"schema\":1,\"family\":\"qwen2\",\"model_sha256\":${std.json.encode(sha)},\"backend\":\"opencl\",\"device\":\"gpu\",\"requested_gpu_percent\":$pct,\"placement\":${std.json.encode(placement)},\"overlap_requested\":$overlap,\"actual_gpu_rows\":${metrics.gpu_rows},\"actual_cpu_rows\":${metrics.cpu_rows},\"actual_matvecs\":${metrics.matvecs},\"actual_uploaded_bytes\":${metrics.uploaded_bytes},\"actual_downloaded_bytes\":${metrics.downloaded_bytes},\"device_event_samples\":${metrics.device_samples},\"sampled_kernel_ns\":${metrics.kernel_ns},\"sampled_h2d_ns\":${metrics.upload_ns},\"sampled_d2h_ns\":${metrics.download_ns},\"host_cpu_ns\":${metrics.cpu_ns},\"host_wait_ns\":${metrics.host_wait_ns},\"resident_hits\":${metrics.resident_hits},\"mapped_bytes\":${mem.mapped_bytes},\"workspace_reserved_bytes\":$workspace,\"joint_host_admitted_bytes\":$total,\"device_cap_bytes\":$device,\"staging_cap_bytes\":$stage,\"target_context\":${p.capacity},\"committed_tokens\":$committed,\"source_reverified\":true,\"fallback\":false,\"driver_reported_device_execution\":true,\"physical_gpu_qualified\":false,\"uma_qualified\":false,\"overlap_measured\":false,\"speed_claimed\":false}")
     0
 }
