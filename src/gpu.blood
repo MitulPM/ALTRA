@@ -28,6 +28,8 @@ pub extern service CL {
     @indirect fn device_info_u64(fp: u64, device: u64, property: u32, bytes: u64, mut result: u64, out_size: u64) -> i32
     @indirect fn device_info_size(fp: u64, device: u64, property: u32, bytes: u64, raw_out: u64, mut actual: u64) -> i32
     @indirect fn device_info_bytes(fp: u64, device: u64, property: u32, bytes: u64, @ptr mut data: [u8], mut actual: u64) -> i32
+    @indirect fn device_info_u64_array(fp:u64,device:u64,property:u32,bytes:u64,@ptr mut data:[u64],mut actual:u64)->i32
+    @indirect fn kernel_info_u64_exact(fp:u64,kernel:u64,device:u64,property:u32,bytes:u64,mut value:u64,mut actual:u64)->i32
     @indirect fn device_info_u32_array(fp:u64,device:u64,property:u32,bytes:u64,@ptr mut data:[u32],mut actual:u64)->i32
     @indirect fn device_info_u32_exact(fp: u64, device: u64, property: u32, bytes: u64, mut value: u32, mut actual: u64) -> i32
     @indirect fn device_info_u64_exact(fp: u64, device: u64, property: u32, bytes: u64, mut value: u64, mut actual: u64) -> i32
@@ -42,6 +44,8 @@ pub extern service CL {
     @indirect fn set_arg_handle(fp: u64, kernel: u64, index: u32, bytes: u64, mut value: u64) -> i32
     @indirect fn set_arg_u32(fp: u64, kernel: u64, index: u32, bytes: u64, mut value: u32) -> i32
     @indirect fn enqueue(fp: u64, queue: u64, kernel: u64, dim: u32, offset: u64, mut global: u64, local: u64, events: u32, wait: u64, event: u64) -> i32
+    @indirect fn enqueue_local(fp:u64,queue:u64,kernel:u64,dim:u32,offset:u64,mut global:u64,mut local:u64,events:u32,wait:u64,event:u64)->i32
+    @indirect fn enqueue_event_local(fp:u64,queue:u64,kernel:u64,dim:u32,offset:u64,mut global:u64,mut local:u64,events:u32,wait:u64,mut event:u64)->i32
     @indirect fn write_buffer(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr input: [f32], events: u32, wait: u64, event: u64) -> i32
     @indirect fn read_buffer(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr mut out: [f32], events: u32, wait: u64, event: u64) -> i32
     @indirect fn write_event(fp: u64, queue: u64, buf: u64, blocking: u32, start: u64, bytes: u64, @ptr input: [f32], events: u32, wait: u64, mut event: u64) -> i32
@@ -609,6 +613,48 @@ priv fn packed_kernel_source() -> std.ffi.CStr {
     c"#pragma OPENCL FP_CONTRACT OFF\nfloat altra_half(uint h){ uint e=(h>>10)&31u; uint f=h&1023u; float v=e==0?((float)f*0x1p-24f):as_float(((e+112u)<<23)|(f<<13)); return (h&32768u)?-v:v; } __kernel void altra_matvec(__global const uchar *w,__global const float *x,__global float *y,uint cols){ size_t r=get_global_id(0); size_t nb=(size_t)(cols/32u); float total=0.0f; for(size_t b=0;b<nb;++b){ size_t o=(r*nb+b)*34u; uint h=(uint)w[o]|((uint)w[o+1]<<8); float d=altra_half(h); float sum=0.0f; for(uint c=0;c<32u;++c){ int q=(int)w[o+2u+c]; if(q>=128)q-=256; sum+=(float)q*x[b*32u+c]; } total+=d*sum; } y[r]=total; }"
 }
 
+// Experimental strict-order workgroup Q8 kernel. The block-internal dot
+// and final ascending block fold are the same operations as scalar OpenCL.
+// Only independent blocks execute in parallel; never parallel-reduce the
+// final sum or enable relaxed arithmetic. Bound 256 blocks (8192 columns).
+priv fn ordered_q8_kernel_source()->std.ffi.CStr{
+    c"#pragma OPENCL FP_CONTRACT OFF\nfloat altra_half(uint h){ uint e=(h>>10)&31u; uint f=h&1023u; float v=e==0?((float)f*0x1p-24f):as_float(((e+112u)<<23)|(f<<13)); return (h&32768u)?-v:v; } __attribute__((reqd_work_group_size(32,1,1))) __kernel void altra_matvec(__global const uchar *w,__global const float *x,__global float *y,uint cols){ size_t r=get_group_id(0); size_t lane=get_local_id(0); size_t nb=(size_t)(cols/32u); __local float terms[256]; for(size_t b=lane;b<nb;b+=32u){ size_t o=(r*nb+b)*34u; uint h=(uint)w[o]|((uint)w[o+1]<<8); float d=altra_half(h); float sum=0.0f; for(uint c=0;c<32u;++c){ int q=(int)w[o+2u+c]; if(q>=128)q-=256; sum+=(float)q*x[b*32u+c]; } terms[b]=d*sum; } barrier(CLK_LOCAL_MEM_FENCE); if(lane==0){float total=0.0f; for(size_t b=0;b<nb;++b){total+=terms[b];} y[r]=total;} }"
+}
+priv fn ordered_q8_limits(cols:u32,max_group:u64,max_item:u64,local_mem:u64)->bool{
+    cols>=32&&cols<=8192&&cols%32==0&&max_group>=32&&max_item>=32&&local_mem>=1024
+}
+priv fn require_ordered_q8_device(info:u64,dev:u64,cols:u32)->u64 needs {CL} fails {KernelError}{
+    let .Ok(dim)=info_u32(info,dev,0x1003) else{fail KernelError.UnsupportedFormat}
+    let .Ok(max_group)=info_u64(info,dev,0x1004) else{fail KernelError.UnsupportedFormat}
+    let .Ok(local_mem)=info_u64(info,dev,0x1023) else{fail KernelError.UnsupportedFormat}
+    if dim==0||dim>32{fail KernelError.UnsupportedFormat}
+    let sizes=Vec.filled<u64>(dim.to_u64(),0)
+    let actual:u64=0
+    checked_status(CL.device_info_u64_array(info,dev,0x1005,dim.to_u64()*8,mut sizes[0..sizes.len()],mut actual))?
+    if actual!=dim.to_u64()*8||!ordered_q8_limits(cols,max_group,sizes[0],local_mem){fail KernelError.UnsupportedFormat}
+    local_mem
+}
+priv fn require_ordered_q8_kernel(loader:u64,kernel:u64,dev:u64,local_memory:u64) needs {Loader,CL} fails {KernelError}{
+    let info=get_symbol(loader,c"clGetKernelWorkGroupInfo")?
+    let group:u64=0
+    let actual:u64=0
+    checked_status(CL.kernel_info_u64_exact(info,kernel,dev,0x11b0,8,mut group,mut actual))?
+    if actual!=8||group<32{fail KernelError.UnsupportedFormat}
+    let used:u64=0
+    actual=0
+    checked_status(CL.kernel_info_u64_exact(info,kernel,dev,0x11b2,8,mut used,mut actual))?
+    if actual!=8||used<1024||used>local_memory{fail KernelError.UnsupportedFormat}
+}
+test "Strict-order Q8 group shape is bounded and requires enough work items and local memory"{
+    assert ordered_q8_limits(8192,32,32,1024)
+    assert ordered_q8_limits(288,128,128,16384)
+    assert !ordered_q8_limits(8224,128,128,16384)
+    assert !ordered_q8_limits(289,128,128,16384)
+    assert !ordered_q8_limits(288,31,128,16384)
+    assert !ordered_q8_limits(288,128,31,16384)
+    assert !ordered_q8_limits(288,128,128,1023)
+}
+
 /// A single-context, single-matrix Q8_0 device lease. BLOOD linear ownership
 /// prevents copying or abandoning handles; dispatch exclusively borrows it.
 /// The caller must close it on every exit. No native handles are exposed.
@@ -641,6 +687,7 @@ pub linear struct Q8Session {
     priv staging: Vec<f32>
     priv cpu_staging:Vec<f32>
     priv reuse_cpu_stage:bool
+    priv ordered_blocks:bool
     priv poisoned: bool
     priv dispatches: u64
     priv diagnostic_name:str
@@ -677,7 +724,7 @@ priv fn open_packed_session(weights:[u8],rows:u32,cols:u32,format:u32,budget_byt
 }
 
 priv fn open_packed_session_on(weights:[u8],rows:u32,cols:u32,format:u32,budget_bytes:u64,expected_device:Option<u64>,software_cpu_diagnostic:bool) -> Q8Session needs {Loader,CL} fails {KernelError} {
-    open_packed_session_shared(weights,rows,cols,format,budget_bytes,expected_device,software_cpu_diagnostic,.None,false)?
+    open_packed_session_shared(weights,rows,cols,format,budget_bytes,expected_device,software_cpu_diagnostic,.None,false,false)?
 }
 
 /// Raw handles are borrowed only within the exclusive linear cache during
@@ -686,7 +733,7 @@ priv fn open_packed_session_on(weights:[u8],rows:u32,cols:u32,format:u32,budget_
 @derive(Copy)
 priv struct PackedContextRefs {context:u64,queue:u64,program:Option<u64>}
 
-priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,budget_bytes:u64,expected_device:Option<u64>,software_cpu_diagnostic:bool,shared:Option<PackedContextRefs>,reuse_cpu_stage:bool) -> Q8Session needs {Loader,CL} fails {KernelError} {
+priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,budget_bytes:u64,expected_device:Option<u64>,software_cpu_diagnostic:bool,shared:Option<PackedContextRefs>,reuse_cpu_stage:bool,ordered_blocks:bool) -> Q8Session needs {Loader,CL} fails {KernelError} {
     let _stride=if format==8 {q8_weight_stride(weights,rows,cols)?}else if format==12 {q4_weight_stride(weights,rows,cols)?}else{fail KernelError.InvalidShape}
     let wbytes = weights.len()
     let ibytes = cols.to_u64()*4
@@ -700,6 +747,8 @@ priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,bud
     let device = if software_cpu_diagnostic{diagnostic_cpu_device(loader)?}else{first_gpu(loader)?}
     if expected_device.is_some() && expected_device!=.Some(device) {fail KernelError.StaleGeneration}
     let info = get_symbol(loader, c"clGetDeviceInfo")?
+    if ordered_blocks&&format!=8{fail KernelError.UnsupportedFormat}
+    let local_memory=if ordered_blocks{require_ordered_q8_device(info,device,cols)?}else{0}
     let max_alloc: u64 = 0
     let total_mem: u64 = 0
     checked_status(CL.device_info_u64(info, device, 0x1010, 8, mut max_alloc, 0))?
@@ -755,7 +804,7 @@ priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,bud
         checked_status(CL.release(retain,p))?
         p
     }else{
-        let source=if format==12{q4_kernel_source()}else{packed_kernel_source()}
+        let source=if format==12{q4_kernel_source()}else if ordered_blocks{ordered_q8_kernel_source()}else{packed_kernel_source()}
         let src_ptr=source.as_ptr()
         let raw=CL.create_program(program_fn,context,1,mut src_ptr,0,mut err)
         checked_handle(raw,err)?
@@ -764,7 +813,8 @@ priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,bud
     if borrowed_program.is_none(){checked_status(CL.build_program(build_fn,program,1,mut dev,0,0,0))?}
     let kernel_raw = CL.create_kernel(kernel_fn, program, c"altra_matvec", mut err)
     let kernel = checked_handle(kernel_raw, err)?
-    errdefer release_native(free_kernel, kernel)
+    errdefer release_native(free_kernel,kernel)
+    if ordered_blocks{require_ordered_q8_kernel(loader,kernel,device,local_memory)?}
     let packed_raw = CL.packed_input_buffer(buffer_fn, context, 36, wbytes, weights, mut err)
     let packed = checked_handle(packed_raw, err)?
     errdefer release_native(free_buffer, packed)
@@ -813,6 +863,7 @@ priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,bud
         staging: move staging
         cpu_staging:Vec.new<f32>()
         reuse_cpu_stage
+        ordered_blocks
         poisoned: false
         dispatches: 0
         diagnostic_name:move diagnostic_name
@@ -826,8 +877,12 @@ priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,bud
 /// No CPU/GPU overlap is claimed until a physical-device timeline measures it.
 priv fn submit_device(session: Q8Session, activation: [f32]) needs { CL } fails { KernelError } {
     checked_status(CL.write_buffer(session.write_fn, session.queue, session.input, 1, 0, session.cols.to_u64()*4, activation, 0, 0, 0))?
-    let count = session.rows.to_u64()
-    checked_status(CL.enqueue(session.enqueue_fn, session.queue, session.kernel, 1, 0, mut count, 0, 0, 0, 0))?
+    let count=session.rows.to_u64()
+    if session.ordered_blocks{
+        count*=32
+        let local:u64=32
+        checked_status(CL.enqueue_local(session.enqueue_fn,session.queue,session.kernel,1,0,mut count,mut local,0,0,0))?
+    }else{checked_status(CL.enqueue(session.enqueue_fn,session.queue,session.kernel,1,0,mut count,0,0,0,0))?}
     // On a flush failure, drain any submitted work before allowing teardown.
     errdefer release_native(session.finish_fn, session.queue)
     checked_status(CL.release(session.flush_fn, session.queue))?
@@ -1822,7 +1877,11 @@ priv fn profiled_native(mut session:Q8Session,cpu_weights:[u8],activation:[f32],
     checked_status(CL.write_event(session.write_fn,session.queue,session.input,1,0,activation.len()*4,activation,0,0,mut upload))?
     if upload==0 { fail KernelError.NullHandle }
     let rows=g
-    checked_status(CL.enqueue_event(session.enqueue_fn,session.queue,session.kernel,1,0,mut rows,0,0,0,mut compute))?
+    if session.ordered_blocks{
+        rows*=32
+        let local:u64=32
+        checked_status(CL.enqueue_event_local(session.enqueue_fn,session.queue,session.kernel,1,0,mut rows,mut local,0,0,mut compute))?
+    }else{checked_status(CL.enqueue_event(session.enqueue_fn,session.queue,session.kernel,1,0,mut rows,0,0,0,mut compute))?}
     if compute==0 { fail KernelError.NullHandle }
     checked_status(CL.release(session.flush_fn,session.queue))?
     let cpu_ns:Option<u64>=.None
@@ -3096,7 +3155,11 @@ priv linear struct MultiResidentEntry {
 }
 
 pub linear struct MultiResidentCache {
+    // Slots are append-only until whole-cache retirement; the index maps
+    // immutable model/tensor identity to its stable position. Full key
+    // equality still verifies generation, shape and packed format.
     priv entries:Vec<MultiResidentEntry>
+    priv entry_index:Map<(u64,u64),u64>
     priv loader:u64
     priv device:u64
     priv device_budget:u64
@@ -3109,6 +3172,7 @@ pub linear struct MultiResidentCache {
     priv hits:u64
     priv poisoned:bool
     priv software_cpu_diagnostic:bool
+    priv ordered_q8_blocks:bool
     priv context_reuses:u64
     priv program_reuses:u64
 }
@@ -3160,10 +3224,10 @@ pub fn can_admit_multi_resident(device_used:u64,host_used:u64,device_budget:u64,
 }
 
 pub fn new_multi_resident_cache(device_budget:u64,host_budget:u64,max_tensors:u64) -> MultiResidentCache needs {Loader,CL} fails {KernelError} {
-    new_multi_resident_cache_on(device_budget,host_budget,max_tensors,false)?
+    new_multi_resident_cache_on(device_budget,host_budget,max_tensors,false,false)?
 }
 
-priv fn new_multi_resident_cache_on(device_budget:u64,host_budget:u64,max_tensors:u64,software_cpu_diagnostic:bool) -> MultiResidentCache needs {Loader,CL} fails {KernelError} {
+priv fn new_multi_resident_cache_on(device_budget:u64,host_budget:u64,max_tensors:u64,software_cpu_diagnostic:bool,ordered_q8_blocks:bool) -> MultiResidentCache needs {Loader,CL} fails {KernelError} {
     if device_budget==0||host_budget==0||device_budget>std.u64.MAX-host_budget||max_tensors==0||max_tensors>4096 {fail KernelError.BudgetExceeded}
     let loader = open_checked()?
     errdefer close_native(loader)
@@ -3175,8 +3239,8 @@ priv fn new_multi_resident_cache_on(device_budget:u64,host_budget:u64,max_tensor
     checked_status(CL.device_info_u64(info,device,0x101f,8,mut total,0))?
     let limits=DeviceLimits{max_allocation_bytes:max_alloc,global_memory_bytes:total}
     if device_budget>limits.global_memory_bytes{fail KernelError.BudgetExceeded}
-    MultiResidentCache{entries:Vec.new_linear<MultiResidentEntry>(),loader,device,device_budget,host_budget,
-        device_bytes:0,host_bytes:0,limits,max_tensors,admitted:0,hits:0,poisoned:false,software_cpu_diagnostic,context_reuses:0,program_reuses:0}
+    MultiResidentCache{entries:Vec.new_linear<MultiResidentEntry>(),entry_index:Map.new<(u64,u64),u64>(),loader,device,device_budget,host_budget,
+        device_bytes:0,host_bytes:0,limits,max_tensors,admitted:0,hits:0,poisoned:false,software_cpu_diagnostic,ordered_q8_blocks,context_reuses:0,program_reuses:0}
 }
 
 pub fn multi_resident_stats(cache:MultiResidentCache) -> MultiResidentStats {
@@ -3186,9 +3250,9 @@ pub fn multi_resident_stats(cache:MultiResidentCache) -> MultiResidentStats {
 }
 
 priv fn lookup_multi(cache:MultiResidentCache,key:MultiResidentKey) -> Option<u64> {
-    let view=cache.entries.view_linear()
-    for i in 0..view.len(){if view[i].key==key{return .Some(i)}}
-    .None
+    let .Some(index)=cache.entry_index.get_cloned((key.model_id,key.tensor_id)) else{return .None}
+    if index>=cache.entries.len_linear()||cache.entries[index].key!=key{return .None}
+    .Some(index)
 }
 
 pub fn admit_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey,weights:[u8]) -> bool needs {Loader,CL} fails {KernelError} {
@@ -3196,9 +3260,7 @@ pub fn admit_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey,we
     let charge=multi_resident_charge(key,cache.limits)?
     if weights.len()!=charge.packed_weight_bytes {fail KernelError.InvalidShape}
     if lookup_multi(cache,key).is_some(){return false}
-    for entry in cache.entries.view_linear() {
-        if entry.key.model_id==key.model_id&&entry.key.tensor_id==key.tensor_id {fail KernelError.StaleGeneration}
-    }
+    if cache.entry_index.get_cloned((key.model_id,key.tensor_id)).is_some(){fail KernelError.StaleGeneration}
     if cache.entries.len_linear()>=cache.max_tensors{fail KernelError.CacheFull}
     if cache.admitted==std.u64.MAX||!can_admit_multi_resident(cache.device_bytes,cache.host_bytes,cache.device_budget,cache.host_budget,charge){fail KernelError.BudgetExceeded}
     let shared:Option<PackedContextRefs>=.None
@@ -3214,43 +3276,28 @@ pub fn admit_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey,we
         }
     }
     let reused_program=if shared is .Some(refs){refs.program.is_some()}else{false}
-    let session=open_packed_session_shared(weights,key.rows,key.cols,key.format,charge.device_bytes+charge.host_staging_bytes,.Some(cache.device),cache.software_cpu_diagnostic,shared,true)?
+    let session=open_packed_session_shared(weights,key.rows,key.cols,key.format,charge.device_bytes+charge.host_staging_bytes,.Some(cache.device),cache.software_cpu_diagnostic,shared,true,cache.ordered_q8_blocks&&key.format==8)?
     if shared.is_some(){cache.context_reuses+=1}
     if reused_program{cache.program_reuses+=1}
+    let index=cache.entries.len_linear()
     cache.entries.push_linear(MultiResidentEntry{key,session:move session})
+    cache.entry_index.insert((key.model_id,key.tensor_id),index)
     cache.device_bytes+=charge.device_bytes
     cache.host_bytes+=charge.host_staging_bytes
     cache.admitted+=1
     true
 }
 
-priv fn restore_entries(mut dest:Vec<MultiResidentEntry>,move temp:Vec<MultiResidentEntry>) {
-    std.Vec.drain_with(move temp,|move entry|{dest.push_linear(move entry)})
-}
-
+/// Borrow the one stable linear slot exclusively and in place. No native
+/// handle moves, temporary Vec allocations or unrelated session reshuffling.
+/// On error the slot remains owned by the same cache for exact teardown.
 pub fn dispatch_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey,cpu_weights:[u8],activation:[f32],mut output:[f32],serial:bool) -> JointTiming needs {Loader,CL,std.sys.Clock} fails {KernelError} {
     if cache.poisoned{fail KernelError.SessionPoisoned}
     if cache.hits==std.u64.MAX{fail KernelError.BudgetExceeded}
     if output.len()!=key.total_rows.to_u64(){fail KernelError.InvalidShape}
     let .Some(index)=lookup_multi(cache,key) else{fail KernelError.CacheMiss}
-    let temp=Vec.new_linear<MultiResidentEntry>()
-    while cache.entries.len_linear()>index+1 {
-        let removed=try cache.entries.pop_linear()
-        let .Ok(entry)=move removed else{
-            restore_entries(mut cache.entries,move temp)
-            fail KernelError.CacheMiss
-        }
-        temp.push_linear(move entry)
-    }
-    let removed=try cache.entries.pop_linear()
-    let .Ok(entry)=move removed else{
-        restore_entries(mut cache.entries,move temp)
-        fail KernelError.CacheMiss
-    }
-    let result=try dispatch_packed_profiled(mut entry.session,cpu_weights,activation,mut output,serial)
-    if entry.session.poisoned{cache.poisoned=true}
-    cache.entries.push_linear(move entry)
-    restore_entries(mut cache.entries,move temp)
+    let result=try dispatch_packed_profiled(mut cache.entries[index].session,cpu_weights,activation,mut output,serial)
+    if cache.entries[index].session.poisoned{cache.poisoned=true}
     let timing=result?
     cache.hits+=1
     timing
@@ -3298,11 +3345,19 @@ priv fn insert_full_cache(mut slot:Option<MultiResidentCache>,move cache:MultiRe
 /// owner retains every eligible packed tensor it visits, rather than evicting
 /// older matrices on each layer. Device and host staging budgets are separate.
 pub fn enable_full_graph_residency(mut runtime:Q8GraphRuntime,device_budget:u64,host_budget:u64,max_tensors:u64) needs {Loader,CL} fails {KernelError} {
+    enable_full_graph_residency_impl(mut runtime,device_budget,host_budget,max_tensors,false)?
+}
+
+pub fn enable_ordered_full_graph_residency(mut runtime:Q8GraphRuntime,device_budget:u64,host_budget:u64,max_tensors:u64) needs {Loader,CL} fails {KernelError}{
+    enable_full_graph_residency_impl(mut runtime,device_budget,host_budget,max_tensors,true)?
+}
+
+priv fn enable_full_graph_residency_impl(mut runtime:Q8GraphRuntime,device_budget:u64,host_budget:u64,max_tensors:u64,ordered_q8_blocks:bool) needs {Loader,CL} fails {KernelError}{
     if runtime.config.mode==.CpuOnly||runtime.shape_modes.len()!=0||runtime.cache.poisoned||
        runtime.cache.a_key.is_some()||runtime.cache.b_key.is_some()||runtime.full_cache.is_some() {
         fail KernelError.InvalidShape
     }
-    let cache=new_multi_resident_cache(device_budget,host_budget,max_tensors)?
+    let cache=new_multi_resident_cache_on(device_budget,host_budget,max_tensors,false,ordered_q8_blocks)?
     insert_full_cache(mut runtime.full_cache,move cache)?
 }
 
@@ -3463,6 +3518,33 @@ test "Native BLOOD linear Vec move-pop-drain restores stack while owning each el
     assert(before==4&&mask==31)
 }
 
+priv linear struct IndexedWitnessSlot {model:u64,identity:u64,value:u64}
+priv fn increment_indexed(mut slot:IndexedWitnessSlot){slot.value+=1}
+test "Stable composite index grants direct exclusive access to one linear slot without reshuffling"{
+    let slots=Vec.new_linear<IndexedWitnessSlot>()
+    let index=Map.new<(u64,u64),u64>()
+    for i in 0..128{
+        let model=i%2
+        let identity=i/2
+        slots.push_linear(IndexedWitnessSlot{model,identity,value:0})
+        index.insert((model,identity),i)
+    }
+    for visit in 0..512{
+        let i=(visit*53)%128
+        let at=index.get_cloned((i%2,i/2))??999
+        if at<slots.len_linear(){increment_indexed(mut slots[at])}
+    }
+    assert index.get_cloned((2u64,0u64)).is_none()
+    let i:u64=0
+    let exact=true
+    std.Vec.drain_with(move slots,|move slot|{
+        let IndexedWitnessSlot{model,identity,value}=move slot
+        if model!=i%2||identity!=i/2||value!=4{exact=false}
+        i+=1
+    })
+    assert exact&&i==128
+}
+
 priv fn full_graph_fixture(mut runtime:Q8GraphRuntime) -> bool needs {Loader,CL,std.sys.Clock} {
     let (w,x)=q8_fixture_data()
     let a=[-99.0_f32]
@@ -3574,9 +3656,9 @@ test "Adaptive hot set preserves selected session and retires deselected lease o
 // Software CPU ICD only. Two independent packed row-range leases from the
 // pinned model, each split equally, are visited twice without re-admission.
 // No test CPU device reaches the ordinary graph runtime.
-priv fn cpu_icd_hybrid_residency(weights:[u8])->str needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+priv fn cpu_icd_hybrid_residency(weights:[u8],ordered:bool)->str needs {Loader,CL,std.sys.Clock} fails {KernelError} {
     if weights.len()!=2448{fail KernelError.InvalidShape}
-    let cache=new_multi_resident_cache_on(3544,32,2,true)?
+    let cache=new_multi_resident_cache_on(3544,32,2,true,ordered)?
     let result=try cpu_icd_hybrid_run(mut cache,weights)
     let closed=try close_multi_resident_cache(move cache)
     closed?
@@ -3623,9 +3705,68 @@ priv fn cpu_icd_hybrid_run(mut cache:MultiResidentCache,weights:[u8])->str needs
     }
     let stats=multi_resident_stats(cache)
     for entry in cache.entries.view_linear(){if entry.session.cpu_staging.len()!=2{fail KernelError.InvalidShape}}
+    if lookup_multi(cache,first)!=.Some(0)||lookup_multi(cache,second)!=.Some(1)||
+       cache.entries[0].key!=first||cache.entries[1].key!=second||lookup_multi(cache,stale).is_some(){
+        fail KernelError.StaleGeneration
+    }
     if stats.device_reserved_bytes!=3544||stats.host_staging_reserved_bytes!=32||stats.resident_count!=2||stats.successful_admissions!=2||stats.successful_dispatches!=4||stats.context_reuses!=1||stats.program_reuses!=1{fail KernelError.InvalidShape}
     result.push("]")
     result
+}
+
+// Dense signed inputs exercise strict ordered GPU block arithmetic against
+// the pre-existing scalar OpenCL kernel. Compare raw bits; independent
+// Python derives the exact same ordered arithmetic from actual packed bytes.
+priv fn cpu_icd_ordered_compare(weights:[u8],rows:u32,cols:u32)->str needs {Loader,CL} fails {KernelError}{
+    let baseline=open_packed_session_on(weights,rows,cols,8,1048576,.None,true)?
+    let opened=try open_packed_session_shared(weights,rows,cols,8,1048576,.None,true,.None,false,true)
+    match move opened{
+        .Err(e)=>{
+            close_q8_session(move baseline)?
+            fail e
+        }
+        .Ok(candidate)=>{
+            let result=try cpu_icd_ordered_outputs(mut baseline,mut candidate,rows,cols)
+            let closed_b=try close_q8_session(move baseline)
+            let closed_c=try close_q8_session(move candidate)
+            closed_b?;closed_c?;result?
+        }
+    }
+}
+priv fn cpu_icd_ordered_outputs(mut baseline:Q8Session,mut candidate:Q8Session,rows:u32,cols:u32)->str needs {CL} fails {KernelError}{
+    let result="["
+    for pass in 0..3{
+        let x=Vec.filled<f32>(cols.to_u64(),0.0)
+        for i in 0..x.len(){
+            let value=(((i*17+pass*11)%63).to_f32()-31.0)/32.0
+            x[i]=if pass==2&&i%5==0{0.0}else{value}
+        }
+        let b=Vec.filled<f32>(rows.to_u64(),-99.0)
+        let c=Vec.filled<f32>(rows.to_u64(),-88.0)
+        dispatch_q8_session(mut baseline,x,mut b)?
+        dispatch_q8_session(mut candidate,x,mut c)?
+        for j in 0..b.len(){
+            if std.f32.to_bits(b[j])!=std.f32.to_bits(c[j]){fail KernelError.InvalidShape}
+            if result.len()>1{result.push(",")}
+            result.push("${std.f32.to_bits(c[j])}")
+        }
+    }
+    result.push("]")
+    result
+}
+priv fn cpu_icd_ordered_large(weights:[u8])->str needs {Loader,CL} fails {KernelError}{
+    if weights.len()!=2448{fail KernelError.InvalidShape}
+    // 256 blocks exceed a single batch of 32 lanes. Source blocks remain
+    // actual valid Q8 data, deliberately repeated only in this test case.
+    let expanded=Vec.filled<u8>(2*256*34,0)
+    for r in 0..2{
+        for b in 0..256{
+            let from=((b*17+r*31)%72)*34
+            let to=(r*256+b)*34
+            for k in 0..34{expanded[to+k]=weights[from+k]}
+        }
+    }
+    cpu_icd_ordered_compare(expanded,2,8192)?
 }
 
 // One actual pinned Tiny Q8_0 matrix prefix, two resident OpenCL CPU
@@ -3674,9 +3815,22 @@ pub fn cpu_icd_q8_audit(path:str,expected:str)->u8
     if !a.is_ok()||!bad.is_err()||!preserved||!b.is_ok()||!cpu_ok||!closed.is_ok()||
        stats.poisoned||stats.successful_dispatches!=2||stats.device_buffer_bytes!=1772||stats.host_staging_bytes!=8||
        std.f32.to_bits(second[0])!=std.f32.to_bits(cpu2[0])||std.f32.to_bits(second[1])!=std.f32.to_bits(cpu2[1]){return 2}
-    let hybrid=cpu_icd_hybrid_residency(bytes[offset..offset+2448])?
+    let samples=bytes[offset..offset+2448]
+    let hybrid=cpu_icd_hybrid_residency(samples,false)?
+    let ordered_hybrid=cpu_icd_hybrid_residency(samples,true)?
+    if ordered_hybrid!=hybrid{fail KernelError.InvalidShape}
+    let ordered_tiny=cpu_icd_ordered_compare(samples,8,288)?
+    let ordered_large=cpu_icd_ordered_large(samples)?
+    // Structurally valid Q8 rows beyond the candidate local-array bound are
+    // refused on the actual software ICD before allocation/kernel launch.
+    let oversized=Vec.filled<u8>(257*34,0)
+    let rejected=try open_packed_session_shared(oversized,1,8224,8,1048576,.None,true,.None,false,true)
+    match move rejected{
+        .Ok(unexpected)=>{close_q8_session(move unexpected)?;return 2}
+        .Err(e)=>{if !(e is .UnsupportedFormat){return 2}}
+    }
     let .Some(after)=altra.session.digest(model) else{return 2}
     if std.enc.hex_str(after)!=expected{return 2}
-    std.sys.Stdio.write_out("{\"schema\":1,\"backend\":\"opencl-software-cpu-diagnostic\",\"physical_gpu_executed\":false,\"automatic_fallback\":false,\"device_type\":2,\"device_name\":${std.json.encode(name)},\"driver_version\":${std.json.encode(driver)},\"reported_global_memory_bytes\":$memory,\"reported_max_allocation_bytes\":$max_alloc,\"model_sha256\":${std.json.encode(expected)},\"tensor\":\"blk.0.attn_q.weight\",\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(weights)))},\"rows\":2,\"cols\":288,\"device_buffer_bytes\":1772,\"host_staging_bytes\":8,\"successful_dispatches\":2,\"first_raw_f32_bits\":[${std.f32.to_bits(first[0])},${std.f32.to_bits(first[1])}],\"second_raw_f32_bits\":[${std.f32.to_bits(second[0])},${std.f32.to_bits(second[1])}],\"native_cpu_reference_exact\":true,\"bad_shape_preserved_output\":true,\"under_budget_refused\":true,\"all_release_statuses_successful\":true,\"hybrid_resident_raw_f32_bits\":${hybrid},\"hybrid_resident_admissions\":2,\"hybrid_resident_dispatches\":4,\"hybrid_resident_device_bytes\":3544,\"hybrid_resident_host_bytes\":32,\"hybrid_resident_context_reuses\":1,\"hybrid_resident_program_reuses\":1}\n")?
+    std.sys.Stdio.write_out("{\"schema\":1,\"backend\":\"opencl-software-cpu-diagnostic\",\"physical_gpu_executed\":false,\"automatic_fallback\":false,\"device_type\":2,\"device_name\":${std.json.encode(name)},\"driver_version\":${std.json.encode(driver)},\"reported_global_memory_bytes\":$memory,\"reported_max_allocation_bytes\":$max_alloc,\"model_sha256\":${std.json.encode(expected)},\"tensor\":\"blk.0.attn_q.weight\",\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(weights)))},\"rows\":2,\"cols\":288,\"device_buffer_bytes\":1772,\"host_staging_bytes\":8,\"successful_dispatches\":2,\"first_raw_f32_bits\":[${std.f32.to_bits(first[0])},${std.f32.to_bits(first[1])}],\"second_raw_f32_bits\":[${std.f32.to_bits(second[0])},${std.f32.to_bits(second[1])}],\"native_cpu_reference_exact\":true,\"bad_shape_preserved_output\":true,\"under_budget_refused\":true,\"all_release_statuses_successful\":true,\"hybrid_resident_raw_f32_bits\":${hybrid},\"hybrid_resident_admissions\":2,\"hybrid_resident_dispatches\":4,\"hybrid_resident_device_bytes\":3544,\"hybrid_resident_host_bytes\":32,\"hybrid_resident_context_reuses\":1,\"hybrid_resident_program_reuses\":1,\"hybrid_stable_index_preserved\":true,\"ordered_q8_hybrid_equal\":true,\"ordered_q8_oversized_refused\":true,\"ordered_q8_dense_288_bits\":${ordered_tiny},\"ordered_q8_dense_8192_bits\":${ordered_large}}\n")?
     0
 }

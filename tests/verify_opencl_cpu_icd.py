@@ -80,6 +80,29 @@ def main():
         assert got["hybrid_resident_admissions"] == 2 and got["hybrid_resident_dispatches"] == 4
         assert got["hybrid_resident_device_bytes"] == 3544 and got["hybrid_resident_host_bytes"] == 32
         assert got["hybrid_resident_context_reuses"] == 1 and got["hybrid_resident_program_reuses"] == 1
+        assert got["hybrid_stable_index_preserved"] is True
+        assert got["ordered_q8_hybrid_equal"] is True and got["ordered_q8_oversized_refused"] is True
+        def ordered_oracle(matrix, rows, cols):
+            result=[]
+            for phase in range(3):
+                xs=[0.0 if phase==2 and i%5==0 else ((i*17+phase*11)%63-31)/32 for i in range(cols)]
+                for row in range(rows):
+                    total=0.0
+                    for block in range(cols//32):
+                        at=(row*(cols//32)+block)*34
+                        scale=struct.unpack_from("<e",matrix,at)[0]
+                        vals=struct.unpack_from("<32b",matrix,at+2)
+                        dot=0.0
+                        for i,q in enumerate(vals):
+                            dot=f32(dot+f32(q*xs[block*32+i]))
+                        total=f32(total+f32(scale*dot))
+                    result.append(bits(total))
+            return result
+        assert got["ordered_q8_dense_288_bits"]==ordered_oracle(ranges,8,288)
+        expanded=b"".join(ranges[((block*17+row*31)%72)*34:((block*17+row*31)%72)*34+34]
+                          for row in range(2) for block in range(256))
+        assert got["ordered_q8_dense_8192_bits"]==ordered_oracle(expanded,2,8192)
+
         assert got["successful_dispatches"]==2 and got["device_buffer_bytes"]==1772 and got["host_staging_bytes"]==8
         assert all(got[k] for k in ("native_cpu_reference_exact","bad_shape_preserved_output","under_budget_refused","all_release_statuses_successful"))
         # A second complete open/dispatch/close cycle; no stale queue reuse.

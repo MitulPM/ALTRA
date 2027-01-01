@@ -4,6 +4,7 @@ No official model download, no software ICD masquerading as hardware.
 import argparse, ctypes, json, os, pathlib, subprocess, tempfile
 
 PIN = "1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"
+QWEN = "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -47,6 +48,25 @@ def main():
                 ("oversized-context", change("--context", "129"), "explicit-hybrid-configuration"),
                 ("duplicate-backend", base[:2]+["--backend","opencl"]+base[2:], "explicit-hybrid-configuration"),
             ]
+            qwen = pathlib.Path(td) / "disposable-qwen-counterfeit.gguf"
+            with qwen.open("wb") as f:
+                f.truncate(675710816)
+            assert libc.inotify_add_watch(fd, os.fsencode(qwen), 0x20 | 0x1) >= 0
+            qbase = change("--model", str(qwen))
+            qbase[qbase.index("--sha256")+1] = QWEN
+            qbase[qbase.index("--ids")+1] = "151643"
+            def qchange(flag, value):
+                out = qbase.copy(); out[out.index(flag)+1] = value
+                return out
+            cases.extend([
+                ("qwen-no-gpu-stream", qbase, "no-driver-reported-GPU-before-model-open"),
+                ("qwen-no-gpu-resident", qchange("--hybrid-placement", "resident"), "no-driver-reported-GPU-before-model-open"),
+                ("qwen-invalid-vocab", qchange("--ids", "151936"), "explicit-hybrid-configuration"),
+                ("qwen-joint-host-cap", qchange("--ram-limit", str(64*1024**2)), "joint-ram-cap-before-model-open"),
+                ("qwen-refuse-cpu-fallback", qchange("--fallback", "cpu"), "explicit-hybrid-configuration"),
+                ("qwen-refuse-activation-requantization", qchange("--mode", "q8a"), "explicit-hybrid-configuration"),
+                ("qwen-refuse-unpinned-sha", qchange("--sha256", "0"*64), "explicit-hybrid-configuration"),
+            ])
             for name, command, reason in cases:
                 process = subprocess.run(command, capture_output=True, timeout=15)
                 try:

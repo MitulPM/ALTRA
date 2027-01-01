@@ -1387,6 +1387,18 @@ pub fn enable_full_resident(mut runtime:Option<altra.gpu.Q8GraphRuntime>,device:
         }
     }
 }
+// Candidate only; ordinary resident arithmetic remains unchanged.
+pub fn enable_ordered_full_resident(mut runtime:Option<altra.gpu.Q8GraphRuntime>,device:u64,host:u64) needs {altra.gpu.Loader,altra.gpu.CL} fails {LfmError}{
+    let old=move runtime
+    match move old{
+        .None=>{runtime=.None;fail LfmError.DeviceFailure}
+        .Some(r)=>{
+            let enabled=try altra.gpu.enable_ordered_full_graph_residency(mut r,device,host,512)
+            runtime=.Some(move r)
+            if enabled.is_err(){fail LfmError.DeviceFailure}
+        }
+    }
+}
 pub fn resident_summary(runtime:Option<altra.gpu.Q8GraphRuntime>)->Option<altra.gpu.MultiResidentStats> {
     if runtime is .Some(r){return altra.gpu.graph_full_resident_stats(r)}
     .None

@@ -1,7 +1,8 @@
-# Current development: core hybrid inference (S88)
+# Current development: core hybrid inference (S89)
 
 **Primary objective: fast, lightweight native BLOOD inference on a laptop using CPU and GPU together.** See [core execution focus](CORE-EXECUTION-FOCUS.md). The acceptance ledger is tracked separately and does not establish physical GPU performance.
 
+- S89 implements a second ordinary native hybrid candidate, the publisher-pinned Qwen2.5-0.5B Q8_0 model, with 169 projection roles through the existing decoder graph. The CPU refactor preserved 303,872 independently compared full printed logits and generated IDs across the actual Qwen checkpoint. Persistent cache dispatch now uses a stable composite index with no slot moves; the isolated native bookkeeping probe retained identical checksums with 333.718 ms vs 0.305 ms median, not whole-model performance. Optional ordered Q8 workgroup kernels are source-checked; positive software ICD and physical hardware are held. 579 native and 95 independent tests, 18 ordinary no-device and five benchmark refusals, actual Tiny HTTP, and local topology regression passed. The prior hosted CI stopped at a stale NUMA test assertion before PoCL; the test now verifies the full expanded kernel facts without inferring memory allocation capacity.
 - Expansion: **135/180 accepted (75.0%)**, 34 partial, 11 open; 28 of the original 83-partial cohort remain.
 - Frozen v8: **65/112 scoped criteria**; 14 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
 - S81 exact full official FP8 conversion passed independent 751,632,384 values, 311 native roles and all three reference generation pairs. Combined with exact indexed Safetensors, GPTQ/AWQ/NF4 conversion evidence, closes scoped C04-R4. Direct packed FP8 and arbitrary formats remain unsupported.

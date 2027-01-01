@@ -1,0 +1,74 @@
+namespace linearprobe
+
+linear struct Slot {
+    id:u64,value:u64,
+    a0:u64,a1:u64,a2:u64,a3:u64,a4:u64,a5:u64,a6:u64,a7:u64,
+    a8:u64,a9:u64,a10:u64,a11:u64,a12:u64,a13:u64,a14:u64,a15:u64,
+    a16:u64,a17:u64,a18:u64,a19:u64,a20:u64,a21:u64,a22:u64,a23:u64
+}
+priv fn slot_new(i:u64)->Slot{
+    Slot{id:i,value:0,a0:i,a1:i,a2:i,a3:i,a4:i,a5:i,a6:i,a7:i,a8:i,a9:i,a10:i,a11:i,a12:i,a13:i,a14:i,a15:i,a16:i,a17:i,a18:i,a19:i,a20:i,a21:i,a22:i,a23:i}
+}
+priv fn bump(mut slot:Slot){slot.value+=1}
+priv fn restore(mut slots:Vec<Slot>,move temp:Vec<Slot>){
+    std.Vec.drain_with(move temp,|move slot|{slots.push_linear(move slot)})
+}
+priv fn old_dispatch(mut slots:Vec<Slot>,target:u64)->u64{
+    let view=slots.view_linear()
+    let index:u64=std.u64.MAX
+    for i in 0..view.len(){if view[i].id==target{index=i;break}}
+    if index>=slots.len_linear(){return std.u64.MAX}
+    let temp=Vec.new_linear<Slot>()
+    let moved:u64=0
+    while slots.len_linear()>index+1{
+        let removed=try slots.pop_linear()
+        let .Ok(slot)=move removed else{restore(mut slots,move temp);return std.u64.MAX}
+        temp.push_linear(move slot)
+        moved+=2
+    }
+    let removed=try slots.pop_linear()
+    let .Ok(slot)=move removed else{restore(mut slots,move temp);return std.u64.MAX}
+    bump(mut slot)
+    slots.push_linear(move slot)
+    restore(mut slots,move temp)
+    moved+2
+}
+priv struct ResultRow {elapsed:u64,checksum:u64,moved:u64}
+priv fn run(old:bool,n:u64,visits:u64)->ResultRow{
+    let slots=Vec.new_linear<Slot>()
+    let ix=Map.new<(u64,u64),u64>()
+    for i in 0..n{slots.push_linear(slot_new(i));ix.insert((1,i),i)}
+    let moves:u64=0
+    let begin=std.perf.now_ns()
+    for visit in 0..visits{
+        let i=(visit*53)%n
+        if old{moves+=old_dispatch(mut slots,i)}
+        else{
+            let at=ix.get_cloned((1,i))??n
+            if at<n&&slots[at].id==i{bump(mut slots[at])}
+        }
+    }
+    let elapsed=std.perf.now_ns()-begin
+    let checksum:u64=0
+    std.Vec.drain_with(move slots,|move slot|{
+        let Slot{id,value,a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23}=move slot
+        checksum+=(id+1)*value+a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13+a14+a15+a16+a17+a18+a19+a20+a21+a22+a23
+    })
+    ResultRow{elapsed,checksum,moved:moves}
+}
+pub fn main()->u8 needs {std.sys.Stdio} fails {std.sys.IoError}{
+    let n:u64=256
+    let visits:u64=65536
+    let warm=run(true,n,visits)
+    let hot=run(false,n,visits)
+    if warm.checksum!=hot.checksum{return 2}
+    for i in 0..5{
+        let a=run(i%2==0,n,visits)
+        let b=run(i%2!=0,n,visits)
+        let old=if i%2==0{a}else{b}
+        let fast=if i%2==0{b}else{a}
+        if old.checksum!=fast.checksum||old.checksum!=warm.checksum||fast.moved!=0{return 2}
+        std.sys.Stdio.write_out("{\\\"pair\\\":${i},\\\"slots\\\":${n},\\\"visits\\\":${visits},\\\"old_ns\\\":${old.elapsed},\\\"indexed_ns\\\":${fast.elapsed},\\\"old_moves\\\":${old.moved},\\\"indexed_moves\\\":${fast.moved},\\\"checksum\\\":${old.checksum}}\n")?
+    }
+    0
+}

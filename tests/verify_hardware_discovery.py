@@ -60,7 +60,34 @@ def run(prefix,ids):
     live_nodes=cpus(read('/sys/devices/system/node/online'))
     node_members={n:cpus(read(f'/sys/devices/system/node/node{n}/cpulist')) for n in (live_nodes or [])}
     expect_nodes=[{'node':n,'allowed_cpus':[x for x in ids if x in members]} for n,members in node_members.items()] if live_nodes and all(node_members.values()) else None
-    assert o['numa_nodes']==expect_nodes
+    if expect_nodes is None:
+        assert o['numa_nodes'] is None
+    else:
+        assert [
+            {k:row[k] for k in ('node','allowed_cpus')}
+            for row in o['numa_nodes']
+        ]==expect_nodes
+        # NUMA memory totals are kernel facts, not an allocation budget.
+        # MemFree can change between the native and independent reads.
+        for row in o['numa_nodes']:
+            n=row['node'];attrs=read(f'/sys/devices/system/node/node{n}/meminfo') or ''
+            def node_bytes(field):
+                prefix=f'Node {n} {field}:'
+                values=[line[len(prefix):].split() for line in attrs.splitlines() if line.startswith(prefix)]
+                if len(values)!=1 or len(values[0])!=2 or values[0][1]!='kB' or not values[0][0].isdigit():
+                    return None
+                return int(values[0][0])*1024
+            total=node_bytes('MemTotal');free=node_bytes('MemFree')
+            assert set(row)=={'node','allowed_cpus','kernel_memory_total_bytes','kernel_memory_free_bytes','allocation_budget_certified'}
+            assert row['kernel_memory_total_bytes']==total and row['allocation_budget_certified'] is False
+            observed=row['kernel_memory_free_bytes']
+            if total is not None and free is not None and 0<=free<=total:
+                assert type(observed) is int and 0<=observed<=total
+            else:
+                assert observed is None or (type(observed) is int and total is not None and 0<=observed<=total)
+    status=read('/proc/self/status') or ''
+    allowed_mems=next((line.split(':',1)[1].strip() for line in status.splitlines() if line.startswith('Mems_allowed_list:')),None)
+    assert o['allowed_memory_nodes']==cpus(allowed_mems)
     raw=read('/proc/cpuinfo') or '';flags=next((line.split(':',1)[1].split() for line in raw.splitlines() if line.split(':',1)[0].strip()=='flags'),None)
     assert o['hypervisor_flag_observed']==('hypervisor' in flags if flags is not None else None)
     mt=next((int(l.split()[1])*1024 for l in (read('/proc/meminfo') or '').splitlines() if l.startswith('MemTotal:')),None)
