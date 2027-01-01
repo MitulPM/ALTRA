@@ -1,0 +1,167 @@
+namespace altra.http_cli
+
+// Dedicated authenticated loopback RPC. Exactly one pair active, no queued
+// pairs, no persistent workers, no arbitrary model/executable or remote bind.
+priv struct RpcRequest{first:Vec<u64>,second:Vec<u64>,steps:u64,ms:u64,cancel_ms:u64}
+priv fn rpc_ids(n:std.json.DocNode)->Option<Vec<u64>>{
+    if !n.is_array()||n.len()==0||n.len()>8{return .None}
+    let ids=Vec.new<u64>();let it=n.elems()
+    while it.next(n) is .Some(v){let .Some(id)=v.as_u64() else{return .None};if id>=32000{return .None};ids.push(id)}
+    .Some(move ids)
+}
+priv fn rpc_request(raw:[u8],model:str,build:str)->Option<RpcRequest>{
+    if raw.len()==0||raw.len()>2048{return .None}
+    let .Ok(d)=try std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions{max_depth:4,surrogates:.Reject}) else{return .None}
+    let n=d.root()
+    if !n.is_object()||n.len()!=6{return .None}
+    let seen=Vec.new<str>();let it=n.fields()
+    while it.next(n) is .Some(f){
+        let k=f.key_str()
+        if seen.contains(k)||(k!="model_sha256"&&k!="build_sha256"&&k!="prompts"&&k!="steps"&&k!="deadline_ms"&&k!="cancel_after_spawn_ms"){return .None}
+        seen.push(k)
+    }
+    if (n.get("model_sha256")??n).as_str()!=.Some(model.clone())||(n.get("build_sha256")??n).as_str()!=.Some(build.clone()){return .None}
+    let .Some(ms)=(n.get("deadline_ms")??n).as_u64() else{return .None}
+    let .Some(cancel_ms)=(n.get("cancel_after_spawn_ms")??n).as_u64() else{return .None}
+    let .Some(steps)=(n.get("steps")??n).as_u64() else{return .None}
+    if ms==0||ms>30000||cancel_ms>=ms||steps==0||steps>8{return .None}
+    let .Some(prompts)=n.get("prompts") else{return .None}
+    if !prompts.is_array()||prompts.len()!=2{return .None}
+    let i=prompts.elems()
+    let .Some(a)=i.next(prompts) else{return .None}
+    let .Some(b)=i.next(prompts) else{return .None}
+    let .Some(first)=rpc_ids(a) else{return .None}
+    let .Some(second)=rpc_ids(b) else{return .None}
+    .Some(RpcRequest{first:move first,second:move second,steps,ms,cancel_ms})
+}
+priv struct RpcCounter{connections:u64,signal:u8}
+priv fn rpc_health(active:bool)->altra.local_http.Reply{
+    altra.local_http.Reply{status:200,json:"{\"schema\":1,\"status\":\"ready\",\"active_pairs\":${if active{1u64}else{0u64}},\"available_pair_slots\":${if active{0u64}else{1u64}},\"queued_pairs_max\":0,\"loopback_only\":true,\"authenticated\":true,\"persistent_pool\":false}"}
+}
+priv fn rpc_error(code:u64)->altra.local_http.Reply{
+    if code==429{return altra.local_http.Reply{status:429,json:"{\"error\":\"pair_slot_busy\"}"}}
+    if code==503{return altra.local_http.Reply{status:503,json:"{\"error\":\"pair_not_completed\"}"}}
+    altra.local_http.error(code)
+}
+// Separate bounded intake only rejects additional work while an active pair
+// owns both child slots. Receives/authenticates with existing native parser.
+priv fn rpc_overload(listener:std.os.Fd,port:u64,secret:str,maximum:u64,state:std.sync.Mutex<RpcCounter>,done:std.sync.WaitFlag,active_deadline:u64)
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok(poll)=try std.sys.Poll.open() else{return}
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))).is_err(){return}
+    while !std.sync.WaitFlag.is_set(done)&&std.perf.now_ns()<active_deadline{
+        if (state.with {mut s=>s.connections>=maximum||s.signal!=0}){return}
+        if (try until(mut poll,std.num.min(active_deadline,std.perf.now_ns()+25000000),false))!=.Ok(true){continue}
+        if std.sync.WaitFlag.is_set(done)||std.perf.now_ns()>=active_deadline{return}
+        let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{continue}
+        defer{std.sys.Net.close_quiet(move client)}
+        state.with {mut s=>s.connections+=1}
+        // A trickling second connection must not extend an active request's
+        // deadline or hold its completion join for ordinary HTTP's 5s.
+        // Parser, auth, response framing and size limits are unchanged.
+        let read_cutoff=std.num.min(active_deadline,std.perf.now_ns()+150000000)
+        match (try receive_wire_until(client,port,secret,false,false,read_cutoff)){
+            .Ok(.Reject{status,openai,anthropic})=>{let _=openai;let _=anthropic;let _=try respond_until(client,rpc_error(status),.Some(std.num.min(active_deadline,std.perf.now_ns()+30000000)))},
+            .Ok(.Request{value})=>{
+                let reply=match value.head.route{.Generate=>rpc_error(429),.Health=>rpc_health(true),_=>rpc_error(404)}
+                let _=try respond_until(client,reply,.Some(std.num.min(active_deadline,std.perf.now_ns()+30000000)))
+            },
+            _=>{}
+        }
+    }
+}
+// Monitor the active client's socket independently of intake. This cancels
+// on disconnect, half-close or extra pipelined input. The root-owned signal
+// watcher is checked before publication; it is deliberately not shared.
+priv fn rpc_watch(client:std.os.Fd,done:std.sync.WaitFlag,cancel:std.sync.WaitFlag)
+ needs {std.sys.Poll,std.sys.Clock}{
+    let .Ok(poll)=try std.sys.Poll.open() else{std.sync.WaitFlag.notify_all(cancel);return}
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    if (try std.sys.Poll.register_fd(mut poll,client.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))).is_err(){std.sync.WaitFlag.notify_all(cancel);return}
+    while !std.sync.WaitFlag.is_set(done){
+        if !peer_ok(mut poll){std.sync.WaitFlag.notify_all(cancel);return}
+        std.sys.Clock.sleep(std.time.nanos(10000000))
+    }
+}
+priv fn rpc_active(client:std.os.Fd,listener:std.os.Fd,port:u64,secret:str,maximum:u64,state:std.sync.Mutex<RpcCounter>,watch:std.sys.SignalWatcher,pin:altra.local_worker_pair.RpcPin,req:RpcRequest)->altra.local_http.Reply
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Signals,std.tasks.Tasks,altra.host.MemoryIo}{
+    let deadline=std.perf.now_ns()+req.ms*1000000
+    let done=std.sync.WaitFlag.new();let cancel=std.sync.WaitFlag.new()
+    defer{std.sync.WaitFlag.close(move done);std.sync.WaitFlag.close(move cancel)}
+    let output=scope{
+        let intake=fork{rpc_overload(listener,port,secret,maximum,state,done,deadline)}
+        let monitor=fork{rpc_watch(client,done,cancel)}
+        let value=altra.local_worker_pair.rpc_execute(pin,req.first,req.second,req.steps,deadline,req.cancel_ms,cancel)
+        std.sync.WaitFlag.notify_all(done)
+        std.tasks.Task.join_ok(move monitor)
+        std.tasks.Task.join_ok(move intake)
+        move value
+    }
+    if (try altra.cancel.inspect(watch,0,0)) is .Ok(.Some(stop)){
+        state.with {mut s=>s.signal=altra.cancel.stop_code(stop)}
+        return rpc_error(503)
+    }
+    if std.sync.WaitFlag.is_set(cancel){return rpc_error(503)}
+    if std.perf.now_ns()>=deadline{return rpc_error(504)}
+    if output is .Some(json){
+        if !altra.local_worker_pair.rpc_current(pin)||std.perf.now_ns()>=deadline{return rpc_error(503)}
+        let .Ok(final_poll)=try std.sys.Poll.open() else{return rpc_error(503)}
+        defer{let _=try std.sys.Poll.close(mut final_poll)}
+        if (try std.sys.Poll.register_fd(mut final_poll,client.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))).is_err()||!peer_ok(mut final_poll){return rpc_error(503)}
+        return altra.local_http.Reply{status:200,json:json}
+    }
+    rpc_error(503)
+}
+pub fn run_worker_rpc(path:str,model_sha:str,build:str,cap:u64,port_arg:u64,maximum:u64)->u8
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Signals,std.tasks.Tasks,altra.host.MemoryIo}
+ fails {std.sys.IoError}{
+    if !std.os.linux()||port_arg>65535||maximum==0||maximum>64{return 2}
+    let .Some(secret)=std.sys.Env.var("ALTRA_HTTP_TOKEN") else{return 2}
+    if !altra.local_http.valid_token(secret){return 2}
+    let .Some(pin)=altra.local_worker_pair.rpc_pin(path,model_sha,build,cap) else{return 2}
+    let watch=std.sys.Signals.open([.Int,.Term])?
+    defer{let _=try std.sys.Signals.close(move watch)}
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(port_arg.to_u16()),std.sys.ListenOptions{reuse_addr:false,reuse_port:false,backlog:2,v6_only:.None})?
+    defer{std.sys.Net.close_quiet(move listener)}
+    std.sys.Process.ignore_sigpipe()
+    std.sys.Net.set_nonblocking(listener,true)?
+    let port=std.sys.Net.local_port(listener)?.to_u64()
+    let poll=std.sys.Poll.open()?
+    defer{let _=try std.sys.Poll.close(mut poll)}
+    std.sys.Poll.register_fd(mut poll,listener.borrow(),std.sys.Token{raw:0},std.sys.Interest.of(.Readable))?
+    let state=std.sync.Mutex.new(RpcCounter{connections:0,signal:0})
+    defer{let _=std.sync.Mutex.into_inner(move state)}
+    std.sys.Stdio.eprintln("ALTRA worker-pair RPC listening at http://127.0.0.1:$port; bearer required; one pair; no queue.")
+    let last=std.perf.now_ns()
+    while true{
+        let code=state.with {mut s=>s.signal}
+        if code!=0{return code}
+        if (try altra.cancel.inspect(watch,0,0)) is .Ok(.Some(stop)){return altra.cancel.stop_code(stop)}
+        if (state.with {mut s=>s.connections>=maximum}){break}
+        if !until(mut poll,std.perf.now_ns()+25000000,false)?{
+            if std.perf.now_ns()-last>=IDLE_NS{break}
+            continue
+        }
+        let .Ok(client)=try std.sys.Net.accept_nonblocking(listener) else{continue}
+        defer{std.sys.Net.close_quiet(move client)}
+        state.with {mut s=>s.connections+=1}
+        let received=try receive(client,port,secret)
+        match move received{
+            .Ok(.Reject{status,openai,anthropic})=>{let _=openai;let _=anthropic;let _=try respond(client,rpc_error(status))},
+            .Ok(.Request{value})=>{
+                let reply=if !altra.local_worker_pair.rpc_current(pin){rpc_error(503)}
+                else if value.head.route==.Health{rpc_health(false)}
+                else if value.head.route==.Generate{
+                    let body=value.data.view_of()[value.head.body_at..value.head.body_at+value.head.body_len]
+                    if rpc_request(body,model_sha,build) is .Some(r){rpc_active(client,listener,port,secret,maximum,state,watch,pin,r)}
+                    else{rpc_error(400)}
+                }else{rpc_error(404)}
+                let _=try respond(client,reply)
+            },
+            _=>{}
+        }
+        last=std.perf.now_ns()
+    }
+    0
+}

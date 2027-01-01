@@ -6,6 +6,8 @@ on:
     paths:
       - .github/workflows/local-worker-pair-qualification.yml
       - src/local_worker_pair.blood
+      - src/http_worker_rpc.blood
+      - tests/verify_worker_rpc.py
       - tests/verify_local_worker_pair.py
       - tests/verify_concurrent_worker_pair.py
 permissions:
@@ -48,6 +50,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 tests/verify_concurrent_worker_pair.py --binary "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/tiny.gguf" --output "$RUNNER_TEMP/concurrent-worker-pair.json"
+      - name: Independently observe authenticated native worker RPC
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_worker_rpc.py --binary "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/tiny.gguf" --output "$RUNNER_TEMP/worker-rpc.json"
       - name: Preserve actual or held receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -56,5 +63,6 @@ jobs:
           path: |
             ${{ runner.temp }}/worker-pair.json
             ${{ runner.temp }}/concurrent-worker-pair.json
+            ${{ runner.temp }}/worker-rpc.json
           if-no-files-found: warn
           retention-days: 7

@@ -95,6 +95,69 @@ pub fn run(profile:str)->u8 needs {IsaIo,std.sys.Stdio} fails {std.sys.IoError}{
     std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"glibc-process-cpuid-active-features\",\"available\":false,\"requested_profile\":${std.json.encode(profile)},\"present_features\":null,\"glibc_active_features\":null,\"usable_features\":null,\"missing_features\":null,\"admitted\":false,\"model_mapped\":false,\"kernel_procfs_used\":false,\"physical_execution_qualified\":false,\"optimized_binary_startup_guard\":false}\n")?
     2
 }
+
+// Optional process-active x86 ISA observations. AMX is not admitted even
+// when CPUID/glibc report it: thread tile permission is not yet verified.
+priv fn ext_features()->Vec<Feature>{[
+    feature("avx",0,2,28,true),feature("avx2",1,1,5,true),
+    feature("avx512f",1,1,16,true),feature("avx512dq",1,1,17,true),
+    feature("avx512bw",1,1,30,true),feature("avx512vl",1,1,31,true),
+    feature("avx512_vnni",1,2,11,true),feature("avx_vnni",2,0,4,true),
+    feature("amx_bf16",1,3,22,true),feature("amx_tile",1,3,24,true),feature("amx_int8",1,3,25,true)
+]}
+priv fn ext_wanted(profile:str)->Option<Vec<str>>{
+    match profile{
+        "avx512"=>.Some(["avx","avx2","avx512f","avx512dq","avx512bw","avx512vl"]),
+        "avx512-vnni"=>.Some(["avx","avx2","avx512f","avx512dq","avx512bw","avx512vl","avx512_vnni"]),
+        "avx-vnni"=>.Some(["avx","avx2","avx_vnni"]),
+        "amx"=>.Some(["amx_tile","amx_int8","amx_bf16"]),
+        _=>.None
+    }
+}
+priv fn read_extended_leaves()->Option<Vec<Vec<u32>>> needs {IsaIo}{
+    if !std.os.linux()||std.os.host_cpu()!=.X86_64{return .None}
+    let .Some(handle)=IsaIo.open_self(.None,2) else{return .None}
+    defer{let _=IsaIo.close(handle)}
+    let .Some(fn_handle)=IsaIo.sym(handle,c"__x86_get_cpuid_feature_leaf") else{return .None}
+    let leaves=Vec.new<Vec<u32>>()
+    // glibc UAPI enum CPUID_INDEX_1, CPUID_INDEX_7, CPUID_INDEX_7_ECX_1.
+    // Copy only the documented public cpuid_feature layout, 32 bytes each.
+    for i in [0u32,1u32,6u32]{
+        let .Some(source)=IsaIo.cpuid_leaf(fn_handle.raw,i) else{return .None}
+        let values=Vec.filled<u32>(8,0)
+        if IsaIo.copy(mut values,source,std.ffi.CSize.from_u64(32)).is_none(){return .None}
+        leaves.push(move values)
+    }
+    .Some(move leaves)
+}
+priv fn ext_report(leaves:[Vec<u32>],profile:str)->Option<(str,bool)>{
+    let .Some(wanted)=ext_wanted(profile) else{return .None}
+    if leaves.len()!=3{return .None};for row in leaves{if row.len()!=8{return .None}}
+    let present=Vec.new<str>();let active=Vec.new<str>();let usable=Vec.new<str>()
+    for f in ext_features(){
+        let mask=1u32<<f.bit.to_u32()
+        let yes=(leaves[f.leaf][f.reg]&mask)!=0;let enabled=(leaves[f.leaf][f.reg+4]&mask)!=0
+        if yes{present.push(f.name.clone())};if enabled{active.push(f.name.clone())};if yes&&enabled{usable.push(f.name.clone())}
+    }
+    let missing=Vec.new<str>();for name in wanted{if !usable.contains(name){missing.push(name.clone())}}
+    let allowed=missing.len()==0&&profile!="amx"
+    .Some(("{\"schema\":1,\"scope\":\"glibc-process-extended-cpuid-features\",\"available\":true,\"requested_profile\":${std.json.encode(profile)},\"present_features\":${json_strings(present)},\"glibc_active_features\":${json_strings(active)},\"missing_features\":${json_strings(missing)},\"admitted\":$allowed,\"amx_thread_permission_qualified\":false,\"optional_kernel_execution_qualified\":false,\"model_mapped\":false}",allowed))
+}
+pub fn run_extended(profile:str)->u8 needs {IsaIo,std.sys.Stdio} fails {std.sys.IoError}{
+    if ext_wanted(profile).is_none(){return 2}
+    if read_extended_leaves() is .Some(leaves){
+        if ext_report(leaves,profile) is .Some(pair){std.sys.Stdio.write_out("${pair.0}\n")?;return if pair.1{0}else{2}}
+    }
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"glibc-process-extended-cpuid-features\",\"available\":false,\"requested_profile\":${std.json.encode(profile)},\"present_features\":null,\"glibc_active_features\":null,\"missing_features\":null,\"admitted\":false,\"amx_thread_permission_qualified\":false,\"optional_kernel_execution_qualified\":false,\"model_mapped\":false}\n")?
+    2
+}
+test "extended ISA observations cannot authorize AMX or inactive vector bits"{
+    let a=Vec.filled<u32>(8,0xffffffff);let b=Vec.filled<u32>(8,0xffffffff);let c=Vec.filled<u32>(8,0xffffffff)
+    let .Some(amx)=ext_report([a.clone(),b.clone(),c.clone()],"amx") else{assert false;return};assert !amx.1
+    let .Some(v)=ext_report([a.clone(),b.clone(),c.clone()],"avx512-vnni") else{assert false;return};assert v.1
+    b[5]=0
+    let .Some(disabled)=ext_report([a,b,c],"avx512") else{assert false;return};assert !disabled.1
+}
 test "process ISA guard cannot infer active AVX from advertised CPUID"{
     let a=Vec.filled<u32>(8,0xffffffff);let b=Vec.filled<u32>(8,0xffffffff);let c=Vec.filled<u32>(8,0xffffffff)
     assert report([a.clone(),b.clone(),c.clone()],"v3") is .Some(_)

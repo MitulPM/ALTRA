@@ -4,9 +4,9 @@ import argparse, json, os, pathlib, subprocess
 p=argparse.ArgumentParser();p.add_argument("--binary",required=True,type=pathlib.Path);p.add_argument("--tiny",required=True,type=pathlib.Path)
 a=p.parse_args()
 cpu=min(os.sched_getaffinity(0))
-prefix=["taskset","-c",str(cpu),str(a.binary.resolve())]
+command_prefix=["taskset","-c",str(cpu),str(a.binary.resolve())]
 def run(*args,ok=True):
-    r=subprocess.run([*prefix,*map(str,args)],capture_output=True,timeout=60)
+    r=subprocess.run([*command_prefix,*map(str,args)],capture_output=True,timeout=60)
     assert (r.returncode==0)==ok,(args[0],r.returncode,r.stderr[:300])
     if not ok:assert not r.stdout
     return r.stdout
@@ -27,8 +27,8 @@ if o['numa_nodes'] is not None:
         assert row['allocation_budget_certified'] is False
         path=base/'meminfo'
         if path.is_file():
-            prefix='Node '+str(row['node'])+' MemTotal:'
-            total=next((int(line.split(':',1)[1].strip().split()[0])*1024 for line in path.read_text().splitlines() if line.startswith(prefix)),None)
+            meminfo_prefix='Node '+str(row['node'])+' MemTotal:'
+            total=next((int(line.split(':',1)[1].strip().split()[0])*1024 for line in path.read_text().splitlines() if line.startswith(meminfo_prefix)),None)
             assert row['kernel_memory_total_bytes']==total
         free=row['kernel_memory_free_bytes'];total=row['kernel_memory_total_bytes']
         assert free is None or (total is not None and 0<=free<=total)

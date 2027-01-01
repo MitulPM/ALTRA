@@ -77,34 +77,74 @@ priv fn begin(path:str,prompt:[u64],steps:u64,deadline:u64)->Option<std.sys.IoCh
     let .Ok(child)=try std.sys.spawn_io(cmd,opts) else{return .None}
     .Some(move child)
 }
-priv fn finish(move child:std.sys.IoChild,steps:u64,deadline:u64)->Option<str> needs {std.sys.Process}{
+priv fn rpc_cancelled(cancel:std.sync.WaitFlag,cancellable:bool)->bool{
+    std.tasks.scope_cancelled()||(cancellable&&std.sync.WaitFlag.is_set(cancel))
+}
+priv fn finish(move child:std.sys.IoChild,steps:u64,deadline:u64,cancel:std.sync.WaitFlag,cancellable:bool)->Option<str> needs {std.sys.Process}{
     let out=std.bytes.Bytes.with_capacity(2048)
     while true{
         let now=std.perf.now_ns()
-        if now>=deadline||std.tasks.scope_cancelled(){std.sys.IoChild.abort(move child);return .None}
-        let .Ok(n)=try std.sys.IoChild.read_stdout_within(mut child,mut out,deadline-now) else{std.sys.IoChild.abort(move child);return .None}
+        if now>=deadline||rpc_cancelled(cancel,cancellable){std.sys.IoChild.abort(move child);return .None}
+        let slice=if cancellable{std.num.min(deadline-now,20000000)}else{deadline-now}
+        let read=try std.sys.IoChild.read_stdout_within(mut child,mut out,slice)
+        if read is .Err(e){
+            if cancellable&&e.kind==.TimedOut&&std.perf.now_ns()<deadline&&!rpc_cancelled(cancel,cancellable){continue}
+            std.sys.IoChild.abort(move child);return .None
+        }
+        let .Ok(n)=read else{std.sys.IoChild.abort(move child);return .None}
         if out.len()>2048{std.sys.IoChild.abort(move child);return .None}
         if n==0{break}
     }
-    let now=std.perf.now_ns()
-    if now>=deadline||std.tasks.scope_cancelled(){std.sys.IoChild.abort(move child);return .None}
-    // EOF is not proof of exit. Reap within the remaining cancellation
-    // deadline; only then consume the already-cached status and handles.
-    let .Ok(.Some(reaped))=try std.sys.IoChild.wait_within(mut child,deadline-now) else{std.sys.IoChild.abort(move child);return .None}
-    if reaped!=(.Code{code:0})||std.perf.now_ns()>=deadline||std.tasks.scope_cancelled(){std.sys.IoChild.abort(move child);return .None}
+    // EOF is not proof of exit. Reap with remaining deadline, polling only
+    // when an external RPC cancellation flag is present.
+    let reaped:Option<std.sys.Exit>=.None
+    while reaped.is_none(){
+        let now=std.perf.now_ns()
+        if now>=deadline||rpc_cancelled(cancel,cancellable){std.sys.IoChild.abort(move child);return .None}
+        let slice=if cancellable{std.num.min(deadline-now,20000000)}else{deadline-now}
+        let .Ok(status)=try std.sys.IoChild.wait_within(mut child,slice) else{std.sys.IoChild.abort(move child);return .None}
+        reaped=status
+    }
+    if reaped!=.Some(.Code{code:0})||std.perf.now_ns()>=deadline||rpc_cancelled(cancel,cancellable){std.sys.IoChild.abort(move child);return .None}
     let .Ok(status)=try std.sys.IoChild.close_exit(move child) else{return .None}
-    if status!=reaped||std.perf.now_ns()>=deadline||std.tasks.scope_cancelled(){return .None}
+    if Option.Some(status)!=reaped||std.perf.now_ns()>=deadline||rpc_cancelled(cancel,cancellable){return .None}
     result(std.bytes.Bytes.view_of(out),steps)
 }
-priv fn concurrent_results(path:str,st:std.sys.Stat,a:[u64],b:[u64],steps:u64,deadline:u64,cancel_ms:u64)->Option<(str,str)> needs {std.sys.Process,std.sys.Fs}{
+priv fn concurrent_results(path:str,st:std.sys.Stat,a:[u64],b:[u64],steps:u64,deadline:u64,cancel_ms:u64,cancel:std.sync.WaitFlag,cancellable:bool)->Option<(str,str)> needs {std.sys.Process,std.sys.Fs}{
+    if rpc_cancelled(cancel,cancellable){return .None}
     let .Some(first)=begin(path,a,steps,deadline) else{return .None}
-    if (try std.sys.Fs.lstat(path))!=.Ok(st){std.sys.IoChild.abort(move first);return .None}
+    if (try std.sys.Fs.lstat(path))!=.Ok(st)||rpc_cancelled(cancel,cancellable){std.sys.IoChild.abort(move first);return .None}
     let .Some(second)=begin(path,b,steps,deadline) else{std.sys.IoChild.abort(move first);return .None}
     let stop=if cancel_ms==0{deadline}else{std.num.min(deadline,std.perf.now_ns()+cancel_ms*1000000)}
-    let .Some(r1)=finish(move first,steps,stop) else{std.sys.IoChild.abort(move second);return .None}
-    let .Some(r2)=finish(move second,steps,stop) else{return .None}
-    if std.perf.now_ns()>=stop||std.tasks.scope_cancelled(){return .None}
+    let .Some(r1)=finish(move first,steps,stop,cancel,cancellable) else{std.sys.IoChild.abort(move second);return .None}
+    let .Some(r2)=finish(move second,steps,stop,cancel,cancellable) else{return .None}
+    if std.perf.now_ns()>=stop||rpc_cancelled(cancel,cancellable){return .None}
     .Some((move r1,move r2))
+}
+// Fixed startup identity. The server holds this private immutable descriptor
+// across calls; an equal-byte replacement inode still invalidates the pin.
+pub struct RpcPin{priv path:str,priv model:std.sys.Stat,priv build:str,priv cap:u64,priv total:u64}
+pub fn rpc_pin(path:str,model_sha:str,build:str,cap:u64)->Option<RpcPin> needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}{
+    if !std.os.linux()||model_sha!=TINY_SHA||!altra.local_artifact.valid_sha(build)||!altra.model_catalog.plain_ancestors(path)||exact_build()!=.Some(build.clone()){return .None}
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return .None}
+    if st.kind!=.File||st.len!=TINY_BYTES||!frozen_model(path,st){return .None}
+    let .Some(fit)=altra.unified.fit(.Tiny,TINY_BYTES,128) else{return .None}
+    let total=fit.total_bytes*2
+    if cap<total||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return .None}
+    .Some(RpcPin{path:path.clone(),model:st,build:build.clone(),cap:cap,total:total})
+}
+pub fn rpc_current(pin:RpcPin)->bool needs {std.sys.Fs}{
+    frozen_model(pin.path,pin.model)&&exact_build()==.Some(pin.build.clone())
+}
+pub fn rpc_execute(pin:RpcPin,a:[u64],b:[u64],steps:u64,deadline:u64,cancel_ms:u64,cancel:std.sync.WaitFlag)->Option<str> needs {std.sys.Fs,std.sys.Process,std.sys.Clock,altra.host.MemoryIo}{
+    if a.len()==0||a.len()>8||b.len()==0||b.len()>8||steps==0||steps>8||deadline<=std.perf.now_ns()||pin.cap<pin.total||rpc_cancelled(cancel,true){return .None}
+    for id in a{if id>=32000{return .None}}
+    for id in b{if id>=32000{return .None}}
+    if !rpc_current(pin)||(altra.host.discover().available_ram_upper_bound_bytes??0)<pin.total{return .None}
+    let .Some(pair)=concurrent_results(pin.path,pin.model,a,b,steps,deadline,cancel_ms,cancel,true) else{return .None}
+    if !rpc_current(pin)||std.perf.now_ns()>=deadline||rpc_cancelled(cancel,true){return .None}
+    let (first,second)=move pair
+    .Some("{\"schema\":1,\"mode\":\"fixed-local-concurrent-worker-rpc-v1\",\"model_sha256\":\"$TINY_SHA\",\"build_sha256\":\"${pin.build}\",\"owned_children_completed\":2,\"simultaneous_admission_slots\":2,\"worker_transport\":\"inherited-pipes\",\"rpc_transport\":\"authenticated-loopback-http\",\"queued_pairs_max\":0,\"admission_required_bytes_total\":${pin.total},\"results\":[$first,$second],\"persistent_pool\":false,\"authenticated_remote_peers\":false,\"network_fallback\":false,\"partial_publication\":false}")
 }
 pub fn run_concurrent(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError}{
     if !(std.os.target() is .Linux)||args.len()<11||args[1]!=TINY_SHA||!altra.local_artifact.valid_sha(args[2])||!altra.model_catalog.plain_ancestors(args[0]){return 2}
@@ -128,7 +168,9 @@ pub fn run_concurrent(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Pr
     // Conservative even when executable/model physical pages are shared.
     let total=fit.total_bytes*2
     if cap<total||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return 2}
-    let .Some(pair)=concurrent_results(args[0],st,a,b,steps,deadline,cancel_ms) else{return 2}
+    let cancel=std.sync.WaitFlag.new()
+    defer{std.sync.WaitFlag.close(move cancel)}
+    let .Some(pair)=concurrent_results(args[0],st,a,b,steps,deadline,cancel_ms,cancel,false) else{return 2}
     if !frozen_model(args[0],st)||exact_build()!=.Some(build.clone())||std.perf.now_ns()>=deadline||std.tasks.scope_cancelled(){return 2}
     let (first,second)=move pair
     std.sys.Stdio.write_out("{\"schema\":1,\"mode\":\"fixed-local-concurrent-worker-pair-v1\",\"model_sha256\":\"$TINY_SHA\",\"build_sha256\":\"$build\",\"owned_children_completed\":2,\"simultaneous_admission_slots\":2,\"transport\":\"inherited-pipes\",\"queued_requests_max\":2,\"admission_required_bytes_total\":$total,\"results\":[$first,$second],\"persistent_pool\":false,\"authenticated_remote_peers\":false,\"network_fallback\":false,\"partial_publication\":false}\n")?

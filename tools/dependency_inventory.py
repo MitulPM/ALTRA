@@ -207,8 +207,21 @@ def reviewed_nix_oci(root):
     for workflow in NIX_OCI["workflows"]:
         if not re.search(r"(?m)^\s*python3\s+tests/verify_nix_local\.py\s+--patcher\s",(root/workflow).read_text()):raise ValueError("Review Nix invocation")
     return NIX_OCI.copy()
-AIDER_OCI = {**OPENCODE_OCI,
-    "scope":"optional hosted disposable nonroot network-none Aider named-host qualification only; no bundled runtime",
+# Exact official full Python image; previous slim image lacked system Git.
+# Other qualification images and all runtime boundaries remain unchanged.
+AIDER_OCI = {
+    "name":"Docker Official Image Python 3.12.16-trixie full (linux/amd64)",
+    "image":"docker.io/library/python@sha256:389e902ef17f72e4f0675962b09a07e584f26fab3d15f927926cade9dfcfa6c4",
+    "manifest_sha256":"389e902ef17f72e4f0675962b09a07e584f26fab3d15f927926cade9dfcfa6c4",
+    "config_sha256":"19cb58cb84890aba5904110d918126bfed5be047d20a0ac3e2d4f1daf96bd6d2",
+    "index_sha256":"6a5147c10864953ec4f0bfb231392018cf6eef451f6226a1355f8009864d4a31",
+    "platform":"linux/amd64","version_label":"3.12.16-trixie",
+    "license":"Python PSF license; Debian/buildpack-deps packages individually licensed; no redistribution or bundled image; system package advisory/license inventory not independently complete",
+    "identity_source":"https://registry-1.docker.io/v2/library/python/manifests/3.12.16-trixie",
+    "official_repo_info":"https://github.com/docker-library/repo-info/blob/master/repos/python/remote/3.12-trixie.md",
+    "upstream":"https://github.com/docker-library/python",
+    "scope":"optional hosted disposable nonroot network-none Aider named-host qualification only; exact Python ABI/system Git and uname identity preflight; no bundled runtime, host package install or arbitrary agent process authorization",
+    "archive_sha256":None,"advisory_coordinate":None,"advisory_coverage_guaranteed":False,
     "script":"tests/verify_aider_docker.py","workflows":[".github/workflows/aider-docker-qualification.yml"],
 }
 FULL_MLOCK_OCI = {**OPENCODE_OCI,
@@ -262,10 +275,13 @@ def reviewed_aider_oci(root):
     for node in parsed.body:
         if isinstance(node,ast.Assign):
             for target in node.targets:
-                if isinstance(target,ast.Name) and target.id in ("IMAGE","IMAGE_ID"):
+                if isinstance(target,ast.Name) and target.id in ("IMAGE","IMAGE_ID","IMAGE_INDEX"):
                     if target.id in values:raise ValueError("Review duplicate Aider OCI pin")
                     values[target.id]=ast.literal_eval(node.value)
-    if values!={"IMAGE":AIDER_OCI["image"],"IMAGE_ID":"sha256:"+AIDER_OCI["config_sha256"]}:raise ValueError("Review changed official Aider qualification OCI pin")
+    if values!={"IMAGE":AIDER_OCI["image"],"IMAGE_ID":"sha256:"+AIDER_OCI["config_sha256"],"IMAGE_INDEX":"sha256:"+AIDER_OCI["index_sha256"]}:raise ValueError("Review changed official Aider qualification OCI pin")
+    source=(root/AIDER_OCI["script"]).read_text()
+    for fragment in ("base['official_host_metadata']=official_host_metadata()", "'--network','none','--user','65534:65534','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges'", "target=/inputs,readonly", "im.get('Id'),im.get('Os'),im.get('Architecture')"):
+        if fragment not in source:raise ValueError("Review changed Aider isolation or metadata preflight")
     flow=(root/AIDER_OCI["workflows"][0]).read_text()
     if not re.search(r"(?m)^\s*python3\s+tests/verify_aider_docker\.py\s+--inputs\s",flow):raise ValueError("Review changed Aider OCI invocation")
     return AIDER_OCI.copy()

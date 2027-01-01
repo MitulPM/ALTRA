@@ -152,6 +152,7 @@ Usage:
   altra sandbox-probe <absolute disposable readable file>
   altra cpu-topology
   altra process-isa-check <baseline|sse4|avx|avx2|v3>
+  altra x86-extended-isa-check <avx512|avx512-vnni|avx-vnni|amx>
   altra arm-process-isa-check <neon|dotprod|i8mm|sve|sve2|bf16>
   altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19|sched-batch|sched-idle|win-below-normal|win-lowest|win-ecoqos> <backend:cpu> <device:cpu> <generate raw-ID options...>
   altra host-memory-probe
@@ -385,6 +386,7 @@ Usage:
   altra generate --spec-type off|lookup|lookup-suffix|lookup-repeat|lookup-adaptive|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32|f16|bf16 --draft-context <tokens> --draft-threads 1|2 --draft-quant q8-tokenizer-exact|q8-header-exact|q4k-converted-ffn-down --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
   altra tiny-draft-convert <exact Tiny> <target-SHA> <new.draft.gguf>
   altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1|2 f32|f16|bf16 q8-header-exact|q8-tokenizer-exact|q4k-converted-ffn-down <ram-bytes> refuse <IDs...>
+  altra serve-local-worker-pair <absolute exact Tiny model> <model SHA> <build SHA> <RAM-cap-bytes> <port> <max-connections 1..64>
   altra local-worker-pair-concurrent <absolute exact Tiny model> <model SHA> <build SHA> <total-ms> <RAM-cap-bytes> <cancel-after-spawn-ms|0> <steps> <first count> <first IDs...> <second count> <second IDs...>
   altra local-worker-pair <absolute exact Tiny model> <model SHA> <build SHA> <total-ms> <RAM-cap-bytes> <steps> <first count> <first IDs...> <second count> <second IDs...>
   altra starcoder-mqa-raw <official safetensors> <SHA> <official config> <score|generate> <steps 1..4> <1..8 raw IDs>
@@ -1145,6 +1147,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="sandbox-generate"&&args.len()>1{provide {altra.process_sandbox.Filter}{return altra.process_sandbox.generate(args[1..args.len()])?}}
         if args[0]=="sandbox-probe"&&args.len()==2{provide {altra.process_sandbox.Filter,std.os.Libc}{return altra.process_sandbox.probe(args[1])?}}
         if args[0]=="process-isa-check"&&args.len()==2{provide {altra.process_isa.IsaIo}{return altra.process_isa.run(args[1])?}}
+        if args[0]=="x86-extended-isa-check"&&args.len()==2{provide {altra.process_isa.IsaIo}{return altra.process_isa.run_extended(args[1])?}}
         if args[0]=="arm-process-isa-check"&&args.len()==2{provide {altra.arm_process_isa.ArmIsaIo}{return altra.arm_process_isa.run(args[1])?}}
         if args[0]=="cpu-topology"&&args.len()==1{return altra.cpu_topology.run_observe()?}
         if args[0]=="cpu-policy-run"&&args.len()>=8{provide {altra.cpu_priority.PriorityIo}{return altra.cpu_topology.run_policy(args[1..args.len()])?}}
@@ -1531,6 +1534,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="tiny-draft-verify"{return altra.separate_draft.run(args[1..args.len()])?}
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
+        if args[0]=="serve-local-worker-pair"&&args.len()==7{return altra.http_cli.run_worker_rpc(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,std.num.parse_u64(args[5])??65536,std.num.parse_u64(args[6])??0)?}
         if args[0]=="local-worker-pair-concurrent"{return altra.local_worker_pair.run_concurrent(args[1..args.len()])?}
         if args[0]=="local-worker-pair"{return altra.local_worker_pair.run(args[1..args.len()])?}
         if args[0]=="starcoder-mqa-raw"{return altra.starcoder_mqa.run(args[1..args.len()])}

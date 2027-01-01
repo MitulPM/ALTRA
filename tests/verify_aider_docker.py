@@ -1,12 +1,32 @@
 #!/usr/bin/env python3
 """Isolated official Aider wheel install and read-only native ask witness."""
-import hashlib,json,os,platform,re,secrets,shutil,subprocess,sys,tempfile,threading
+import hashlib,json,os,platform,re,secrets,shutil,stat,subprocess,sys,sysconfig,tempfile,threading
 from pathlib import Path
-IMAGE="docker.io/library/python@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd"
-IMAGE_ID="sha256:723f5e668f1236dad0dddf33cafd94cf6761ae91d42885cc04213133fb41d6d9"
+IMAGE="docker.io/library/python@sha256:389e902ef17f72e4f0675962b09a07e584f26fab3d15f927926cade9dfcfa6c4"
+IMAGE_ID="sha256:19cb58cb84890aba5904110d918126bfed5be047d20a0ac3e2d4f1daf96bd6d2"
+IMAGE_INDEX="sha256:6a5147c10864953ec4f0bfb231392018cf6eef451f6226a1355f8009864d4a31"
 def hs(raw):return hashlib.sha256(raw).hexdigest()
 def sha(path):
     with open(path,'rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def official_host_metadata():
+    # Read only actual identities from this digest-pinned image. No package
+    # install, tool execution or permission expansion. Unknown tool argv is
+    # still refused by the separate Aider audit gate.
+    assert sys.version_info[:3]==(3,12,16) and os.uname().machine=='x86_64'
+    abi=sysconfig.get_config_var('SOABI');assert abi=='cpython-312-x86_64-linux-gnu'
+    release=dict(x.split('=',1) for x in Path('/etc/os-release').read_text().splitlines() if '=' in x and not x.startswith('#'))
+    assert release.get('ID','').strip('"')=='debian' and release.get('VERSION_CODENAME','').strip('"')=='trixie'
+    for path in ('/usr','/usr/bin'):
+        info=os.lstat(path);assert stat.S_ISDIR(info.st_mode) and info.st_uid==0 and not info.st_mode&0o022
+    tools={}
+    for name in ('git','uname'):
+        path=Path('/usr/bin')/name
+        info=os.lstat(path);assert stat.S_ISREG(info.st_mode) and info.st_uid==0 and not info.st_mode&0o6022 and info.st_mode&0o111==0o111
+        assert path.resolve(strict=True)==path and shutil.which(name,path='/usr/bin:/bin')==str(path)
+        assert 0<info.st_size<=64*1024*1024
+        tools[name]={'path':str(path),'sha256':sha(path),'size_bytes':info.st_size,'uid':info.st_uid,'mode':oct(stat.S_IMODE(info.st_mode))}
+    return {'python_version':'3.12.16','python_soabi':abi,'architecture':'linux/amd64','distribution':'debian-trixie','official_image_index':IMAGE_INDEX,'tool_identities':tools,'tools_executed_by_preflight':False}
+
 def classify_install_failure(stdout,stderr,selected):
     # Fixed public error categories only; never emit arbitrary stderr,
     # paths, environment values or dependency response text.
@@ -27,7 +47,7 @@ def classify_install_failure(stdout,stderr,selected):
 
 def inside():
     from verify_opencode_hosted import preflight,qualified_prefill_proof,QSHA
-    base={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'named_host_accepted':False,'actual_agent_started':False,'native_requests':0,'cloud_fallback':False,'real_credentials_used':False}
+    base={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'container_index':IMAGE_INDEX,'named_host_accepted':False,'actual_agent_started':False,'native_requests':0,'cloud_fallback':False,'real_credentials_used':False}
     inputs=Path('/inputs');runtime=Path('/runtime/packages');wheelhouse=inputs/'wheelhouse'
     try:
         assert os.geteuid()==65534 and sys.version_info[:3]==(3,12,16)
@@ -36,6 +56,7 @@ def inside():
         assert os.statvfs('/').f_flag&os.ST_RDONLY and os.statvfs(inputs).f_flag&os.ST_RDONLY
         assert not Path('/var/run/docker.sock').exists()
         base['isolation']={**preflight(),'nonroot_uid':os.geteuid(),'root_read_only':True,'input_read_only':True,'no_new_privileges':True}
+        base['official_host_metadata']=official_host_metadata()
         proof_sha=qualified_prefill_proof(inputs/'qwen-prefill-proof.json',sha(inputs/'altra'),sha(inputs/'qwen.gguf'))
         assert proof_sha==os.environ.get('ALTRA_TEST_QWEN_PREFILL_PROOF_SHA') and os.environ.get('ALTRA_TEST_QWEN_PREFILL')=='skip-nonterminal-qualified'
         base['exact_native_prefill_proof_sha256']=proof_sha
@@ -83,7 +104,7 @@ def outside(path):
     for f in inputs.iterdir():assert not f.is_symlink() and (f.is_dir() if f.name=='wheelhouse' else f.is_file())
     from verify_opencode_hosted import qualified_prefill_proof
     proof_sha=qualified_prefill_proof(inputs/'qwen-prefill-proof.json',sha(inputs/'altra'),sha(inputs/'qwen.gguf'))
-    base={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'named_host_accepted':False,'actual_agent_started':False,'native_requests':0,'cloud_fallback':False}
+    base={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'container_index':IMAGE_INDEX,'named_host_accepted':False,'actual_agent_started':False,'native_requests':0,'cloud_fallback':False}
     with tempfile.TemporaryDirectory(prefix='altra-aider-docker-',dir=runner) as td:
         env={k:v for k,v in os.environ.items() if k in ('PATH','LANG','LC_ALL')};env['DOCKER_CONFIG']=td
         def call(args,timeout):return subprocess.run(args,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
@@ -109,7 +130,7 @@ def outside(path):
 if __name__=='__main__':
     if sys.argv[1:]==['--inside']:
         try:answer=inside()
-        except Exception as e:answer={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'status':'blocked_inside_harness_exception','named_host_accepted':False,'failure_type':type(e).__name__,'actual_agent_started':None}
+        except Exception as e:answer={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'container_index':IMAGE_INDEX,'status':'blocked_inside_harness_exception','named_host_accepted':False,'failure_type':type(e).__name__,'actual_agent_started':None}
     elif len(sys.argv)==3 and sys.argv[1]=='--inputs':answer=outside(sys.argv[2])
     else:raise SystemExit('usage: verify_aider_docker.py --inputs <verified runner temp inputs>')
     print(json.dumps(answer,indent=2))

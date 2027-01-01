@@ -176,6 +176,8 @@ jobs:
           python3 tests/verify_draft_controls.py --binary "$bin" --target "$model" --output "$RUNNER_TEMP/draft-controls.json"
           python3 tests/verify_draft_shape_preflight.py --binary "$bin" --target "$model" --output "$RUNNER_TEMP/draft-shape-preflight.json"
           python3 tests/verify_arm_process_isa.py --binary "$bin" --wrong-target --output "$RUNNER_TEMP/arm-isa-wrong-target.json"
+          cc -std=c11 -Wall -Wextra -Werror tests/x86_extended_isa_probe.c -o "$RUNNER_TEMP/x86-extended-isa-probe"
+          python3 tests/verify_x86_extended_isa.py --binary "$bin" --probe "$RUNNER_TEMP/x86-extended-isa-probe" --output "$RUNNER_TEMP/x86-extended-isa.json"
           python3 tests/verify_context_shrink.py "$bin" "$model"
           python3 tests/verify_numerical_policy.py "$bin" "$model"
           python3 tests/verify_optimization_flags.py "$bin" "$model"
@@ -273,5 +275,6 @@ jobs:
             ${{ runner.temp }}/causal-key-mask.json
             ${{ runner.temp }}/draft-shape-preflight.json
             ${{ runner.temp }}/arm-isa-wrong-target.json
+            ${{ runner.temp }}/x86-extended-isa.json
           if-no-files-found: ignore
 # No release publishing, hardware/OS claims or GPU passes inferred from this job.
