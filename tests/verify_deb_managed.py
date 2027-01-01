@@ -54,10 +54,18 @@ def verify(a,out):
         assert len(steps)==2 and steps[0].startswith('Inst altra-dev ') and steps[1].startswith('Conf altra-dev '),steps
         out.update(declared_libc_floor=floor,actual_installed_libc=libc,apt_plan=steps,package_version=fields['Version'],payload_count=len(data),apt_version=cmd('/usr/bin/apt-get','--version').decode().splitlines()[0],dpkg_version=cmd('/usr/bin/dpkg','--version').decode().splitlines()[0])
         assert digest(canonical)==a.package_sha and digest(a.package)==a.package_sha
-        cmd(*apt,'--no-remove','install',canonical);installed=inventory();delta=set(installed)-set(before)
+        # Debian slim images intentionally exclude documentation by default.
+        # Include only this package's exact docs for this disposable apt operation.
+        # Keep the existing image, package checks, network and privilege boundaries.
+        conf=Path('/etc/dpkg/dpkg.cfg.d/docker')
+        rules=conf.read_text().splitlines() if conf.is_file() else []
+        out['slim_document_path_exclusions']=[v for v in rules if v.strip().startswith('path-exclude=') and '/usr/share/doc/' in v]
+        include=['-o','DPkg::Options::=--path-include=/usr/share/doc/altra-dev','-o','DPkg::Options::=--path-include=/usr/share/doc/altra-dev/*']
+        cmd(*apt,*include,'--no-remove','install',canonical);installed=inventory();delta=set(installed)-set(before)
         assert not(set(before)-set(installed)) and len(delta)==1 and next(iter(delta)).startswith('altra-dev\t') and '\tii ' in next(iter(delta)),delta
         state=cmd('/usr/bin/dpkg-query','-W','-f=${Status}\t${Version}','altra-dev').decode();assert state=='install ok installed\t'+fields['Version']
         exe=Path('/usr/bin/altra');assert exe.stat().st_uid==0 and exe.stat().st_mode&0o777==0o755 and digest(exe)==a.binary_sha
+        out.update(dpkg_configured_status=state,actual_apt_install_completed=True,installed_executable_sha256_verified=True)
         for path,raw in data.items():assert Path('/'+path).is_file() and digest(Path('/'+path))==hashlib.sha256(raw).hexdigest(),path
         out.update(dpkg_configured_status=state,installed_payload_files_verified=len(data),actual_full_manager_install=True)
         def drop():os.setgroups([]);os.setgid(65534);os.setuid(65534);os.umask(0o077)

@@ -305,10 +305,12 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
     // ignored (bias, rope factors, alternate norms, projectors, etc.).
     // Qwen's explicit Q/K/V F32 biases are required in every layer.
     // All other extra tensors remain rejected, including output bias.
+    let fp8=hf&&qwen3&&altra.gguf.metadata_string(data,h,"altra.import.scope")==.Ok("full-pinned-fp8-f32-explicit-head")&&altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")==.Ok("0ea0df1b2e16e0039d33f7381a47a157735963ac201e9dc4780be174a2283510")
+    if fp8&&(tied||policy!=.Original||file_len!=2390151712){fail .UnexpectedTensor}
     let gptq=hf&&altra.gguf.metadata_string(data,h,"altra.import.scope")==.Ok("full-pinned-gptq-f32-tied")&&altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")==.Ok("44a35e86a46fe9735e3d8bc85a3c015a6d5d51dbf9917f907b18593dbe8bac3a")
     let awq=hf&&altra.gguf.metadata_string(data,h,"altra.import.scope")==.Ok("full-pinned-awq-f32-explicit-head")&&altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")==.Ok("c50d807b7bed7ff314308972e0f4bcf4e5a70bc60ad88fc7df53940831ed0c1b")
     let nf4=hf&&altra.gguf.metadata_string(data,h,"altra.import.scope")==.Ok("full-owner-pinned-nf4-f32-tied")
-    if hf&&(!qwen||(tied==awq)||policy!=.Original||(!gptq&&!awq&&!nf4&&(altra.gguf.metadata_string(data,h,"altra.import.scope")!=.Ok("full-pinned-hf-bf16-tied")||altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")!=.Ok("fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe")))){fail .UnexpectedTensor}
+    if hf&&!fp8&&(!qwen||(tied==awq)||policy!=.Original||(!gptq&&!awq&&!nf4&&(altra.gguf.metadata_string(data,h,"altra.import.scope")!=.Ok("full-pinned-hf-bf16-tied")||altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")!=.Ok("fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe")))){fail .UnexpectedTensor}
     if ud&&(!qwen3||!tied||hf||policy!=.Original||file_len!=405372608||h.tensor_count!=310||h.metadata_count!=32||
         altra.gguf.metadata_string(data,h,"general.quantized_by")!=.Ok("Unsloth")||
         altra.gguf.metadata_string(data,h,"quantize.imatrix.file")!=.Ok("Qwen3-0.6B-GGUF/imatrix_unsloth.dat")||
@@ -318,7 +320,7 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
         for t in h.tensors{match t.type_code{0=>counts[0]+=1,12=>counts[1]+=1,13=>counts[2]+=1,14=>counts[3]+=1,23=>counts[4]+=1,_=>fail .UnsupportedEncoding}}
         if counts!=[113u64,110u64,30u64,37u64,20u64]{fail .UnsupportedEncoding}
     }
-    if (qwen && tied&&!hf)||(qwen3 && !tied)||(granite&&!tied)||(olmo&&tied){fail .UnexpectedTensor}
+    if (qwen && tied&&!hf)||(qwen3 && !tied&&!fp8)||(granite&&!tied)||(olmo&&tied){fail .UnexpectedTensor}
     if h.tensor_count!=dims.layers*(if qwen{12}else if qwen3||olmo{11}else{9}) + if tied{2}else{3}{fail .UnexpectedTensor}
     let embedding=resolve(h,file_len,"token_embd.weight",emb,dims.vocab,false,ud)?
     let final_norm=resolve(h,file_len,"output_norm.weight",emb,1,true,ud)?
@@ -344,7 +346,7 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
             q_norm:if qwen3||olmo{.Some(resolve(h,file_len,"$p.attn_q_norm.weight",if olmo{qw}else{dims.head_dim},1,true,ud)?)}else{.None},
             k_norm:if qwen3||olmo{.Some(resolve(h,file_len,"$p.attn_k_norm.weight",if olmo{kv}else{dims.head_dim},1,true,ud)?)}else{.None}
         }
-        let hc:u32=if gptq||awq||nf4{0}else{30}
+        let hc:u32=if gptq||awq||nf4||fp8{0}else{30}
         if hf&&(layer.q.code!=hc||layer.k.code!=hc||layer.v.code!=hc||layer.out.code!=hc||layer.gate.code!=hc||layer.up.code!=hc||layer.down.code!=hc){fail .UnsupportedEncoding}
         q8=q8 && layer.q.code==8 && layer.k.code==8 && layer.v.code==8 && layer.out.code==8 &&
             layer.gate.code==8 && layer.up.code==8 && layer.down.code==8
@@ -433,8 +435,9 @@ pub fn compile_verified_hf(move model:altra.session.MappedModel,capacity:u64,exp
     errdefer{let _:Option<()>=try altra.session.close(move model)}
     if !altra.local_artifact.valid_sha(expected)||!altra.session.unchanged(model){fail .StaleModel}
     let data=altra.session.view_of(model)
-    if data.len()==0||data.len()>2*1024*1024*1024{fail .Budget}
+    if data.len()==0||data.len()>3*1024*1024*1024{fail .Budget}
     let .Ok(h)=altra.gguf.inspect(data) else{fail .BadTensor}
+    if data.len()>2*1024*1024*1024&&(altra.gguf.metadata_string(data,h,"altra.import.scope")!=.Ok("full-pinned-fp8-f32-explicit-head")||altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")!=.Ok("0ea0df1b2e16e0039d33f7381a47a157735963ac201e9dc4780be174a2283510")){fail .Budget}
     let g=compile_graph_scoped(data,h,data.len(),.Original,true,false)?
     let f=fit(g.dims,capacity)?;if f.workspace_bytes>altra.session.accounting(model)?.workspace_reserved{fail .Budget}
     let hash=std.crypto.sha256(data)
