@@ -445,6 +445,7 @@ Usage:
   altra lfm-graph-auto <model> <steps> <budget-MiB> <prompt IDs...>
   altra lfm-graph-trace <model> <steps> <GPU-percent> <total-MiB> <resident-MiB> <serial|overlap> <refuse|fallback> <IDs...>
   altra lfm-graph <model> <steps> <GPU-percent> <total-MiB> <resident-MiB> <serial|overlap> <refuse|fallback> <IDs...>
+  altra lfm-hybrid-bench <absolute official LFM model> <SHA> <steps 2..32> <repeats 3..7> <GPU-percent 1..99> <budget-MiB> <resident-or-host-stage-MiB> <stream|full-prefix> <IDs...>
   altra lfm-offload <LFM model> <steps> <GPU-row-percent (1..100)> <device-budget-MiB> <token IDs...>
   altra lfm-run-ids-prefill <LFM model> <steps> <prompt token IDs...>
   altra lfm-fusion-ablation <exact LFM GGUF> <SHA> <steps 1..4> <workers 1|2> <profile|capture> <IDs 1..16>
@@ -1308,6 +1309,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="generation-config-schema"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.schema())?;return 0}
         if args[0]=="generation-config-man"&&args.len()==1{std.sys.Stdio.write_out(altra.generation_config.man())?;return 0}
         if args[0]=="memory-lock-probe"&&args.len()==3{provide {altra.model_lock.LockIo}{return altra.model_lock.probe(args[1],args[2])?}}
+        if args[0]=="generate"&&altra.hybrid_generate.requested(args[1..args.len()]){return altra.hybrid_generate.run(args[1..args.len()])?}
         if args[0]=="generate"&&altra.cpu_constraints.requested(args[1..args.len()]){
             provide {altra.cpu_constraints.Affinity,altra.session.Seals,std.os.Libc,altra.model_lock.LockIo}{return altra.cpu_constraints.run(args[1..args.len()])?}
         }
@@ -1396,6 +1398,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="lfm-thermal-run" && args.len()>=8 {
             return altra.thermal_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[4],std.num.parse_i64(args[5]) ?? 999999,std.num.parse_i64(args[6]) ?? 999999,args[7..args.len()])?
         }
+        if args[0]=="lfm-hybrid-bench"{return altra.lfm_hybrid_bench.run(args[1..args.len()])?}
         if args[0]=="lfm-resident" && args.len()>=6 {
             return altra.graph_cli.run_resident(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,std.num.parse_u64(args[4]) ?? 0,args[5..args.len()])?
         }

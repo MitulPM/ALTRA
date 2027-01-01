@@ -35,13 +35,13 @@ def main():
     assert sha(raw)==SHA and os.uname().machine=="x86_64"
     md,ts,_,_,base,_=parse(raw);dims,code,off=ts["blk.0.attn_q.weight"];assert dims==(288,288) and code==8
     w=raw[base+off:base+off+612]
-    def oracle(sign):
+    def oracle(sign, matrix=w, rows=2):
         result=[]
-        for row in range(2):
+        for row in range(rows):
             y=0.0
             for block,x in [(0,2.0*sign),(1,-2.0*sign)]:
                 at=row*306+block*34
-                scale,q=struct.unpack_from("<eb",w,at)
+                scale,q=struct.unpack_from("<eb",matrix,at)
                 y=f32(y+f32(f32(scale*q)*x))
             result.append(bits(y))
         return result
@@ -72,6 +72,14 @@ def main():
         assert got["model_sha256"]==SHA and got["packed_sha256"]==sha(w)
         assert got["tensor"]=="blk.0.attn_q.weight" and (got["rows"],got["cols"])==(2,288)
         assert got["first_raw_f32_bits"]==oracle(1) and got["second_raw_f32_bits"]==oracle(-1)
+        # Independently decode both actual four-row ranges, first GPU-prefix
+        # and CPU-suffix overlapped, second controlled serial.
+        ranges = raw[base+off:base+off+2448]
+        expected_hybrid = oracle(1,ranges,8) + oracle(-1,ranges,8)
+        assert got["hybrid_resident_raw_f32_bits"] == expected_hybrid
+        assert got["hybrid_resident_admissions"] == 2 and got["hybrid_resident_dispatches"] == 4
+        assert got["hybrid_resident_device_bytes"] == 3544 and got["hybrid_resident_host_bytes"] == 32
+        assert got["hybrid_resident_context_reuses"] == 1 and got["hybrid_resident_program_reuses"] == 1
         assert got["successful_dispatches"]==2 and got["device_buffer_bytes"]==1772 and got["host_staging_bytes"]==8
         assert all(got[k] for k in ("native_cpu_reference_exact","bad_shape_preserved_output","under_budget_refused","all_release_statuses_successful"))
         # A second complete open/dispatch/close cycle; no stale queue reuse.

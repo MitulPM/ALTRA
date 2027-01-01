@@ -1354,7 +1354,7 @@ pub fn kv_trial(program:CompiledProgram,source:State,next:u64,bits:u64,max_works
 
 // Construct actual immutable projection inventory for fully resident execution.
 // Tied embedding/output occurs once; attention/norm/recurrent remain CPU.
-pub fn full_resident_plan(program:CompiledProgram,device_budget:u64,host_budget:u64) -> altra.gpu.MultiResidentPlan
+pub fn full_resident_plan(program:CompiledProgram,pct:u32,device_budget:u64,host_budget:u64) -> altra.gpu.MultiResidentPlan
     needs {altra.gpu.Loader,altra.gpu.CL} fails {LfmError} {
     let spans=Vec.new<Span>()
     for lp in program.graph.layers {
@@ -1367,7 +1367,10 @@ pub fn full_resident_plan(program:CompiledProgram,device_budget:u64,host_budget:
     for t in spans {
         let found=false
         for k in keys{if k.tensor_id==t.offset{found=true}}
-        if !found{keys.push(altra.gpu.MultiResidentKey {model_id:1,tensor_id:t.offset,generation:1,rows:t.rows.to_u32(),cols:t.cols.to_u32(),format:t.code})}
+        if !found{
+            let .Ok(gpu_rows)=try altra.gpu.resident_prefix_rows(t.rows.to_u32(),pct) else{fail LfmError.Shape}
+            keys.push(altra.gpu.MultiResidentKey {model_id:1,tensor_id:t.offset,generation:1,rows:gpu_rows,total_rows:t.rows.to_u32(),cols:t.cols.to_u32(),format:t.code})
+        }
     }
     let .Ok(limits)=try altra.gpu.q8_device_limits() else{fail LfmError.DeviceFailure}
     let .Ok(plan)=try altra.gpu.plan_multi_residency(keys,limits,device_budget,host_budget,512) else{fail LfmError.DeviceFailure}

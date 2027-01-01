@@ -62,7 +62,7 @@ priv fn inventory(h:altra.gguf.ModelHeader)->Option<Inventory>{
         // inventory (tied embedding/output once). Other families' totals
         // are explicitly hypothetical, no admitted accelerator graph.
         if t.type_code!=8||t.dims.len()!=2||!t.name.ends_with(".weight")||t.dims[0]>std.u32.MAX.to_u64()||t.dims[1]>std.u32.MAX.to_u64(){continue}
-        let key=altra.gpu.MultiResidentKey{model_id:1,tensor_id:t.offset,generation:1,rows:t.dims[1].to_u32(),cols:t.dims[0].to_u32(),format:8}
+        let key=altra.gpu.MultiResidentKey{model_id:1,tensor_id:t.offset,generation:1,rows:t.dims[1].to_u32(),total_rows:t.dims[1].to_u32(),cols:t.dims[0].to_u32(),format:8}
         let charge:Option<altra.gpu.MultiResidentCharge>=try altra.gpu.multi_resident_charge(key,altra.gpu.DeviceLimits{max_allocation_bytes:std.u64.MAX,global_memory_bytes:std.u64.MAX})
         let .Some(x)=charge else{return .None}
         let .Some(p)=checked(projection_bytes,x.packed_weight_bytes) else{return .None};projection_bytes=p

@@ -1,0 +1,210 @@
+// Native physical Linux GPU + CPU end-to-end bounded LFM projection benchmark.
+// One pinned source mapping, equal fresh runtime lifetimes, no automatic tuning.
+namespace altra.lfm_hybrid_bench
+priv const MODEL:str="1e22128dfa128bdfb684da167e74e072d0a056baa7d06d9f280291e2839b0fc9"
+priv const MODEL_BYTES:u64=2874779648
+priv struct Config{path:str,steps:u64,repeats:u64,pct:u64,budget:u64,resident:u64,full_prefix:bool,ids:Vec<u64>}
+priv fn parse(args:[str])->Option<Config>{
+    if args.len()<9||args[1]!=MODEL||!altra.model_catalog.valid_path(args[0]){return .None}
+    let steps=std.num.parse_u64(args[2])??0;let reps=std.num.parse_u64(args[3])??0
+    let pct=std.num.parse_u64(args[4])??0;let budget=std.num.parse_u64(args[5])??0;let resident=std.num.parse_u64(args[6])??std.u64.MAX
+    let full=args[7]=="full-prefix";if !full&&args[7]!="stream"{return .None}
+    let ids=Vec.new<u64>()
+    if steps<2||steps>32||reps<3||reps>7||pct==0||pct>=100||budget==0||args.len()-8+steps>1024{return .None}
+    if full{if budget>8192||resident==0||resident>512{return .None}}else if budget>512||resident>=budget{return .None}
+    for a in args[8..args.len()]{let id=std.num.parse_u64(a)??std.u64.MAX;if id>=128000{return .None};ids.push(id)}
+    .Some(Config{path:args[0].clone(),steps:steps,repeats:reps,pct:pct,budget:budget*1024*1024,resident:resident*1024*1024,full_prefix:full,ids:move ids})
+}
+priv fn hex2(n:u32)->str{std.enc.hex_str([n.to_u8()])}
+priv fn pci_slot(p:altra.gpu.PciIdentity)->str{
+    "${hex2(p.domain>>8)}${hex2(p.domain&255)}:${hex2(p.bus)}:${hex2(p.device)}.${p.function}"
+}
+priv fn vendor_hex(v:u32)->str{"0x${hex2(v>>8)}${hex2(v&255)}"}
+priv fn read_sys(path:str)->Option<str> needs {std.sys.Fs}{
+    let r:Option<str>=try std.sys.Fs.read_text(path);let .Some(raw)=r else{return .None}
+    if raw.len()>256{return .None};.Some(raw.trim())
+}
+priv fn software_name(name:str,vendor:str,driver:str)->bool{
+    let s=std.text.lower("$name $vendor $driver")
+    s.contains("llvmpipe")||s.contains("lavapipe")||s.contains("softpipe")||s.contains("swiftshader")||s.contains("pocl")||s.contains("portable computing language")||s.contains("software")
+}
+priv fn correlated_gpu()->Option<str> needs {std.sys.Fs,altra.gpu.Loader,altra.gpu.CL}{
+    let probe=altra.gpu.probe();if !(probe.state is .Available)||probe.devices==0{return .None}
+    let .Some(p)=altra.gpu.first_gpu_pci_identity() else{return .None}
+    if p.domain>65535||p.bus>255||p.device>31||p.function>7||p.vendor_id==0||p.vendor_id>=65535{return .None}
+    let .Ok(d)=try altra.gpu.describe_first_gpu() else{return .None}
+    let .Ok(name)=d.name else{return .None};let .Ok(vendor)=d.vendor else{return .None};let .Ok(driver)=d.driver_version else{return .None}
+    if software_name(name,vendor,driver)||!(d.device_available is .Ok(true))||!(d.compiler_available is .Ok(true)){return .None}
+    let slot=pci_slot(p);let base="/sys/bus/pci/devices/$slot"
+    let .Some(class)=read_sys("$base/class") else{return .None};let .Some(v)=read_sys("$base/vendor") else{return .None}
+    if class.len()!=8||!class.starts_with("0x03")||v!=vendor_hex(p.vendor_id){return .None}
+    let .Ok(link)=try std.sys.Fs.lstat("$base/driver") else{return .None};if link.kind!=.Symlink{return .None}
+    // Require a corresponding kernel-visible DRM render node for this exact
+    // PCI slot. This intentionally holds drivers without that correlation.
+    let .Ok(entries)=try std.sys.Fs.list("$base/drm") else{return .None}
+    let render=""
+    for e in entries{if e.name.starts_with("renderD")&&e.name.len()>7{
+        let .Some(n):Option<u64>=try std.num.parse_u64(e.name[7..e.name.len()]) else{continue}
+        if n<128||n>4095{continue}
+        let .Ok(dev)=try std.sys.Fs.lstat("/dev/dri/${e.name}") else{continue}
+        if dev.kind==.File||dev.kind==.Dir||dev.kind==.Symlink{continue}
+        if read_sys("$base/drm/${e.name}/dev").is_none(){continue}
+        render=e.name.clone();break
+    }}
+    if render==""{return .None}
+    let .Some(again)=altra.gpu.first_gpu_pci_identity() else{return .None}
+    if again.domain!=p.domain||again.bus!=p.bus||again.device!=p.device||again.function!=p.function||again.vendor_id!=p.vendor_id{return .None}
+    let unified=if d.host_unified_memory is .Ok(value){if value{"true"}else{"false"}}else{"null"}
+    let memory=if d.global_memory_bytes is .Ok(value){"$value"}else{"null"}
+    let allocation=if d.max_allocation_bytes is .Ok(value){"$value"}else{"null"}
+    .Some("{\"pci_slot\":${std.json.encode(slot)},\"pci_vendor_id\":${p.vendor_id},\"kernel_pci_class\":${std.json.encode(class)},\"drm_render_node\":${std.json.encode(render)},\"device_name\":${std.json.encode(name)},\"vendor\":${std.json.encode(vendor)},\"driver\":${std.json.encode(driver)},\"driver_reported_unified_memory\":$unified,\"device_memory_capacity_bytes\":$memory,\"maximum_allocation_bytes\":$allocation,\"software_icd_admitted\":false,\"scope\":\"kernel PCI/DRM and same selected OpenCL PCI identity; independent activity witness separate\"}")
+}
+priv fn numbers(xs:[u64])->str{
+    let out="[";for i in 0..xs.len(){if i>0{out.push(",")};out.push("${xs[i]}")};out.push("]");out
+}
+priv fn metrics(m:altra.lfm.GraphMetrics)->str{
+    "{\"matvecs\":${m.matvecs},\"gpu_projection_rows\":${m.gpu_rows},\"cpu_projection_rows\":${m.cpu_rows},\"fallbacks\":${m.fallbacks},\"resident_weight_hits\":${m.resident_hits},\"uploaded_bytes\":${m.uploaded_bytes},\"downloaded_bytes\":${m.downloaded_bytes},\"device_complete_timing_samples\":${m.device_samples},\"device_kernel_samples\":${m.kernel_samples},\"sampled_kernel_ns\":${m.kernel_ns},\"sampled_upload_ns\":${m.upload_ns},\"sampled_readback_ns\":${m.download_ns},\"sampled_host_wait_ns\":${m.host_wait_ns},\"sampled_host_ns\":${m.host_ns},\"sampled_cpu_ns\":${m.cpu_ns}}"
+}
+priv fn metric_ok(m:altra.lfm.GraphMetrics,mode:u64,positions:u64)->bool{
+    if positions==0{return m.matvecs==0&&m.gpu_rows==0&&m.cpu_rows==0&&m.fallbacks==0}
+    if m.fallbacks!=0||m.matvecs==0||m.cpu_rows==0{return false}
+    if mode==0{return m.gpu_rows==0&&m.uploaded_bytes==0&&m.downloaded_bytes==0&&m.device_samples==0&&m.kernel_samples==0&&m.resident_hits==0}
+    m.gpu_rows>0&&m.uploaded_bytes>0&&m.downloaded_bytes>0&&m.device_samples>0&&m.kernel_samples>0&&m.device_samples<=m.kernel_samples
+}
+priv fn name(mode:u64)->str{if mode==0{"cpu-graph"}else if mode==1{"hybrid-serial"}else{"hybrid-overlap"}}
+priv struct Sample{mode:u64,group:u64,order:u64,warmup:bool,setup:u64,prefill:u64,first:u64,decode:u64,total:u64,close:u64,output:Vec<u64>,intervals:Vec<u64>,pre:altra.lfm.GraphMetrics,dec:altra.lfm.GraphMetrics,closed:bool,resident_count:u64,resident_device_bytes:u64,resident_host_bytes:u64,resident_dispatches:u64}
+priv fn finish(x:Sample)->str{if x.output.len()>0&&x.output[x.output.len()-1]==124900{"eos"}else{"length"}}
+priv fn valid(x:Sample,c:Config)->bool{
+    let count=x.output.len()
+    if count<2||count>c.steps||(finish(x)=="length"&&count!=c.steps)||x.intervals.len()+1!=count||!x.closed{return false}
+    if x.prefill==0||x.first<x.setup+x.prefill||x.total<x.first+x.decode||x.decode==0{return false}
+    let sum:u64=0;for n in x.intervals{if n==0{return false};sum+=n}
+    if c.full_prefix&&x.mode>0&&(x.resident_count==0||x.resident_device_bytes==0||x.resident_host_bytes==0||x.pre.resident_hits==0&&x.dec.resident_hits==0||x.resident_dispatches!=x.pre.matvecs+x.dec.matvecs){return false}
+    sum==x.decode&&metric_ok(x.pre,x.mode,c.ids.len())&&metric_ok(x.dec,x.mode,count-1)
+}
+priv fn trial(program:altra.lfm.CompiledProgram,c:Config,mode:u64,group:u64,order:u64,warmup:bool)->Sample
+    needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL}
+    fails {altra.lfm.LfmError,altra.cpu.CpuError}{
+    let begin=std.perf.now_ns()
+    // Fresh runtime and state for EVERY measured mode, same mapped weights.
+    // Resident budget is identical for both hybrid arms only; CPU has no GPU cache.
+    let pct=if mode==0{0}else{c.pct};let resident=if mode==0||c.full_prefix{0}else{c.resident}
+    let stream=if c.full_prefix{64*1024*1024}else{c.budget-resident}
+    let runtime=altra.lfm.graph_runtime_open(program,pct,resident,stream,mode==1,false)?
+    errdefer{let _=altra.lfm.graph_runtime_close(move runtime)}
+    if c.full_prefix&&mode>0{altra.lfm.enable_full_resident(mut runtime,c.budget,c.resident)?}
+    let state=altra.lfm.state_new(c.ids.len()+c.steps)?
+    let start=std.perf.now_ns()
+    let pre=altra.lfm.graph_metrics_new();let dec=altra.lfm.graph_metrics_new()
+    let logits=Vec.new<f32>();let output=Vec.new<u64>();let intervals=Vec.new<u64>()
+    for i in 0..c.ids.len(){logits=altra.lfm.graph_step(program,mut state,c.ids[i],i+1==c.ids.len(),mut runtime,mut pre)?}
+    let pre_end=std.perf.now_ns()
+    let .Ok(first)=altra.model.greedy_argmax(logits) else{fail altra.lfm.LfmError.BadTensor}
+    output.push(first)
+    let first_end=std.perf.now_ns();let decode:u64=0
+    for _ in 1..c.steps{
+        let last=output[output.len()-1];if last==124900{break}
+        let next_begin=std.perf.now_ns()
+        logits=altra.lfm.graph_step(program,mut state,last,true,mut runtime,mut dec)?
+        let .Ok(next)=altra.model.greedy_argmax(logits) else{fail altra.lfm.LfmError.BadTensor}
+        output.push(next);let n=std.perf.now_ns()-next_begin;intervals.push(n);decode+=n
+    }
+    let end=std.perf.now_ns()
+    let resident_count:u64=0;let resident_device_bytes:u64=0;let resident_host_bytes:u64=0;let resident_dispatches:u64=0
+    if altra.lfm.resident_summary(runtime) is .Some(r){resident_count=r.resident_count;resident_device_bytes=r.device_reserved_bytes;resident_host_bytes=r.host_staging_reserved_bytes;resident_dispatches=r.successful_dispatches}
+    let closed=altra.lfm.graph_runtime_close(move runtime)
+    let done=std.perf.now_ns()
+    Sample{mode:mode,group:group,order:order,warmup:warmup,setup:start-begin,prefill:pre_end-start,first:first_end-begin,decode:decode,total:end-begin,close:done-end,output:move output,intervals:move intervals,pre:move pre,dec:move dec,closed:closed,resident_count:resident_count,resident_device_bytes:resident_device_bytes,resident_host_bytes:resident_host_bytes,resident_dispatches:resident_dispatches}
+}
+priv fn sample_json(x:Sample,c:Config)->str{
+    "{\"mode\":${std.json.encode(name(x.mode))},\"group\":${x.group},\"order\":${x.order},\"warmup\":${x.warmup},\"runtime_setup_ns\":${x.setup},\"prefill_including_first_logits_ns\":${x.prefill},\"ttft_from_runtime_start_ns\":${x.first},\"decode_ns\":${x.decode},\"request_ns\":${x.total},\"runtime_close_ns\":${x.close},\"request_plus_close_ns\":${x.total+x.close},\"generated_count\":${x.output.len()},\"output_ids\":${numbers(x.output)},\"decode_intervals_ns\":${numbers(x.intervals)},\"finish_reason\":${std.json.encode(finish(x))},\"graph_runtime_closed\":${x.closed},\"full_resident_tensor_count\":${x.resident_count},\"full_resident_device_bytes\":${x.resident_device_bytes},\"full_resident_host_stage_bytes\":${x.resident_host_bytes},\"full_resident_dispatches\":${x.resident_dispatches},\"trial_valid\":${valid(x,c)},\"prefill\":${metrics(x.pre)},\"decode\":${metrics(x.dec)}}"
+}
+priv fn refused(reason:str)->u8 needs {std.sys.Stdio} fails {std.sys.IoError}{
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"held\",\"reason\":${std.json.encode(reason)},\"model_accessed\":false,\"qualified\":false,\"samples\":[]}\n")?;2
+}
+pub fn run(args:[str])->u8 needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
+    fails {std.sys.IoError}{
+    let .Some(c)=parse(args) else{return refused("invalid-or-unbounded-configuration")?}
+    if !std.os.linux(){return refused("physical-linux-pci-correlation-not-supported")?}
+    // Must occur before model path lookup, hash, map or any model access.
+    let .Some(device)=correlated_gpu() else{return refused("no-correlated-physical-opencl-gpu")?}
+    if !altra.gpu.q8_smoke_fixture()||!altra.gpu.persistent_partition_smoke_fixture(){return refused("physical-gpu-operator-fixture-failed")?}
+    if correlated_gpu()!=.Some(device.clone()){return refused("physical-device-identity-changed")?}
+    let (build,scope)=altra.doctor_json.benchmark_identity();let .Some(binary)=build else{return refused("binary-identity-unavailable")?}
+    // All failures after first source access have explicit model_accessed=true.
+    if !altra.model_catalog.plain_ancestors(c.path){return after_access("model-path-refused",device,binary.sha256)?}
+    let .Ok(st)=try std.sys.Fs.lstat(c.path) else{return after_access("model-source-not-available",device,binary.sha256)?}
+    if st.kind!=.File||st.len!=MODEL_BYTES{return after_access("model-source-size-or-type-refused",device,binary.sha256)?}
+    let .Ok(cap)=try altra.lfm.state_payload_bytes(c.ids.len()+c.steps) else{return after_access("context-budget-refused",device,binary.sha256)?}
+    let setup_start=std.perf.now_ns()
+    let result:Option<altra.session.MappedModel>=try altra.session.open(c.path,MODEL_BYTES,cap+c.budget+(if c.full_prefix{c.resident+64*1024*1024}else{0})+128*1024*1024)
+    let .Some(map)=move result else{return after_access("model-map-or-memory-refused",device,binary.sha256)?}
+    let mapped=std.perf.now_ns()
+    let initial=altra.session.digest(map)
+    if initial.is_none()||std.enc.hex_str(initial??[0u8;32])!=MODEL{
+        let _:Option<()>=try altra.session.close(move map);return after_access("model-digest-refused",device,binary.sha256)?
+    }
+    let hashed=std.perf.now_ns()
+    let .Ok(program)=try altra.lfm.program_compile(move map) else{return after_access("model-graph-refused",device,binary.sha256)?}
+    let setup_end=std.perf.now_ns()
+    let .Ok(memory)=try altra.lfm.program_accounting(program) else{
+        let _:Option<()>=try altra.lfm.program_close(move program);return after_access("model-accounting-refused",device,binary.sha256)?
+    }
+    let planned:u64=0;let planned_device:u64=0;let planned_host:u64=0
+    if c.full_prefix{
+        let .Ok(plan)=try altra.lfm.full_resident_plan(program,c.pct.to_u32(),c.budget,c.resident) else{
+            let _:Option<()>=try altra.lfm.program_close(move program);return after_access("full-resident-prefix-fit-refused",device,binary.sha256)?
+        };planned=plan.tensors;planned_device=plan.device_buffer_bytes;planned_host=plan.host_staging_bytes
+    }
+    let rows=Vec.new<Sample>();let reason="";let baseline:Option<Vec<u64>>=.None
+    // First group is explicit warm-up for all three, not a measured sample.
+    // Rotate each subsequent paired triplet deterministically; no persistent
+    // state/runtime spans arms or repetitions, no cold OS cache claim.
+    for group in 0..c.repeats+1{
+        if reason!=""{break}
+        for order in 0..3{
+            let mode=(group+order)%3
+            if correlated_gpu()!=.Some(device.clone()){reason="device-identity-changed";break}
+            if std.tasks.scope_cancelled(){reason="cancelled";break}
+            let result:Option<Sample>=try trial(program,c,mode,group,order,group==0)
+            let .Some(row)=result else{reason="native-trial-or-device-failed";break}
+            let good=valid(row,c)&&(!c.full_prefix||mode==0||(row.resident_count==planned&&row.resident_device_bytes==planned_device&&row.resident_host_bytes==planned_host))
+            if baseline.is_none()&&mode==0{baseline=.Some(row.output.clone())}
+            let equal=baseline==.Some(row.output.clone())
+            rows.push(row)
+            if !good{reason="incomplete-timing-device-execution-or-early-eos";break}
+            if !equal{reason="generated-id-mismatch";break}
+        }
+    }
+    let verify_begin=std.perf.now_ns();let final=altra.lfm.program_digest(program)
+    let source_ok=initial==final&&final.is_some()&&altra.lfm.program_unchanged(program)&&altra.model_catalog.plain_ancestors(c.path)
+    if !source_ok{reason="source-changed"}
+    if correlated_gpu()!=.Some(device.clone()){reason="device-identity-changed"}
+    if rows.len()!=(c.repeats+1)*3&&reason==""{reason="incomplete-pairs"}
+    let final_ns=std.perf.now_ns()-verify_begin
+    let close_begin=std.perf.now_ns();let result:Option<()>=try altra.lfm.program_close(move program);let closed=result.is_some()
+    let close_ns=std.perf.now_ns()-close_begin;if !closed{reason="model-close-failed"}
+    let ok=reason==""
+    let out="{\"schema\":1,\"scope\":\"physical-linux-pci-correlated LFM Q8 projection CPU/hybrid ablation; CPU attention and recurrence retained\",\"status\":${std.json.encode(if ok{"completed"}else{"held"})},\"reason\":${std.json.encode(if ok{"none"}else{reason})},\"qualified\":$ok,\"model_accessed\":true,\"model_sha256\":\"$MODEL\",\"binary_sha256\":${std.json.encode(binary.sha256)},\"binary_identity_scope\":${std.json.encode(scope)},\"device\":$device,\"model_bytes\":$MODEL_BYTES,\"mapped_bytes\":${memory.mapped_bytes},\"workspace_reserved_bytes\":${memory.workspace_reserved},\"common_mapping_ns\":${mapped-setup_start},\"common_initial_source_sha256_ns\":${hashed-mapped},\"common_graph_compile_ns\":${setup_end-hashed},\"common_final_source_verify_ns\":$final_ns,\"common_model_close_ns\":$close_ns,\"model_closed\":$closed,\"source_unchanged\":$source_ok,\"requested_hybrid_percent\":${c.pct},\"budget_bytes\":${c.budget},\"resident_or_host_stage_budget_bytes\":${c.resident},\"gpu_cache_policy\":${std.json.encode(if c.full_prefix{"full-prefix"}else{"stream"})},\"planned_resident_tensors\":$planned,\"planned_resident_device_bytes\":$planned_device,\"planned_resident_host_stage_bytes\":$planned_host,\"prompt_token_count\":${c.ids.len()},\"prompt_ids\":${numbers(c.ids)},\"requested_output_tokens\":${c.steps},\"paired_repeats\":${c.repeats},\"warmup_groups\":1,\"fresh_runtime_each_trial\":true,\"common_model_mapping\":true,\"cold_os_cache_controlled\":false,\"device_event_and_host_clock_distinct\":true,\"host_settings_changed\":false,\"fallback_allowed\":false,\"gpu_only_control\":false,\"external_competitor_comparison\":false,\"performance_win_claim\":false,\"samples\":["
+    for i in 0..rows.len(){if i>0{out.push(",")};out.push(sample_json(rows[i],c))}
+    out.push("]}\n");std.sys.Stdio.write_out(out)?;if ok{0}else{2}
+}
+priv fn after_access(reason:str,device:str,sha:str)->u8 needs {std.sys.Stdio} fails {std.sys.IoError}{
+    std.sys.Stdio.write_out("{\"schema\":1,\"status\":\"held\",\"reason\":${std.json.encode(reason)},\"model_accessed\":true,\"qualified\":false,\"device\":$device,\"binary_sha256\":${std.json.encode(sha)},\"samples\":[]}\n")?;2
+}
+test "hybrid benchmark bounded parsing PCI address and software refusal"{
+    let a=["/tmp/test.gguf",MODEL,"8","3","50","512","256","stream","124894"]
+    assert parse(a).is_some()
+    assert parse(["/tmp/test.gguf",MODEL,"8","3","50","2048","256","full-prefix","124894"]).is_some()
+    assert parse(["/tmp/test.gguf",MODEL,"8","3","50","2048","0","full-prefix","124894"]).is_none()
+    assert parse(["/tmp/test.gguf",MODEL,"1","3","50","512","256","stream","124894"]).is_none()
+    assert parse(["/tmp/test.gguf",MODEL,"8","3","100","512","256","stream","124894"]).is_none()
+    assert parse(["/tmp/test.gguf",MODEL,"8","2","50","512","256","stream","124894"]).is_none()
+    assert parse(["/tmp/test.gguf",MODEL,"8","3","50","512","512","stream","124894"]).is_none()
+    assert pci_slot(altra.gpu.PciIdentity{vendor_id:0x1002,domain:0,bus:0xc2,device:5,function:0})=="0000:c2:05.0"
+    assert vendor_hex(0x10de)=="0x10de"&&software_name("llvmpipe","Mesa","1")&&!software_name("AMD Radeon Graphics","AMD","25")
+    let m=altra.lfm.graph_metrics_new();assert metric_ok(m,0,0)&&!metric_ok(m,1,1)
+    m.cpu_rows=10;m.matvecs=1;assert metric_ok(m,0,1)&&!metric_ok(m,1,1)
+    m.gpu_rows=10;m.uploaded_bytes=20;m.downloaded_bytes=20;m.device_samples=1;m.kernel_samples=1
+    assert metric_ok(m,1,1)&&!metric_ok(m,0,1)
+}

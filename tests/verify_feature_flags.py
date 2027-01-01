@@ -25,7 +25,12 @@ generate_flags={"--env","--model","--sha256","--max-tokens","--context","--threa
 generate_flags.update({"--load-mode","--fit","--ram-limit","--vram-limit","--expert-cache","--expert-cpu-share","--prefetch","--placement","--overlap","--fallback"})
 generate_flags.update({'--draft-model', '--profile', '--ctx-size', '--flash-attn', '--strict', '--kv-offload', '--kv-type-k', '--draft-kv', '--rope-scaling', '--power-profile', '--thermal-limit', '--context-shift', '--context-keep', '--context-shift-drop', '--draft-device', '--batch-size', '--draft-depth', '--draft-context', '--draft-threads', '--draft-quant', '--draft-confidence-bp', '--trace', '--kv-type-v', '--seed', '--draft-sha256', '--deadline', '--ubatch-size', '--no-cache', '--spec-type', '--activation-type'})
 generate_flags.update({'--tensor-split', '--numa', '--gpu-layers', '--tensor-override', '--main-gpu', '--cpu-affinity', '--cpu-only', '--split-mode', '--threads-batch', '--device', '--backend'})
+generate_flags.update({"--hybrid-percent","--hybrid-placement","--host-staging-limit"})
 assert {k for c,k in keys if c=="generate"}==generate_flags
+rows={r["flag"]:r for r in doc["flags"] if r["command"]=="generate"}
+assert rows["--backend"]["enum_values"]==["cpu","opencl"] and rows["--device"]["enum_values"]==["cpu","gpu"]
+assert rows["--hybrid-placement"]["enum_values"]==["stream","resident"]
+assert rows["--host-staging-limit"]["units"]=="bytes" and rows["--hybrid-percent"]["units"]=="percent"
 assert all(k in help_text for k in generate_flags)
 sample_help=ok("sample-ids-help").stdout.decode()
 assert {k for c,k in keys if c=="sample-ids"}==set(re.findall(r"--[a-z][a-z0-9-]+",sample_help))

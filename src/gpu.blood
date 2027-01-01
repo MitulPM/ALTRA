@@ -28,6 +28,7 @@ pub extern service CL {
     @indirect fn device_info_u64(fp: u64, device: u64, property: u32, bytes: u64, mut result: u64, out_size: u64) -> i32
     @indirect fn device_info_size(fp: u64, device: u64, property: u32, bytes: u64, raw_out: u64, mut actual: u64) -> i32
     @indirect fn device_info_bytes(fp: u64, device: u64, property: u32, bytes: u64, @ptr mut data: [u8], mut actual: u64) -> i32
+    @indirect fn device_info_u32_array(fp:u64,device:u64,property:u32,bytes:u64,@ptr mut data:[u32],mut actual:u64)->i32
     @indirect fn device_info_u32_exact(fp: u64, device: u64, property: u32, bytes: u64, mut value: u32, mut actual: u64) -> i32
     @indirect fn device_info_u64_exact(fp: u64, device: u64, property: u32, bytes: u64, mut value: u64, mut actual: u64) -> i32
     @indirect fn create_context(fp: u64, props: u64, count: u32, mut device: u64, callback: u64, user: u64, mut err: i32) -> u64
@@ -638,6 +639,8 @@ pub linear struct Q8Session {
     priv device_bytes: u64
     priv budget_bytes: u64
     priv staging: Vec<f32>
+    priv cpu_staging:Vec<f32>
+    priv reuse_cpu_stage:bool
     priv poisoned: bool
     priv dispatches: u64
     priv diagnostic_name:str
@@ -674,6 +677,16 @@ priv fn open_packed_session(weights:[u8],rows:u32,cols:u32,format:u32,budget_byt
 }
 
 priv fn open_packed_session_on(weights:[u8],rows:u32,cols:u32,format:u32,budget_bytes:u64,expected_device:Option<u64>,software_cpu_diagnostic:bool) -> Q8Session needs {Loader,CL} fails {KernelError} {
+    open_packed_session_shared(weights,rows,cols,format,budget_bytes,expected_device,software_cpu_diagnostic,.None,false)?
+}
+
+/// Raw handles are borrowed only within the exclusive linear cache during
+/// admission. The new session obtains an independent native retain on each
+/// borrowed resource before ownership is established.
+@derive(Copy)
+priv struct PackedContextRefs {context:u64,queue:u64,program:Option<u64>}
+
+priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,budget_bytes:u64,expected_device:Option<u64>,software_cpu_diagnostic:bool,shared:Option<PackedContextRefs>,reuse_cpu_stage:bool) -> Q8Session needs {Loader,CL} fails {KernelError} {
     let _stride=if format==8 {q8_weight_stride(weights,rows,cols)?}else if format==12 {q4_weight_stride(weights,rows,cols)?}else{fail KernelError.InvalidShape}
     let wbytes = weights.len()
     let ibytes = cols.to_u64()*4
@@ -724,18 +737,31 @@ priv fn open_packed_session_on(weights:[u8],rows:u32,cols:u32,format:u32,budget_
 
     let err: i32 = 0
     let dev = device
-    let context_raw = CL.create_context(context_fn, 0, 1, mut dev, 0, 0, mut err)
-    let context = checked_handle(context_raw, err)?
+    let context = if shared is .Some(refs) {
+        let retain=get_symbol(loader,c"clRetainContext")?
+        checked_status(CL.release(retain,refs.context))?
+        refs.context
+    }else{let raw=CL.create_context(context_fn,0,1,mut dev,0,0,mut err);checked_handle(raw,err)?}
     errdefer release_native(free_context, context)
-    let queue_raw = CL.create_queue(queue_fn, context, device, 2, mut err)
-    let queue = checked_handle(queue_raw, err)?
+    let queue = if shared is .Some(refs){
+        let retain=get_symbol(loader,c"clRetainCommandQueue")?
+        checked_status(CL.release(retain,refs.queue))?
+        refs.queue
+    }else{let raw=CL.create_queue(queue_fn,context,device,2,mut err);checked_handle(raw,err)?}
     errdefer release_native(free_queue, queue)
-    let source = if format==12 {q4_kernel_source()}else{packed_kernel_source()}
-    let src_ptr = source.as_ptr()
-    let program_raw = CL.create_program(program_fn, context, 1, mut src_ptr, 0, mut err)
-    let program = checked_handle(program_raw, err)?
+    let borrowed_program:Option<u64>=if shared is .Some(refs){refs.program}else{.None}
+    let program = if borrowed_program is .Some(p){
+        let retain=get_symbol(loader,c"clRetainProgram")?
+        checked_status(CL.release(retain,p))?
+        p
+    }else{
+        let source=if format==12{q4_kernel_source()}else{packed_kernel_source()}
+        let src_ptr=source.as_ptr()
+        let raw=CL.create_program(program_fn,context,1,mut src_ptr,0,mut err)
+        checked_handle(raw,err)?
+    }
     errdefer release_native(free_program, program)
-    checked_status(CL.build_program(build_fn, program, 1, mut dev, 0, 0, 0))?
+    if borrowed_program.is_none(){checked_status(CL.build_program(build_fn,program,1,mut dev,0,0,0))?}
     let kernel_raw = CL.create_kernel(kernel_fn, program, c"altra_matvec", mut err)
     let kernel = checked_handle(kernel_raw, err)?
     errdefer release_native(free_kernel, kernel)
@@ -785,6 +811,8 @@ priv fn open_packed_session_on(weights:[u8],rows:u32,cols:u32,format:u32,budget_
         device_bytes
         budget_bytes: std.num.min(budget_bytes, 536870912)
         staging: move staging
+        cpu_staging:Vec.new<f32>()
+        reuse_cpu_stage
         poisoned: false
         dispatches: 0
         diagnostic_name:move diagnostic_name
@@ -1231,6 +1259,49 @@ pub fn describe_first_gpu() -> DeviceDescriptor needs { Loader, CL } fails { Ker
         compiler_available: info_bool(info, gpu, 0x1028)
         device_available: info_bool(info, gpu, 0x1027)
     }
+}
+
+// OpenCL cl_khr_pci_bus_info (CL_DEVICE_PCI_BUS_INFO_KHR=0x410f):
+// optional 4×cl_uint topology. Absence or unexpected vendor identity must
+// stay unknown, not inferred from a second API or another GPU.
+@derive(Copy,Eq)
+pub struct PciIdentity {
+    pub vendor_id:u32
+    pub domain:u32
+    pub bus:u32
+    pub device:u32
+    pub function:u32
+}
+priv fn parse_pci_identity(vendor:u32,raw:[u32])->Option<PciIdentity>{
+    if vendor==0||vendor>=65535||raw.len()!=4||raw[0]>65535||raw[1]>255||raw[2]>31||raw[3]>7{return .None}
+    .Some(PciIdentity{vendor_id:vendor,domain:raw[0],bus:raw[1],device:raw[2],function:raw[3]})
+}
+pub fn first_gpu_pci_identity()->Option<PciIdentity> needs {Loader,CL}{
+    let .Ok(loader)=try open_checked() else{return .None}
+    defer close_native(loader)
+    let .Ok(gpu)=try first_gpu(loader) else{return .None}
+    let .Ok(info)=try get_symbol(loader,c"clGetDeviceInfo") else{return .None}
+    // Desktop extension lists often exceed the 1024-byte name bound.
+    let n:u64=0
+    if CL.device_info_size(info,gpu,0x1030,0,0,mut n)!=0||n<2||n>65536{return .None}
+    let extensions=Vec.filled<u8>(n,0)
+    let actual:u64=0
+    if CL.device_info_bytes(info,gpu,0x1030,n,mut extensions[0..n],mut actual)!=0||actual!=n{return .None}
+    let .Ok(names)=try info_string_value(extensions) else{return .None}
+    if !names.split(" ").contains("cl_khr_pci_bus_info"){return .None}
+    let .Ok(vendor)=info_u32(info,gpu,0x1001) else{return .None}
+    let parts=[0u32,0u32,0u32,0u32]
+    let bytes:u64=0
+    if CL.device_info_u32_array(info,gpu,0x410f,16,mut parts,mut bytes)!=0||bytes!=16{return .None}
+    parse_pci_identity(vendor,parts)
+}
+test "PCI device identification refuses absent or malformed physical values"{
+    assert parse_pci_identity(0x8086,[0u32,0u32,2u32,0u32]).is_some()
+    assert parse_pci_identity(0x10000,[0u32,0u32,2u32,0u32]).is_none()
+    assert parse_pci_identity(0x10de,[0u32,256u32,2u32,0u32]).is_none()
+    assert parse_pci_identity(0x10de,[0u32,0u32,32u32,0u32]).is_none()
+    assert parse_pci_identity(0x10de,[0u32,0u32,2u32,8u32]).is_none()
+    assert parse_pci_identity(0x10de,[0u32,0u32,2u32]).is_none()
 }
 
 priv fn unknown_field(error: InfoError) -> str {
@@ -1717,7 +1788,11 @@ priv fn dispatch_packed_profiled(mut session:Q8Session,cpu_weights:[u8],activati
         fail KernelError.BudgetExceeded
     }
     validate_finite(activation)?
-    let cpu_stage = Vec.filled<f32>(c,0.0)
+    // Multi-resident full-prefix cache explicitly reserves the full output
+    // staging for each entry; only there may the CPU suffix buffer persist.
+    // Ordinary streamed/hot-two leases retain their historical accounting.
+    let cpu_stage=if session.reuse_cpu_stage{std.mem.take(mut session.cpu_staging)}else{Vec.new<f32>()}
+    if cpu_stage.len()!=c{cpu_stage=Vec.filled<f32>(c,0.0)}
     let upload:u64=0
     let compute:u64=0
     let download:u64=0
@@ -1735,6 +1810,7 @@ priv fn dispatch_packed_profiled(mut session:Q8Session,cpu_weights:[u8],activati
     checked_status(down_rc)?
     for i in 0..g { output[i]=session.staging[i] }
     for i in 0..c { output[g+i]=cpu_stage[i] }
+    if session.reuse_cpu_stage{session.cpu_staging=move cpu_stage}
     session.dispatches+=1
     timing
 }
@@ -2057,7 +2133,7 @@ pub fn graph_matvec(mut runtime:Q8GraphRuntime,tensor_id:u64,weights:[u8],activa
     let gpu_rows=match effective_mode(runtime,8,rows,cols) {
         .CpuOnly=>0
         .GpuOnly=>rows
-        .Hybrid(p)=>if rows<2 {rows}else{std.num.max(1,std.num.min(rows.to_u64()-1,rows.to_u64()*p.to_u64()/100)).to_u32()}
+        .Hybrid(p)=>resident_prefix_rows(rows,p)?
     }
     let result=if gpu_rows==0 {
         graph_cpu(weights,activation,rows,cols,mut output,runtime.config.stream_budget_bytes,.None)?
@@ -2066,7 +2142,7 @@ pub fn graph_matvec(mut runtime:Q8GraphRuntime,tensor_id:u64,weights:[u8],activa
         let attempt=if runtime.cache.poisoned {
             Result<GraphMatvecReport,KernelError>.Err(.SessionPoisoned)
         }else if runtime.full_cache.is_some() {
-            try graph_full_resident(mut runtime,tensor_id,8,weights,activation,rows,cols,mut output)
+            try graph_full_resident(mut runtime,tensor_id,8,weights,activation,rows,cols,gpu_rows,mut output)
         }else if resident {
             try graph_resident(mut runtime,tensor_id,weights,activation,rows,cols,gpu_rows,mut output)
         } else {
@@ -2655,14 +2731,14 @@ pub fn graph_matvec_packed(mut runtime:Q8GraphRuntime,tensor_id:u64,format:u32,w
     let gpu_rows=match effective_mode(runtime,format,rows,cols){
         .CpuOnly=>0
         .GpuOnly=>rows
-        .Hybrid(p)=>if rows<2{rows}else{std.num.max(1,std.num.min(rows.to_u64()-1,rows.to_u64()*p.to_u64()/100)).to_u32()}
+        .Hybrid(p)=>resident_prefix_rows(rows,p)?
     }
     let report=if gpu_rows==0{
         graph_cpu_q4(weights,activation,rows,cols,mut output,runtime.config.stream_budget_bytes,.None)?
     }else{
         let resident=runtime.config.resident_tensor_a==.Some(tensor_id)||runtime.config.resident_tensor_b==.Some(tensor_id)
         // No silent mutation of the requested resident set.
-        let result=if runtime.cache.poisoned{Result<GraphMatvecReport,KernelError>.Err(.SessionPoisoned)}else if runtime.full_cache.is_some(){try graph_full_resident(mut runtime,tensor_id,12,weights,activation,rows,cols,mut output)}else if resident{Result<GraphMatvecReport,KernelError>.Err(.UnsupportedFormat)}else{try graph_q4_stream(weights,activation,rows,cols,gpu_rows,mut output,runtime.config.stream_budget_bytes,runtime.config.forced_serial)}
+        let result=if runtime.cache.poisoned{Result<GraphMatvecReport,KernelError>.Err(.SessionPoisoned)}else if runtime.full_cache.is_some(){try graph_full_resident(mut runtime,tensor_id,12,weights,activation,rows,cols,gpu_rows,mut output)}else if resident{Result<GraphMatvecReport,KernelError>.Err(.UnsupportedFormat)}else{try graph_q4_stream(weights,activation,rows,cols,gpu_rows,mut output,runtime.config.stream_budget_bytes,runtime.config.forced_serial)}
         match move result {
             .Ok(out)=>out
             .Err(error)=>{
@@ -2997,12 +3073,19 @@ test "per-shape table never duplicates shapes and safety switch clears placement
 
 /// Format-bearing immutable full-tensor identity; no reinterpretation of
 /// Q4_K and Q8_0 under the same model/offset/generation.
+pub fn resident_prefix_rows(rows:u32,percent:u32)->u32 fails {KernelError} {
+    if rows==0||percent==0||percent>100{fail KernelError.InvalidShape}
+    if percent==100||rows<2{return rows}
+    std.num.max(1,std.num.min(rows.to_u64()-1,rows.to_u64()*percent.to_u64()/100)).to_u32()
+}
+
 @derive(Copy,Eq)
 pub struct MultiResidentKey {
     pub model_id:u64
     pub tensor_id:u64
     pub generation:u64
     pub rows:u32
+    pub total_rows:u32
     pub cols:u32
     pub format:u32
 }
@@ -3025,6 +3108,9 @@ pub linear struct MultiResidentCache {
     priv admitted:u64
     priv hits:u64
     priv poisoned:bool
+    priv software_cpu_diagnostic:bool
+    priv context_reuses:u64
+    priv program_reuses:u64
 }
 
 @derive(Copy)
@@ -3036,6 +3122,8 @@ pub struct MultiResidentStats {
     pub resident_count:u64
     pub successful_admissions:u64
     pub successful_dispatches:u64
+    pub context_reuses:u64
+    pub program_reuses:u64
     pub poisoned:bool
 }
 
@@ -3050,7 +3138,7 @@ pub struct MultiResidentCharge {
 /// One native context's individual allocation retains the existing 512MiB
 /// safety boundary. Device reported capacity is an upper bound, not free VRAM.
 pub fn multi_resident_charge(key:MultiResidentKey,limits:DeviceLimits) -> MultiResidentCharge fails {KernelError} {
-    if key.model_id==0||key.generation==0||key.rows==0||key.cols==0 {fail KernelError.InvalidShape}
+    if key.model_id==0||key.generation==0||key.rows==0||key.total_rows<key.rows||key.cols==0 {fail KernelError.InvalidShape}
     let stride=if key.format==8&&key.cols%32==0 {key.cols.to_u64()/32*34}
                else if key.format==12&&key.cols%256==0{key.cols.to_u64()/256*144}
                else{fail KernelError.UnsupportedFormat}
@@ -3058,9 +3146,12 @@ pub fn multi_resident_charge(key:MultiResidentKey,limits:DeviceLimits) -> MultiR
     let w=key.rows.to_u64()*stride
     let x=key.cols.to_u64()*4
     let y=key.rows.to_u64()*4
+    // Conservative reservation of full result staging, including the CPU
+    // suffix, keeps the existing per-session transaction bound intact.
+    let stage=key.total_rows.to_u64()*4
     if w>limits.max_allocation_bytes||x>limits.max_allocation_bytes||y>limits.max_allocation_bytes||
-       w+x+y>limits.global_memory_bytes||w+x+y+y>536870912{fail KernelError.BudgetExceeded}
-    MultiResidentCharge{device_bytes:w+x+y,host_staging_bytes:y,packed_weight_bytes:w}
+       w+x+y>limits.global_memory_bytes||w+x+y+stage>536870912{fail KernelError.BudgetExceeded}
+    MultiResidentCharge{device_bytes:w+x+y,host_staging_bytes:stage,packed_weight_bytes:w}
 }
 
 pub fn can_admit_multi_resident(device_used:u64,host_used:u64,device_budget:u64,host_budget:u64,charge:MultiResidentCharge) -> bool {
@@ -3069,10 +3160,14 @@ pub fn can_admit_multi_resident(device_used:u64,host_used:u64,device_budget:u64,
 }
 
 pub fn new_multi_resident_cache(device_budget:u64,host_budget:u64,max_tensors:u64) -> MultiResidentCache needs {Loader,CL} fails {KernelError} {
+    new_multi_resident_cache_on(device_budget,host_budget,max_tensors,false)?
+}
+
+priv fn new_multi_resident_cache_on(device_budget:u64,host_budget:u64,max_tensors:u64,software_cpu_diagnostic:bool) -> MultiResidentCache needs {Loader,CL} fails {KernelError} {
     if device_budget==0||host_budget==0||device_budget>std.u64.MAX-host_budget||max_tensors==0||max_tensors>4096 {fail KernelError.BudgetExceeded}
     let loader = open_checked()?
     errdefer close_native(loader)
-    let device=first_gpu(loader)?
+    let device=if software_cpu_diagnostic{diagnostic_cpu_device(loader)?}else{first_gpu(loader)?}
     let info=get_symbol(loader,c"clGetDeviceInfo")?
     let max_alloc:u64=0
     let total:u64=0
@@ -3081,13 +3176,13 @@ pub fn new_multi_resident_cache(device_budget:u64,host_budget:u64,max_tensors:u6
     let limits=DeviceLimits{max_allocation_bytes:max_alloc,global_memory_bytes:total}
     if device_budget>limits.global_memory_bytes{fail KernelError.BudgetExceeded}
     MultiResidentCache{entries:Vec.new_linear<MultiResidentEntry>(),loader,device,device_budget,host_budget,
-        device_bytes:0,host_bytes:0,limits,max_tensors,admitted:0,hits:0,poisoned:false}
+        device_bytes:0,host_bytes:0,limits,max_tensors,admitted:0,hits:0,poisoned:false,software_cpu_diagnostic,context_reuses:0,program_reuses:0}
 }
 
 pub fn multi_resident_stats(cache:MultiResidentCache) -> MultiResidentStats {
     MultiResidentStats{device_capacity_bytes:cache.device_budget,host_staging_capacity_bytes:cache.host_budget,
         device_reserved_bytes:cache.device_bytes,host_staging_reserved_bytes:cache.host_bytes,
-        resident_count:cache.entries.len_linear(),successful_admissions:cache.admitted,successful_dispatches:cache.hits,poisoned:cache.poisoned}
+        resident_count:cache.entries.len_linear(),successful_admissions:cache.admitted,successful_dispatches:cache.hits,context_reuses:cache.context_reuses,program_reuses:cache.program_reuses,poisoned:cache.poisoned}
 }
 
 priv fn lookup_multi(cache:MultiResidentCache,key:MultiResidentKey) -> Option<u64> {
@@ -3106,7 +3201,22 @@ pub fn admit_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey,we
     }
     if cache.entries.len_linear()>=cache.max_tensors{fail KernelError.CacheFull}
     if cache.admitted==std.u64.MAX||!can_admit_multi_resident(cache.device_bytes,cache.host_bytes,cache.device_budget,cache.host_budget,charge){fail KernelError.BudgetExceeded}
-    let session=open_packed_session_on(weights,key.rows,key.cols,key.format,charge.device_bytes+charge.host_staging_bytes,.Some(cache.device),false)?
+    let shared:Option<PackedContextRefs>=.None
+    // All admitted matrices bind the same immutable model/device generation.
+    // Use one in-order context/queue and one compiled program per format.
+    // Distinct kernels and buffers retain their own immutable tensor bindings.
+    for entry in cache.entries.view_linear(){
+        if entry.session.poisoned{fail KernelError.SessionPoisoned}
+        if shared.is_none(){shared=.Some(PackedContextRefs{context:entry.session.context,queue:entry.session.queue,program:.None})}
+        if entry.key.format==key.format{
+            shared=.Some(PackedContextRefs{context:entry.session.context,queue:entry.session.queue,program:.Some(entry.session.program)})
+            break
+        }
+    }
+    let reused_program=if shared is .Some(refs){refs.program.is_some()}else{false}
+    let session=open_packed_session_shared(weights,key.rows,key.cols,key.format,charge.device_bytes+charge.host_staging_bytes,.Some(cache.device),cache.software_cpu_diagnostic,shared,true)?
+    if shared.is_some(){cache.context_reuses+=1}
+    if reused_program{cache.program_reuses+=1}
     cache.entries.push_linear(MultiResidentEntry{key,session:move session})
     cache.device_bytes+=charge.device_bytes
     cache.host_bytes+=charge.host_staging_bytes
@@ -3118,9 +3228,10 @@ priv fn restore_entries(mut dest:Vec<MultiResidentEntry>,move temp:Vec<MultiResi
     std.Vec.drain_with(move temp,|move entry|{dest.push_linear(move entry)})
 }
 
-pub fn dispatch_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey,activation:[f32],mut output:[f32]) -> JointTiming needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+pub fn dispatch_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey,cpu_weights:[u8],activation:[f32],mut output:[f32],serial:bool) -> JointTiming needs {Loader,CL,std.sys.Clock} fails {KernelError} {
     if cache.poisoned{fail KernelError.SessionPoisoned}
     if cache.hits==std.u64.MAX{fail KernelError.BudgetExceeded}
+    if output.len()!=key.total_rows.to_u64(){fail KernelError.InvalidShape}
     let .Some(index)=lookup_multi(cache,key) else{fail KernelError.CacheMiss}
     let temp=Vec.new_linear<MultiResidentEntry>()
     while cache.entries.len_linear()>index+1 {
@@ -3136,8 +3247,8 @@ pub fn dispatch_multi_resident(mut cache:MultiResidentCache,key:MultiResidentKey
         restore_entries(mut cache.entries,move temp)
         fail KernelError.CacheMiss
     }
-    let no_cpu:[u8]=[]
-    let result=try dispatch_packed_profiled(mut entry.session,no_cpu,activation,mut output,false)
+    let result=try dispatch_packed_profiled(mut entry.session,cpu_weights,activation,mut output,serial)
+    if entry.session.poisoned{cache.poisoned=true}
     cache.entries.push_linear(move entry)
     restore_entries(mut cache.entries,move temp)
     let timing=result?
@@ -3182,12 +3293,12 @@ priv fn insert_full_cache(mut slot:Option<MultiResidentCache>,move cache:MultiRe
     }
 }
 
-/// Explicit all-fit residency mode. Only a fixed GpuOnly graph is admitted;
-/// per-shape or hybrid policies must first retire this lease. A single graph
+/// Explicit all-fit residency mode for a fixed GPU-only or hybrid split.
+/// Per-shape policies and split changes must first retire this lease. A single graph
 /// owner retains every eligible packed tensor it visits, rather than evicting
 /// older matrices on each layer. Device and host staging budgets are separate.
 pub fn enable_full_graph_residency(mut runtime:Q8GraphRuntime,device_budget:u64,host_budget:u64,max_tensors:u64) needs {Loader,CL} fails {KernelError} {
-    if runtime.config.mode!=.GpuOnly||runtime.shape_modes.len()!=0||runtime.cache.poisoned||
+    if runtime.config.mode==.CpuOnly||runtime.shape_modes.len()!=0||runtime.cache.poisoned||
        runtime.cache.a_key.is_some()||runtime.cache.b_key.is_some()||runtime.full_cache.is_some() {
         fail KernelError.InvalidShape
     }
@@ -3213,20 +3324,22 @@ priv fn full_count(stats:Option<MultiResidentStats>) -> u32 {
     0
 }
 
-priv fn full_cache_matvec(mut cache:MultiResidentCache,key:MultiResidentKey,weights:[u8],activation:[f32],mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+priv fn full_cache_matvec(mut cache:MultiResidentCache,key:MultiResidentKey,weights:[u8],activation:[f32],mut output:[f32],serial:bool) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
     let start=std.sys.Clock.now()
-    let inserted=admit_multi_resident(mut cache,key,weights)?
-    let profile=dispatch_multi_resident(mut cache,key,activation,mut output)?
-    let report=graph_report(.ResidentGpu,key.rows,0,false)
+    let split=multi_resident_charge(key,cache.limits)?.packed_weight_bytes
+    if split>weights.len(){fail KernelError.InvalidShape}
+    let inserted=admit_multi_resident(mut cache,key,weights[0..split])?
+    let profile=dispatch_multi_resident(mut cache,key,weights[split..weights.len()],activation,mut output,serial)?
+    let report=graph_report(if key.rows==key.total_rows{GraphExecution.ResidentGpu}else{GraphExecution.ResidentHybrid},key.rows,key.total_rows-key.rows,serial)
     absorb_timings(mut report,profile,true)
     report.resident_weight_hit=!inserted
-    report.device_weight_upload_bytes=if inserted{weights.len()}else{0}
+    report.device_weight_upload_bytes=if inserted{split}else{0}
     report.session_opens=if inserted{1}else{0}
     report.host_total_ns=monotonic_interval(start,std.sys.Clock.now())
     report
 }
 
-priv fn full_slot_matvec(mut slot:Option<MultiResidentCache>,key:MultiResidentKey,weights:[u8],activation:[f32],mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+priv fn full_slot_matvec(mut slot:Option<MultiResidentCache>,key:MultiResidentKey,weights:[u8],activation:[f32],mut output:[f32],serial:bool) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
     let old=move slot
     match move old{
         .None=>{
@@ -3234,17 +3347,17 @@ priv fn full_slot_matvec(mut slot:Option<MultiResidentCache>,key:MultiResidentKe
             fail KernelError.CacheMiss
         }
         .Some(cache)=>{
-            let result=try full_cache_matvec(mut cache,key,weights,activation,mut output)
+            let result=try full_cache_matvec(mut cache,key,weights,activation,mut output,serial)
             slot=.Some(move cache)
             result?
         }
     }
 }
 
-priv fn graph_full_resident(mut runtime:Q8GraphRuntime,tensor_id:u64,format:u32,weights:[u8],activation:[f32],rows:u32,cols:u32,mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
-    if effective_mode(runtime,format,rows,cols)!=.GpuOnly{fail KernelError.InvalidShape}
-    let key=MultiResidentKey{model_id:runtime.config.model_id,tensor_id,generation:runtime.config.generation,rows,cols,format}
-    full_slot_matvec(mut runtime.full_cache,key,weights,activation,mut output)?
+priv fn graph_full_resident(mut runtime:Q8GraphRuntime,tensor_id:u64,format:u32,weights:[u8],activation:[f32],rows:u32,cols:u32,gpu_rows:u32,mut output:[f32]) -> GraphMatvecReport needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    if effective_mode(runtime,format,rows,cols)==.CpuOnly||gpu_rows==0||gpu_rows>rows{fail KernelError.InvalidShape}
+    let key=MultiResidentKey{model_id:runtime.config.model_id,tensor_id,generation:runtime.config.generation,rows:gpu_rows,total_rows:rows,cols,format}
+    full_slot_matvec(mut runtime.full_cache,key,weights,activation,mut output,runtime.config.forced_serial)?
 }
 
 @derive(Copy)
@@ -3279,11 +3392,32 @@ pub fn plan_multi_residency(keys:[MultiResidentKey],limits:DeviceLimits,device_b
     MultiResidentPlan{tensors:keys.len(),packed_weight_bytes:packed,device_buffer_bytes:d,host_staging_bytes:h}
 }
 
+test "Hybrid resident prefix accounting includes complete CPU suffix staging" {
+    let limits=DeviceLimits{max_allocation_bytes:1048576,global_memory_bytes:1048576}
+    assert resident_prefix_rows(1,1)?==1
+    assert resident_prefix_rows(288,33)?==95
+    assert resident_prefix_rows(288,100)?==288
+    assert (try resident_prefix_rows(3,0)).is_err()
+    let a=MultiResidentKey{model_id:1,tensor_id:7,generation:1,rows:2,total_rows:4,cols:288,format:8}
+    let b=MultiResidentKey{model_id:1,tensor_id:8,generation:1,rows:2,total_rows:4,cols:288,format:8}
+    let c=multi_resident_charge(a,limits)?
+    assert c.packed_weight_bytes==612&&c.device_bytes==1772&&c.host_staging_bytes==16
+    let plan=plan_multi_residency([a,b],limits,3544,32,2)?
+    assert plan.tensors==2&&plan.packed_weight_bytes==1224&&plan.device_buffer_bytes==3544&&plan.host_staging_bytes==32
+    assert (try plan_multi_residency([a,b],limits,3543,32,2)).is_err()
+    assert (try plan_multi_residency([a,b],limits,3544,31,2)).is_err()
+    let bad=MultiResidentKey{model_id:1,tensor_id:7,generation:1,rows:4,total_rows:2,cols:288,format:8}
+    assert (try multi_resident_charge(bad,limits)).is_err()
+    let q4=MultiResidentKey{model_id:1,tensor_id:9,generation:1,rows:2,total_rows:8,cols:256,format:12}
+    let packed=multi_resident_charge(q4,limits)?
+    assert packed.packed_weight_bytes==288&&packed.device_bytes==1320&&packed.host_staging_bytes==32
+}
+
 test "Pure full residency accounting admits gigabyte aggregate without fake device claim" {
     let limits=DeviceLimits{max_allocation_bytes:536870912,global_memory_bytes:4294967296}
     let keys=Vec.new<MultiResidentKey>()
     for id in 0..8 {
-        keys.push(MultiResidentKey{model_id:11,tensor_id:id,generation:1,rows:65536,cols:4096,format:8})
+        keys.push(MultiResidentKey{model_id:11,tensor_id:id,generation:1,rows:65536,total_rows:65536,cols:4096,format:8})
     }
     let plan=try plan_multi_residency(keys[0..keys.len()],limits,3221225472,16777216,64)
     let .Ok(fit)=plan else{
@@ -3347,7 +3481,7 @@ priv fn full_graph_fixture(mut runtime:Q8GraphRuntime) -> bool needs {Loader,CL,
     let again=try graph_matvec_packed(mut runtime,7,8,w[0..68],x[0..x.len()],1,64,mut a)
     let .Ok(hit)=again else{return false}
     let .Some(stats)=graph_full_resident_stats(runtime) else{return false}
-    if !hit.resident_weight_hit||hit.device_weight_upload_bytes!=0||a[0]!=-129.0||stats.resident_count!=3{return false}
+    if !hit.resident_weight_hit||hit.device_weight_upload_bytes!=0||a[0]!=-129.0||stats.resident_count!=3||stats.context_reuses!=2||stats.program_reuses!=1{return false}
     let switched=try switch_graph_mode(mut runtime,.CpuOnly)
     let .Ok(mode)=switched else{return false}
     mode.retired_tensors==3&&graph_full_resident_stats(runtime).is_none()
@@ -3437,6 +3571,63 @@ test "Adaptive hot set preserves selected session and retires deselected lease o
     }
 }
 
+// Software CPU ICD only. Two independent packed row-range leases from the
+// pinned model, each split equally, are visited twice without re-admission.
+// No test CPU device reaches the ordinary graph runtime.
+priv fn cpu_icd_hybrid_residency(weights:[u8])->str needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    if weights.len()!=2448{fail KernelError.InvalidShape}
+    let cache=new_multi_resident_cache_on(3544,32,2,true)?
+    let result=try cpu_icd_hybrid_run(mut cache,weights)
+    let closed=try close_multi_resident_cache(move cache)
+    closed?
+    result?
+}
+
+priv fn cpu_icd_hybrid_run(mut cache:MultiResidentCache,weights:[u8])->str needs {Loader,CL,std.sys.Clock} fails {KernelError} {
+    let first=MultiResidentKey{model_id:1,tensor_id:1,generation:1,rows:2,total_rows:4,cols:288,format:8}
+    let second=MultiResidentKey{model_id:1,tensor_id:2,generation:1,rows:2,total_rows:4,cols:288,format:8}
+    let .Ok(true)=try admit_multi_resident(mut cache,first,weights[0..612]) else{fail KernelError.InvalidShape}
+    let .Ok(true)=try admit_multi_resident(mut cache,second,weights[1224..1836]) else{fail KernelError.InvalidShape}
+    // Exact identity includes the full matrix shape, not merely GPU prefix.
+    let stale=MultiResidentKey{model_id:1,tensor_id:1,generation:1,rows:2,total_rows:5,cols:288,format:8}
+    if !(try admit_multi_resident(mut cache,stale,weights[0..612])).is_err(){fail KernelError.StaleGeneration}
+    let view=cache.entries.view_linear()
+    if view.len()!=2||view[0].session.context!=view[1].session.context||
+       view[0].session.queue!=view[1].session.queue||view[0].session.program!=view[1].session.program||
+       view[0].session.kernel==view[1].session.kernel||view[0].session.packed==view[1].session.packed||
+       view[0].session.input==view[1].session.input||view[0].session.output==view[1].session.output{
+        fail KernelError.InvalidShape
+    }
+    let result="["
+    for pass in 0..2 {
+        let x=Vec.filled<f32>(288,0.0)
+        x[0]=if pass==0{2.0}else{-2.0};x[32]=-x[0]
+        for i in 0..2 {
+            let key=if i==0{first}else{second}
+            let base=i*1224
+            let actual=[-99.0_f32,-99.0_f32,-99.0_f32,-99.0_f32]
+            let expected=[0.0_f32,0.0_f32,0.0_f32,0.0_f32]
+            let .Ok(false)=try admit_multi_resident(mut cache,key,weights[base..base+612]) else{fail KernelError.CacheFull}
+            let timing=dispatch_multi_resident(mut cache,key,weights[base+612..base+1224],x,mut actual,pass==1)?
+            if timing.gpu_rows!=2||timing.cpu_rows!=2||timing.uploaded_bytes!=1152||timing.downloaded_bytes!=8||timing.forced_serial!=(pass==1){fail KernelError.InvalidShape}
+            if (try altra.cpu.matvec_q8_0(weights[base..base+1224],x,mut expected)).is_err(){fail KernelError.InvalidShape}
+            for j in 0..4 {
+                if std.f32.to_bits(actual[j])!=std.f32.to_bits(expected[j]){fail KernelError.InvalidShape}
+                if result.len()>1{result.push(",")}
+                result.push("${std.f32.to_bits(actual[j])}")
+            }
+            // Rejection before submit leaves caller output and hit count unchanged.
+            if !(try dispatch_multi_resident(mut cache,key,weights[base+612..base+1224],x[0..287],mut actual,false)).is_err(){fail KernelError.InvalidShape}
+            for j in 0..4{if std.f32.to_bits(actual[j])!=std.f32.to_bits(expected[j]){fail KernelError.InvalidShape}}
+        }
+    }
+    let stats=multi_resident_stats(cache)
+    for entry in cache.entries.view_linear(){if entry.session.cpu_staging.len()!=2{fail KernelError.InvalidShape}}
+    if stats.device_reserved_bytes!=3544||stats.host_staging_reserved_bytes!=32||stats.resident_count!=2||stats.successful_admissions!=2||stats.successful_dispatches!=4||stats.context_reuses!=1||stats.program_reuses!=1{fail KernelError.InvalidShape}
+    result.push("]")
+    result
+}
+
 // One actual pinned Tiny Q8_0 matrix prefix, two resident OpenCL CPU
 // submissions, failed shape preserving caller output, explicit release.
 // This is never a GPU execution result and never an automatic fallback.
@@ -3452,9 +3643,9 @@ pub fn cpu_icd_q8_audit(path:str,expected:str)->u8
     let .Ok(header)=altra.gguf.inspect(bytes) else{return 2}
     let offset:u64=0
     for t in header.tensors{
-        if t.name=="blk.0.attn_q.weight"&&t.type_code==8&&t.dims==[288u64,288u64]&&t.byte_len>=612{offset=t.offset}
+        if t.name=="blk.0.attn_q.weight"&&t.type_code==8&&t.dims==[288u64,288u64]&&t.byte_len>=2448{offset=t.offset}
     }
-    if offset==0||offset>bytes.len()||612>bytes.len()-offset{return 2}
+    if offset==0||offset>bytes.len()||2448>bytes.len()-offset{return 2}
     let weights=bytes[offset..offset+612]
     let x=Vec.filled<f32>(288,0.0)
     x[0]=2.0;x[32]=-2.0
@@ -3483,8 +3674,9 @@ pub fn cpu_icd_q8_audit(path:str,expected:str)->u8
     if !a.is_ok()||!bad.is_err()||!preserved||!b.is_ok()||!cpu_ok||!closed.is_ok()||
        stats.poisoned||stats.successful_dispatches!=2||stats.device_buffer_bytes!=1772||stats.host_staging_bytes!=8||
        std.f32.to_bits(second[0])!=std.f32.to_bits(cpu2[0])||std.f32.to_bits(second[1])!=std.f32.to_bits(cpu2[1]){return 2}
+    let hybrid=cpu_icd_hybrid_residency(bytes[offset..offset+2448])?
     let .Some(after)=altra.session.digest(model) else{return 2}
     if std.enc.hex_str(after)!=expected{return 2}
-    std.sys.Stdio.write_out("{\"schema\":1,\"backend\":\"opencl-software-cpu-diagnostic\",\"physical_gpu_executed\":false,\"automatic_fallback\":false,\"device_type\":2,\"device_name\":${std.json.encode(name)},\"driver_version\":${std.json.encode(driver)},\"reported_global_memory_bytes\":$memory,\"reported_max_allocation_bytes\":$max_alloc,\"model_sha256\":${std.json.encode(expected)},\"tensor\":\"blk.0.attn_q.weight\",\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(weights)))},\"rows\":2,\"cols\":288,\"device_buffer_bytes\":1772,\"host_staging_bytes\":8,\"successful_dispatches\":2,\"first_raw_f32_bits\":[${std.f32.to_bits(first[0])},${std.f32.to_bits(first[1])}],\"second_raw_f32_bits\":[${std.f32.to_bits(second[0])},${std.f32.to_bits(second[1])}],\"native_cpu_reference_exact\":true,\"bad_shape_preserved_output\":true,\"under_budget_refused\":true,\"all_release_statuses_successful\":true}\n")?
+    std.sys.Stdio.write_out("{\"schema\":1,\"backend\":\"opencl-software-cpu-diagnostic\",\"physical_gpu_executed\":false,\"automatic_fallback\":false,\"device_type\":2,\"device_name\":${std.json.encode(name)},\"driver_version\":${std.json.encode(driver)},\"reported_global_memory_bytes\":$memory,\"reported_max_allocation_bytes\":$max_alloc,\"model_sha256\":${std.json.encode(expected)},\"tensor\":\"blk.0.attn_q.weight\",\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(weights)))},\"rows\":2,\"cols\":288,\"device_buffer_bytes\":1772,\"host_staging_bytes\":8,\"successful_dispatches\":2,\"first_raw_f32_bits\":[${std.f32.to_bits(first[0])},${std.f32.to_bits(first[1])}],\"second_raw_f32_bits\":[${std.f32.to_bits(second[0])},${std.f32.to_bits(second[1])}],\"native_cpu_reference_exact\":true,\"bad_shape_preserved_output\":true,\"under_budget_refused\":true,\"all_release_statuses_successful\":true,\"hybrid_resident_raw_f32_bits\":${hybrid},\"hybrid_resident_admissions\":2,\"hybrid_resident_dispatches\":4,\"hybrid_resident_device_bytes\":3544,\"hybrid_resident_host_bytes\":32,\"hybrid_resident_context_reuses\":1,\"hybrid_resident_program_reuses\":1}\n")?
     0
 }

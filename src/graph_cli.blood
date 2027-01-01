@@ -72,7 +72,7 @@ pub fn run_resident(path:str,steps:u64,device_mib:u64,host_mib:u64,raw:[str])->u
     let map=altra.session.open(path,3*1024*1024*1024,workspace)?
     let p=altra.lfm.program_compile(move map)?
     defer {let closed:Option<()>=try altra.lfm.program_close(move p);if closed.is_none(){std.sys.Stdio.eprintln("Model close failed.")}}
-    let plan=altra.lfm.full_resident_plan(p,device,host)?
+    let plan=altra.lfm.full_resident_plan(p,100,device,host)?
     std.sys.Stdio.eprintln("Planned packed resident tensors=${plan.tensors}; device bytes=${plan.device_buffer_bytes}; host staging bytes=${plan.host_staging_bytes}; actual driver allocation still required.")
     let runtime=altra.lfm.graph_runtime_open(p,100,0,64*1024*1024,false,false)?
     defer {if !altra.lfm.graph_runtime_close(move runtime){std.sys.Stdio.eprintln("Resident driver teardown failed.")}}
