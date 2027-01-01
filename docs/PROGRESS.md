@@ -1,9 +1,9 @@
-# Current development acceptance (S85)
+# Current development acceptance (S86)
 
-- Expansion: **133/180 accepted (73.9%)**, 36 partial, 11 open; 30 of the original 83-partial cohort remain.
+- Expansion: **135/180 accepted (75.0%)**, 34 partial, 11 open; 28 of the original 83-partial cohort remain.
 - Frozen v8: **65/112 scoped criteria**; 14 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
 - S81 exact full official FP8 conversion passed independent 751,632,384 values, 311 native roles and all three reference generation pairs. Combined with exact indexed Safetensors, GPTQ/AWQ/NF4 conversion evidence, closes scoped C04-R4. Direct packed FP8 and arbitrary formats remain unsupported.
-- S81 exact Debian full disposable apt/dpkg install, native unprivileged smoke, 16 payload digests and purge passed. Actual S83 Homebrew ARM64 complete local install/generate/uninstall lifecycle also passed. Winget and backend OCI variants remain held. S82 exact hosted two-child native process overlap, active cancellation, reaping and recovery passed. Independent C02-R5 actual named-role and currently admitted CPU layout audit closes the scoped gate. C10-R6 Linux ARM64 and Windows lanes passed; remaining lanes pending. Aider null sink repair passed but process audit still held; diagnostics only. No physical laptop GPU or general performance victory claim.
+- S81 exact Debian full disposable apt/dpkg install, native unprivileged smoke, 16 payload digests and purge passed. Actual S83 Homebrew ARM64 complete local install/generate/uninstall lifecycle also passed. Winget and backend OCI variants remain held. S82 exact hosted two-child native process overlap, active cancellation, reaping and recovery passed. Independent C02-R5 actual named-role and currently admitted CPU layout audit closes the scoped gate. C10-R6 now passed all four same-source installed lanes: Linux x64/ARM64, Windows x64, macOS ARM64; Linux driverless userspace and x64 controlled ISA refusal, physical older hardware/other driver states held. C10-R4 supported CPU control scope accepted after actual Windows process EcoQoS applied/restored plus prior phase-worker/affinity/priority/polling and BLAS/Accelerate evidence; no global OS power scheme changes. Aider null sink repair passed but process audit still held; diagnostics only. No physical laptop GPU or general performance victory claim.
 
 # Historical frozen v8 source-scope reconciliation
 

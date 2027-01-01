@@ -35,6 +35,18 @@ priv fn allowed()->Option<Vec<u64>> needs {std.sys.Fs}{
     }
     .None
 }
+priv fn allowed_memory_nodes()->Option<Vec<u64>> needs {std.sys.Fs}{
+    let .Some(raw)=read("/proc/self/status") else{return .None}
+    let found:Option<Vec<u64>>=.None
+    for line in raw.lines(){
+        if line.starts_with("Mems_allowed_list:"){
+            if found.is_some(){return .None}
+            let .Some(row)=cpu_ids(line["Mems_allowed_list:".len()..line.len()].trim()) else{return .None}
+            found=.Some(move row)
+        }
+    }
+    found
+}
 priv fn list_json(ids:Option<Vec<u64>>)->str{
     let .Some(xs)=ids else{return "null"}
     let out="["
@@ -138,7 +150,11 @@ priv fn numa(ids:[u64])->str needs {std.sys.Fs}{
         let matches=Vec.new<u64>()
         for n in ids{if cpus.contains(n){matches.push(n)}}
         if i>0{out.push(",")}
-        out.push("{\"node\":$id,\"allowed_cpus\":${list_json(.Some(move matches))}}")
+        let attrs=read("/sys/devices/system/node/node${id}/meminfo")??""
+        let total=altra.host.parse_proc_kib(attrs,"Node ${id} MemTotal")
+        let free=altra.host.parse_proc_kib(attrs,"Node ${id} MemFree")
+        let sane:Option<u64>=if total.is_some()&&free.is_some()&&(free??0)<=(total??0){free}else{.None}
+        out.push("{\"node\":$id,\"allowed_cpus\":${list_json(.Some(move matches))},\"kernel_memory_total_bytes\":${num(total)},\"kernel_memory_free_bytes\":${num(sane)},\"allocation_budget_certified\":false}")
     }
     out.push("]");out
 }
@@ -216,7 +232,7 @@ priv fn cgroup_ancestry()->str needs {std.sys.Fs}{
     "null"
 }
 pub fn observe()->str needs {std.sys.Fs}{
-    if !std.os.linux(){return "{\"schema\":1,\"platform_supported\":false,\"allowed_cpus\":null,\"allowed_logical_cores\":null,\"online_logical_cores\":null,\"allowed_physical_cores\":null,\"physical_core_source\":\"unavailable\",\"hypervisor_flag_observed\":null,\"host_available_bytes\":null,\"host_total_bytes\":null,\"cgroup2_ancestry\":null,\"powercap_domains\":null,\"cgroup_cpuset\":null,\"quota_us\":null,\"period_us\":null,\"quota_unlimited\":null,\"numa_nodes\":null,\"heterogeneous_kernel_values\":null,\"energy_uj\":null}\n"}
+    if !std.os.linux(){return "{\"schema\":1,\"platform_supported\":false,\"allowed_cpus\":null,\"allowed_logical_cores\":null,\"online_logical_cores\":null,\"allowed_physical_cores\":null,\"physical_core_source\":\"unavailable\",\"hypervisor_flag_observed\":null,\"host_available_bytes\":null,\"host_total_bytes\":null,\"cgroup2_ancestry\":null,\"powercap_domains\":null,\"cgroup_cpuset\":null,\"quota_us\":null,\"period_us\":null,\"quota_unlimited\":null,\"numa_nodes\":null,\"allowed_memory_nodes\":null,\"heterogeneous_kernel_values\":null,\"energy_uj\":null}\n"}
     let a=allowed()
     let online:Option<Vec<u64>>=if read("/sys/devices/system/cpu/online") is .Some(s){cpu_ids(s)}else{.None}
     let c=cg()
@@ -232,7 +248,7 @@ pub fn observe()->str needs {std.sys.Fs}{
     let nodes=if a is .Some(xs){numa(xs)}else{"null"}
     let het=if a is .Some(xs){hetero(xs)}else{"null"}
     let unlimited=if c.budget.unlimited is .Some(v){"$v"}else{"null"}
-    "{\"schema\":1,\"platform_supported\":true,\"allowed_cpus\":${list_json(a)},\"allowed_logical_cores\":${num(logical)},\"online_logical_cores\":${num(on)},\"allowed_physical_cores\":${num(phys)},\"physical_core_source\":${std.json.encode(physical_source)},\"hypervisor_flag_observed\":${hypervisor(raw_cpu??"")},\"host_available_bytes\":${num(memory.available_bytes)},\"host_total_bytes\":${num(memory.total_bytes)},\"cgroup2_ancestry\":${cgroup_ancestry()},\"powercap_domains\":${energy_presence()},\"cgroup_cpuset\":${list_json(c.cpuset)},\"quota_us\":${num(c.budget.quota_us)},\"period_us\":${num(c.budget.period_us)},\"quota_unlimited\":$unlimited,\"numa_nodes\":$nodes,\"heterogeneous_kernel_values\":$het,\"energy_uj\":null,\"scope\":\"linux-kernel-visible; no physical hardware or VM identity inference\"}\n"
+    "{\"schema\":1,\"platform_supported\":true,\"allowed_cpus\":${list_json(a)},\"allowed_logical_cores\":${num(logical)},\"online_logical_cores\":${num(on)},\"allowed_physical_cores\":${num(phys)},\"physical_core_source\":${std.json.encode(physical_source)},\"hypervisor_flag_observed\":${hypervisor(raw_cpu??"")},\"host_available_bytes\":${num(memory.available_bytes)},\"host_total_bytes\":${num(memory.total_bytes)},\"cgroup2_ancestry\":${cgroup_ancestry()},\"powercap_domains\":${energy_presence()},\"cgroup_cpuset\":${list_json(c.cpuset)},\"quota_us\":${num(c.budget.quota_us)},\"period_us\":${num(c.budget.period_us)},\"quota_unlimited\":$unlimited,\"numa_nodes\":$nodes,\"allowed_memory_nodes\":${list_json(allowed_memory_nodes())},\"heterogeneous_kernel_values\":$het,\"energy_uj\":null,\"scope\":\"linux-kernel-visible; no physical hardware or VM identity inference\"}\n"
 }
 pub fn run_observe()->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
     std.sys.Stdio.write_out(observe())?;0
