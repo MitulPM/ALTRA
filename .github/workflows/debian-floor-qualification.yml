@@ -72,6 +72,8 @@ jobs:
           tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
           "$td/toolchain/blood" build --target "$TARGET" -o "$td/inputs/altra"
           chmod 755 "$td/inputs/altra"
+          LC_ALL=C readelf --wide -h -l -d -V -n "$td/inputs/altra" > "$td/evidence/elf-readelf.txt"
+          sha256sum "$td/inputs/altra" > "$td/evidence/binary.sha256"
           curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$td/inputs/tiny.gguf"
           test "$(stat -c %s "$td/inputs/tiny.gguf")" = 26671328
           echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $td/inputs/tiny.gguf" | sha256sum -c -

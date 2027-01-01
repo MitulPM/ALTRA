@@ -1,12 +1,30 @@
 #!/usr/bin/env python3
 """Isolated official Aider wheel install and read-only native ask witness."""
-import hashlib,json,os,platform,secrets,subprocess,sys,tempfile
+import hashlib,json,os,platform,re,secrets,shutil,subprocess,sys,tempfile
 from pathlib import Path
 IMAGE="docker.io/library/python@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd"
 IMAGE_ID="sha256:723f5e668f1236dad0dddf33cafd94cf6761ae91d42885cc04213133fb41d6d9"
 def hs(raw):return hashlib.sha256(raw).hexdigest()
 def sha(path):
     with open(path,'rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def classify_install_failure(stdout,stderr,selected):
+    # Fixed public error categories only; never emit arbitrary stderr,
+    # paths, environment values or dependency response text.
+    text=(stdout+stderr).decode("utf-8",errors="replace").lower()
+    tests={"missing-distribution":("no matching distribution found","could not find a version that satisfies"),
+           "dependency-conflict":("resolutionimpossible","conflicting dependencies","conflict is caused"),
+           "unsupported-python":("requires a different python","requires-python"),
+           "hash-mismatch":("do not match the hashes","hashes are required"),
+           "storage-capacity":("no space left on device","disk quota exceeded"),
+           "permission-or-readonly":("permission denied","read-only file system"),
+           "invalid-wheel":("invalid wheel","not a supported wheel"),
+           "process-memory":("memoryerror","cannot allocate memory")}
+    findings=[k for k,values in tests.items() if any(v in text for v in values)]
+    norm=lambda x:re.sub(r"[-_.]+","-",x.lower())
+    allowed={norm(x) for x in selected}
+    missing={norm(x) for x in re.findall(r"(?:no matching distribution found for|could not find a version that satisfies the requirement) ([a-z0-9_.-]+)",text)}
+    return {"categories":findings or ["unclassified"],"known_missing_selected_packages":sorted(missing&allowed),"raw_error_disclosed":False}
+
 def inside():
     from verify_opencode_hosted import preflight,qualified_prefill_proof,QSHA
     base={'schema':1,'container_image':IMAGE,'container_config':IMAGE_ID,'named_host_accepted':False,'actual_agent_started':False,'native_requests':0,'cloud_fallback':False,'real_credentials_used':False}
@@ -35,8 +53,9 @@ def inside():
     env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':'/home/test','LANG':'C.UTF-8','PIP_NO_INDEX':'1','PIP_DISABLE_PIP_VERSION_CHECK':'1','PYTHONDONTWRITEBYTECODE':'1','TMPDIR':'/tmp'}
     cmd=[sys.executable,'-m','pip','install','--no-index','--no-cache-dir','--no-compile','--only-binary=:all:','--require-hashes','--find-links',str(wheelhouse),'--target',str(runtime),'-r',str(inputs/'requirements.txt')]
     def run(args,timeout,extra=None):return subprocess.run(args,env={**env,**(extra or {})},stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
-    install=run(cmd,240);base.update(offline_install_exit=install.returncode,offline_install_output_sha256=hs(install.stdout+install.stderr))
-    if install.returncode:return {**base,'status':'blocked_exact_offline_wheel_install','diagnostic_category':'missing_or_incompatible_exact_dependency'}
+    space_before={p:shutil.disk_usage(p).free for p in ('/tmp','/runtime')}
+    install=run(cmd,240);base.update(offline_install_exit=install.returncode,offline_install_output_sha256=hs(install.stdout+install.stderr),offline_install_free_bytes_before=space_before,offline_install_free_bytes_after={p:shutil.disk_usage(p).free for p in space_before})
+    if install.returncode:return {**base,'status':'blocked_exact_offline_wheel_install','diagnostic_category':'missing_or_incompatible_exact_dependency','failure_diagnostics':classify_install_failure(install.stdout,install.stderr,[x['project'] for x in lock])}
     extra={'PYTHONPATH':str(runtime),'ALTRA_TEST_QWEN_PREFILL':'skip-nonterminal-qualified','ALTRA_TEST_QWEN_PREFILL_PROOF_SHA':proof_sha}
     check=run([sys.executable,'-m','pip','check'],60,extra)
     base.update(pip_check_exit=check.returncode,pip_check_output_sha256=hs(check.stdout+check.stderr))

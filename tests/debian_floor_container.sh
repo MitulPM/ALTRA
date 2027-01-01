@@ -22,6 +22,14 @@ test "$(sha256sum /inputs/tiny.gguf | cut -d ' ' -f 1)" = 2eda49203f2f044f3dddf2
 case "$1" in
   positive)
     test "$(cat /evidence/libc.txt)" = 'glibc 2.36'
+    # Record resolved dependency names inside the same nonroot, driverless,
+    # network-none positive container; no host ldd of an executable.
+    case "$(uname -m)" in
+      x86_64) loader=/lib64/ld-linux-x86-64.so.2 ;;
+      aarch64) loader=/lib/ld-linux-aarch64.so.1 ;;
+      *) exit 2 ;;
+    esac
+    "$loader" --list /inputs/altra > /evidence/loader-list.txt
     /inputs/altra doctor --json > /evidence/doctor.json
     /inputs/altra run-ids /inputs/tiny.gguf 8 1 9038 2501 > /evidence/ids.txt
     printf '%s\n' 263 931 29892 727 471 263 2217 7826 > /tmp/expected
