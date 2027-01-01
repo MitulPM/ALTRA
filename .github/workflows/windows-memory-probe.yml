@@ -3,7 +3,7 @@ on:
   push:
     branches: [develop]
     # Package witness changes requalify this exact targeted Windows lane.
-    paths: [.github/workflows/windows-memory-probe.yml, src/host_platform_cpu.blood, src/host_windows_affinity.blood, tests/verify_desktop_cpu_topology.py, tests/verify_windows_affinity.py, tests/verify_installed_platform_smoke.py, tests/verify_scoop_local.py, src/windows_share.blood, tests/verify_windows_guarded_share.py]
+    paths: [.github/workflows/windows-memory-probe.yml, src/host_platform_cpu.blood, src/host_windows_affinity.blood, tests/verify_desktop_cpu_topology.py, tests/verify_windows_affinity.py, tests/verify_installed_platform_smoke.py, tests/verify_scoop_local.py, tests/verify_winget_local.py, src/windows_share.blood, tests/verify_windows_guarded_share.py]
   workflow_dispatch:
 permissions:
   contents: read
@@ -95,6 +95,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Unicode/read-only/large-offset installed smoke failed" }
           python tests/verify_scoop_local.py --packager scripts/package-portable.py --binary $bin --model $model --output (Join-Path $env:RUNNER_TEMP "scoop-local.json")
           if ($LASTEXITCODE -ne 0) { throw "Private local Scoop install qualification failed" }
+          # Reuse exact native binary/model. WinGet is deliberately allowed to
+          # report HELD if preinstalled local-manifest trust is not available.
+          python tests/verify_winget_local.py --packager scripts/package-portable.py --binary $bin --model $model --output (Join-Path $env:RUNNER_TEMP "winget-local.json")
+          $wingetExit = $LASTEXITCODE
+          if ($wingetExit -eq 2) {
+            $wingetProof = Get-Content (Join-Path $env:RUNNER_TEMP "winget-local.json") -Raw | ConvertFrom-Json
+            if ($wingetProof.qualified -ne $false -or -not $wingetProof.held_reason) { throw "Invalid held WinGet receipt" }
+            Write-Warning "WinGet local qualification HELD: $($wingetProof.held_reason)"
+          } elseif ($wingetExit -ne 0) { throw "WinGet qualification harness failed" }
+
           & $blood test 'ordinary session refuses workspace beyond physical RAM and recovers' --engine native
           if ($LASTEXITCODE -ne 0) { throw "Native memory refusal/recovery test failed" }
       - name: Retain private Scoop qualification receipt
@@ -103,6 +113,14 @@ jobs:
         with:
           name: windows-scoop-local-qualification
           path: ${{ runner.temp }}/scoop-local.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Retain exact WinGet local qualification or blocker receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-winget-local-qualification
+          path: ${{ runner.temp }}/winget-local.json
           if-no-files-found: warn
           retention-days: 7
       - name: Retain Windows guarded-share observation

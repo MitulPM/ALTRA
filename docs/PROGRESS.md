@@ -1,4 +1,4 @@
-# Current development acceptance (S84)
+# Current development acceptance (S85)
 
 - Expansion: **133/180 accepted (73.9%)**, 36 partial, 11 open; 30 of the original 83-partial cohort remain.
 - Frozen v8: **65/112 scoped criteria**; 14 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).

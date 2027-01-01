@@ -78,7 +78,16 @@ def process_denial_diagnostic(event,args):
     if not isinstance(exe,(str,bytes)):return fixed
     exe=os.fsdecode(exe)
     executables={'git','/usr/bin/git','/bin/git'}
-    if exe not in executables:return fixed
+    if exe not in executables:
+        categories={
+          'uname':'system-uname-literal','/usr/bin/uname':'system-uname-literal','/bin/uname':'system-uname-literal',
+          'which':'system-which-literal','/usr/bin/which':'system-which-literal','/bin/which':'system-which-literal',
+          'sh':'shell-literal','/bin/sh':'shell-literal','/usr/bin/sh':'shell-literal','bash':'shell-literal','/bin/bash':'shell-literal','/usr/bin/bash':'shell-literal',
+          'python3':'python-literal','/usr/local/bin/python3':'python-literal','/usr/bin/python3':'python-literal',
+          'tput':'terminal-probe-literal','/usr/bin/tput':'terminal-probe-literal','stty':'terminal-probe-literal','/usr/bin/stty':'terminal-probe-literal',
+        }
+        fixed['executable_category']=categories.get(exe,'unclassified')
+        return fixed
     fixed['executable_category']='system-git-literal'
     if not isinstance(argv,(list,tuple)) or not 1<=len(argv)<=8 or not all(isinstance(x,(str,bytes)) for x in argv):return fixed
     values=tuple(os.fsdecode(x) for x in argv)
@@ -96,23 +105,62 @@ def process_denial_diagnostic(event,args):
     if shape:fixed['argv_shape'],fixed['flag_category']=shape
     return fixed
 
+def git_metadata_gate(event,args,initial_env,initial_cwd,disposable_root):
+    # Finite version-probe exception only, no arbitrary git or agent tools.
+    # GitPython 3.1.46 exact locked wheel sets LANGUAGE=C and LC_ALL=C for
+    # version parsing. No other child environment changes are accepted.
+    if event!='subprocess.Popen' or len(args)!=4:return 'not-reviewed-shape'
+    exe,argv,cwd,env=args
+    if not isinstance(exe,(str,bytes)) or not isinstance(argv,(tuple,list)) or len(argv)!=2 or not all(isinstance(x,(str,bytes)) for x in argv):return 'not-reviewed-shape'
+    exe=os.fsdecode(exe);argv=tuple(os.fsdecode(x) for x in argv)
+    if exe not in ('git','/usr/bin/git') or argv!=(exe,'version'):return 'not-reviewed-shape'
+    try:
+        if os.geteuid()!=65534 or not Path('/.dockerenv').is_file():return 'isolation-refused'
+        status=dict(row.split(':',1) for row in Path('/proc/self/status').read_text().splitlines() if row.startswith(('CapEff:','NoNewPrivs:')))
+        if int(status['CapEff'],16)!=0 or status['NoNewPrivs'].strip()!='1' or [name for _,name in socket.if_nameindex()]!=['lo']:return 'isolation-refused'
+        if not(os.statvfs('/').f_flag&os.ST_RDONLY and os.statvfs('/inputs').f_flag&os.ST_RDONLY):return 'isolation-refused'
+        if not initial_cwd.is_relative_to(disposable_root) or Path.cwd().resolve()!=initial_cwd:return 'cwd-refused'
+        if cwd is not None and (not isinstance(cwd,(str,bytes)) or os.fsdecode(cwd)!=str(initial_cwd)):return 'cwd-refused'
+        allowed_keys={'PATH','HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','TMPDIR','LANG','LC_CTYPE','LC_ALL','LANGUAGE','PYTHONDONTWRITEBYTECODE','PYTHONPATH','AIDER_FIXTURE_ROOT','AIDER_LOCAL_PORT','HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE','LITELLM_LOCAL_MODEL_COST_MAP','OPENAI_API_KEY'}
+        if set(initial_env)-allowed_keys or initial_env.get('PATH')!='/usr/bin:/bin' or initial_env.get('PYTHONPATH')!='/runtime/packages':return 'environment-refused'
+        if any(not Path(initial_env.get(k,'/')).resolve().is_relative_to(disposable_root) for k in ('HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','TMPDIR','AIDER_FIXTURE_ROOT')):return 'environment-refused'
+        if dict(os.environ)!=initial_env:return 'environment-refused'
+        if env is not None:
+            if type(env) is not dict or env not in (initial_env,{**initial_env,'LANGUAGE':'C','LC_ALL':'C'}):return 'environment-refused'
+        # The exact reviewed image is already pinned by the outer harness.
+        # Every path component must be root-owned and non-writable by the
+        # fixture UID, and the executable itself may not be a symlink.
+        for part in ('/usr','/usr/bin'):
+            info=os.lstat(part)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:return 'git-identity-refused'
+        try:info=os.lstat('/usr/bin/git')
+        except FileNotFoundError:return 'git-missing'
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022 or info.st_mode&0o111!=0o111 or Path('/usr/bin/git').resolve(strict=True)!=Path('/usr/bin/git'):return 'git-identity-refused'
+        if shutil.which('git',path='/usr/bin:/bin')!='/usr/bin/git':return 'git-identity-refused'
+        return 'allowed-exact-git-version'
+    except (OSError,ValueError,KeyError,TypeError):return 'guard-refused'
+
 def child():
     # This audit guard is defense in depth, NOT an OS security boundary.
     cwd=Path(os.environ['AIDER_FIXTURE_ROOT']).resolve();port=int(os.environ['AIDER_LOCAL_PORT'])
-    blocked=[];write_diagnostics=[];process_diagnostics=[];allowed_null_opens=0
+    blocked=[];write_diagnostics=[];process_diagnostics=[];allowed_null_opens=0;allowed_git_metadata=0
+    initial_env=dict(os.environ);initial_cwd=Path.cwd().resolve()
     def inside(p):
         if isinstance(p,int):return True
         try:return Path(os.fsdecode(p)).resolve().is_relative_to(cwd)
         except Exception:return False
     def audit(event,args):
-        nonlocal allowed_null_opens
+        nonlocal allowed_null_opens,allowed_git_metadata
         if event=='socket.connect' and args[1]!=('127.0.0.1',port):
             blocked.append('connect');raise RuntimeError('nonapproved socket refused')
         if event=='socket.getaddrinfo' and (args[0] not in ('127.0.0.1',b'127.0.0.1') or args[1]!=port):
             blocked.append('DNS');raise RuntimeError('nonapproved lookup refused')
         if event.startswith(('subprocess.','os.exec','os.spawn','os.posix_spawn','os.system','os.fork','pty.spawn')):
+            gate=git_metadata_gate(event,args,initial_env,initial_cwd,cwd)
+            if gate=='allowed-exact-git-version':
+                allowed_git_metadata+=1;return
             blocked.append('process')
-            if len(process_diagnostics)<64:process_diagnostics.append(process_denial_diagnostic(event,args))
+            if len(process_diagnostics)<64:process_diagnostics.append({**process_denial_diagnostic(event,args),'metadata_gate':gate})
             raise RuntimeError('agent command execution refused')
         if event=='open':
             p,mode,flags=args
@@ -136,6 +184,7 @@ def child():
         print('ALTRA_AIDER_WRITE_DENIAL_DIAGNOSTICS='+json.dumps(write_diagnostics),file=sys.stderr)
         print('ALTRA_AIDER_ALLOWED_NULL_SINK_OPENS='+json.dumps(allowed_null_opens),file=sys.stderr)
         print('ALTRA_AIDER_PROCESS_DENIAL_DIAGNOSTICS='+json.dumps(process_diagnostics),file=sys.stderr)
+        print('ALTRA_AIDER_ALLOWED_GIT_METADATA='+json.dumps(allowed_git_metadata),file=sys.stderr)
 def main():
     if len(sys.argv)>1 and sys.argv[1]=='--child':raise SystemExit(child())
     root=Path(__file__).resolve().parent
@@ -230,16 +279,18 @@ def main():
             null_opens=json.loads(null_lines[-1].split('=',1)[1]) if null_lines else None
             proc_lines=[x for x in err.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_PROCESS_DENIAL_DIAGNOSTICS=')]
             process_diagnostics=json.loads(proc_lines[-1].split('=',1)[1]) if proc_lines else None
+            git_lines=[x for x in err.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_ALLOWED_GIT_METADATA=')]
+            git_metadata_count=json.loads(git_lines[-1].split('=',1)[1]) if git_lines else None
             unchanged=digest(source)==before
             for x in calls:x['delivered_before_agent_exit']=x.get('delivery_complete_ns',agent_exit_ns+1)<=agent_exit_ns
             good=[x for x in calls if x.get('native') and x.get('status')==200 and x['delivered_before_agent_exit']]
             actual=len(good)==1
             agent_stdout_answer=any(x.strip()==b'7' for x in out.splitlines())
-            accepted=drain['all_handlers_joined'] and actual and len(calls)==1 and rc==0 and unchanged and denial=={} and type(null_opens) is int and null_opens>=0 and len(answers)==1 and answers[0].strip()=='7' and agent_stdout_answer and good[0]['usage']['prompt_tokens']==good[0]['native_prompt_diagnostic'].get('rendered_prompt_tokens') and 0<good[0]['usage']['completion_tokens']<=16
+            accepted=drain['all_handlers_joined'] and actual and len(calls)==1 and rc==0 and unchanged and denial=={} and type(null_opens) is int and null_opens>=0 and type(git_metadata_count) is int and git_metadata_count>=0 and len(answers)==1 and answers[0].strip()=='7' and agent_stdout_answer and good[0]['usage']['prompt_tokens']==good[0]['native_prompt_diagnostic'].get('rendered_prompt_tokens') and 0<good[0]['usage']['completion_tokens']<=16
             # Error category only, never retain arbitrary official stdout/stderr.
             low=err.lower()+out.lower()
             error_categories=[tag for tag,needle in [('missing_abi',b'cannot load library'),('import_error',b'importerror'),('dependency_missing',b'modulenotfounderror'),('audit_write_refused',b'outside-fixture write refused'),('audit_process_refused',b'agent command execution refused'),('audit_network_refused',b'nonapproved'),('context_limit',b'context_limit'),('invalid_messages',b'invalid_messages'),('unsupported_parameter',b'unsupported_parameter')] if needle in low]
-            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':list(calls),'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'audit_write_diagnostics':write_diagnostics,'audit_allowed_null_sink_opens':null_opens,'audit_process_diagnostics':process_diagnostics,'aider_exit':rc,'actual_answer_qualified':accepted,'actual_agent_stdout_answer':agent_stdout_answer,'agent_error_categories':error_categories,'output_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False,'native_prefill_mode':mode,'exact_native_prefill_proof_sha256':proof_sha,'agent_exit_monotonic_ns':agent_exit_ns,'active_handler_drain':drain}
+            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':list(calls),'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'audit_write_diagnostics':write_diagnostics,'audit_allowed_null_sink_opens':null_opens,'audit_process_diagnostics':process_diagnostics,'audit_allowed_git_version_metadata':git_metadata_count,'aider_exit':rc,'actual_answer_qualified':accepted,'actual_agent_stdout_answer':agent_stdout_answer,'agent_error_categories':error_categories,'output_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False,'native_prefill_mode':mode,'exact_native_prefill_proof_sha256':proof_sha,'agent_exit_monotonic_ns':agent_exit_ns,'active_handler_drain':drain}
         finally:
             if proxy and drain is None:drain=proxy.drain(145);proxy.server_close()
             if worker:worker.join(timeout=5)
