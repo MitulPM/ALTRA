@@ -1,0 +1,94 @@
+namespace altra.local_worker_pair
+
+// Explicit one-shot Linux worker pair; inherited stdout/stderr only.
+// No sockets, arbitrary executable, persistent pool, fallback, or concurrent admission.
+priv const TINY_SHA:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
+priv const TINY_BYTES:u64=26671328
+priv fn exact_build()->Option<str> needs {std.sys.Fs}{
+    let .Ok(fd)=try std.sys.Fs.open("/proc/self/exe",.ReadNonBlock) else{return .None}
+    defer{std.sys.Fs.close_quiet(move fd)}
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else{return .None}
+    let .Some(d)=altra.local_artifact.digest_fd(fd,st) else{return .None}
+    .Some(std.enc.hex_str(d))
+}
+priv fn numeric(raw:str)->Option<u64>{
+    let .Some(v):Option<u64>=try std.num.parse_u64(raw) else{return .None}
+    if "$v"!=raw{return .None};.Some(v)
+}
+priv fn ids(raw:[str])->Option<Vec<u64>>{
+    if raw.len()==0||raw.len()>8{return .None}
+    let row=Vec.new<u64>()
+    for s in raw{let .Some(i)=numeric(s) else{return .None};if i>=32000{return .None};row.push(i)}
+    .Some(move row)
+}
+priv fn frozen_model(path:str,st:std.sys.Stat)->bool needs {std.sys.Fs}{
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){return false}
+    let .Some(f)=altra.local_artifact.fingerprint(path) else{return false}
+    f.bytes==TINY_BYTES&&f.sha256==TINY_SHA&&(try std.sys.Fs.lstat(path))==.Ok(st)
+}
+priv fn result(raw:[u8],steps:u64)->Option<str>{
+    if raw.len()==0||raw.len()>2048||!std.bytes.is_valid_utf8_range(raw,0,raw.len()){return .None}
+    let .Ok(d)=try std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions{max_depth:4,surrogates:.Reject}) else{return .None}
+    let n=d.root()
+    if !n.is_object()||n.len()!=3{return .None}
+    let seen=Vec.new<str>();let it=n.fields()
+    while it.next(n) is .Some(f){let k=f.key_str();if seen.contains(k)||(k!="schema"&&k!="token_ids"&&k!="finish_reason"){return .None};seen.push(k)}
+    let .Some(schema)=n.get("schema") else{return .None}
+    let .Some(reason)=n.get("finish_reason") else{return .None}
+    let .Some(tokens)=n.get("token_ids") else{return .None}
+    if schema.as_u64()!=.Some(1)||!tokens.is_array()||tokens.len()==0||tokens.len()>steps{return .None}
+    let output="["
+    let it=tokens.elems();let count:u64=0;let last:u64=0
+    while it.next(tokens) is .Some(v){
+        let .Some(id)=v.as_u64() else{return .None}
+        if id>=32000||last==2{return .None}
+        if count>0{output.push(",")};output.push("$id");count+=1;last=id
+    }
+    let eos=last==2
+    if reason.as_str()!=.Some(if eos{"eos"}else{"length"})||(!eos&&count!=steps){return .None}
+    output.push("]")
+    .Some("{\"token_ids\":$output,\"finish_reason\":${std.json.encode(if eos{"eos"}else{"length"})}}")
+}
+priv fn execute(path:str,prompt:[u64],steps:u64,deadline:u64)->Option<str> needs {std.sys.Process}{
+    let now=std.perf.now_ns()
+    if now>=deadline||std.tasks.scope_cancelled(){return .None}
+    let cmd=std.sys.command("/proc/self/exe")
+    cmd.env=.Some(["LC_ALL=C","PATH="])
+    for x in ["generate","--model",path.clone(),"--sha256",TINY_SHA,"--max-tokens","$steps","--context","128","--threads","1","--mode","scalar","--output","json","--ids"]{std.sys.arg(mut cmd,x)}
+    for id in prompt{std.sys.arg(mut cmd,"$id")}
+    std.sys.timeout(mut cmd,deadline-now)
+    let .Ok(r)=try std.sys.run_bytes(cmd,65536) else{return .None}
+    if std.perf.now_ns()>=deadline||std.tasks.scope_cancelled()||r.timed_out||r.truncated||r.spawn.is_some()||r.status!=(.Code{code:0}){return .None}
+    result(r.stdout,steps)
+}
+pub fn run(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if !(std.os.target() is .Linux)||args.len()<10||args[1]!=TINY_SHA||!altra.local_artifact.valid_sha(args[2])||!altra.model_catalog.plain_ancestors(args[0]){return 2}
+    let .Some(ms)=numeric(args[3]) else{return 2}
+    let .Some(cap)=numeric(args[4]) else{return 2}
+    let .Some(steps)=numeric(args[5]) else{return 2}
+    let .Some(n)=numeric(args[6]) else{return 2}
+    if ms<1||ms>30000||steps<1||steps>8||n<1||n>8||args.len()<8+n{return 2}
+    let .Some(m)=numeric(args[7+n]) else{return 2}
+    if m<1||m>8||args.len()!=8+n+m{return 2}
+    let .Some(a)=ids(args[7..7+n]) else{return 2}
+    let .Some(b)=ids(args[8+n..args.len()]) else{return 2}
+    let deadline=std.perf.now_ns()+ms*1000000
+    let .Some(build)=exact_build() else{return 2}
+    if build!=args[2]{return 2}
+    let .Ok(st)=try std.sys.Fs.lstat(args[0]) else{return 2}
+    if st.kind!=.File||st.len!=TINY_BYTES||!frozen_model(args[0],st){return 2}
+    let .Some(fit)=altra.unified.fit(.Tiny,TINY_BYTES,128) else{return 2}
+    if cap<fit.total_bytes||(altra.host.discover().available_ram_upper_bound_bytes??0)<fit.total_bytes{return 2}
+    let .Some(first)=execute(args[0],a,steps,deadline) else{return 2}
+    if !frozen_model(args[0],st)||(altra.host.discover().available_ram_upper_bound_bytes??0)<fit.total_bytes{return 2}
+    let .Some(second)=execute(args[0],b,steps,deadline) else{return 2}
+    if !frozen_model(args[0],st)||exact_build()!=.Some(build.clone())||std.perf.now_ns()>=deadline||std.tasks.scope_cancelled(){return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"mode\":\"fixed-local-worker-pair-v1\",\"model_sha256\":\"$TINY_SHA\",\"build_sha256\":\"$build\",\"owned_children_completed\":2,\"max_concurrent_children\":1,\"transport\":\"inherited-pipes\",\"queued_requests_max\":2,\"admission_required_bytes_per_child\":${fit.total_bytes},\"results\":[$first,$second],\"persistent_pool\":false,\"authenticated_remote_peers\":false,\"network_fallback\":false,\"partial_publication\":false}\n")?
+    0
+}
+test "local worker pipe exact parser refuses malformed, extra, duplicate, partial and overlarge IDs"{
+    assert result(std.bytes.of_str("{\"schema\":1,\"token_ids\":[7,2],\"finish_reason\":\"eos\"}"),8).is_some()
+    assert result(std.bytes.of_str("{\"schema\":1,\"token_ids\":[7,8],\"finish_reason\":\"length\"}"),2).is_some()
+    for bad in ["{\"schema\":1,\"token_ids\":[7],\"finish_reason\":\"length\"}","{\"schema\":1,\"token_ids\":[32000],\"finish_reason\":\"eos\"}","{\"schema\":1,\"token_ids\":[2,7],\"finish_reason\":\"eos\"}","{\"schema\":1,\"schema\":1,\"token_ids\":[2]}","{\"schema\":1,\"token_ids\":[2],\"finish_reason\":\"eos\",\"unknown\":1}"]{assert result(std.bytes.of_str(bad),2).is_none()}
+    assert ids(["1","2"]).is_some()&&ids(["01"]).is_none()
+}

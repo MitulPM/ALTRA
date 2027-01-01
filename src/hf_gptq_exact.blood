@@ -72,7 +72,11 @@ priv fn gptq_partial(target:str,cols:u64,rows:u64,raw:[u8],scope:str)->Vec<u8> f
     complete
 }
 priv fn gptq_publish(output:str,bytes:[u8])->str needs {std.sys.Fs} fails {Error,std.sys.IoError}{
-    if !altra.model_catalog.plain_ancestors(output)||!output.ends_with(".gguf")||altra.split_inspect.split_name(output).is_some(){fail Error.Path}
+    if !output.ends_with(".gguf")||altra.split_inspect.split_name(output).is_some(){fail Error.Path}
+    publish_verified(output,bytes)?
+}
+priv fn publish_verified(output:str,bytes:[u8])->str needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    if !altra.model_catalog.plain_ancestors(output){fail Error.Path}
     match (try std.sys.Fs.lstat(output)){.Ok(_)=>fail Error.Path,.Err(e)=>{if e.kind!=.NotFound{fail e}}}
     let .Some(parent)=std.path.parent_view(output) else{fail Error.Path};let pst=std.sys.Fs.lstat(parent)?
     if pst.kind!=.Dir||pst.mode&18!=0{fail Error.Path}

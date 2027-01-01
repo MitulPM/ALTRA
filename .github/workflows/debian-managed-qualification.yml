@@ -1,0 +1,85 @@
+name: Exact disposable Debian apt/dpkg lifecycle
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/debian-managed-qualification.yml
+      - tests/verify_deb_managed.py
+      - scripts/package-deb.py
+      - scripts/build-observed.py
+permissions:
+  contents: read
+jobs:
+  debian-manager:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Observe exact generic build and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x /usr/bin/clang-19 || ! test -x /usr/bin/ld.lld-19; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19 lld-19
+          fi
+          td="$RUNNER_TEMP/altra-debian-managed"
+          mkdir -p "$td/toolchain" "$td/cache" "$td/inputs" "$td/evidence"
+          git rev-parse HEAD > "$td/evidence/commit.txt"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o "$td/toolchain/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $td/toolchain/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/toolchain/blood.tar.gz" -C "$td/toolchain"
+          cc="$(readlink -f /usr/bin/clang-19)"
+          python3 scripts/build-observed.py --source "$GITHUB_WORKSPACE" --blood "$td/toolchain/blood" --toolchain-archive "$td/toolchain/blood.tar.gz" --cc "$cc" --linker "$(dirname "$cc")/ld.lld" --cache "$td/cache" --output-directory "$td/build" --cpu-profile generic --jobs 4
+          binsha="$(sha256sum "$td/build/altra" | cut -d ' ' -f1)"
+          provsha="$(sha256sum "$td/build/BUILD-PROVENANCE.json" | cut -d ' ' -f1)"
+          python3 scripts/package-deb.py --source "$GITHUB_WORKSPACE" --binary "$td/build/altra" --binary-sha256 "$binsha" --build-provenance "$td/build/BUILD-PROVENANCE.json" --provenance-sha256 "$provsha" --build-log "$td/build/build.log" --output-directory "$td/package"
+          install -m 0644 "$td/package/altra-dev_0.0.1~dev.1_amd64.deb" "$td/inputs/altra-dev.deb"
+          cp "$td/package/PACKAGE-RECEIPT.json" "$td/evidence/package-receipt.json"
+          cp "$td/build/BUILD-PROVENANCE.json" "$td/evidence/build-provenance.json"
+          printf '%s\n' "$binsha" > "$td/inputs/binary.sha"
+          sha256sum "$td/inputs/altra-dev.deb" | cut -d ' ' -f1 > "$td/inputs/package.sha"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$td/inputs/tiny.gguf"
+          test "$(stat -c %s "$td/inputs/tiny.gguf")" = 26671328
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $td/inputs/tiny.gguf" | sha256sum -c -
+      - name: Install configure purge only in disposable Debian container
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-debian-managed"
+          image=docker.io/library/python@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
+          docker pull --platform linux/amd64 "$image"
+          test "$(docker image inspect "$image" --format '{{.Id}}')" = sha256:723f5e668f1236dad0dddf33cafd94cf6761ae91d42885cc04213133fb41d6d9
+          before="$(sha256sum /var/lib/dpkg/status)"
+          test ! -e /usr/bin/altra
+          # Root permissions are confined to a disposable writable layer.
+          # No host home, manager database or network, no force.
+          set +e
+          docker run --rm --platform linux/amd64 --network none --cgroupns private \
+            --user 0:0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
+            --security-opt no-new-privileges --memory 1g --memory-swap 1g --pids-limit 64 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=32m \
+            --mount "type=bind,source=$td/inputs,target=/inputs,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly" \
+            --mount "type=bind,source=$td/evidence,target=/evidence" \
+            --env PYTHONDONTWRITEBYTECODE=1 --env ALTRA_DISPOSABLE_DEB_WITNESS=1 \
+            "$image" python3 -u /repo/tests/verify_deb_managed.py --package /inputs/altra-dev.deb --tiny /inputs/tiny.gguf --package-sha "$(cat "$td/inputs/package.sha")" --binary-sha "$(cat "$td/inputs/binary.sha")" --output /evidence/result.json
+          rc=$?
+          set -e
+          test "$before" = "$(sha256sum /var/lib/dpkg/status)" && test ! -e /usr/bin/altra
+          if [ ! -e "$td/evidence/result.json" ]; then
+            printf '{"schema":1,"kind":"actual-disposable-debian-manager","passed":false,"held_before_receipt":true,"docker_exit":%s}\n' "$rc" > "$td/evidence/result.json"
+          fi
+          printf '%s\n' '{"runner_package_database_unchanged":true,"runner_altra_not_installed":true}' > "$td/evidence/runner-isolation.json"
+          test "$rc" = 0
+      - name: Retain actual receipt including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: actual-debian-manager-receipt
+          path: ${{ runner.temp }}/altra-debian-managed/evidence/
+          if-no-files-found: warn
+          retention-days: 7

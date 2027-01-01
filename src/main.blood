@@ -335,6 +335,7 @@ Usage:
   altra inspect-safetensors <model.safetensors>
   altra inspect-hf-import <absolute local bundle directory> <absolute manifest JSON> <expected manifest SHA> <max total bytes>
   altra nf4-project <owner-pinned projection.safetensors> <bundle SHA> <new partial.gguf>
+  altra whisper-mel <pcm16.wav> <wav SHA> <mel80.f32le> <new features.f32le>
   altra vlm-project-sample <publisher header> <config> <connector range> <new sidecar.gguf>
   altra vlm-project <official model.safetensors> <publisher SHA> <config> <new sidecar.gguf>
   altra vlm-connector-run <sidecar.gguf> <sidecar SHA> <hidden-f32le-file> <input SHA> <4|8>
@@ -377,6 +378,7 @@ Usage:
   altra generate --spec-type off|lookup|lookup-suffix|lookup-repeat|lookup-adaptive|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32|f16|bf16 --draft-context <tokens> --draft-threads 1|2 --draft-quant q8-tokenizer-exact|q8-header-exact|q4k-converted-ffn-down --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
   altra tiny-draft-convert <exact Tiny> <target-SHA> <new.draft.gguf>
   altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1|2 f32|f16|bf16 q8-header-exact|q8-tokenizer-exact|q4k-converted-ffn-down <ram-bytes> refuse <IDs...>
+  altra local-worker-pair <absolute exact Tiny model> <model SHA> <build SHA> <total-ms> <RAM-cap-bytes> <steps> <first count> <first IDs...> <second count> <second IDs...>
   altra t5-raw <official T5-small safetensors> <SHA> <generate|score> <source-count> <prediction-count|decoder-count> <source IDs...> [decoder IDs...]
   altra llama-model-probe <model.gguf> <context>
   altra llama-run-ids <model.gguf> <context> <steps> <mode> <IDs...>
@@ -1516,9 +1518,11 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="tiny-draft-verify"{return altra.separate_draft.run(args[1..args.len()])?}
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
+        if args[0]=="local-worker-pair"{return altra.local_worker_pair.run(args[1..args.len()])?}
         if args[0]=="t5-raw"{return altra.t5_small.run(args[1..args.len()])}
         if args[0]=="llama-model-probe" && args.len()==3{return altra.llama_dense_cli.probe(args[1],std.num.parse_u64(args[2])??0)?}
         if args[0]=="nf4-project"{return altra.hf_import.nf4_project(args[1..args.len()])?}
+        if args[0]=="whisper-mel"{return altra.hf_import.whisper_mel(args[1..args.len()])?}
         if args[0]=="vlm-project-sample"{return altra.hf_import.vlm_project_sample(args[1..args.len()])?}
         if args[0]=="vlm-project"{return altra.hf_import.vlm_project(args[1..args.len()])?}
         if args[0]=="vlm-connector-run"{return altra.hf_import.vlm_connector_run(args[1..args.len()])?}

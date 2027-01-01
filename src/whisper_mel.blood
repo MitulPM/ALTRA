@@ -1,0 +1,125 @@
+// C20-R3. Canonical RIFF PCM16 only. All arithmetic below is bounded by
+// 240000 source frames and 80000 resampled frames.
+namespace altra.hf_import
+priv const MEL80_SHA:str="4f2701b1d287d74a0dc9871026e9519d98cb76426615f2539b0d151a0ae4ec2e"
+
+priv fn wav16(b:[u8],i:u64)->u64{b[i].to_u64()+256*b[i+1].to_u64()}
+priv fn pcm(b:[u8],i:u64)->f64{
+    let n=wav16(b,i)
+    if n>=32768{n.to_f64()/32768.0-2.0}else{n.to_f64()/32768.0}
+}
+priv fn samples(b:[u8])->Option<Vec<f64>>{
+    if b.len()<=44||gptq_u32(b,0)!=0x46464952||gptq_u32(b,4).to_u64()!=b.len()-8||
+       gptq_u32(b,8)!=0x45564157||gptq_u32(b,12)!=0x20746d66||gptq_u32(b,16)!=16||
+       wav16(b,20)!=1||wav16(b,34)!=16||gptq_u32(b,36)!=0x61746164||
+       gptq_u32(b,40).to_u64()!=b.len()-44{return .None}
+    let rate=gptq_u32(b,24).to_u64()
+    let stride=2*wav16(b,22)
+    if (rate!=8000&&rate!=16000&&rate!=24000&&rate!=32000&&rate!=48000)||
+       (stride!=2&&stride!=4)||wav16(b,32)!=stride||gptq_u32(b,28).to_u64()!=rate*stride||
+       (b.len()-44)%stride!=0{return .None}
+    let count=(b.len()-44)/stride
+    if count>5*rate{return .None}
+    let mono=Vec.filled<f64>(count,0.0)
+    for i in 0..count{
+        let p=44+i*stride
+        mono[i]=if stride==2{pcm(b,p)}else{(pcm(b,p)+pcm(b,p+2))*0.5}
+    }
+    if rate==16000{return .Some(mono)}
+    // Radius 32 input samples, Hann window, normalized truncated support.
+    // Cutoff is relative to the source Nyquist frequency.
+    let cutoff=0.95*if rate>16000{16000.0/rate.to_f64()}else{1.0}
+    let x=Vec.filled<f64>((count*16000+rate-1)/rate,0.0)
+    for i in 0..x.len(){
+        let center=i*rate/16000
+        let frac=(i*rate%16000).to_f64()/16000.0
+        let first=if center>31{center-31}else{0}
+        let end=if center+33<count{center+33}else{count}
+        let sum:f64=0.0;let norm:f64=0.0
+        for j in first..end{
+            let d=j.to_f64()-center.to_f64()-frac
+            if std.f64.abs(d)<32.0{
+                let z=3.141592653589793*cutoff*d
+                let (sn,_)=std.f64.sin_cos(z)
+                let (_,cs)=std.f64.sin_cos(3.141592653589793*d/32.0)
+                let w=cutoff*if std.f64.abs(z)<0.000000000001{1.0}else{sn/z}*(0.5+0.5*cs)
+                sum+=mono[j]*w;norm+=w
+            }
+        }
+        x[i]=sum/norm
+    }
+    .Some(x)
+}
+
+priv fn spectrum(x:[f64],filters:[u8])->Vec<u8>{
+    let c=Vec.filled<f64>(400,0.0)
+    let s=Vec.filled<f64>(400,0.0)
+    for i in 0..400{
+        let (sn,cs)=std.f64.sin_cos(6.283185307179586*i.to_f64()/400.0)
+        c[i]=cs;s[i]=-sn
+    }
+    let frame=Vec.filled<f64>(400,0.0)
+    let re=Vec.filled<f64>(400,0.0)
+    let im=Vec.filled<f64>(400,0.0)
+    let power=Vec.filled<f64>(201,0.0)
+    let logs=Vec.filled<f64>(240000,-10.0)
+    let peak:f64=-10.0
+    // Centered STFT. All windows beyond the signal are exactly silent.
+    for t in 0..(x.len()+359)/160{
+        for n in 0..400{
+            let p=t*160+n
+            let j=if p<200{200-p}else{p-200}
+            frame[n]=if j<x.len(){x[j]*(0.5-0.5*c[n])}else{0.0}
+        }
+        // Factor 400 = 20 x 20. First transform every twentieth sample.
+        for k in 0..20{for r in 0..20{
+            let a:f64=0.0;let b:f64=0.0
+            for j in 0..20{
+                let q=20*(j*k%20)
+                let v=frame[20*j+r]
+                a+=v*c[q];b+=v*s[q]
+            }
+            re[k*20+r]=a;im[k*20+r]=b
+        }}
+        for k in 0..201{
+            let a:f64=0.0;let b:f64=0.0
+            for r in 0..20{
+                let q=k*r%400;let j=k%20*20+r
+                a+=re[j]*c[q]-im[j]*s[q]
+                b+=im[j]*c[q]+re[j]*s[q]
+            }
+            power[k]=a*a+b*b
+        }
+        for m in 0..80{
+            let e:f64=0.0
+            for k in 0..201{
+                e+=power[k]*std.f32.from_bits(gptq_u32(filters,4*(201*m+k))).to_f64()
+            }
+            let v=if e>0.0000000001{std.f64.ln(e)/2.302585092994046}else{-10.0}
+            logs[m*3000+t]=v
+            if v>peak{peak=v}
+        }
+    }
+    let out=std.bytes.Bytes.with_capacity(960000)
+    for i in 0..logs.len(){
+        let v=if logs[i]<peak-8.0{peak-8.0}else{logs[i]}
+        out.push_u32_le(std.f32.to_bits(((v+4.0)*0.25).to_f32()))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn whisper_mel(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+    if args.len()!=4||!args[3].ends_with(".f32le"){return 2}
+    let .Ok(w)=try std.sys.Fs.lstat(args[0]) else{return 2}
+    let .Ok(f)=try std.sys.Fs.lstat(args[2]) else{return 2}
+    if f.len!=64320{return 2}
+    let .Some(raw)=raw_verified(args[0],w,args[1],960044) else{return 2}
+    let .Some(x)=samples(raw) else{return 2}
+    let .Some(filters)=raw_verified(args[2],f,MEL80_SHA,64320) else{return 2}
+    let bytes=spectrum(x,filters)
+    if !same_path(args[0],w)||!same_path(args[2],f){return 2}
+    let result:Option<str>=try publish_verified(args[3],bytes)
+    let .Some(sha)=result else{return 2}
+    let input=args[1];let n=x.len()
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"whisper-log-mel-only\",\"shape\":[80,3000],\"dtype\":\"f32le\",\"samples_16khz\":$n,\"input_sha256\":\"$input\",\"filters_sha256\":\"$MEL80_SHA\",\"output_sha256\":\"$sha\"}\n")?;0
+}

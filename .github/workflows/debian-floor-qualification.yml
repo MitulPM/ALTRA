@@ -1,0 +1,107 @@
+name: Native Debian exact userspace floor
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/debian-floor-qualification.yml
+      - tests/verify_debian_floor.py
+      - tests/debian_floor_container.sh
+      - scripts/package-deb.py
+permissions:
+  contents: read
+jobs:
+  userspace-floor:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+            target: linux-x64
+            compiler_url: https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+            compiler_sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+            positive_image: docker.io/library/debian@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
+            positive_config: sha256:362aa3ebc3336239c844bb33a137240ce164844f65d8eb37d07be8a4e5618482
+            negative_image: docker.io/library/debian@sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba
+            negative_config: sha256:d38033c65c2a9d9b288116787724b5bae6667f79d6e2592154042ba312759ff8
+          - arch: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+            target: linux-arm64
+            compiler_url: https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-arm64.tar.gz
+            compiler_sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+            positive_image: docker.io/library/debian@sha256:898b9f95fe67a02cfcc6bf94ad4876c4294e434edc9052e858cb430c2af40ec5
+            positive_config: sha256:dddf275c0c9e54ac4fed46f29c4432ad8278205a2a4f68c7cf7f918a6ea6a85d
+            negative_image: docker.io/library/debian@sha256:29e60bc6b8355ce47307cecadb843f25c9a1ee332ed8458039cc435262677bdc
+            negative_config: sha256:8b75590e0380c62845853d72b8564575aac352f07a9060add6309276c993dddc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+      BLOOD_CPU: generic
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      TARGET: ${{ matrix.target }}
+      COMPILER_URL: ${{ matrix.compiler_url }}
+      COMPILER_SHA: ${{ matrix.compiler_sha }}
+      POSITIVE_IMAGE: ${{ matrix.positive_image }}
+      POSITIVE_CONFIG: ${{ matrix.positive_config }}
+      NEGATIVE_IMAGE: ${{ matrix.negative_image }}
+      NEGATIVE_CONFIG: ${{ matrix.negative_config }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exact official generic compiler and model
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$MACHINE"
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          td="$RUNNER_TEMP/altra-debian-floor"
+          mkdir -p "$td/toolchain" "$td/inputs" "$td/evidence/positive" "$td/evidence/negative"
+          git rev-parse HEAD > "$td/evidence/commit.txt"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 "$COMPILER_URL" -o "$td/blood.tar.gz"
+          echo "$COMPILER_SHA  $td/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
+          "$td/toolchain/blood" build --target "$TARGET" -o "$td/inputs/altra"
+          chmod 755 "$td/inputs/altra"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$td/inputs/tiny.gguf"
+          test "$(stat -c %s "$td/inputs/tiny.gguf")" = 26671328
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $td/inputs/tiny.gguf" | sha256sum -c -
+          chmod 644 "$td/inputs/tiny.gguf"
+      - name: Actual positive floor and negative loader witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-debian-floor"
+          binsha="$(sha256sum "$td/inputs/altra" | cut -d ' ' -f1)"
+          for role in positive negative; do
+            if test "$role" = positive; then image="$POSITIVE_IMAGE"; config="$POSITIVE_CONFIG"; else image="$NEGATIVE_IMAGE"; config="$NEGATIVE_CONFIG"; fi
+            docker pull --platform "linux/$ARCH" "$image"
+            test "$(docker image inspect "$image" --format '{{.Id}}')" = "$config"
+            test "$(docker image inspect "$image" --format '{{.Architecture}}')" = "$ARCH"
+            printf '%s\n%s\n' "$image" "$config" > "$td/evidence/$role/image.txt"
+            docker run --rm --platform "linux/$ARCH" --network none --cgroupns private \
+              --user "$(id -u):$(id -g)" --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --memory 1g --memory-swap 1g --pids-limit 64 --tmpfs /tmp:rw,nosuid,nodev,size=32m \
+              --mount "type=bind,source=$td/inputs,target=/inputs,readonly" \
+              --mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly" \
+              --mount "type=bind,source=$td/evidence/$role,target=/evidence" \
+              --env ALTRA_DISPOSABLE_FLOOR_WITNESS=1 "$image" /bin/sh /repo/tests/debian_floor_container.sh "$role" "$binsha"
+          done
+          python3 tests/verify_debian_floor.py --binary "$td/inputs/altra" --model "$td/inputs/tiny.gguf" --positive "$td/evidence/positive" --negative "$td/evidence/negative" --arch "$ARCH" --output "$td/evidence/result.json"
+      - name: Retain positive and negative evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: debian-userspace-floor-${{ matrix.arch }}
+          path: ${{ runner.temp }}/altra-debian-floor/evidence/
+          if-no-files-found: warn
+          retention-days: 7

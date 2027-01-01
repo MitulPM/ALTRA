@@ -110,3 +110,7 @@ status remained not-installed. Do not mistake that for package-manager
 installation acceptance. Full administrative apt/dpkg installation,
 configuration/removal, ARM64 Debian packaging, other package managers,
 OCI/service delivery, older OS/ISA and optional drivers remain unqualified.
+
+## Disposable apt/dpkg qualification lane
+
+The hosted `debian-managed-qualification.yml` prepares an independently observed generic native candidate and exact development .deb. It pins the reviewed Docker Official Python/Debian image manifest and config, checks the runner's package database before and after, then uses only a disposable network-none root container with a minimal capability grant, no host package database/home mounts, and read-only source/inputs. The exact local package's control and full payload hashes are rechecked, apt's no-download install plan must contain only ALTRA, genuine apt install must reach dpkg status install ok installed, and the installed native binary runs as UID65534 with exact Tiny IDs and doctor identity. Actual apt purge must remove all payload and restore the complete installed package inventory while the separate model and cache are unchanged. Local actual host guard refuses before package or model access. Full manager hosted acceptance is pending; no owner install, package signature, production publication or oldest-OS claim.

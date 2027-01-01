@@ -31,7 +31,7 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):dep.reviewed_git_sources(root)
     def test_reviewed_arch_oci_pin(self):
         images=dep.reviewed_oci_images(ROOT)
-        self.assertEqual(len(images),7)
+        self.assertEqual(len(images),12)
         for src in images:
             self.assertTrue(src["image"].endswith(src["manifest_sha256"]))
             self.assertIsNone(src["archive_sha256"])
@@ -47,6 +47,17 @@ class InventoryTests(unittest.TestCase):
                 p.write_text(old.replace(src["manifest_sha256"],"0"*64))
                 with self.assertRaises(ValueError):dep.reviewed_oci_images(root)
                 p.write_text(old)
+    def test_reviewed_debian_floor_matrix(self):
+        images=dep.reviewed_debian_floor_oci(ROOT);self.assertEqual(len(images),4)
+        with tempfile.TemporaryDirectory() as td:
+            root=pathlib.Path(td)
+            for name in (images[0]["script"],images[0]["workflows"][0]):
+                dst=root/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
+            f=root/images[0]["workflows"][0];original=f.read_text()
+            for old,new in [("linux-x64","linux-arm64"),("ubuntu-24.04-arm","ubuntu-24.04"),("generic","native"),("matrix.compiler_sha","matrix.compiler_url"),("--network none","--network host"),("--read-only --cap-drop ALL","--cap-add ALL"),("362aa3ebc3336239c844bb33a137240ce164844f65d8eb37d07be8a4e5618482","0"*64)]:
+                altered=original.replace(old,new,1);self.assertNotEqual(altered,original);f.write_text(altered)
+                with self.assertRaises(ValueError):dep.reviewed_debian_floor_oci(root)
+            f.write_text(original);self.assertEqual(dep.reviewed_debian_floor_oci(root),images)
     def test_reviewed_fedora_direct_tool_pin(self):
         src=dep.reviewed_fedora_oci(ROOT)
         with tempfile.TemporaryDirectory() as td:

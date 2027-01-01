@@ -13,6 +13,9 @@ LICENSES = ("LICENSE", "NOTICE", "sdk/python/LICENSE",
             "docs/licenses/BLOOD-UNICODE-LICENSE.txt", "docs/licenses/llama.cpp-MIT.txt")
 # Exact approved artifact digests; only qualification fixtures, never redistributed.
 ARTIFACTS = {
+    "https://raw.githubusercontent.com/openai/whisper/31243bad24cc746f07d4c8bfdd2d974872cb1803/whisper/assets/mel_filters.npz": ("7450ae70723a5ef9d341e3cee628c7cb0177f36ce42c44b7ed2bf3325f0f6d4c","MIT OpenAI Whisper; exact official filter table only","native audio frontend qualification only, no model weights"),
+    "https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af/config.json": ("ffdccec4f3211f4c63310f2b7098f309fe70f3952cedc5e4d11e43f5b2379b98","Apache-2.0 official publisher","qualification metadata only"),
+    "https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af/preprocessor_config.json": ("9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666","Apache-2.0 official publisher","qualification metadata only"),
     "https://huggingface.co/google-t5/t5-small/resolve/df1b051c49625cf57a3d0d8d3863ed4d13564fe4/model.safetensors": ("bd944e5f1b3ad9b70dd9d00010a517059e19265671076b8b0a4a58d9491842bc","Apache-2.0 publisher model card; no bundled weights","exact T5-small F32 bounded raw encoder-decoder qualification"),
     "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/model.safetensors": ("74dea5904032e5ae99a2e0eef5179e6ac0f1dedc3ab0c7c2a5d4d387c843203e","Apache-2.0 publisher model card; no bundled weights","optional exact publisher BF16 auxiliary connector qualification, not VLM inference"),
     "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/config.json": ("b70fb4bfde88df9eeebc9d8ff523733b8bf70d6c9b06c610325960e06ae9db52","Apache-2.0 publisher model card","qualification metadata only"),
@@ -207,6 +210,28 @@ FULL_MLOCK_OCI = {**OPENCODE_OCI,
     "scope":"optional hosted disposable nonroot full Tiny model mlock qualification only; no bundled runtime or host resource mutation",
     "script":"tests/verify_full_model_mlock.py","workflows":[".github/workflows/full-model-mlock-qualification.yml"],"pin_location":"workflow",
 }
+DEBIAN_MANAGER_OCI = {**OPENCODE_OCI,
+    "scope":"optional hosted disposable network-none Debian apt/dpkg candidate lifecycle; root confined to private container layer, unprivileged native inference, no owner installation or bundled runtime",
+    "script":"tests/verify_deb_managed.py","workflows":[".github/workflows/debian-managed-qualification.yml"],"pin_location":"workflow",
+}
+# Exact Docker Official Debian platform manifests, observed from registry bytes.
+DEBIAN_FLOOR_MATRIX = {
+    "amd64": {"machine":"x86_64","runner":"ubuntu-24.04","target":"linux-x64",
+        "compiler_url":"https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz",
+        "compiler_sha":"6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b",
+        "positive_image":"docker.io/library/debian@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b",
+        "positive_config":"sha256:362aa3ebc3336239c844bb33a137240ce164844f65d8eb37d07be8a4e5618482",
+        "negative_image":"docker.io/library/debian@sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba",
+        "negative_config":"sha256:d38033c65c2a9d9b288116787724b5bae6667f79d6e2592154042ba312759ff8"},
+    "arm64": {"machine":"aarch64","runner":"ubuntu-24.04-arm","target":"linux-arm64",
+        "compiler_url":"https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-arm64.tar.gz",
+        "compiler_sha":"657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce",
+        "positive_image":"docker.io/library/debian@sha256:898b9f95fe67a02cfcc6bf94ad4876c4294e434edc9052e858cb430c2af40ec5",
+        "positive_config":"sha256:dddf275c0c9e54ac4fed46f29c4432ad8278205a2a4f68c7cf7f918a6ea6a85d",
+        "negative_image":"docker.io/library/debian@sha256:29e60bc6b8355ce47307cecadb843f25c9a1ee332ed8458039cc435262677bdc",
+        "negative_config":"sha256:8b75590e0380c62845853d72b8564575aac352f07a9060add6309276c993dddc"},
+}
+DEBIAN_FLOOR_INDEX={"positive":"8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c","negative":"e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd"}
 AIDER_RELEASE = {"requirement":"aider-chat==0.86.2","sha256":"64f6a0c66c9f4633ad9f479bca3e64ebcba02b9da03c6b604b74a44736b2416e","license":"Apache-2.0 upstream release classifier; bundled/transitive wheel notices not independently qualified","scope":"optional hosted actual Aider named-host witness only; no runtime dependency or redistribution","official_wheel_url":"https://files.pythonhosted.org/packages/75/f7/e20749d9a510673e7adf910b005e3efe4ceaf9c194f1dd40d6931a3f34b9/aider_chat-0.86.2-py3-none-any.whl"}
 AIDER_METADATA = {"file":"docs/aider-official-metadata.json","sha256":"b5af877917d9b97c16af26552521b0a0f1642ca3e6c386f8616d3df1ac63f3ef","metadata_url":"https://pypi.org/pypi/aider-chat/0.86.2/json","requires_dist_entries":301,"scope":"exact publisher release requirement metadata; platform-applicable wheels resolved from official PyPI exact declared versions and digest-verified during hosted witness; full selected wheel lock and pip check receipt are per-run evidence, not pre-reviewed wheel hashes, complete advisory coverage, license SBOM or runtime dependency","transitive_wheel_hashes_pre_reviewed":False,"advisory_coverage_guaranteed":False}
 def reviewed_aider_release(root):
@@ -246,6 +271,42 @@ def reviewed_mlock_oci(root):
     for fragment in ("docker run --rm --platform linux/amd64 --network none --cgroupns private","--ulimit memlock=67108864:67108864","--read-only --cap-drop ALL","--security-opt no-new-privileges","python3 -u /repo/tests/verify_full_model_mlock.py --binary /inputs/altra --tiny /inputs/tiny.gguf --output /evidence/result.json"):
         if fragment not in flow:raise ValueError("Review changed mlock OCI qualification invocation")
     return x.copy()
+def reviewed_debian_manager_oci(root):
+    x=DEBIAN_MANAGER_OCI;flow=(root/x["workflows"][0]).read_text()
+    if not re.search(r"(?m)^\s*image="+re.escape(x["image"])+r"\s*$",flow) or ('test "$(docker image inspect "$image" --format \'{{.Id}}\')" = sha256:'+x["config_sha256"]) not in flow:raise ValueError("Review changed Debian manager OCI pin")
+    if not (root/x["script"]).is_file():raise ValueError("Missing Debian manager witness")
+    for fragment in ("docker run --rm --platform linux/amd64 --network none --cgroupns private","--user 0:0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID","--security-opt no-new-privileges",'--mount "type=bind,source=$td/inputs,target=/inputs,readonly"','--mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly"',"python3 -u /repo/tests/verify_deb_managed.py --package /inputs/altra-dev.deb"):
+        if fragment not in flow:raise ValueError("Review changed Debian manager qualification invocation")
+    return x.copy()
+def reviewed_debian_floor_oci(root):
+    workflow=".github/workflows/debian-floor-qualification.yml";script="tests/verify_debian_floor.py"
+    flow=(root/workflow).read_text()
+    if not (root/script).is_file():raise ValueError("Missing Debian floor verifier")
+    found={}
+    for arch,body in re.findall(r"(?m)^          - arch: (\S+)\n((?:            [^\n]+\n)+)",flow):
+        if arch in found:raise ValueError("Duplicate Debian floor matrix arch")
+        fields=re.findall(r"(?m)^            (\w+): (\S+)\s*$",body)
+        if len(fields)!=len(dict(fields)):raise ValueError("Duplicate Debian floor matrix field")
+        found[arch]=dict(fields)
+    if found!=DEBIAN_FLOOR_MATRIX:raise ValueError("Review changed exact Debian floor matrix")
+    bindings={"ARCH":"arch","MACHINE":"machine","TARGET":"target","COMPILER_URL":"compiler_url","COMPILER_SHA":"compiler_sha","POSITIVE_IMAGE":"positive_image","POSITIVE_CONFIG":"positive_config","NEGATIVE_IMAGE":"negative_image","NEGATIVE_CONFIG":"negative_config"}
+    for env,key in bindings.items():
+        if flow.count("      "+env+": ${{ matrix."+key+" }}")!=1:raise ValueError("Review changed Debian floor matrix binding")
+    for fragment in ('runs-on: ${{ matrix.runner }}', 'BLOOD_CPU: generic', '--proto \'=https\' --tlsv1.2 --retry 3 "$COMPILER_URL"', 'echo "$COMPILER_SHA  $td/blood.tar.gz" | sha256sum -c -', 'docker pull --platform "linux/$ARCH" "$image"', 'test "$(docker image inspect "$image" --format \'{{.Id}}\')" = "$config"', '--network none --cgroupns private', '--read-only --cap-drop ALL --security-opt no-new-privileges', '--mount "type=bind,source=$td/inputs,target=/inputs,readonly"', '--mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly"', '/bin/sh /repo/tests/debian_floor_container.sh "$role" "$binsha"', 'python3 tests/verify_debian_floor.py --binary'):
+        if fragment not in flow:raise ValueError("Review changed Debian floor qualification invocation")
+    # Container script is separately reviewed as part of the witness.
+    # Same workflow for all four exact platform OCI objects.
+    return [{"name":"Docker Official Debian "+("12 bookworm-slim" if role=="positive" else "11 bullseye-slim")+" (linux/"+arch+")",
+        "image":row[role+"_image"],"manifest_sha256":row[role+"_image"].split("sha256:")[1],
+        "config_sha256":row[role+"_config"].split("sha256:")[1],"index_sha256":DEBIAN_FLOOR_INDEX[role],
+        "platform":"linux/"+arch,"version_label":"12 bookworm-slim" if role=="positive" else "11 bullseye-slim",
+        "license":"Debian base image packages have individual licenses; no redistribution or bundled image",
+        "identity_source":"https://registry-1.docker.io/v2/library/debian/manifests/"+("bookworm-slim" if role=="positive" else "bullseye-slim"),
+        "upstream":"https://github.com/debuerreotype/docker-debian-artifacts",
+        "scope":"optional disposable nonroot network-none exact Debian userspace loader qualification only; no bundled runtime, kernel floor or physical GPU claim",
+        "archive_sha256":None,"advisory_coordinate":None,"advisory_coverage_guaranteed":False,
+        "script":script,"workflows":[workflow],"pin_location":"workflow"} for arch,row in DEBIAN_FLOOR_MATRIX.items() for role in ("positive","negative")]
+
 def reviewed_oci_images(root):
     path=root/ARCH_OCI["script"]
     source=ast.parse(path.read_text(encoding="utf-8"),filename=str(path))
@@ -292,7 +353,7 @@ def reviewed_oci_images(root):
     for workflow in CODEX_OCI["workflows"]:
         if not re.search(r"(?m)^\s*python3\s+tests/verify_codex_docker\.py\s+--inputs\s",(root/workflow).read_text()):
             raise ValueError("Review changed hosted Codex Docker qualification invocation")
-    return [ARCH_OCI.copy(),OPENCODE_OCI.copy(),reviewed_fedora_oci(root),CODEX_OCI.copy(),reviewed_nix_oci(root),reviewed_aider_oci(root),reviewed_mlock_oci(root)]
+    return [ARCH_OCI.copy(),OPENCODE_OCI.copy(),reviewed_fedora_oci(root),CODEX_OCI.copy(),reviewed_nix_oci(root),reviewed_aider_oci(root),reviewed_mlock_oci(root),reviewed_debian_manager_oci(root),*reviewed_debian_floor_oci(root)]
 
 # Optional exact official CPU NF4 oracle wheel pins. The +cpu wheel is
 # not an exact PyPI ecosystem coordinate; keep it separate from queried pins.
