@@ -152,7 +152,8 @@ Usage:
   altra sandbox-probe <absolute disposable readable file>
   altra cpu-topology
   altra process-isa-check <baseline|sse4|avx|avx2|v3>
-  altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19|sched-batch|sched-idle|win-below-normal|win-lowest> <backend:cpu> <device:cpu> <generate raw-ID options...>
+  altra arm-process-isa-check <neon|dotprod|i8mm|sve|sve2|bf16>
+  altra cpu-policy-run <affinity-list|inherit> <prefill-threads> <numa:inherit> <priority:inherit|nice+1..nice+19|sched-batch|sched-idle|win-below-normal|win-lowest|win-ecoqos> <backend:cpu> <device:cpu> <generate raw-ID options...>
   altra host-memory-probe
   altra windows-job-probe  # explicit current immediate read-only job controls
   altra host-session-proof
@@ -292,6 +293,7 @@ Usage:
   altra tiny-graph-profile <exact Tiny model> <SHA> <steps 1..4> <event-cap 1..512> <scalar|fast> <IDs 1..8>
   altra debug-profile <exact Tiny model> <SHA> <steps 1..8> <scalar|fast> <IDs 1..32>
   altra power-profile
+  altra windows-power-observe
   altra calibrate
   altra tiny-packed-head-run <Tiny.gguf> <trusted SHA> <aos-v1|soa-v1> <RAM-cap-bytes> <steps> --ids <raw IDs>
   altra tiny-calibrated-run <model> <trusted SHA> <steps> <profile-count> <receipt path> <receipt SHA> [...] --ids <raw IDs>
@@ -1143,6 +1145,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="sandbox-generate"&&args.len()>1{provide {altra.process_sandbox.Filter}{return altra.process_sandbox.generate(args[1..args.len()])?}}
         if args[0]=="sandbox-probe"&&args.len()==2{provide {altra.process_sandbox.Filter,std.os.Libc}{return altra.process_sandbox.probe(args[1])?}}
         if args[0]=="process-isa-check"&&args.len()==2{provide {altra.process_isa.IsaIo}{return altra.process_isa.run(args[1])?}}
+        if args[0]=="arm-process-isa-check"&&args.len()==2{provide {altra.arm_process_isa.ArmIsaIo}{return altra.arm_process_isa.run(args[1])?}}
         if args[0]=="cpu-topology"&&args.len()==1{return altra.cpu_topology.run_observe()?}
         if args[0]=="cpu-policy-run"&&args.len()>=8{provide {altra.cpu_priority.PriorityIo}{return altra.cpu_topology.run_policy(args[1..args.len()])?}}
         if args[0]=="host-memory-probe" && args.len()==1{return altra.host.memory_probe()?}
@@ -1409,6 +1412,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
             if args[4]!="scalar" && args[4]!="fast" {return 2}
             return altra.batch_cli.run(args[1],std.num.parse_u64(args[2]) ?? 0,std.num.parse_u64(args[3]) ?? 0,args[5..args.len()],args[4]=="fast")?
         }
+        if args[0]=="windows-power-observe"&&args.len()==1{provide {altra.cpu_priority.PriorityIo}{return altra.cpu_priority.power_observe()?}}
         if args[0]=="power-profile" && args.len()==1 {std.sys.Stdio.write_out(altra.power.format_sample(altra.power.sample()))?; return 0}
         if args[0]=="tune-memory-cache-select"||args[0]=="tune-memory-cache-requalify"{return altra.tune.memory_cache_run(args[0],args[1..args.len()])?}
         if args[0]=="pressure-run"{return altra.tune.pressure_run(args[1..args.len()])?}

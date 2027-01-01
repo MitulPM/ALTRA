@@ -1,0 +1,108 @@
+namespace altra.cpu_priority
+
+// Current-process EcoQoS only. Microsoft documents that
+// GetThreadInformation cannot query ThreadPowerThrottling, so we do NOT
+// attempt an unobservable thread mutation. ProcessPowerThrottling is
+// supported by documented Get/SetProcessInformation on current Windows.
+// No timer-resolution bit, process class, registry, system power plan,
+// other process or privileged configuration write is permitted.
+// https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessinformation
+// https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessinformation
+// https://learn.microsoft.com/windows/ai/new-windows-ml/efficiency-tips
+priv fn power_policy_known(words:[u32])->bool{
+    // Only the execution-speed bit is admitted. Refuse unfamiliar versions,
+    // timer-resolution policy and uncontrolled/ambiguous reported state.
+    words.len()==3&&words[0]==1&&words[1]<=1&&words[2]<=words[1]
+}
+priv fn win_power_read()->Option<[u32;3]> needs {PriorityIo}{
+    if std.os.target() is .Windows{
+        if std.os.host_cpu()!=.X86_64{return .None}
+        let .Some(h)=PriorityIo.win_process() else{return .None}
+        let words:[u32;3]=[1,0,0]
+        if PriorityIo.win_power_get(h,4,mut words,12)==0||!power_policy_known(words){return .None}
+        .Some(words)
+    }else{.None}
+}
+priv fn win_power_restore(h:WinPriorityHandle,prior:[u32;3])->bool needs {PriorityIo}{
+    if std.os.target() is .Windows{
+        if !power_policy_known(prior){return false}
+        PriorityIo.win_power_set(h,4,prior,12)!=0&&win_power_read()==.Some(prior)
+    }else{false}
+}
+priv fn power_json(words:[u32;3])->str{
+    "{\"version\":${words[0]},\"control_mask\":${words[1]},\"state_mask\":${words[2]}}"
+}
+pub fn power_observe()->u8 needs {PriorityIo,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(words)=win_power_read() else{return 2}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"windows-current-process-power-throttling\",\"policy\":${power_json(words)},\"read_only\":true,\"energy_uj\":null,\"host_settings_changed\":false}\n")?
+    0
+}
+priv fn run_windows_ecoqos(c:altra.unified.Config)->u8
+ needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo,PriorityIo}
+ fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error}{
+    if std.os.target() is .Windows{
+        if std.os.host_cpu()!=.X86_64||!desktop_shape(c){return 2}
+        let .Some(before)=win_power_read() else{return 2}
+        let .Some(process)=PriorityIo.win_process() else{return 2}
+        let cls=PriorityIo.win_class(process)
+        if cls!=0x20&&cls!=0x4000&&cls!=0x40{return 2}
+        if !desktop_identity(c)||win_power_read()!=.Some(before){return 2}
+        // Reuse the exact ordinary Tiny scalar admission, mapping, validator,
+        // state geometry and native greedy stepping. Hold all token output
+        // until the policy has been restored and verified.
+        let .Some(fit)=altra.unified.fit(.Tiny,26671328,c.context) else{return 2}
+        if (altra.host.discover().available_ram_upper_bound_bytes??0)<fit.total_bytes{return 2}
+        let .Some(map):Option<altra.session.MappedModel>=try altra.session.open(c.model,64*1024*1024,fit.state_bytes+fit.workspace_bytes) else{return 2}
+        defer{let _:Option<()>=try altra.session.close(move map)}
+        let .Some(actual)=altra.session.digest(map) else{return 2}
+        if std.enc.hex_32(actual)!=altra.openai_subset.official_sha()||!altra.session.unchanged(map){return 2}
+        let data=altra.session.view_of(map)
+        let .Ok(header)=altra.gguf.inspect(data) else{return 2}
+        if (try altra.reference.validate_model(data,header)).is_err(){return 2}
+        let watch=std.sys.Signals.open([.Int,.Term])?
+        defer{let _=try std.sys.Signals.close(move watch)}
+        let start=std.sys.Clock.now()
+        if (altra.cancel.inspect(watch,start,0)?).is_some()||win_power_read()!=.Some(before)||PriorityIo.win_class(process)!=cls{return 2}
+        let wanted:[u32;3]=[1,1,1]
+        let changed=false
+        // Cleanup even after a failed readback, cancellation, decode error or
+        // signal. Do not claim success or emit buffered output from these paths.
+        defer{if changed{
+            let ok=win_power_restore(process,before)
+            std.sys.Stdio.eprintln("ALTRA cpu-ecoqos-aborted {\"restore_readback_verified\":$ok,\"output_published\":false}")
+        }}
+        if before!=wanted{
+            if PriorityIo.win_power_set(process,4,wanted,12)==0{return 2}
+            changed=true
+        }
+        if win_power_read()!=.Some(wanted)||PriorityIo.win_class(process)!=cls{return 2}
+        std.sys.Stdio.eprintln("ALTRA cpu-ecoqos-applied {\"schema\":1,\"scope\":\"calling-process-windows-x64-tiny-scalar\",\"before\":${power_json(before)},\"applied\":${power_json(wanted)},\"explicit_transition\":${before!=wanted},\"os_readback_verified\":true,\"process_priority_class\":$cls,\"other_processes_targeted\":false,\"timer_resolution_changed\":false,\"host_settings_changed\":false,\"energy_uj\":null,\"fallback\":false}")
+        let state=altra.reference.state_new()
+        let logits=Vec.new<f32>()
+        for id in c.ids{
+            if (altra.cancel.inspect(watch,start,0)?).is_some(){return 2}
+            logits=altra.reference.step_mode(data,header,mut state,id,.F32Scalar)?
+        }
+        let ids=Vec.with_capacity<u64>(c.steps)
+        for i in 0..c.steps{
+            if (altra.cancel.inspect(watch,start,0)?).is_some()||!altra.session.unchanged(map){return 2}
+            let id=altra.reference.greedy(logits)?;ids.push(id)
+            if id==2||i+1==c.steps{break}
+            logits=altra.reference.step_mode(data,header,mut state,id,.F32Scalar)?
+        }
+        if (altra.cancel.inspect(watch,start,0)?).is_some()||win_power_read()!=.Some(wanted)||PriorityIo.win_class(process)!=cls||!altra.session.unchanged(map){return 2}
+        if changed&&!win_power_restore(process,before){return 2}
+        changed=false
+        if win_power_read()!=.Some(before)||PriorityIo.win_class(process)!=cls{return 2}
+        std.sys.Stdio.eprintln("ALTRA cpu-ecoqos-restored {\"schema\":1,\"before\":${power_json(before)},\"restored\":${power_json(before)},\"same_process_policy_readback\":true,\"process_priority_class\":$cls,\"explicit_restore\":${before!=wanted},\"output_published\":false}")
+        // A final actual retained-model digest after restoration, not a
+        // test-only pause. No publication on identity or cancellation error.
+        if altra.session.digest(map)!=.Some(actual)||!altra.session.unchanged(map)||win_power_read()!=.Some(before)||PriorityIo.win_class(process)!=cls||(altra.cancel.inspect(watch,start,0)?).is_some(){return 2}
+        for id in ids{std.sys.Stdio.write_out("$id\n")?}
+        0
+    }else{2}
+}
+test "process power policy binds documented execution speed mask only"{
+    assert power_policy_known([1u32,0,0])&&power_policy_known([1u32,1,0])&&power_policy_known([1u32,1,1])
+    assert !power_policy_known([0u32,0,0])&&!power_policy_known([1u32,0,1])&&!power_policy_known([1u32,2,0])&&!power_policy_known([1u32,3,1])
+}

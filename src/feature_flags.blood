@@ -97,7 +97,7 @@ priv fn enum_values(c:Control)->str{
         "--output"=>["ids","text","json","jsonl"],
         "mode"=>{if c.command=="context-budget"{["scalar","fast","fused","q8a","compat","q8zen4","moe-compat"]}else{[]}},
         "--rope"|"rope"=>["none","original","linear:2","linear:4"],
-        "numa"=>["inherit"],"priority"=>{let options:Vec<str>=["inherit"];for i in 1..20{options.push("nice+$i")};options.push("win-below-normal");options.push("win-lowest");options},
+        "numa"=>["inherit"],"priority"=>{let options:Vec<str>=["inherit"];for i in 1..20{options.push("nice+$i")};options.push("win-below-normal");options.push("win-lowest");options.push("win-ecoqos");options},
         "backend"=>["cpu"],"device"=>["cpu"],
         "--k-precision"|"k-precision"=>["f32","f16","bf16"],"--v-precision"|"v-precision"=>["f32","f16","bf16"],
         "preset"=>["balanced","max-performance","quiet","battery","exact","low-memory","manual","fast"],
@@ -302,7 +302,7 @@ priv fn ordinary_routes()->Vec<Control>{
     rows.push(route("cpu-policy-run","affinity-list","inherit|exact process allowed CPU list","required","Linux inherited actual mask equality; desktop explicit priority requires inherit","validate Linux mask; preserve desktop mask, never set affinity",native,cpu))
     rows.push(route("cpu-policy-run","prefill-threads","1..64","required","fit inherited Linux mask, known quota and pool; independent counts only exact Dense fast; desktop priority one worker","actual phase-specific Q8 row partitions (Dense fast); otherwise shared worker cap",native,cpu))
     rows.push(route("cpu-policy-run","numa","inherit","required","all other values refused","preserve existing OS policy",native,cpu))
-    rows.push(route("cpu-policy-run","priority","inherit|nice+1..nice+19|sched-batch|sched-idle|win-below-normal|win-lowest","required","exact Tiny scalar one worker; Linux thread nice or lower non-real-time batch/idle policy; macOS ARM64 process nice; Windows x64 lower relative thread only; exact readback","lower only scoped disposable CLI, never global plan or elevation",native,"ALTRA cpu-priority or cpu-schedule applied and complete; independent platform observation"))
+    rows.push(route("cpu-policy-run","priority","inherit|nice+1..nice+19|sched-batch|sched-idle|win-below-normal|win-lowest|win-ecoqos","required","exact Tiny scalar one worker; Linux thread nice or lower non-real-time batch/idle policy; macOS ARM64 process nice; Windows x64 lower relative thread or explicit process EcoQoS; exact readback","scoped disposable CLI, never global plan or elevation; EcoQoS restores original process policy",native,"ALTRA cpu-priority, cpu-schedule or cpu-ecoqos; independent platform observation"))
     for key in ["backend","device"]{rows.push(route("cpu-policy-run",key,"cpu","required","all other values refused","CPU-only admitted generation",native,cpu))}
     let prof="profiles-effective requested sources; feature-state on completed generate"
     rows.push(route("profiles-create","preset","balanced|max-performance|quiet|battery|exact|low-memory|manual|fast","required","strict V1 defaults; not hardware certification","saved defaults only",native,prof))

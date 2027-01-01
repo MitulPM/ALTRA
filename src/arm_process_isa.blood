@@ -1,0 +1,50 @@
+namespace altra.arm_process_isa
+
+// Kernel-reported process-visible EL0 features. No optional kernel executes
+// merely because a bit is advertised.
+pub extern service ArmIsaIo{
+    @target(os:"linux")
+    fn aux(key:u64)->u64="getauxval"
+}
+priv fn bit(v:u64,n:u64)->bool{(v&(1u64<<n.to_u32()))!=0}
+priv fn known(profile:str)->bool{profile=="neon"||profile=="dotprod"||profile=="i8mm"||profile=="sve"||profile=="sve2"||profile=="bf16"}
+priv fn supports(h:u64,h2:u64,profile:str)->bool{
+    let base=bit(h,0)&&bit(h,1)
+    if !base{return false}
+    match profile{
+        "neon"=>true,
+        "dotprod"=>bit(h,20),
+        "i8mm"=>bit(h2,13),
+        "sve"=>bit(h,22),
+        "sve2"=>bit(h,22)&&bit(h2,1),
+        "bf16"=>bit(h2,14),
+        _=>false
+    }
+}
+priv fn feature_json(h:u64,h2:u64)->str{
+    "{\"fp\":${bit(h,0)},\"neon\":${bit(h,1)},\"dotprod\":${bit(h,20)},\"sve\":${bit(h,22)},\"sve2\":${bit(h2,1)},\"i8mm\":${bit(h2,13)},\"bf16\":${bit(h2,14)}}"
+}
+pub fn run(profile:str)->u8 needs {ArmIsaIo,std.sys.Stdio} fails {std.sys.IoError}{
+    if !known(profile){return 2}
+    if !std.os.linux()||std.os.host_cpu()!=.Aarch64{
+        std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"linux-aarch64-elf-hwcap\",\"available\":false,\"requested_profile\":${std.json.encode(profile)},\"admitted\":false,\"features\":null,\"model_mapped\":false,\"optional_kernel_execution_qualified\":false}\n")?
+        return 2
+    }
+    let h=ArmIsaIo.aux(16);let h2=ArmIsaIo.aux(26)
+    let available=bit(h,0)&&bit(h,1)
+    let admitted=available&&supports(h,h2,profile)
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"linux-aarch64-elf-hwcap\",\"available\":$available,\"requested_profile\":${std.json.encode(profile)},\"admitted\":$admitted,\"hwcap\":$h,\"hwcap2\":$h2,\"features\":${feature_json(h,h2)},\"model_mapped\":false,\"optional_kernel_execution_qualified\":false,\"sve_vector_length_qualified\":false}\n")?
+    if admitted{0}else{2}
+}
+test "ARM ISA guard does not infer optional features or SVE2 without SVE"{
+    assert !supports(0,0,"neon")
+    assert !supports(1,0,"neon")
+    assert supports(3,0,"neon")
+    assert !supports(3,0,"dotprod")
+    assert supports(3|(1u64<<20),0,"dotprod")
+    assert !supports(3,1u64<<1,"sve2")
+    assert supports(3|(1u64<<22),1u64<<1,"sve2")
+    assert supports(3,1u64<<13,"i8mm")
+    assert supports(3,1u64<<14,"bf16")
+    assert !supports(3,0,"unknown")
+}

@@ -1,9 +1,9 @@
-name: Native desktop lower-only priority qualification
+name: Native desktop lower-only priority and process power qualification
 on:
   workflow_dispatch:
   push:
     branches: [develop]
-    paths: ['.github/workflows/desktop-priority-qualification.yml', 'src/cpu_priority_desktop.blood', 'tests/verify_desktop_priority.py']
+    paths: ['.github/workflows/desktop-priority-qualification.yml', 'src/cpu_priority_desktop.blood', 'src/cpu_priority.blood', 'src/cpu_power_windows.blood', 'tests/verify_desktop_priority.py', 'tests/verify_windows_power_policy.py', 'package.blood']
 permissions:
   contents: read
 concurrency:
@@ -93,9 +93,14 @@ jobs:
           if ((Get-FileHash $model -Algorithm SHA256).Hash.ToLowerInvariant() -ne "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6") { throw "Model hash mismatch" }
           python tests/verify_desktop_priority.py --binary $bin --model $model --output (Join-Path $env:RUNNER_TEMP "desktop-priority.json")
           if ($LASTEXITCODE -ne 0) { throw "Independent priority qualification failed" }
+          python tests/verify_windows_power_policy.py --binary $bin --model $model --output (Join-Path $env:RUNNER_TEMP "windows-power-policy.json")
+          if ($LASTEXITCODE -ne 0) { throw "Independent EcoQoS qualification failed" }
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: windows-x64-priority
-          path: ${{ runner.temp }}/desktop-priority.json
+          path: |
+            ${{ runner.temp }}/desktop-priority.json
+            ${{ runner.temp }}/windows-power-policy.json
           if-no-files-found: warn
