@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Future exact isolated Aider ask-mode witness; preflight fails closed."""
-import hashlib,http.client,http.server,importlib.metadata,json,os,re,secrets,shutil,socket,subprocess,sys,tempfile,threading,time
+import hashlib,http.client,http.server,importlib.metadata,json,os,re,secrets,shutil,socket,stat,subprocess,sys,tempfile,threading,time
 from pathlib import Path
 VERSION='0.86.2'; MODEL='qwen25-pinned-q8'
 SHA='ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e'
@@ -53,15 +53,26 @@ def write_denial_diagnostic(p,flags,disposable_root):
         frame=frame.f_back
     return {'region':region,'mode':mode,'origin':origin}
 
+def allowed_null_sink_open(p,flags):
+    # Aider/git use exactly O_RDWR on the disposable Linux null sink.
+    # No redirect/alias/device mutation, write-only, creation or truncation.
+    if not isinstance(p,(str,bytes)) or os.fsdecode(p)!='/dev/null' or not isinstance(flags,int):return False
+    allowed=os.O_RDWR|os.O_CLOEXEC|getattr(os,'O_NOCTTY',0)|getattr(os,'O_LARGEFILE',0)
+    if flags&os.O_ACCMODE!=os.O_RDWR or flags&~allowed:return False
+    try:st=os.lstat('/dev/null')
+    except OSError:return False
+    return stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev)==1 and os.minor(st.st_rdev)==3
+
 def child():
     # This audit guard is defense in depth, NOT an OS security boundary.
     cwd=Path(os.environ['AIDER_FIXTURE_ROOT']).resolve();port=int(os.environ['AIDER_LOCAL_PORT'])
-    blocked=[];write_diagnostics=[]
+    blocked=[];write_diagnostics=[];allowed_null_opens=0
     def inside(p):
         if isinstance(p,int):return True
         try:return Path(os.fsdecode(p)).resolve().is_relative_to(cwd)
         except Exception:return False
     def audit(event,args):
+        nonlocal allowed_null_opens
         if event=='socket.connect' and args[1]!=('127.0.0.1',port):
             blocked.append('connect');raise RuntimeError('nonapproved socket refused')
         if event=='socket.getaddrinfo' and (args[0] not in ('127.0.0.1',b'127.0.0.1') or args[1]!=port):
@@ -71,6 +82,8 @@ def child():
         if event=='open':
             p,mode,flags=args
             if isinstance(flags,int) and flags&(os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND) and not inside(p):
+                if allowed_null_sink_open(p,flags):
+                    allowed_null_opens+=1;return
                 blocked.append('write')
                 if len(write_diagnostics)<64:write_diagnostics.append(write_denial_diagnostic(p,flags,cwd))
                 raise RuntimeError('outside-fixture write refused')
@@ -86,6 +99,7 @@ def child():
     finally:
         print('ALTRA_AIDER_AUDIT_DENIAL_COUNTS='+json.dumps({x:blocked.count(x) for x in sorted(set(blocked))}),file=sys.stderr)
         print('ALTRA_AIDER_WRITE_DENIAL_DIAGNOSTICS='+json.dumps(write_diagnostics),file=sys.stderr)
+        print('ALTRA_AIDER_ALLOWED_NULL_SINK_OPENS='+json.dumps(allowed_null_opens),file=sys.stderr)
 def main():
     if len(sys.argv)>1 and sys.argv[1]=='--child':raise SystemExit(child())
     root=Path(__file__).resolve().parent
@@ -176,16 +190,18 @@ def main():
             denial=json.loads(audit[-1].split('=',1)[1]) if audit else None
             diagnostic_lines=[x for x in err.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_WRITE_DENIAL_DIAGNOSTICS=')]
             write_diagnostics=json.loads(diagnostic_lines[-1].split('=',1)[1]) if diagnostic_lines else None
+            null_lines=[x for x in err.decode(errors='replace').splitlines() if x.startswith('ALTRA_AIDER_ALLOWED_NULL_SINK_OPENS=')]
+            null_opens=json.loads(null_lines[-1].split('=',1)[1]) if null_lines else None
             unchanged=digest(source)==before
             for x in calls:x['delivered_before_agent_exit']=x.get('delivery_complete_ns',agent_exit_ns+1)<=agent_exit_ns
             good=[x for x in calls if x.get('native') and x.get('status')==200 and x['delivered_before_agent_exit']]
             actual=len(good)==1
             agent_stdout_answer=any(x.strip()==b'7' for x in out.splitlines())
-            accepted=drain['all_handlers_joined'] and actual and len(calls)==1 and rc==0 and unchanged and denial=={} and len(answers)==1 and answers[0].strip()=='7' and agent_stdout_answer and good[0]['usage']['prompt_tokens']==good[0]['native_prompt_diagnostic'].get('rendered_prompt_tokens') and 0<good[0]['usage']['completion_tokens']<=16
+            accepted=drain['all_handlers_joined'] and actual and len(calls)==1 and rc==0 and unchanged and denial=={} and type(null_opens) is int and null_opens>=0 and len(answers)==1 and answers[0].strip()=='7' and agent_stdout_answer and good[0]['usage']['prompt_tokens']==good[0]['native_prompt_diagnostic'].get('rendered_prompt_tokens') and 0<good[0]['usage']['completion_tokens']<=16
             # Error category only, never retain arbitrary official stdout/stderr.
             low=err.lower()+out.lower()
             error_categories=[tag for tag,needle in [('missing_abi',b'cannot load library'),('import_error',b'importerror'),('dependency_missing',b'modulenotfounderror'),('audit_write_refused',b'outside-fixture write refused'),('audit_process_refused',b'agent command execution refused'),('audit_network_refused',b'nonapproved'),('context_limit',b'context_limit'),('invalid_messages',b'invalid_messages'),('unsupported_parameter',b'unsupported_parameter')] if needle in low]
-            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':list(calls),'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'audit_write_diagnostics':write_diagnostics,'aider_exit':rc,'actual_answer_qualified':accepted,'actual_agent_stdout_answer':agent_stdout_answer,'agent_error_categories':error_categories,'output_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False,'native_prefill_mode':mode,'exact_native_prefill_proof_sha256':proof_sha,'agent_exit_monotonic_ns':agent_exit_ns,'active_handler_drain':drain}
+            receipt={**preflight,'agent_process_started':True,'actual_agent_execution':any(bool(x.get('native')) for x in calls),'actual_native_requests':sum(bool(x.get('native')) for x in calls),'native_calls':list(calls),'actual_native_completion':actual,'fixture_unchanged':unchanged,'audit_denial_counts':denial,'audit_write_diagnostics':write_diagnostics,'audit_allowed_null_sink_opens':null_opens,'aider_exit':rc,'actual_answer_qualified':accepted,'actual_agent_stdout_answer':agent_stdout_answer,'agent_error_categories':error_categories,'output_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest(),'binary_sha256':digest(B),'model_sha256':SHA,'real_credentials_used':False,'tool_execution_enabled':False,'native_prefill_mode':mode,'exact_native_prefill_proof_sha256':proof_sha,'agent_exit_monotonic_ns':agent_exit_ns,'active_handler_drain':drain}
         finally:
             if proxy and drain is None:drain=proxy.drain(145);proxy.server_close()
             if worker:worker.join(timeout=5)

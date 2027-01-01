@@ -284,21 +284,22 @@ def reviewed_debian_manager_oci(root):
         if fragment not in flow:raise ValueError("Review changed Debian manager qualification invocation")
     return x.copy()
 def reviewed_debian_floor_oci(root):
-    workflow=".github/workflows/debian-floor-qualification.yml";script="tests/verify_debian_floor.py"
-    flow=(root/workflow).read_text()
+    workflows=[".github/workflows/debian-floor-qualification.yml",".github/workflows/c10r6-installed-matrix.yml"];script="tests/verify_debian_floor.py"
     if not (root/script).is_file():raise ValueError("Missing Debian floor verifier")
-    found={}
-    for arch,body in re.findall(r"(?m)^          - arch: (\S+)\n((?:            [^\n]+\n)+)",flow):
-        if arch in found:raise ValueError("Duplicate Debian floor matrix arch")
-        fields=re.findall(r"(?m)^            (\w+): (\S+)\s*$",body)
-        if len(fields)!=len(dict(fields)):raise ValueError("Duplicate Debian floor matrix field")
-        found[arch]=dict(fields)
-    if found!=DEBIAN_FLOOR_MATRIX:raise ValueError("Review changed exact Debian floor matrix")
-    bindings={"ARCH":"arch","MACHINE":"machine","TARGET":"target","COMPILER_URL":"compiler_url","COMPILER_SHA":"compiler_sha","POSITIVE_IMAGE":"positive_image","POSITIVE_CONFIG":"positive_config","NEGATIVE_IMAGE":"negative_image","NEGATIVE_CONFIG":"negative_config"}
-    for env,key in bindings.items():
-        if flow.count("      "+env+": ${{ matrix."+key+" }}")!=1:raise ValueError("Review changed Debian floor matrix binding")
-    for fragment in ('runs-on: ${{ matrix.runner }}', 'BLOOD_CPU: generic', '--proto \'=https\' --tlsv1.2 --retry 3 "$COMPILER_URL"', 'echo "$COMPILER_SHA  $td/blood.tar.gz" | sha256sum -c -', 'docker pull --platform "linux/$ARCH" "$image"', 'test "$(docker image inspect "$image" --format \'{{.Id}}\')" = "$config"', '--network none --cgroupns private', '--read-only --cap-drop ALL --security-opt no-new-privileges', '--mount "type=bind,source=$td/inputs,target=/inputs,readonly"', '--mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly"', '/bin/sh /repo/tests/debian_floor_container.sh "$role" "$binsha"', 'python3 tests/verify_debian_floor.py --binary'):
-        if fragment not in flow:raise ValueError("Review changed Debian floor qualification invocation")
+    for workflow in workflows:
+        flow=(root/workflow).read_text()
+        found={}
+        for arch,body in re.findall(r"(?m)^          - arch: (\S+)\n((?:            [^\n]+\n)+)",flow):
+            if arch in found:raise ValueError("Duplicate Debian floor matrix arch")
+            fields=re.findall(r"(?m)^            (\w+): (\S+)\s*$",body)
+            if len(fields)!=len(dict(fields)):raise ValueError("Duplicate Debian floor matrix field")
+            found[arch]=dict(fields)
+        if found!=DEBIAN_FLOOR_MATRIX:raise ValueError("Review changed exact Debian floor matrix")
+        bindings={"ARCH":"arch","MACHINE":"machine","TARGET":"target","COMPILER_URL":"compiler_url","COMPILER_SHA":"compiler_sha","POSITIVE_IMAGE":"positive_image","POSITIVE_CONFIG":"positive_config","NEGATIVE_IMAGE":"negative_image","NEGATIVE_CONFIG":"negative_config"}
+        for env,key in bindings.items():
+            if flow.count("      "+env+": ${{ matrix."+key+" }}")!=1:raise ValueError("Review changed Debian floor matrix binding")
+        for fragment in ('runs-on: ${{ matrix.runner }}', 'BLOOD_CPU: generic', '--proto \'=https\' --tlsv1.2 --retry 3 "$COMPILER_URL"', 'echo "$COMPILER_SHA  $td/blood.tar.gz" | sha256sum -c -', 'docker pull --platform "linux/$ARCH" "$image"', 'test "$(docker image inspect "$image" --format \'{{.Id}}\')" = "$config"', '--network none --cgroupns private', '--read-only --cap-drop ALL --security-opt no-new-privileges', '--mount "type=bind,source=$td/inputs,target=/inputs,readonly"', '--mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly"', '/bin/sh /repo/tests/debian_floor_container.sh "$role" "$binsha"', 'python3 tests/verify_debian_floor.py --binary'):
+            if fragment not in flow:raise ValueError("Review changed Debian floor qualification invocation")
     # Container script is separately reviewed as part of the witness.
     # Same workflow for all four exact platform OCI objects.
     return [{"name":"Docker Official Debian "+("12 bookworm-slim" if role=="positive" else "11 bullseye-slim")+" (linux/"+arch+")",
@@ -310,7 +311,7 @@ def reviewed_debian_floor_oci(root):
         "upstream":"https://github.com/debuerreotype/docker-debian-artifacts",
         "scope":"optional disposable nonroot network-none exact Debian userspace loader qualification only; no bundled runtime, kernel floor or physical GPU claim",
         "archive_sha256":None,"advisory_coordinate":None,"advisory_coverage_guaranteed":False,
-        "script":script,"workflows":[workflow],"pin_location":"workflow"} for arch,row in DEBIAN_FLOOR_MATRIX.items() for role in ("positive","negative")]
+        "script":script,"workflows":workflows,"pin_location":"workflow"} for arch,row in DEBIAN_FLOOR_MATRIX.items() for role in ("positive","negative")]
 
 def reviewed_oci_images(root):
     path=root/ARCH_OCI["script"]
@@ -438,7 +439,7 @@ def inventory(root):
                 raise ValueError("Unreviewed or floating action: "+action)
             actions.setdefault(action,[]).append(rel)
         for u in sorted(set(URL.findall(s))):
-            if "/releases/download/" not in u and "/resolve/" not in u and not u.startswith("https://raw.githubusercontent.com/") and not u.startswith("https://archive.ubuntu.com/ubuntu/pool/"):
+            if "/releases/download/" not in u and "/resolve/" not in u and not u.startswith("https://raw.githubusercontent.com/") and not u.startswith("https://archive.ubuntu.com/ubuntu/pool/") and not u.startswith("https://snapshot.ubuntu.com/ubuntu/"):
                 continue
             if u not in ARTIFACTS: raise ValueError("Unreviewed workflow artifact: "+u)
             digest, _, _ = ARTIFACTS[u]

@@ -1,0 +1,247 @@
+name: C10-R6 exact installed CPU runtime matrix
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/c10r6-installed-matrix.yml
+      - tests/verify_c10r6_lane.py
+      - tests/test_c10r6_lane.py
+permissions:
+  contents: read
+jobs:
+  linux-installed:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+            target: linux-x64
+            compiler_url: https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+            compiler_sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+            positive_image: docker.io/library/debian@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
+            positive_config: sha256:362aa3ebc3336239c844bb33a137240ce164844f65d8eb37d07be8a4e5618482
+            negative_image: docker.io/library/debian@sha256:70509c95d1857a3704c0a5d92ee2e0adac95f612a9386889d70760bfd7c1ebba
+            negative_config: sha256:d38033c65c2a9d9b288116787724b5bae6667f79d6e2592154042ba312759ff8
+          - arch: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+            target: linux-arm64
+            compiler_url: https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-arm64.tar.gz
+            compiler_sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+            positive_image: docker.io/library/debian@sha256:898b9f95fe67a02cfcc6bf94ad4876c4294e434edc9052e858cb430c2af40ec5
+            positive_config: sha256:dddf275c0c9e54ac4fed46f29c4432ad8278205a2a4f68c7cf7f918a6ea6a85d
+            negative_image: docker.io/library/debian@sha256:29e60bc6b8355ce47307cecadb843f25c9a1ee332ed8458039cc435262677bdc
+            negative_config: sha256:8b75590e0380c62845853d72b8564575aac352f07a9060add6309276c993dddc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+      BLOOD_CPU: generic
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      TARGET: ${{ matrix.target }}
+      COMPILER_URL: ${{ matrix.compiler_url }}
+      COMPILER_SHA: ${{ matrix.compiler_sha }}
+      POSITIVE_IMAGE: ${{ matrix.positive_image }}
+      POSITIVE_CONFIG: ${{ matrix.positive_config }}
+      NEGATIVE_IMAGE: ${{ matrix.negative_image }}
+      NEGATIVE_CONFIG: ${{ matrix.negative_config }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exact official generic compiler and model
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$MACHINE"
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          td="$RUNNER_TEMP/altra-debian-floor"
+          mkdir -p "$td/toolchain" "$td/inputs" "$td/evidence/positive" "$td/evidence/negative"
+          git rev-parse HEAD > "$td/evidence/commit.txt"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 "$COMPILER_URL" -o "$td/blood.tar.gz"
+          echo "$COMPILER_SHA  $td/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$td/blood.tar.gz" -C "$td/toolchain"
+          "$td/toolchain/blood" build --target "$TARGET" -o "$td/inputs/altra"
+          chmod 755 "$td/inputs/altra"
+          LC_ALL=C readelf --wide -h -l -d -V -n "$td/inputs/altra" > "$td/evidence/elf-readelf.txt"
+          sha256sum "$td/inputs/altra" > "$td/evidence/binary.sha256"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$td/inputs/tiny.gguf"
+          test "$(stat -c %s "$td/inputs/tiny.gguf")" = 26671328
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $td/inputs/tiny.gguf" | sha256sum -c -
+          chmod 644 "$td/inputs/tiny.gguf"
+      - name: Actual native fresh private install and sparse offset witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-debian-floor"
+          python3 tests/verify_installed_platform_smoke.py --binary "$td/inputs/altra" --tiny "$td/inputs/tiny.gguf" --output "$td/evidence/installed-platform-smoke.json"
+      - name: Actual positive floor and negative loader witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-debian-floor"
+          binsha="$(sha256sum "$td/inputs/altra" | cut -d ' ' -f1)"
+          for role in positive negative; do
+            if test "$role" = positive; then image="$POSITIVE_IMAGE"; config="$POSITIVE_CONFIG"; else image="$NEGATIVE_IMAGE"; config="$NEGATIVE_CONFIG"; fi
+            docker pull --platform "linux/$ARCH" "$image"
+            test "$(docker image inspect "$image" --format '{{.Id}}')" = "$config"
+            test "$(docker image inspect "$image" --format '{{.Architecture}}')" = "$ARCH"
+            printf '%s\n%s\n' "$image" "$config" > "$td/evidence/$role/image.txt"
+            docker run --rm --platform "linux/$ARCH" --network none --cgroupns private \
+              --user "$(id -u):$(id -g)" --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --memory 1g --memory-swap 1g --pids-limit 64 --tmpfs /tmp:rw,nosuid,nodev,size=32m \
+              --mount "type=bind,source=$td/inputs,target=/inputs,readonly" \
+              --mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly" \
+              --mount "type=bind,source=$td/evidence/$role,target=/evidence" \
+              --env ALTRA_DISPOSABLE_FLOOR_WITNESS=1 "$image" /bin/sh /repo/tests/debian_floor_container.sh "$role" "$binsha"
+          done
+          python3 tests/verify_debian_floor.py --binary "$td/inputs/altra" --model "$td/inputs/tiny.gguf" --positive "$td/evidence/positive" --negative "$td/evidence/negative" --arch "$ARCH" --output "$td/evidence/result.json"
+      - name: Actual old-CPU emulation with same already-built generic binary
+        if: matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-debian-floor"
+          pkg="$td/qemu.deb"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://snapshot.ubuntu.com/ubuntu/20260710T000000Z/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1.18_amd64.deb' -o "$pkg"
+          test "$(stat -c %s "$pkg")" = 14709858
+          echo "5bb397f66063efa349f6fd5cb3b68cd96f29edd0994e4ba5115cf0859a716bf0  $pkg" | sha256sum -c -
+          test "$(dpkg-deb -f "$pkg" Version)" = '1:8.2.2+ds-0ubuntu1.18'
+          test "$(dpkg-deb -f "$pkg" Architecture)" = amd64
+          dpkg-deb -x "$pkg" "$td/qemu"
+          cc -O2 -march=x86-64 -mno-avx -mno-avx2 -mno-fma tests/reference/process_cpuid.c -o "$td/cpuid-probe"
+          python3 tests/verify_process_isa.py --binary "$td/inputs/altra" --probe "$td/cpuid-probe" --model "$td/inputs/tiny.gguf" --qemu "$td/qemu/usr/bin/qemu-x86_64-static" --package "$pkg" --output "$td/evidence/isa-emulation.json"
+      - name: Strict exact same-binary lane gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          td="$RUNNER_TEMP/altra-debian-floor"
+          python3 tests/verify_c10r6_lane.py --target "$TARGET" --binary "$td/inputs/altra" --model "$td/inputs/tiny.gguf" --smoke "$td/evidence/installed-platform-smoke.json" --floor "$td/evidence/result.json" --isa "$td/evidence/isa-emulation.json" --output "$td/evidence/c10r6-lane.json"
+      - name: Retain positive and negative evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: c10r6-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/altra-debian-floor/evidence/
+          if-no-files-found: warn
+          retention-days: 7
+
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      BLOOD_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pin official compiler and Tiny model
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          toolchain="$RUNNER_TEMP/blood-macos-apfs"
+          mkdir "$toolchain"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz -o "$RUNNER_TEMP/blood-apfs.tar.gz"
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  $RUNNER_TEMP/blood-apfs.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood-apfs.tar.gz" -C "$toolchain"
+          "$toolchain/blood" build -o "$RUNNER_TEMP/altra-apfs"
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | shasum -a 256 -c -
+      - name: Actual native installed >4 GiB offset on verified sparse macOS volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_macos_sparse_apfs.py --binary "$RUNNER_TEMP/altra-apfs" --tiny "$RUNNER_TEMP/stories15M-q8_0.gguf" --output "$RUNNER_TEMP/macos-sparse-apfs.json"
+      - name: Strict exact same-binary lane gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_c10r6_lane.py --target macos-arm64 --binary "$RUNNER_TEMP/altra-apfs" --model "$RUNNER_TEMP/stories15M-q8_0.gguf" --smoke "$RUNNER_TEMP/macos-sparse-apfs.json" --output "$RUNNER_TEMP/c10r6-lane.json"
+      - name: Retain actual receipt even on held filesystem or cleanup
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: c10r6-macos-arm64
+          path: |
+            ${{ runner.temp }}/macos-sparse-apfs.json
+            ${{ runner.temp }}/c10r6-lane.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_WIN_DIRECT_LLD: '1'
+    steps:
+      - name: Preserve LF and native paths
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned official BLOOD and locate runner native SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "Not x64" }
+          $archive = Join-Path $env:RUNNER_TEMP "blood-win.zip"
+          $root = Join-Path $env:RUNNER_TEMP "blood-win"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip' -o $archive
+          if ($LASTEXITCODE -ne 0) { throw "Download failed" }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b") { throw "Compiler archive hash mismatch" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $blood = Join-Path $root "bin\blood.exe"
+          if (-not (Test-Path $blood)) { throw "Missing official compiler" }
+          & $blood --version
+          if ($LASTEXITCODE -ne 0) { throw "Compiler startup failed" }
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Missing native SDK" }
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $clang = Get-Command clang.exe -ErrorAction Stop
+          $lld = Get-Command lld-link.exe -ErrorAction Stop
+          $env:BLOOD_CC = $clang.Source
+          & $clang.Source --version
+          if ($LASTEXITCODE -ne 0) { throw "LLVM unavailable" }
+          & $lld.Source --version
+          if ($LASTEXITCODE -ne 0) { throw "LLD unavailable" }
+          $bin = Join-Path $env:RUNNER_TEMP "altra.exe"
+          & $blood check
+          if ($LASTEXITCODE -ne 0) { throw "Source check failed" }
+          & $blood build -o $bin
+          if ($LASTEXITCODE -ne 0) { throw "Native link failed" }
+          $model = Join-Path $env:RUNNER_TEMP "stories15M-q8_0.gguf"
+          curl.exe --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q8_0.gguf' -o $model
+          if ($LASTEXITCODE -ne 0) { throw "Official model download failed" }
+          if ((Get-FileHash $model -Algorithm SHA256).Hash.ToLowerInvariant() -ne "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6") { throw "Model hash mismatch" }
+          python tests/verify_installed_platform_smoke.py --binary $bin --tiny $model --output (Join-Path $env:RUNNER_TEMP "installed-platform-smoke.json")
+          if ($LASTEXITCODE -ne 0) { throw "Actual installed smoke held" }
+          python tests/verify_c10r6_lane.py --target windows-x64 --binary $bin --model $model --smoke (Join-Path $env:RUNNER_TEMP "installed-platform-smoke.json") --output (Join-Path $env:RUNNER_TEMP "c10r6-lane.json")
+          if ($LASTEXITCODE -ne 0) { throw "Exact lane gate held" }
+      - name: Retain actual installed proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: c10r6-windows-x64
+          path: |
+            ${{ runner.temp }}/installed-platform-smoke.json
+            ${{ runner.temp }}/c10r6-lane.json
+          if-no-files-found: warn
+          retention-days: 7

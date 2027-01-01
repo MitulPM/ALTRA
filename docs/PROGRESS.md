@@ -1,9 +1,9 @@
-# Current development acceptance (S73)
+# Current development acceptance (S82)
 
-- Expansion: **130/180 accepted (72.2%)**, 35 partial, 15 open; 33 of the original 83-partial cohort remain.
-- Frozen v8: **64/112 scoped criteria**; 15 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
-- S73: native source includes exact IBM-author Granite 350M dense model scope, explicit mixed UD graph arithmetic candidate and Qwen long HTTP prefill candidate. Actual S70 official MoE depth/buffer/range strategy and S71 static CPU/serial short+long paired runs passed scoped gates. Depth0 retained because prediction depth underperformed/wasted bytes; bounded warmed range read-ahead is individually eligible, default disabled. S72 hosted official FP8 selected full-source projections and browser/resource controls passed.
-- All named-agent and broader quality gates remain evidence-dependent; full Granite/UD reference qualification remains required. The exact pinned Qwen 481-token HTTP opt-in profile passed with unchanged deadline; named-agent qualification remains separate. No physical-laptop GPU/speed or release claim.
+- Expansion: **132/180 accepted (73.3%)**, 37 partial, 11 open; 31 of the original 83-partial cohort remain.
+- Frozen v8: **65/112 scoped criteria**; 14 partial, 30 external target hardware gates, 3 held quality gates. [Exact acceptance matrix](V8-ACCEPTANCE-GAP.md) and [expansion ledger](expansion/ACCEPTANCE.md).
+- S81 exact full official FP8 conversion passed independent 751,632,384 values, 311 native roles and all three reference generation pairs. Combined with exact indexed Safetensors, GPTQ/AWQ/NF4 conversion evidence, closes scoped C04-R4. Direct packed FP8 and arbitrary formats remain unsupported.
+- S81 exact Debian full disposable apt/dpkg install, native unprivileged smoke, 16 payload digests and purge passed. Other package-manager gaps remain. S82 exact native local two-child result and cancellation/refusal/recovery passed; independent observer remains held, hosted qualification required. C10-R6 unified installed matrix and Aider narrow null-device audit repair pending hosted proof. No physical laptop GPU or general performance victory claim.
 
 # Historical frozen v8 source-scope reconciliation
 

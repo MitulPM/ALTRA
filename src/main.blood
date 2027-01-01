@@ -383,6 +383,7 @@ Usage:
   altra generate --spec-type off|lookup|lookup-suffix|lookup-repeat|lookup-adaptive|separate --draft-depth 0..4 --draft-model <path> --draft-sha256 <sha> --draft-device cpu --draft-kv f32|f16|bf16 --draft-context <tokens> --draft-threads 1|2 --draft-quant q8-tokenizer-exact|q8-header-exact|q4k-converted-ffn-down --seed <n> --strict true|false --deadline <ms> --power-profile inherit --thermal-limit <mC-or-0> --trace true|false --no-cache true ... --ids <IDs...>
   altra tiny-draft-convert <exact Tiny> <target-SHA> <new.draft.gguf>
   altra tiny-draft-verify <target> <target-sha> <draft> <draft-sha> <context> <steps> <depth0..4> <confidence-bp> cpu 1|2 f32|f16|bf16 q8-header-exact|q8-tokenizer-exact|q4k-converted-ffn-down <ram-bytes> refuse <IDs...>
+  altra local-worker-pair-concurrent <absolute exact Tiny model> <model SHA> <build SHA> <total-ms> <RAM-cap-bytes> <cancel-after-spawn-ms|0> <steps> <first count> <first IDs...> <second count> <second IDs...>
   altra local-worker-pair <absolute exact Tiny model> <model SHA> <build SHA> <total-ms> <RAM-cap-bytes> <steps> <first count> <first IDs...> <second count> <second IDs...>
   altra starcoder-mqa-raw <official safetensors> <SHA> <official config> <score|generate> <steps 1..4> <1..8 raw IDs>
   altra t5-raw <official T5-small safetensors> <SHA> <generate|score> <source-count> <prediction-count|decoder-count> <source IDs...> [decoder IDs...]
@@ -1524,6 +1525,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="tiny-draft-verify"{return altra.separate_draft.run(args[1..args.len()])?}
         if args[0]=="llama-run-ids" && args.len()>=6{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,std.num.parse_u64(args[3])??0,args[4],args[5..args.len()],false)?}
         if args[0]=="llama-score-ids" && args.len()>=5{return altra.llama_dense_cli.run(args[1],std.num.parse_u64(args[2])??0,0,args[3],args[4..args.len()],true)?}
+        if args[0]=="local-worker-pair-concurrent"{return altra.local_worker_pair.run_concurrent(args[1..args.len()])?}
         if args[0]=="local-worker-pair"{return altra.local_worker_pair.run(args[1..args.len()])?}
         if args[0]=="starcoder-mqa-raw"{return altra.starcoder_mqa.run(args[1..args.len()])}
         if args[0]=="t5-raw"{return altra.t5_small.run(args[1..args.len()])}

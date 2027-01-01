@@ -1,7 +1,8 @@
 namespace altra.local_worker_pair
 
-// Explicit one-shot Linux worker pair; inherited stdout/stderr only.
-// No sockets, arbitrary executable, persistent pool, fallback, or concurrent admission.
+// Explicit one-shot Linux worker pair; inherited pipes only.
+// Serial or explicitly double-admitted concurrent children; no sockets,
+// arbitrary executable, persistent pool, or network fallback.
 priv const TINY_SHA:str="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6"
 priv const TINY_BYTES:u64=26671328
 priv fn exact_build()->Option<str> needs {std.sys.Fs}{
@@ -60,6 +61,78 @@ priv fn execute(path:str,prompt:[u64],steps:u64,deadline:u64)->Option<str> needs
     let .Ok(r)=try std.sys.run_bytes(cmd,65536) else{return .None}
     if std.perf.now_ns()>=deadline||std.tasks.scope_cancelled()||r.timed_out||r.truncated||r.spawn.is_some()||r.status!=(.Code{code:0}){return .None}
     result(r.stdout,steps)
+}
+// Two fixed children are admitted together. The buffers and pipe handles are
+// individually owned; no tokens escape unless both complete exact results.
+// A cancellation deadline is relative to the second successful spawn.
+priv fn begin(path:str,prompt:[u64],steps:u64,deadline:u64)->Option<std.sys.IoChild> needs {std.sys.Process}{
+    let now=std.perf.now_ns()
+    if now>=deadline||std.tasks.scope_cancelled(){return .None}
+    let cmd=std.sys.command("/proc/self/exe")
+    cmd.env=.Some(["LC_ALL=C","PATH="])
+    for x in ["generate","--model",path.clone(),"--sha256",TINY_SHA,"--max-tokens","$steps","--context","128","--threads","1","--mode","scalar","--output","json","--ids"]{std.sys.arg(mut cmd,x)}
+    for id in prompt{std.sys.arg(mut cmd,"$id")}
+    std.sys.timeout(mut cmd,deadline-now)
+    let opts=std.sys.SpawnOptions{stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:false}
+    let .Ok(child)=try std.sys.spawn_io(cmd,opts) else{return .None}
+    .Some(move child)
+}
+priv fn finish(move child:std.sys.IoChild,steps:u64,deadline:u64)->Option<str> needs {std.sys.Process}{
+    let out=std.bytes.Bytes.with_capacity(2048)
+    while true{
+        let now=std.perf.now_ns()
+        if now>=deadline||std.tasks.scope_cancelled(){std.sys.IoChild.abort(move child);return .None}
+        let .Ok(n)=try std.sys.IoChild.read_stdout_within(mut child,mut out,deadline-now) else{std.sys.IoChild.abort(move child);return .None}
+        if out.len()>2048{std.sys.IoChild.abort(move child);return .None}
+        if n==0{break}
+    }
+    let now=std.perf.now_ns()
+    if now>=deadline||std.tasks.scope_cancelled(){std.sys.IoChild.abort(move child);return .None}
+    // EOF is not proof of exit. Reap within the remaining cancellation
+    // deadline; only then consume the already-cached status and handles.
+    let .Ok(.Some(reaped))=try std.sys.IoChild.wait_within(mut child,deadline-now) else{std.sys.IoChild.abort(move child);return .None}
+    if reaped!=(.Code{code:0})||std.perf.now_ns()>=deadline||std.tasks.scope_cancelled(){std.sys.IoChild.abort(move child);return .None}
+    let .Ok(status)=try std.sys.IoChild.close_exit(move child) else{return .None}
+    if status!=reaped||std.perf.now_ns()>=deadline||std.tasks.scope_cancelled(){return .None}
+    result(std.bytes.Bytes.view_of(out),steps)
+}
+priv fn concurrent_results(path:str,st:std.sys.Stat,a:[u64],b:[u64],steps:u64,deadline:u64,cancel_ms:u64)->Option<(str,str)> needs {std.sys.Process,std.sys.Fs}{
+    let .Some(first)=begin(path,a,steps,deadline) else{return .None}
+    if (try std.sys.Fs.lstat(path))!=.Ok(st){std.sys.IoChild.abort(move first);return .None}
+    let .Some(second)=begin(path,b,steps,deadline) else{std.sys.IoChild.abort(move first);return .None}
+    let stop=if cancel_ms==0{deadline}else{std.num.min(deadline,std.perf.now_ns()+cancel_ms*1000000)}
+    let .Some(r1)=finish(move first,steps,stop) else{std.sys.IoChild.abort(move second);return .None}
+    let .Some(r2)=finish(move second,steps,stop) else{return .None}
+    if std.perf.now_ns()>=stop||std.tasks.scope_cancelled(){return .None}
+    .Some((move r1,move r2))
+}
+pub fn run_concurrent(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError}{
+    if !(std.os.target() is .Linux)||args.len()<11||args[1]!=TINY_SHA||!altra.local_artifact.valid_sha(args[2])||!altra.model_catalog.plain_ancestors(args[0]){return 2}
+    let .Some(ms)=numeric(args[3]) else{return 2}
+    let .Some(cap)=numeric(args[4]) else{return 2}
+    let .Some(cancel_ms)=numeric(args[5]) else{return 2}
+    let .Some(steps)=numeric(args[6]) else{return 2}
+    let .Some(n)=numeric(args[7]) else{return 2}
+    if ms<1||ms>30000||cancel_ms>=ms||steps<1||steps>8||n<1||n>8||args.len()<9+n{return 2}
+    let .Some(m)=numeric(args[8+n]) else{return 2}
+    if m<1||m>8||args.len()!=9+n+m{return 2}
+    let .Some(a)=ids(args[8..8+n]) else{return 2}
+    let .Some(b)=ids(args[9+n..args.len()]) else{return 2}
+    let deadline=std.perf.now_ns()+ms*1000000
+    let .Some(build)=exact_build() else{return 2}
+    if build!=args[2]{return 2}
+    let .Ok(st)=try std.sys.Fs.lstat(args[0]) else{return 2}
+    if st.kind!=.File||st.len!=TINY_BYTES||!frozen_model(args[0],st){return 2}
+    let .Some(fit)=altra.unified.fit(.Tiny,TINY_BYTES,128) else{return 2}
+    // Double charge complete independent fit (including model storage).
+    // Conservative even when executable/model physical pages are shared.
+    let total=fit.total_bytes*2
+    if cap<total||(altra.host.discover().available_ram_upper_bound_bytes??0)<total{return 2}
+    let .Some(pair)=concurrent_results(args[0],st,a,b,steps,deadline,cancel_ms) else{return 2}
+    if !frozen_model(args[0],st)||exact_build()!=.Some(build.clone())||std.perf.now_ns()>=deadline||std.tasks.scope_cancelled(){return 2}
+    let (first,second)=move pair
+    std.sys.Stdio.write_out("{\"schema\":1,\"mode\":\"fixed-local-concurrent-worker-pair-v1\",\"model_sha256\":\"$TINY_SHA\",\"build_sha256\":\"$build\",\"owned_children_completed\":2,\"simultaneous_admission_slots\":2,\"transport\":\"inherited-pipes\",\"queued_requests_max\":2,\"admission_required_bytes_total\":$total,\"results\":[$first,$second],\"persistent_pool\":false,\"authenticated_remote_peers\":false,\"network_fallback\":false,\"partial_publication\":false}\n")?
+    0
 }
 pub fn run(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError}{
     if !(std.os.target() is .Linux)||args.len()<10||args[1]!=TINY_SHA||!altra.local_artifact.valid_sha(args[2])||!altra.model_catalog.plain_ancestors(args[0]){return 2}

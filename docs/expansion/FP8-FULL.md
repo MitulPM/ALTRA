@@ -53,3 +53,5 @@ are preserved. Six refusal cases passed. All three native/pinned llama.cpp raw
 pairs matched: `[14582,198]`, `[12095,13]`, `[220,17]`. Full source and output
 remained unchanged. See [compact evidence](../evidence/fp8-full-native.json).
 The broader C04-R4 requirement remains partial.
+
+Actual exact integrated S81 hosted run 53185277704 passed all named FP8 conversion gates; full native payload and independently decoded values, three raw generation comparisons, refusal and immutable identity checks. [Compact receipt](../evidence/fp8-s81-hosted-exact.json), [full per-role receipt](../evidence/fp8-s81-hosted-roles.json). C04-R4 is accepted within the four explicitly named qualified conversion routes together with existing indexed HF Safetensors support. Direct packed FP8, other formats/scales and arbitrary architectures are not claimed.

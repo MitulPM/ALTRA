@@ -7,6 +7,7 @@ on:
       - .github/workflows/local-worker-pair-qualification.yml
       - src/local_worker_pair.blood
       - tests/verify_local_worker_pair.py
+      - tests/verify_concurrent_worker_pair.py
 permissions:
   contents: read
 jobs:
@@ -42,11 +43,18 @@ jobs:
         run: |
           set -euo pipefail
           python3 tests/verify_local_worker_pair.py --binary "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/tiny.gguf" --output "$RUNNER_TEMP/worker-pair.json"
+      - name: Independently observe concurrent children and active cancellation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_concurrent_worker_pair.py --binary "$RUNNER_TEMP/altra" --model "$RUNNER_TEMP/tiny.gguf" --output "$RUNNER_TEMP/concurrent-worker-pair.json"
       - name: Preserve actual or held receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: actual-local-worker-pair-receipt
-          path: ${{ runner.temp }}/worker-pair.json
+          path: |
+            ${{ runner.temp }}/worker-pair.json
+            ${{ runner.temp }}/concurrent-worker-pair.json
           if-no-files-found: warn
           retention-days: 7
