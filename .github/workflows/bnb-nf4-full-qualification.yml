@@ -1,0 +1,82 @@
+name: Exact full derived official CPU NF4 conversion and raw reference
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - .github/workflows/bnb-nf4-full-qualification.yml
+      - src/hf_bnb_full.blood
+      - src/hf_bnb_nf4.blood
+      - src/hf_qwen_metadata.blood
+      - tests/verify_bnb_full.py
+      - tests/bnb-cpu-oracle-requirements.lock
+permissions:
+  contents: read
+concurrency:
+  group: bnb-nf4-full-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  full-derived-nf4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned BLOOD compiler and native candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          tool="$RUNNER_TEMP/altra-blood"
+          mkdir "$tool"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$tool"
+          "$tool/blood" check
+          "$tool/blood" build --release -o "$RUNNER_TEMP/altra"
+      - name: Official author checkpoint and exact immutable metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/qwen-source"
+          mkdir -m 700 "$bundle"
+          while read -r file size sha url; do
+            curl --fail --location --proto '=https' --tlsv1.2 --retry 3 "$url" -o "$bundle/$file"
+            test "$(stat -c %s "$bundle/$file")" = "$size"
+            echo "$sha  $bundle/$file" | sha256sum -c -
+          done <<'FILES'
+          config.json 659 18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/config.json
+          tokenizer.json 7031645 c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer.json
+          tokenizer_config.json 7305 5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/tokenizer_config.json
+          model.safetensors 988097824 fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/7ae557604adf67be50417f59c2c2f167def9a775/model.safetensors
+          FILES
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz' -o "$RUNNER_TEMP/llama.tar.gz"
+          echo "20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83  $RUNNER_TEMP/llama.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/comparator"
+          tar -xzf "$RUNNER_TEMP/llama.tar.gz" -C "$RUNNER_TEMP/comparator"
+      - name: Native private conversion, independent full payload and strict reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          server=$(find "$RUNNER_TEMP/comparator" -type f -name llama-server -print -quit)
+          test -x "$server"
+          python3.12 -m venv "$RUNNER_TEMP/oracle"
+          "$RUNNER_TEMP/oracle/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/bnb-cpu-oracle-requirements.lock
+          "$RUNNER_TEMP/oracle/bin/python" -m pip check
+          "$RUNNER_TEMP/oracle/bin/python" tests/verify_bnb_full.py --binary "$RUNNER_TEMP/altra" --bundle "$RUNNER_TEMP/qwen-source" --server "$server" --work "$RUNNER_TEMP/nf4-full-work" --output "$RUNNER_TEMP/bnb-nf4-full.json" --source-revision "$(git rev-parse HEAD)"
+      - name: Retain exact outcome, including held comparison
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bnb-nf4-full-receipt
+          path: ${{ runner.temp }}/bnb-nf4-full.json
+          if-no-files-found: ignore

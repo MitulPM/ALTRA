@@ -71,14 +71,27 @@ after checking that it contains no user data. Keep models/caches elsewhere.
 ## Actual runtime dependency discovery
 
 The packager's ELF checks refuse non-native architecture, unknown interpreter,
-RPATH/RUNPATH, additional required libraries, unknown glibc symbol-version
+RPATH/RUNPATH, unreviewed required libraries, unknown glibc symbol-version
 requirements and inconsistent RELR linkage. For the tested S42 Linux x64
 candidate, the required dynamic library is `libc.so.6`, the numeric symbol
 maximum is GLIBC_2.34, and `GLIBC_ABI_DT_RELR` raises the conservative
 dependency declaration to **libc6 >= 2.36**. This is supported by the upstream
 [glibc 2.36 release announcement](https://sourceware.org/pipermail/libc-alpha/2022-August/141193.html)
 and the upstream [GLIBC_ABI_DT_RELR implementation](https://sourceware.org/pipermail/glibc-cvs/2022q2/078142.html).
-The tested host used glibc 2.41; an actual glibc 2.36 host is not qualified.
+The S42 tested host used glibc 2.41. S78 exact hosted x64 generic compiler
+ELFs (both raw floor build and observed package build) add `libm.so.6`,
+with only the old math ABI symbol requirement GLIBC_2.2.5, alongside
+the separately validated libc/RELR requirement above. Both DSOs belong to the
+same official Debian libc6 package ([bookworm amd64](https://packages.debian.org/bookworm/amd64/libc6/filelist),
+[trixie amd64](https://packages.debian.org/trixie/amd64/libc6/filelist)).
+Accordingly, the package dependency remains **libc6 >= 2.36** for those
+ELFs. The contract admits only this x64 math ABI or the original libc-only
+case; unknown DSOs, other math ABI versions, and ambiguous bindings are
+refused. S78 native glibc 2.36/2.31 container execution behavior was observed
+on x64 and ARM64, but the x64 aggregate ELF gate and package-manager
+transaction remained held pending this contract's hosted qualification.
+The ARM64 aggregate gate passed, with numerical declared minimum 2.34,
+no RELR, actual positive 2.36 and negative 2.31.
 An ELF tag alone cannot establish kernel, optional driver or CPU feature
 compatibility. `doctor --json` reports the actual host and runtime probe;
 a failing binary cannot run its own doctor, so compare package metadata before

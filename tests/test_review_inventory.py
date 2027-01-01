@@ -86,7 +86,7 @@ class InventoryTests(unittest.TestCase):
         self.assertIsNone(cpu["advisory_coordinate"])
         with tempfile.TemporaryDirectory() as td:
             root=pathlib.Path(td)
-            for name in ("tests/bnb-cpu-oracle-requirements.lock",".github/workflows/bnb-nf4-qualification.yml"):
+            for name in ("tests/bnb-cpu-oracle-requirements.lock",".github/workflows/bnb-nf4-qualification.yml",".github/workflows/bnb-nf4-full-qualification.yml"):
                 dst=root/name;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/name,dst)
             self.assertEqual(dep.reviewed_bnb_cpu(root),(pins,cpu))
             lock=root/"tests/bnb-cpu-oracle-requirements.lock";original=lock.read_text();lock.write_text(original.replace("filelock==4.7.0","filelock==3.20.0"))

@@ -307,7 +307,8 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
     // All other extra tensors remain rejected, including output bias.
     let gptq=hf&&altra.gguf.metadata_string(data,h,"altra.import.scope")==.Ok("full-pinned-gptq-f32-tied")&&altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")==.Ok("44a35e86a46fe9735e3d8bc85a3c015a6d5d51dbf9917f907b18593dbe8bac3a")
     let awq=hf&&altra.gguf.metadata_string(data,h,"altra.import.scope")==.Ok("full-pinned-awq-f32-explicit-head")&&altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")==.Ok("c50d807b7bed7ff314308972e0f4bcf4e5a70bc60ad88fc7df53940831ed0c1b")
-    if hf&&(!qwen||(tied==awq)||policy!=.Original||(!gptq&&!awq&&(altra.gguf.metadata_string(data,h,"altra.import.scope")!=.Ok("full-pinned-hf-bf16-tied")||altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")!=.Ok("fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe")))){fail .UnexpectedTensor}
+    let nf4=hf&&altra.gguf.metadata_string(data,h,"altra.import.scope")==.Ok("full-owner-pinned-nf4-f32-tied")
+    if hf&&(!qwen||(tied==awq)||policy!=.Original||(!gptq&&!awq&&!nf4&&(altra.gguf.metadata_string(data,h,"altra.import.scope")!=.Ok("full-pinned-hf-bf16-tied")||altra.gguf.metadata_string(data,h,"altra.import.hf_source_sha256")!=.Ok("fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe")))){fail .UnexpectedTensor}
     if ud&&(!qwen3||!tied||hf||policy!=.Original||file_len!=405372608||h.tensor_count!=310||h.metadata_count!=32||
         altra.gguf.metadata_string(data,h,"general.quantized_by")!=.Ok("Unsloth")||
         altra.gguf.metadata_string(data,h,"quantize.imatrix.file")!=.Ok("Qwen3-0.6B-GGUF/imatrix_unsloth.dat")||
@@ -343,7 +344,7 @@ priv fn compile_graph_scoped(data:[u8],h:altra.gguf.ModelHeader,file_len:u64,pol
             q_norm:if qwen3||olmo{.Some(resolve(h,file_len,"$p.attn_q_norm.weight",if olmo{qw}else{dims.head_dim},1,true,ud)?)}else{.None},
             k_norm:if qwen3||olmo{.Some(resolve(h,file_len,"$p.attn_k_norm.weight",if olmo{kv}else{dims.head_dim},1,true,ud)?)}else{.None}
         }
-        let hc:u32=if gptq||awq{0}else{30}
+        let hc:u32=if gptq||awq||nf4{0}else{30}
         if hf&&(layer.q.code!=hc||layer.k.code!=hc||layer.v.code!=hc||layer.out.code!=hc||layer.gate.code!=hc||layer.up.code!=hc||layer.down.code!=hc){fail .UnsupportedEncoding}
         q8=q8 && layer.q.code==8 && layer.k.code==8 && layer.v.code==8 && layer.out.code==8 &&
             layer.gate.code==8 && layer.up.code==8 && layer.down.code==8

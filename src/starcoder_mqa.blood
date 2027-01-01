@@ -1,0 +1,177 @@
+namespace altra.starcoder_mqa
+// Independent native implementation. Exact publisher F32 profile, bounded raw IDs.
+pub const SHA:str="15fa942f055b618d5ca6283f5c27278a475ff12e53dc704b9658ffd5160d4021"
+priv const HEAD:str="9ae406307a14733a7ba99d195b7d1374510db21d3bafc1313ac76f6dcd445b94"
+priv const CFG:str="5961dd4e9a1f649c509cee1a4936cda489b165dc38b33127d39623a8f13490a5"
+priv const SIZE:u64=656601304
+priv const D:u64=768
+priv const FF:u64=3072
+priv const VOCAB:u64=49152
+@derive(Copy,Eq)
+priv enum Error{Artifact,Roles,Shape,Numeric,Cancelled}
+@derive(Copy)
+priv struct Span{start:u64,end:u64}
+priv struct Pair{w:Span,b:Span}
+priv struct Layer{ln1:Pair,ln2:Pair,qkv:Pair,att:Pair,up:Pair,down:Pair}
+priv struct Graph{embedding:Span,position:Span,final:Pair,layers:Vec<Layer>}
+priv fn role(m:altra.safetensors.ModelInfo,name:str,shape:[u64],mut seen:Map<str,bool>)->Span fails {Error}{
+    for t in m.tensors{
+        if t.name!=name{continue}
+        if seen.contains(name)||t.dtype!="F32"||t.shape.len()!=shape.len(){fail Error.Shape}
+        for i in 0..shape.len(){if t.shape[i]!=shape[i]{fail Error.Shape}}
+        seen.insert(name.clone(),true)
+        return Span{start:m.data_offset+t.begin,end:m.data_offset+t.end}
+    }
+    fail .Roles
+}
+priv fn pair(m:altra.safetensors.ModelInfo,p:str,shape:[u64],mut seen:Map<str,bool>)->Pair fails {Error}{
+    Pair{w:role(m,"$p.weight",shape,mut seen)?,b:role(m,"$p.bias",[shape[0]],mut seen)?}
+}
+priv fn graph(raw:[u8])->Graph fails {Error}{
+    if raw.len()!=SIZE||std.enc.hex_str(std.crypto.sha256(raw[0..24792]))!=HEAD{fail .Artifact}
+    let .Ok(m)=altra.safetensors.inspect_header(raw,raw.len()) else{fail .Roles}
+    if m.data_offset!=24792||m.tensors.len()!=244{fail .Roles}
+    let seen=Map.new<str,bool>()
+    let embedding=role(m,"transformer.wte.weight",[VOCAB,D],mut seen)?
+    let position=role(m,"transformer.wpe.weight",[8192,D],mut seen)?
+    let final=pair(m,"transformer.ln_f",[D],mut seen)?
+    let layers=Vec.new<Layer>()
+    for l in 0..20{
+        let p="transformer.h.$l"
+        layers.push(Layer{ln1:pair(m,"$p.ln_1",[D],mut seen)?,ln2:pair(m,"$p.ln_2",[D],mut seen)?,
+            qkv:pair(m,"$p.attn.c_attn",[896,D],mut seen)?,att:pair(m,"$p.attn.c_proj",[D,D],mut seen)?,
+            up:pair(m,"$p.mlp.c_fc",[FF,D],mut seen)?,down:pair(m,"$p.mlp.c_proj",[D,FF],mut seen)?})
+    }
+    if seen.len()!=244{fail .Roles}
+    Graph{embedding,position,final,layers:move layers}
+}
+priv fn row(raw:[u8],s:Span,index:u64,width:u64)->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    let start=s.start+index*width*4
+    if start+width*4>s.end||s.end>raw.len(){fail Error.Shape}
+    let out=Vec.filled<f32>(width,0.0)
+    altra.cpu.decode_f32_row(raw[start..start+width*4],mut out)?
+    out
+}
+priv fn norm(raw:[u8],p:Pair,x:[f32])->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    let w=row(raw,p.w,0,D)?;let b=row(raw,p.b,0,D)?
+    let out=Vec.filled<f32>(x.len(),0.0)
+    for t in 0..x.len()/D{
+        let mean:f64=0.0
+        for i in 0..D{mean+=x[t*D+i].to_f64()};mean/=D.to_f64()
+        let variance:f64=0.0
+        for i in 0..D{let d=x[t*D+i].to_f64()-mean;variance+=d*d}
+        let scale=1.0/std.f64.sqrt(variance/D.to_f64()+0.00001)
+        for i in 0..D{
+            let v=(((x[t*D+i].to_f64()-mean)*scale)*w[i].to_f64()+b[i].to_f64()).to_f32()
+            if !std.f32.is_finite(v){fail .Numeric};out[t*D+i]=v
+        }
+    };out
+}
+priv fn project(raw:[u8],s:Span,x:[f32],cols:u64,rows:u64)->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    if x.len()==0||x.len()%cols!=0||s.end-s.start!=rows*cols*4||s.end>raw.len(){fail Error.Shape}
+    let n=x.len()/cols;let out=Vec.filled<f32>(n*rows,0.0)
+    for i in 0..n{
+        if std.tasks.scope_cancelled(){fail Error.Cancelled}
+        altra.cpu.matvec_gguf(0,raw[s.start..s.end],x[i*cols..(i+1)*cols],mut out[i*rows..(i+1)*rows])?
+    }
+    out
+}
+priv fn biased(raw:[u8],p:Pair,x:[f32],cols:u64,rows:u64)->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    let y=project(raw,p.w,x,cols,rows)?;let b=row(raw,p.b,0,rows)?
+    for i in 0..y.len(){y[i]+=b[i%rows]};y
+}
+priv fn residual(mut x:[f32],y:[f32]) fails {Error}{
+    if x.len()!=y.len(){fail .Shape}
+    for i in 0..x.len(){x[i]+=y[i];if !std.f32.is_finite(x[i]){fail .Numeric}}
+}
+priv fn attend(qkv:[f32],n:u64)->Vec<f32> fails {Error}{
+    if n==0||n>12||qkv.len()!=n*896{fail .Shape}
+    let out=Vec.filled<f32>(n*D,0.0)
+    for t in 0..n{for h in 0..12{
+        let scores=Vec.filled<f64>(t+1,0.0);let peak:f64=-1.0e300
+        for j in 0..t+1{
+            let sum:f64=0.0
+            for k in 0..64{sum+=qkv[t*896+h*64+k].to_f64()*qkv[j*896+768+k].to_f64()}
+            scores[j]=sum*0.125;peak=std.num.max(peak,scores[j])
+        }
+        let total:f64=0.0
+        for j in 0..t+1{scores[j]=std.f64.exp(scores[j]-peak);total+=scores[j]}
+        if !std.f64.is_finite(total)||total<=0.0{fail .Numeric}
+        for k in 0..64{
+            let sum:f64=0.0
+            for j in 0..t+1{sum+=scores[j]/total*qkv[j*896+832+k].to_f64()}
+            out[t*D+h*64+k]=sum.to_f32()
+        }
+    }};out
+}
+priv fn forward(raw:[u8],g:Graph,ids:[u64])->Vec<f32> fails {Error,altra.cpu.CpuError}{
+    let x=Vec.filled<f32>(ids.len()*D,0.0)
+    for t in 0..ids.len(){
+        let w=row(raw,g.embedding,ids[t],D)?;let p=row(raw,g.position,t,D)?
+        for k in 0..D{x[t*D+k]=w[k]+p[k]}
+    }
+    for layer in g.layers{
+        let z=norm(raw,layer.ln1,x)?
+        let qkv=biased(raw,layer.qkv,z,D,896)?
+        let context=attend(qkv,ids.len())?
+        residual(mut x,biased(raw,layer.att,context,D,D)?)?
+        let y=biased(raw,layer.up,norm(raw,layer.ln2,x)?,D,FF)?
+        for i in 0..y.len(){
+            let v=y[i].to_f64();let z=0.7978845608028654*(v+0.044715*v*v*v)
+            let e=std.f64.exp(-2.0*std.f64.abs(z));let tanh=(1.0-e)/(1.0+e)
+            y[i]=(0.5*v*(1.0+if z<0.0{-tanh}else{tanh})).to_f32()
+        }
+        residual(mut x,biased(raw,layer.down,y,FF,D)?)?
+    }
+    norm(raw,g.final,x)?
+}
+priv fn raw_hex(v:[f32])->str{
+    let b=std.bytes.Bytes.with_capacity(v.len()*4)
+    for x in v{b.push_u32_le(std.f32.to_bits(x))}
+    std.enc.hex_str(b.view_of())
+}
+priv fn run_inner(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo}
+ fails {std.sys.IoError,Error,altra.cpu.CpuError}{
+    if args.len()<6||args.len()>13||args[1]!=SHA||(args[3]!="score"&&args[3]!="generate"){return 2}
+    let .Some(steps):Option<u64>=try std.num.parse_u64(args[4]) else{return 2}
+    let n=args.len()-5
+    if n==0||n>8||steps==0||steps>4||(args[3]=="score"&&steps!=1){return 2}
+    let ids=Vec.new<u64>()
+    for i in 5..args.len(){
+        let .Some(id):Option<u64>=try std.num.parse_u64(args[i]) else{return 2}
+        if id>=VOCAB{return 2};ids.push(id)
+    }
+    if !altra.model_catalog.plain_ancestors(args[0])||!altra.model_catalog.plain_ancestors(args[2]){return 2}
+    let cf=std.sys.Fs.open(args[2],.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move cf)}
+    let cs=std.sys.Fs.stat_fd(cf)?
+    if cs.kind!=.File||cs.len!=1030||(try std.sys.Fs.lstat(args[2]))!=.Ok(cs){return 2}
+    let cfg=std.sys.Fs.read_exact_at(cf,0,1030)?
+    if std.enc.hex_str(std.crypto.sha256(cfg))!=CFG{return 2}
+    let available=altra.host.discover().available_ram_upper_bound_bytes??0
+    if available<SIZE+320*1024*1024{return 2}
+    let fd=std.sys.Fs.open(args[0],.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move fd)}
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File||st.len!=SIZE||(try std.sys.Fs.lstat(args[0]))!=.Ok(st){return 2}
+    let .Some(first)=altra.local_artifact.digest_fd(fd,st) else{return 2}
+    if std.enc.hex_str(first)!=SHA{return 2}
+    let raw=std.sys.Fs.read_exact_at(fd,0,SIZE)?
+    if std.enc.hex_str(std.crypto.sha256(raw))!=SHA||(try std.sys.Fs.stat_fd(fd))!=.Ok(st){return 2}
+    let g=graph(raw)?
+    let result="{\"schema\":1,\"profile\":\"bigcode-tiny-starcoder-py-exact-f32-mqa-raw\",\"model_sha256\":\"$SHA\",\"config_sha256\":\"$CFG\",\"role_count\":244,\"shared_tied_output\":true,\"q_heads\":12,\"kv_heads\":1,\"predictions\":["
+    for step in 0..steps{
+        let hidden=forward(raw,g,ids)?
+        let logits=project(raw,g.embedding,hidden[(ids.len()-1)*D..hidden.len()],D,VOCAB)?
+        let .Ok(id)=altra.model.greedy_argmax(logits) else{return 2}
+        if step>0{result.push(",")}
+        result.push("{\"tokens\":${ids.len()},\"greedy_id\":$id,\"hidden_f32le_hex\":${std.json.encode(raw_hex(hidden))},\"logits_f32le_hex\":${std.json.encode(raw_hex(logits))}}")
+        if id==0||step+1==steps{break};ids.push(id)
+    }
+    if (try std.sys.Fs.stat_fd(fd))!=.Ok(st)||(try std.sys.Fs.lstat(args[0]))!=.Ok(st)||
+       (try std.sys.Fs.stat_fd(cf))!=.Ok(cs)||(try std.sys.Fs.lstat(args[2]))!=.Ok(cs)||
+       !altra.model_catalog.plain_ancestors(args[0])||!altra.model_catalog.plain_ancestors(args[2]){return 2}
+    result.push("],\"source_snapshot_verified\":true,\"decoder_cache_used\":false,\"tokenizer_qualified\":false,\"physical_gpu_qualified\":false}\n")
+    std.sys.Stdio.write_out(result)?;0
+}
+pub fn run(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,altra.host.MemoryIo}{
+    let .Some(code):Option<u8>=try run_inner(args) else{return 2};code
+}

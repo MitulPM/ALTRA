@@ -4,7 +4,7 @@
 namespace altra.hf_import
 priv fn nf4_codes()->[f32;16]{[-1.0f32,-0.6961928009986877f32,-0.5250730514526367f32,-0.39491748809814453f32,-0.28444138169288635f32,-0.18477343022823334f32,-0.09105003625154495f32,0.0f32,0.07958029955625534f32,0.16093020141124725f32,0.24611230194568634f32,0.33791524171829224f32,0.44070982933044434f32,0.5626170039176941f32,0.7229568362236023f32,1.0f32]}
 priv fn nf4_dequant(cols:u64,rows:u64,pack:[u8],scale:[u8],map:[u8])->Vec<u8> fails {Error}{
-    if cols==0||cols>4096||cols%64!=0||rows==0||rows>4096||rows*cols>1048576||pack.len()!=rows*cols/2||scale.len()!=rows*cols/16||map.len()!=64{fail .Shard}
+    if cols==0||cols>4864||cols%64!=0||rows==0||rows>4864||rows*cols>4864*896||pack.len()!=rows*cols/2||scale.len()!=rows*cols/16||map.len()!=64{fail .Shard}
     let code=nf4_codes();for i in 0..16{if gptq_u32(map,4*i)!=std.f32.to_bits(code[i]){fail .Quantization}}
     let out=std.bytes.Bytes.with_capacity(rows*cols*4)
     for i in 0..rows*cols/64{

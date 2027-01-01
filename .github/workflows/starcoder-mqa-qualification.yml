@@ -1,0 +1,54 @@
+name: Exact publisher BigCode MQA native CPU reference
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths:
+      - src/starcoder_mqa.blood
+      - tests/qualify_starcoder_mqa.py
+      - .github/workflows/starcoder-mqa-qualification.yml
+permissions:
+  contents: read
+jobs:
+  starcoder-mqa-exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pinned compiler, official exact BigCode MQA and independent reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          tool="$RUNNER_TEMP/blood"
+          mkdir "$tool"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$tool"
+          "$tool/blood" build -o "$RUNNER_TEMP/altra"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/bigcode/tiny_starcoder_py/resolve/8547527bef0bc927268c1653cce6948c5c242dd1/model.safetensors' -o "$RUNNER_TEMP/starcoder.safetensors"
+          echo "15fa942f055b618d5ca6283f5c27278a475ff12e53dc704b9658ffd5160d4021  $RUNNER_TEMP/starcoder.safetensors" | sha256sum -c -
+          test "$(stat -c %s "$RUNNER_TEMP/starcoder.safetensors")" = 656601304
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 'https://huggingface.co/bigcode/tiny_starcoder_py/resolve/8547527bef0bc927268c1653cce6948c5c242dd1/config.json' -o "$RUNNER_TEMP/starcoder-config.json"
+          echo "5961dd4e9a1f649c509cee1a4936cda489b165dc38b33127d39623a8f13490a5  $RUNNER_TEMP/starcoder-config.json" | sha256sum -c -
+          python3.12 -m venv "$RUNNER_TEMP/oracle"
+          "$RUNNER_TEMP/oracle/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/reference-oracle-requirements.lock
+          "$RUNNER_TEMP/oracle/bin/python" tests/qualify_starcoder_mqa.py "$RUNNER_TEMP/altra" "$RUNNER_TEMP/starcoder.safetensors" "$RUNNER_TEMP/starcoder-config.json" "$RUNNER_TEMP/starcoder-mqa.json"
+          cat "$RUNNER_TEMP/starcoder-mqa.json"
+      - name: Retain exact outcome including held quality
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: starcoder-mqa-reference
+          path: ${{ runner.temp }}/starcoder-mqa.json
+          if-no-files-found: warn

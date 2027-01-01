@@ -30,11 +30,27 @@ def elf_contract(binary,machine,interpreter):
     require("[Requesting program interpreter: "+interpreter+"]" in report,"unreviewed ELF program interpreter")
     require("(RPATH)" not in report and "(RUNPATH)" not in report,"unreviewed ELF library search path")
     needed=re.findall(r"\(NEEDED\).*?\[([^\]]+)\]",report)
-    require(needed==["libc.so.6"],"unreviewed required ELF shared libraries")
+    # S78 hosted x64 compiler emits one additional glibc math DSO. Both
+    # libm.so.6 and libc.so.6 ship in Debian libc6. Accept only the observed
+    # x64 pair, never arbitrary libraries or a broader libm ABI.
+    has_math=machine==ARCH["x86_64"][2] and len(needed)==2 and set(needed)=={"libc.so.6","libm.so.6"}
+    require(needed==["libc.so.6"] or has_math,"unreviewed required ELF shared libraries")
     require("Version needs section" in report,"ELF version needs absent")
     versions=report.split("Version needs section",1)[1].split("Displaying notes",1)[0]
-    filename=re.findall(r"File:\s+(\S+)",versions);names=re.findall(r"Name:\s+(\S+)",versions)
-    require(filename==["libc.so.6"] and names and len(names)==len(set(names)),"unreviewed version dependency")
+    blocks=re.split(r"(?m)^\s*[0-9a-fx]+:\s+Version: 1\s+File:\s+(\S+)\s+Cnt:\s+(\d+)\s*\n",versions)
+    require(len(blocks)==1+3*len(needed),"unreviewed version dependency")
+    per_library={}
+    for i in range(1,len(blocks),3):
+        library,count,body=blocks[i:i+3]
+        names=re.findall(r"Name:\s+(\S+)",body)
+        require(library not in per_library and names and len(names)==int(count)==len(set(names)),"unreviewed version dependency")
+        per_library[library]=names
+    require(set(per_library)==set(needed),"unreviewed version dependency")
+    if has_math:
+        require(per_library["libm.so.6"]==["GLIBC_2.2.5"],"unreviewed libm ABI version")
+    # Preserve the legacy libc-only contract exactly; dual-DSO contracts
+    # retain library binding while sharing the same glibc package floor.
+    names=per_library["libc.so.6"]
     minimum=[]
     for n in names:
         if n=="GLIBC_ABI_DT_RELR":
@@ -46,9 +62,15 @@ def elf_contract(binary,machine,interpreter):
             minimum.append(tuple(map(int,m[1].split("."))))
     require(("(RELR)" in report)==("GLIBC_ABI_DT_RELR" in names),"unreviewed ELF RELR binding")
     floor=".".join(map(str,max(minimum)))
-    return {"elf_machine":machine,"elf_class":"ELF64","elf_interpreter":interpreter,"elf_required_libraries":needed,"libc_version_needs":sorted(names),"required_libc6_minimum":floor,
+    contract={"elf_machine":machine,"elf_class":"ELF64","elf_interpreter":interpreter,"elf_required_libraries":needed,"libc_version_needs":sorted(names),"required_libc6_minimum":floor,
        "relr":("(RELR)" in report),"readelf_report_sha256":sha(report.encode("ascii")),
        "kernel_floor_qualified":False,"cpu_isa_floor_qualified":False,"driver_floor_qualified":False}
+    if has_math:
+        # For the admitted x64 libm contract the numeric math ABI 2.2.5
+        # cannot raise the libc package floor; assert rather than assume.
+        require(max(minimum)>=(2,2,5),"unreviewed libm ABI package floor")
+        contract["elf_library_version_needs"]={k:sorted(v) for k,v in sorted(per_library.items())}
+    return contract
 def source_files(source):
     source=signed.portable.plain_path(source); require(source.is_dir(),"source directory required")
     tree=source/"src"; files=sorted(tree.glob("*.blood")); require(files and len(files)<4096,"bounded native source required")

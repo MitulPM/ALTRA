@@ -1,0 +1,130 @@
+// Explicit complete owner-pinned Qwen2.5-0.5B NF4 checkpoint conversion.
+// Official bitsandbytes 0.51.0 CPU serialization: F32 block64, no nested state.
+// Publisher derivation is established by the offline qualification, never by
+// an owner-supplied digest alone. No quantizer or Python dependency at runtime.
+namespace altra.hf_import
+priv fn nf_roles()->Vec<GFullRole> fails {Error}{
+    let r=gf_roles()?;r[0].code=30;r
+}
+priv fn nf_state_tensor(h:altra.safetensors.ModelInfo,name:str)->altra.safetensors.Tensor fails {Error}{
+    for t in h.tensors{if t.name=="$name.quant_state.bitsandbytes__nf4"{if t.dtype!="U8"||t.shape.len()!=1||t.shape[0]==0||t.shape[0]>1024{fail .Shard};return t.clone()}};fail .Shard
+}
+priv fn nf_state(raw:[u8],rows:u64,cols:u64) fails {Error}{
+    let .Some(doc)=json_doc(raw) else{fail .Manifest};let n=doc.root()
+    if !keys(n,["quant_type","blocksize","dtype","shape"])||field(n,"quant_type")!=.Some("nf4")||field(n,"dtype")!=.Some("float32")||number(n,"blocksize")!=.Some(64){fail .Quantization}
+    let .Some(shape)=n.get("shape") else{fail .Shard};if !shape.is_array()||shape.len()!=2{fail .Shard}
+    let .Some(r)=shape.at(0) else{fail .Shard};let .Some(c)=shape.at(1) else{fail .Shard}
+    if r.as_u64()!=.Some(rows)||c.as_u64()!=.Some(cols){fail .Shard}
+}
+priv fn nf_header(fd:std.os.Fd,size:u64)->altra.safetensors.ModelInfo needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    let first=std.sys.Fs.read_exact_at(fd,0,8)?;let len:u64=0;for i in 0..8{len|=first[i].to_u64()<<(8*i)}
+    if len<2||len>256*1024||len>size-8{fail Error.Shard}
+    let .Ok(h)=altra.safetensors.inspect_header(std.sys.Fs.read_exact_at(fd,0,8+len)?,size) else{fail Error.Shard}
+    if h.tensors.len()!=794||h.metadata_count>1{fail Error.Architecture}
+    // Validate every expected name/shape; count plus unique Safetensors names
+    // rules out unknown, missing or silently ignored checkpoint state.
+    for r in nf_roles()?{
+        if r.kind==1{let _=gptq_tensor(h,r.name,"BF16",[r.rows,r.cols])?}
+        else if r.kind==2{let _=gptq_tensor(h,r.name,"BF16",[r.cols])?}
+        else{let name="${r.name}.weight";let _=gptq_tensor(h,name,"U8",[r.rows*r.cols/2,1u64])?;let _=gptq_tensor(h,"$name.absmax","F32",[r.rows*r.cols/64])?;let _=gptq_tensor(h,"$name.quant_map","F32",[16u64])?;let _=nf_state_tensor(h,name)?}
+    };h
+}
+priv fn nf_plan(config_path:str,token_path:str,tc_path:str,sha:str,budget:u64)->GFullPlan needs {std.sys.Fs} fails {Error}{
+    if budget==0||budget>2*1024*1024*1024||!altra.local_artifact.valid_sha(sha){fail .Identity}
+    let .Some(cfg)=gptq_read(config_path,HF_CONFIG,659) else{fail .Identity}
+    let .Some(tok)=gptq_read(token_path,HF_TOKENIZER,7031645) else{fail .Identity}
+    let .Some(tc)=gptq_read(tc_path,HF_TOKENIZER_CONFIG,7305) else{fail .Identity}
+    let c=Config{family:"qwen2",architecture:"Qwen2ForCausalLM",hidden:896,layers:24,heads:14,kv_heads:2,head_dim:64,intermediate:4864,vocab:151936,context:32768,special:[151643u64,151645]}
+    let roles=nf_roles()?;let m="ALTRA-NF4-FULL-F32-v1:$sha:$HF_CONFIG:$HF_TOKENIZER:$HF_TOKENIZER_CONFIG"
+    let msha=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(m)));let map="ALTRA-NF4-FULL-ROLES-v1\n"
+    for r in roles{map.push("${r.name}:${r.target}:${r.cols}:${r.rows}:${r.code}:${r.bytes}\n")}
+    let mapsha=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(map)));let meta=qwen_metadata_body(c,cfg,tok,tc,sha,mapsha,true,false,false,true)?
+    let head=std.bytes.Bytes.new();head.push_str("GGUF");head.push_u32_le(3);head.push_u64_le(roles.len());head.push_u64_le(30);head.push_bytes(meta)
+    for r in roles{string_wire(mut head,r.target);head.push_u32_le(if r.kind==2{1}else{2});head.push_u64_le(r.cols);if r.kind!=2{head.push_u64_le(r.rows)};head.push_u32_le(r.code);head.push_u64_le(r.relative)}
+    while head.len()%32!=0{head.push_byte(0)}
+    let end=roles[roles.len()-1];let payload=aligned(end.relative+end.bytes,32)?;let header=std.bytes.Bytes.into_vec(move head)
+    if roles.len()!=290||header.len()+payload>budget{fail .Budget}
+    let .Ok(h)=altra.gguf.inspect_header(header,header.len()+payload) else{fail .Architecture}
+    if h.tensor_count!=290||h.data_offset!=header.len()||altra.lfmtokenizer.load_qwen(header,h).is_err(){fail .Tokenizer}
+    if (try altra.llama_dense.preflight_verified_hf(header,h,header.len()+payload,1)).is_err(){fail .Architecture}
+    GFullPlan{header:header,roles:roles,payload:payload,metadata_sha:msha}
+}
+priv fn nf_role_bytes(fd:std.os.Fd,h:altra.safetensors.ModelInfo,r:GFullRole)->Vec<u8> needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    if r.kind==2{
+        let t=gptq_tensor(h,r.name,"BF16",[r.cols])?;return full_chunk(gptq_slice(fd,h,t)?,0)?
+    }
+    let name="${r.name}.weight";let cols=r.cols;let rows=r.rows
+    let q=gptq_tensor(h,name,"U8",[rows*cols/2,1u64])?
+    let a=gptq_tensor(h,"$name.absmax","F32",[rows*cols/64])?
+    let m=gptq_tensor(h,"$name.quant_map","F32",[16u64])?
+    let st=nf_state_tensor(h,name)?
+    nf_state(gptq_slice(fd,h,st)?,rows,cols)?
+    nf4_dequant(cols,rows,gptq_slice(fd,h,q)?,gptq_slice(fd,h,a)?,gptq_slice(fd,h,m)?)?
+}
+
+priv fn nf_stream(src:std.os.Fd,h:altra.safetensors.ModelInfo,p:GFullPlan,fd:std.os.Fd,mut digest:std.crypto.Sha256) needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    write_bytes(fd,mut digest,p.header)?;let at:u64=0
+    for r in p.roles{
+        if std.tasks.scope_cancelled(){fail Error.Changed};zero_pad(fd,mut digest,r.relative-at)?
+        if r.kind==1{let t=gptq_tensor(h,r.name,"BF16",[r.rows,r.cols])?;let off:u64=0;while off<r.bytes{let n=std.num.min(CHUNK,r.bytes-off);let b=std.sys.Fs.read_exact_at(src,h.data_offset+t.begin+off,n)?;for i in 0..b.len()/2{if b[2*i+1]&127==127&&b[2*i]&128==128{fail Error.Quantization}};write_bytes(fd,mut digest,b)?;off+=n}}
+        else{let raw=nf_role_bytes(src,h,r)?;if raw.len()!=r.bytes{fail Error.Changed};write_bytes(fd,mut digest,raw)?}
+        at=r.relative+r.bytes
+    }
+    zero_pad(fd,mut digest,p.payload-at)?
+}
+priv fn nf_verify(src:std.os.Fd,h:altra.safetensors.ModelInfo,p:GFullPlan,fd:std.os.Fd,expected:str)->bool needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    let st=std.sys.Fs.stat_fd(fd)?;if st.kind!=.File||st.len!=p.header.len()+p.payload||st.mode&63!=0||std.sys.Fs.read_exact_at(fd,0,p.header.len())?!=p.header{return false}
+    for r in p.roles{if std.tasks.scope_cancelled(){return false};let target=p.header.len()+r.relative
+        if r.kind==1{let t=gptq_tensor(h,r.name,"BF16",[r.rows,r.cols])?;let off:u64=0;while off<r.bytes{let n=std.num.min(CHUNK,r.bytes-off);if std.sys.Fs.read_exact_at(fd,target+off,n)?!=std.sys.Fs.read_exact_at(src,h.data_offset+t.begin+off,n)?{return false};off+=n}}
+        else{let raw=nf_role_bytes(src,h,r)?;if raw.len()!=r.bytes||std.sys.Fs.read_exact_at(fd,target,r.bytes)?!=raw{return false}}
+    }
+    let .Some(hash)=altra.local_artifact.digest_fd(fd,st) else{return false};std.enc.hex_str(hash)==expected
+}
+priv fn nf_convert(args:[str])->str needs {std.sys.Fs,std.sys.Process} fails {Error,std.sys.IoError}{
+    let source=args[0];let output=args[5];if !altra.local_artifact.valid_sha(args[1])||!altra.model_catalog.plain_ancestors(source)||!altra.model_catalog.plain_ancestors(output)||source==output||!output.ends_with(".gguf"){fail Error.Path}
+    match (try std.sys.Fs.lstat(output)){.Ok(_)=>fail Error.Path,.Err(e)=>{if e.kind!=.NotFound{fail e}}}
+    let .Some(parent)=std.path.parent_view(output) else{fail Error.Path};let pst=std.sys.Fs.lstat(parent)?;if pst.kind!=.Dir||pst.mode&18!=0{fail Error.Path}
+    let p=nf_plan(args[2],args[3],args[4],args[1],std.num.parse_u64(args[6])??0)?;let size=p.header.len()+p.payload
+    if (altra.model_fetch.disk_available(parent)??0)<size+64*1024*1024{fail Error.Budget}
+    let src=std.sys.Fs.open(source,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move src)};let st=std.sys.Fs.stat_fd(src)?
+    if st.kind!=.File||(st.len<8||st.len>600*1024*1024)||!same_path(source,st){fail Error.Identity}
+    let h=nf_header(src,st.len)?;let .Some(hash)=altra.local_artifact.digest_fd(src,st) else{fail Error.Identity};if std.enc.hex_str(hash)!=args[1]{fail Error.Identity}
+    let tmp=std.sys.AtomicFile.create(output,384)?;let (tp,fd)=std.sys.AtomicFile.into_parts(move tmp);errdefer{let _:Option<()>=try std.sys.Fs.remove_os(tp)};defer{std.sys.Fs.close_quiet(move fd)}
+    let digest=std.crypto.Sha256.new();nf_stream(src,h,p,fd,mut digest)?;std.sys.Fs.sync(fd,.Stable)?;let sha=std.enc.hex_str(digest.finish())
+    let read_fd=std.sys.Fs.open_os(tp,.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move read_fd)}
+    let actual=std.sys.Fs.stat_fd(fd)?;if std.sys.Fs.stat_fd(read_fd)?!=actual||!nf_verify(src,h,p,read_fd,sha)?{fail Error.Changed}
+    let .Some(after)=altra.local_artifact.digest_fd(src,st) else{fail Error.Changed};if std.enc.hex_str(after)!=args[1]||!same_path(source,st){fail Error.Changed}
+    if gptq_read(args[2],HF_CONFIG,659).is_none()||gptq_read(args[3],HF_TOKENIZER,7031645).is_none()||gptq_read(args[4],HF_TOKENIZER_CONFIG,7305).is_none(){fail Error.Changed}
+    let now=std.sys.Fs.lstat(parent)?;if now.kind!=.Dir||now.dev!=pst.dev||now.inode!=pst.inode||now.inode_hi!=pst.inode_hi||now.mode&18!=0||!altra.model_catalog.plain_ancestors(output)||std.sys.Fs.stat_os(tp)?!=actual||std.sys.Fs.stat_fd(fd)?!=actual{fail Error.Changed}
+    std.sys.Fs.link_os(tp,std.path.OsPath.from_str(output))?;std.sys.Fs.remove_os(tp)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?;sha
+}
+pub fn nf4_full_convert(args:[str])->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    if args.len()!=7{return 2}
+    let sha=try {nf_convert(args)?} catch{std.sys.IoError{..}=>{std.sys.Stdio.eprintln("NF4 full conversion refused: filesystem");return 2}, e=>{std.sys.Stdio.eprintln("NF4 full conversion refused: ${reason(e)}");return 2}}
+    std.sys.Stdio.write_out("{\"schema\":1,\"scope\":\"full-owner-pinned-nf4-f32-tied\",\"sha256\":\"$sha\",\"tensors\":290,\"f32_projections\":168,\"f32_vectors\":121,\"bf16_tied_embedding\":true,\"publisher_source_identity_verified\":false,\"generation_qualified\":false}\n")?;0
+}
+priv fn nf_run_verify(args:[str],p:GFullPlan)->bool needs {std.sys.Fs} fails {Error,std.sys.IoError}{
+    let src=std.sys.Fs.open(args[0],.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move src)}
+    let st=std.sys.Fs.stat_fd(src)?;if st.kind!=.File||(st.len<8||st.len>600*1024*1024)||!same_path(args[0],st){return false}
+    let h=nf_header(src,st.len)?;let .Some(hash)=altra.local_artifact.digest_fd(src,st) else{return false};if std.enc.hex_str(hash)!=args[1]{return false}
+    let fd=std.sys.Fs.open(args[5],.ReadNonBlockNoFollow)?;defer{std.sys.Fs.close_quiet(move fd)}
+    if !nf_verify(src,h,p,fd,args[6])?{return false}
+    let .Some(after)=altra.local_artifact.digest_fd(src,st) else{return false}
+    std.enc.hex_str(after)==args[1]&&same_path(args[0],st)&&gptq_read(args[2],HF_CONFIG,659).is_some()&&gptq_read(args[3],HF_TOKENIZER,7031645).is_some()&&gptq_read(args[4],HF_TOKENIZER_CONFIG,7305).is_some()
+}
+pub fn nf4_full_run(args:[str])->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,altra.host.MemoryIo} fails {std.sys.IoError,altra.llama_dense.Error,altra.policy.AdmissionError,altra.kv.Error,altra.cpu.CpuError}{
+    if args.len()<10||!altra.local_artifact.valid_sha(args[1])||!altra.local_artifact.valid_sha(args[6])||!altra.model_catalog.plain_ancestors(args[0])||!altra.model_catalog.plain_ancestors(args[5]){return 2}
+    let ctx=std.num.parse_u64(args[7])??0;let steps=std.num.parse_u64(args[8])??0
+    if ctx==0||ctx>128||steps==0||steps>16||args.len()-9>ctx||steps>ctx-(args.len()-9){return 2}
+    let ids=Vec.new<u64>();for x in args[9..args.len()]{let id=std.num.parse_u64(x)??std.u64.MAX;if id>=151936{return 2};ids.push(id)}
+    let .Ok(p)=try nf_plan(args[2],args[3],args[4],args[1],2*1024*1024*1024) else{return 2}
+    let .Some(ok):Option<bool>=try nf_run_verify(args,p) else{return 2};if !ok{return 2}
+    let size=p.header.len()+p.payload;let .Ok(h)=altra.gguf.inspect_header(p.header,size) else{return 2}
+    let fit=altra.llama_dense.preflight_verified_hf(p.header,h,size,ctx)?
+    let model=altra.session.open(args[5],size,fit.workspace_bytes)?;let prog=altra.llama_dense.compile_verified_hf(move model,ctx,args[6])?
+    let r=altra.llama_dense.start(move prog,.Scalar)?;defer{let _:Option<()>=try altra.llama_dense.runtime_close(move r)}
+    let logits=Vec.new<f32>();for id in ids{logits=altra.llama_dense.step(mut r,id)?}
+    let emitted=Vec.new<u64>();for i in 0..steps{let .Ok(n)=altra.model.greedy_argmax(logits) else{return 2};emitted.push(n);if n==151645||i+1==steps{break};logits=altra.llama_dense.step(mut r,n)?}
+    std.sys.Stdio.eprintln("ALTRA source-verified owner-pinned NF4-derived F32 native CPU scalar raw IDs. No template execution.")
+    for n in emitted{std.sys.Stdio.write_out("$n\n")?};0
+}

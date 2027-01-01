@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Isolated official Aider wheel install and read-only native ask witness."""
-import hashlib,json,os,platform,re,secrets,shutil,subprocess,sys,tempfile
+import hashlib,json,os,platform,re,secrets,shutil,subprocess,sys,tempfile,threading
 from pathlib import Path
 IMAGE="docker.io/library/python@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd"
 IMAGE_ID="sha256:723f5e668f1236dad0dddf33cafd94cf6761ae91d42885cc04213133fb41d6d9"
@@ -54,7 +54,14 @@ def inside():
     cmd=[sys.executable,'-m','pip','install','--no-index','--no-cache-dir','--no-compile','--only-binary=:all:','--require-hashes','--find-links',str(wheelhouse),'--target',str(runtime),'-r',str(inputs/'requirements.txt')]
     def run(args,timeout,extra=None):return subprocess.run(args,env={**env,**(extra or {})},stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout)
     space_before={p:shutil.disk_usage(p).free for p in ('/tmp','/runtime')}
-    install=run(cmd,240);base.update(offline_install_exit=install.returncode,offline_install_output_sha256=hs(install.stdout+install.stderr),offline_install_free_bytes_before=space_before,offline_install_free_bytes_after={p:shutil.disk_usage(p).free for p in space_before})
+    minimum=space_before.copy();stop=threading.Event()
+    def sample_space():
+        while not stop.wait(0.05):
+            for p in minimum:minimum[p]=min(minimum[p],shutil.disk_usage(p).free)
+    observer=threading.Thread(target=sample_space,daemon=True);observer.start()
+    try:install=run(cmd,240)
+    finally:stop.set();observer.join(timeout=2)
+    base.update(offline_install_exit=install.returncode,offline_install_output_sha256=hs(install.stdout+install.stderr),offline_install_free_bytes_before=space_before,offline_install_free_bytes_after={p:shutil.disk_usage(p).free for p in space_before},offline_install_min_sampled_free_bytes=minimum)
     if install.returncode:return {**base,'status':'blocked_exact_offline_wheel_install','diagnostic_category':'missing_or_incompatible_exact_dependency','failure_diagnostics':classify_install_failure(install.stdout,install.stderr,[x['project'] for x in lock])}
     extra={'PYTHONPATH':str(runtime),'ALTRA_TEST_QWEN_PREFILL':'skip-nonterminal-qualified','ALTRA_TEST_QWEN_PREFILL_PROOF_SHA':proof_sha}
     check=run([sys.executable,'-m','pip','check'],60,extra)
@@ -88,7 +95,7 @@ def outside(path):
         if (im.get('Id'),im.get('Os'),im.get('Architecture'))!=(IMAGE_ID,'linux','amd64'):return {**base,'status':'blocked_official_image_identity'}
         name='altra-aider-proof-'+secrets.token_hex(8)
         args=['docker','run','--rm','--name',name,'--pull','never','--platform','linux/amd64','--network','none','--user','65534:65534','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--pids-limit','128','--memory','4g',
-              '--tmpfs','/home/test:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=128m','--tmpfs','/work:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=64m','--tmpfs','/runtime:rw,nosuid,nodev,exec,uid=65534,gid=65534,mode=0700,size=2g','--tmpfs','/tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m',
+              '--tmpfs','/home/test:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=128m','--tmpfs','/work:rw,nosuid,nodev,noexec,uid=65534,gid=65534,mode=0700,size=64m','--tmpfs','/runtime:rw,nosuid,nodev,exec,uid=65534,gid=65534,mode=0700,size=2g','--tmpfs','/tmp:rw,nosuid,nodev,noexec,mode=1777,size=1g',
               '--mount',f'type=bind,source={inputs},target=/inputs,readonly','--workdir','/work',
               '--env','HOME=/home/test','--env','LANG=C.UTF-8','--env','PYTHONDONTWRITEBYTECODE=1',
               '--env','ALTRA_TEST_QWEN_PREFILL=skip-nonterminal-qualified','--env','ALTRA_TEST_QWEN_PREFILL_PROOF_SHA='+proof_sha,

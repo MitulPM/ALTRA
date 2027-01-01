@@ -32,7 +32,7 @@ priv fn af_plan(config_path:str,token_path:str,tc_path:str,budget:u64)->AFullPla
     let roles=af_roles()?;let m="ALTRA-AWQ-FULL-F32-v1:$AWQ_SHA:$AWQ_CONFIG_SHA:$AWQ_TOK_SHA:$AWQ_TC_SHA"
     let msha=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(m)));let map="ALTRA-AWQ-FULL-ROLES-v1\n"
     for r in roles{map.push("${r.name}:${r.target}:${r.cols}:${r.rows}:${r.code}:${r.bytes}\n")}
-    let mapsha=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(map)));let meta=qwen_metadata_body(c,cfg,tok,tc,msha,mapsha,true,false,true)?
+    let mapsha=std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(map)));let meta=qwen_metadata_body(c,cfg,tok,tc,msha,mapsha,true,false,true,false)?
     let head=std.bytes.Bytes.new();head.push_str("GGUF");head.push_u32_le(3);head.push_u64_le(roles.len());head.push_u64_le(30);head.push_bytes(meta)
     for r in roles{string_wire(mut head,r.target);head.push_u32_le(if r.kind==2{1}else{2});head.push_u64_le(r.cols);if r.kind!=2{head.push_u64_le(r.rows)};head.push_u32_le(r.code);head.push_u64_le(r.relative)}
     while head.len()%32!=0{head.push_byte(0)}
