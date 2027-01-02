@@ -98,24 +98,29 @@ priv fn tensor(header: altra.gguf.ModelHeader, name: str, cols: u64, rows: u64) 
 
 // All tensor roles consumed by the fixed sampler graph, without reading
 // payload bytes. Full mapped execution still validates actual tensor spans.
-priv fn matrix_role(h:altra.gguf.ModelHeader,name:str,cols:u64,rows:u64) fails {ReferenceError}{
+priv fn require_registered_role(t:Span,op:altra.operator_contract.Operator) fails {ReferenceError}{
+    let .Some(f)=altra.operator_contract.format(t.type_code,"-") else{fail .BadTensor}
+    // This is the fixed Tiny role admission, not a runtime authorization.
+    if altra.operator_contract.kernel_for(.Tiny,.Scalar,op,f,.Cpu).is_none(){fail .BadTensor}
+}
+priv fn matrix_role(h:altra.gguf.ModelHeader,name:str,cols:u64,rows:u64,op:altra.operator_contract.Operator) fails {ReferenceError}{
     let t=tensor(h,name,cols,rows)?
-    if t.type_code!=0&&t.type_code!=8&&t.type_code!=12{fail .BadTensor}
+    require_registered_role(t,op)?
     if (t.type_code==8&&cols%32!=0)||(t.type_code==12&&cols%256!=0){fail .BadTensor}
 }
 pub fn validate_sampling_header(data:[u8],h:altra.gguf.ModelHeader) fails {ReferenceError}{
     validate_model(data,h)?
 }
 priv fn validate_roles(h:altra.gguf.ModelHeader) fails {ReferenceError}{
-    if tensor(h,"token_embd.weight",288,32000)?.type_code!=8{fail .BadTensor}
-    if tensor(h,"output_norm.weight",288,1)?.type_code!=0{fail .BadTensor}
-    matrix_role(h,"output.weight",288,32000)?
+    require_registered_role(tensor(h,"token_embd.weight",288,32000)?,.Embedding)?
+    require_registered_role(tensor(h,"output_norm.weight",288,1)?,.Normalization)?
+    matrix_role(h,"output.weight",288,32000,.Output)?
     for i in 0..6{
         let p="blk.$i"
-        for role in ["attn_norm","ffn_norm"]{if tensor(h,"${p}.${role}.weight",288,1)?.type_code!=0{fail .BadTensor}}
-        for role in ["attn_q","attn_k","attn_v","attn_output"]{matrix_role(h,"${p}.${role}.weight",288,288)?}
-        for role in ["ffn_gate","ffn_up"]{matrix_role(h,"${p}.${role}.weight",288,768)?}
-        matrix_role(h,"${p}.ffn_down.weight",768,288)?
+        for role in ["attn_norm","ffn_norm"]{require_registered_role(tensor(h,"${p}.${role}.weight",288,1)?,.Normalization)?}
+        for role in ["attn_q","attn_k","attn_v","attn_output"]{matrix_role(h,"${p}.${role}.weight",288,288,.AttentionProjection)?}
+        for role in ["ffn_gate","ffn_up"]{matrix_role(h,"${p}.${role}.weight",288,768,.FeedforwardProjection)?}
+        matrix_role(h,"${p}.ffn_down.weight",768,288,.FfnDown)?
     }
 }
 
@@ -405,4 +410,12 @@ test "bounded draft KV state exact stride capacity and invalid bounds" {
     assert s.position==0&&s.keys.len()==6*11*288&&s.values.len()==6*11*288
     assert bounded_state_bytes(11)==.Some((s.keys.len()+s.values.len())*4)
     assert state_new().keys.len()==6*128*288
+}
+
+test "fixed Tiny matrix roles use the typed native admission without expanding storage support"{
+    assert (try require_registered_role(Span{offset:0,len:34,type_code:8},.Embedding)).is_ok()
+    assert (try require_registered_role(Span{offset:0,len:4,type_code:0},.Embedding)).is_err()
+    assert (try require_registered_role(Span{offset:0,len:18,type_code:2},.Output)).is_err()
+    assert (try require_registered_role(Span{offset:0,len:34,type_code:8},.Normalization)).is_err()
+    assert (try require_registered_role(Span{offset:0,len:144,type_code:12},.FfnDown)).is_ok()
 }

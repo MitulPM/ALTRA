@@ -4,85 +4,137 @@ namespace altra.operator_contract
 // role/shape and resource validators remain authoritative.
 pub const VERSION:u64=1
 priv fn graphs()->Vec<str>{["tiny-reference","lfm-dense","lfm-moe-streamed","llama-decoder","qwen2-decoder","qwen3-decoder"]}
-priv fn modes(g:str)->Vec<str>{
-    if g=="tiny-reference"{return ["scalar","fast","q8a"]}
-    if g=="lfm-dense"{return ["scalar","fast","fused","compat"]}
-    if g=="lfm-moe-streamed"{return ["scalar","moe-compat"]}
-    if g=="llama-decoder"||g=="qwen2-decoder"||g=="qwen3-decoder"{return ["scalar","fast","q8a","q8compat","q8zen4"]}
-    []
+// The native graph and arithmetic identities are owned by unified. The wire
+// labels below bind them to the existing V1 registry without adding aliases.
+priv fn family(g:str)->altra.unified.Family{
+    match g{"tiny-reference"=>.Tiny,"lfm-dense"=>.Dense,"lfm-moe-streamed"=>.Moe,"llama-decoder"=>.LlamaExperimental,"qwen2-decoder"=>.Qwen2Experimental,"qwen3-decoder"=>.Qwen3Experimental,_=>.Unknown}
 }
-pub fn mode_registered(graph:str,mode:str)->bool{modes(graph).contains(mode)}
-priv fn operators()->Vec<str>{
-    ["embedding","output","normalization","attention-projection","feedforward-projection","ffn-down","attention","rope","rope-linear","swiglu","residual","kv-storage","qkv-bias","head-qk-normalization","shortconv","recurrent-projection","expert-router","expert-router-bias","expert-projection","expert-merge"]
+pub fn mode_supported(f:altra.unified.Family,m:altra.unified.Mode)->bool{
+    match f{
+        .Tiny=>m==.Scalar||m==.Fast||m==.Q8Activation,
+        .Dense=>m==.Scalar||m==.Fast||m==.Fused||m==.Compat,
+        .Moe=>m==.Scalar||m==.Compat,
+        .LlamaExperimental|.Qwen2Experimental|.Qwen3Experimental=>m==.Scalar||m==.Fast||m==.Q8Activation||m==.Compat||m==.Q8Zen4,
+        .Unknown=>false
+    }
 }
-priv fn role_name(op:str)->str{
-    match op{"embedding"=>"token_embd.weight","output"=>"output.weight","attention-projection"=>"blk.0.attn_q.weight","feedforward-projection"=>"blk.0.ffn_gate.weight","ffn-down"=>"blk.0.ffn_down.weight",_=>""}
+priv fn modes_for(f:altra.unified.Family)->Vec<altra.unified.Mode>{
+    let out=Vec.new<altra.unified.Mode>()
+    let all:Vec<altra.unified.Mode>=[.Scalar,.Fast,.Fused,.Q8Activation,.Compat,.Q8Zen4];for m in all{
+        if mode_supported(f,m){out.push(m)}
+    }
+    out
 }
-priv fn activation_q8(m:str)->bool{m=="q8a"||m=="q8compat"||m=="q8zen4"||m=="compat"||m=="moe-compat"}
-priv fn lane(m:str)->bool{m=="q8compat"||m=="q8zen4"||m=="compat"||m=="moe-compat"}
-pub fn kernel(g:str,m:str,op:str,code:u32,extension:str)->Option<str>{
-    if !mode_registered(g,m)||altra.quant_formats.layout(code).is_none(){return .None}
-    if code==143{if extension!=altra.gguf.quant_extension_id(){return .None}}else if extension!="-"{return .None}
-    let tiny=g=="tiny-reference";let dense=g=="lfm-dense";let moe=g=="lfm-moe-streamed"
-    let qwen2=g=="qwen2-decoder";let qwen3=g=="qwen3-decoder"
-    if op=="normalization"||op=="head-qk-normalization"{
-        if code!=0||(op=="head-qk-normalization"&&!qwen3&&!dense&&!moe){return .None}
+priv fn mode_label(f:altra.unified.Family,m:altra.unified.Mode)->str{
+    match m{
+        .Scalar=>"scalar",.Fast=>"fast",.Fused=>"fused",.Q8Activation=>"q8a",.Q8Zen4=>"q8zen4",
+        .Compat=>if f==.Dense{"compat"}else if f==.Moe{"moe-compat"}else{"q8compat"}
+    }
+}
+priv fn mode_for(f:altra.unified.Family,label:str)->Option<altra.unified.Mode>{
+    let .Some(m):Option<altra.unified.Mode>=match label{
+        "scalar"=>.Some(.Scalar),"fast"=>.Some(.Fast),"fused"=>.Some(.Fused),"q8a"=>.Some(.Q8Activation),
+        "compat"|"q8compat"|"moe-compat"=>.Some(.Compat),"q8zen4"=>.Some(.Q8Zen4),_=>.None
+    } else{return .None}
+    if mode_supported(f,m)&&mode_label(f,m)==label{.Some(m)}else{.None}
+}
+pub fn mode_registered(graph:str,mode:str)->bool{mode_for(family(graph),mode).is_some()}
+
+@derive(Copy,Eq)
+pub enum Operator{Embedding,Output,Normalization,AttentionProjection,FeedforwardProjection,FfnDown,Attention,Rope,RopeLinear,SwiGlu,Residual,KvStorage,QkvBias,HeadQkNormalization,ShortConv,RecurrentProjection,ExpertRouter,ExpertRouterBias,ExpertProjection,ExpertMerge}
+@derive(Copy,Eq)
+pub enum Placement{Cpu,OpenCl,Cuda,Metal,Hip,Vulkan,Sycl}
+// Numeric GGUF type and its exact extension identity are validated together.
+@derive(Copy,Eq)
+pub struct Format{priv code:u32,priv extension:bool}
+pub fn format(code:u32,extension:str)->Option<Format>{
+    if altra.quant_formats.layout(code).is_none(){return .None}
+    if code==143{if extension!=altra.gguf.quant_extension_id(){return .None}}
+    else if extension!="-"{return .None}
+    .Some(Format{code:code,extension:code==143})
+}
+priv fn operator_label(op:Operator)->str{match op{.Embedding=>"embedding",.Output=>"output",.Normalization=>"normalization",.AttentionProjection=>"attention-projection",.FeedforwardProjection=>"feedforward-projection",.FfnDown=>"ffn-down",.Attention=>"attention",.Rope=>"rope",.RopeLinear=>"rope-linear",.SwiGlu=>"swiglu",.Residual=>"residual",.KvStorage=>"kv-storage",.QkvBias=>"qkv-bias",.HeadQkNormalization=>"head-qk-normalization",.ShortConv=>"shortconv",.RecurrentProjection=>"recurrent-projection",.ExpertRouter=>"expert-router",.ExpertRouterBias=>"expert-router-bias",.ExpertProjection=>"expert-projection",.ExpertMerge=>"expert-merge"}}
+priv fn operator_values()->Vec<Operator>{[.Embedding,.Output,.Normalization,.AttentionProjection,.FeedforwardProjection,.FfnDown,.Attention,.Rope,.RopeLinear,.SwiGlu,.Residual,.KvStorage,.QkvBias,.HeadQkNormalization,.ShortConv,.RecurrentProjection,.ExpertRouter,.ExpertRouterBias,.ExpertProjection,.ExpertMerge]}
+priv fn operator_for(label:str)->Option<Operator>{
+    match label{"embedding"=>.Some(.Embedding),"output"=>.Some(.Output),"normalization"=>.Some(.Normalization),"attention-projection"=>.Some(.AttentionProjection),"feedforward-projection"=>.Some(.FeedforwardProjection),"ffn-down"=>.Some(.FfnDown),"attention"=>.Some(.Attention),"rope"=>.Some(.Rope),"rope-linear"=>.Some(.RopeLinear),"swiglu"=>.Some(.SwiGlu),"residual"=>.Some(.Residual),"kv-storage"=>.Some(.KvStorage),"qkv-bias"=>.Some(.QkvBias),"head-qk-normalization"=>.Some(.HeadQkNormalization),"shortconv"=>.Some(.ShortConv),"recurrent-projection"=>.Some(.RecurrentProjection),"expert-router"=>.Some(.ExpertRouter),"expert-router-bias"=>.Some(.ExpertRouterBias),"expert-projection"=>.Some(.ExpertProjection),"expert-merge"=>.Some(.ExpertMerge),_=>.None}
+}
+priv fn role_name(op:Operator)->str{
+    match op{.Embedding=>"token_embd.weight",.Output=>"output.weight",.AttentionProjection=>"blk.0.attn_q.weight",.FeedforwardProjection=>"blk.0.ffn_gate.weight",.FfnDown=>"blk.0.ffn_down.weight",_=>""}
+}
+priv fn activation_q8(m:altra.unified.Mode)->bool{m==.Q8Activation||m==.Compat||m==.Q8Zen4}
+priv fn lane(m:altra.unified.Mode)->bool{m==.Compat||m==.Q8Zen4}
+// A typed registration still does not grant execution or map model weights.
+// Placement is explicit: unqualified physical devices always fail closed.
+pub fn kernel_for(g:altra.unified.Family,m:altra.unified.Mode,op:Operator,f:Format,placement:Placement)->Option<str>{
+    if placement!=.Cpu||!mode_supported(g,m){return .None}
+    let code=f.code; if f.extension!=(code==143){return .None}
+    let tiny=g==.Tiny;let dense=g==.Dense;let moe=g==.Moe
+    let qwen2=g==.Qwen2Experimental;let qwen3=g==.Qwen3Experimental
+    if op==.Normalization||op==.HeadQkNormalization{
+        if code!=0||(op==.HeadQkNormalization&&!qwen3&&!dense&&!moe){return .None}
         return .Some(if lane(m){"cpu.rms.f32-product-f64-sum.v1"}else{"cpu.rms.f64-reference.v1"})
     }
-    if op=="qkv-bias"{return if qwen2&&code==0{.Some("cpu.bias.f32-add.v1")}else{.None}}
-    if op=="expert-router-bias"{return if moe&&code==0{.Some("cpu.moe.router-bias-f32.v1")}else{.None}}
-    if op=="shortconv"{return if (dense||moe)&&code==0{.Some("cpu.shortconv.f32-state.v1")}else{.None}}
-    if op=="expert-merge"{return if moe&&code==0{.Some("cpu.moe.selected-weighted-reduction-f32.v1")}else{.None}}
-    if op=="attention"{
+    if op==.QkvBias{return if qwen2&&code==0{.Some("cpu.bias.f32-add.v1")}else{.None}}
+    if op==.ExpertRouterBias{return if moe&&code==0{.Some("cpu.moe.router-bias-f32.v1")}else{.None}}
+    if op==.ShortConv{return if (dense||moe)&&code==0{.Some("cpu.shortconv.f32-state.v1")}else{.None}}
+    if op==.ExpertMerge{return if moe&&code==0{.Some("cpu.moe.selected-weighted-reduction-f32.v1")}else{.None}}
+    if op==.Attention{
         if code!=0{return .None}
-        return .Some(if tiny{"cpu.attention.tiny-f32-reference.v1"}else if moe{if m=="moe-compat"{"cpu.gqa.moe-f32-compat.v1"}else{"cpu.gqa.moe-f32-reference.v1"}}else if m=="q8zen4"{"cpu.gqa.paged-f32-compat.v1"}else{"cpu.gqa.paged-f32-reference.v1"})
+        return .Some(if tiny{"cpu.attention.tiny-f32-reference.v1"}else if moe{if m==.Compat{"cpu.gqa.moe-f32-compat.v1"}else{"cpu.gqa.moe-f32-reference.v1"}}else if m==.Q8Zen4{"cpu.gqa.paged-f32-compat.v1"}else{"cpu.gqa.paged-f32-reference.v1"})
     }
-    if op=="rope"{
+    if op==.Rope{
         if code!=0{return .None}
-        return .Some(if qwen2||qwen3||dense||moe{if m=="q8zen4"||m=="moe-compat"{"cpu.rope.split-half-compat-f32.v1"}else{"cpu.rope.split-half-f32.v1"}}else{if m=="q8zen4"{"cpu.rope.interleaved-compat-f32.v1"}else{"cpu.rope.interleaved-f32.v1"}})
+        return .Some(if qwen2||qwen3||dense||moe{if m==.Q8Zen4||(moe&&m==.Compat){"cpu.rope.split-half-compat-f32.v1"}else{"cpu.rope.split-half-f32.v1"}}else{if m==.Q8Zen4{"cpu.rope.interleaved-compat-f32.v1"}else{"cpu.rope.interleaved-f32.v1"}})
     }
-    if op=="swiglu"{return if code==0{.Some("cpu.swiglu.f32.v1")}else{.None}}
-    if op=="residual"{return if code==0{.Some("cpu.residual.f32-add.v1")}else{.None}}
-    if op=="rope-linear"{return if g=="llama-decoder"&&m=="scalar"&&code==0{.Some("cpu.rope.linear-2-or-4-f32.v1")}else{.None}}
-    if op=="kv-storage"{
+    if op==.SwiGlu{return if code==0{.Some("cpu.swiglu.f32.v1")}else{.None}}
+    if op==.Residual{return if code==0{.Some("cpu.residual.f32-add.v1")}else{.None}}
+    if op==.RopeLinear{return if g==.LlamaExperimental&&m==.Scalar&&code==0{.Some("cpu.rope.linear-2-or-4-f32.v1")}else{.None}}
+    if op==.KvStorage{
         if code==0{return .Some("cpu.kv.paged-f32.v1")}
-        if g=="llama-decoder"&&m=="scalar"&&code==1{return .Some("cpu.kv.paged-f16-tiny-only.v1")}
-        if g=="llama-decoder"&&m=="scalar"&&code==30{return .Some("cpu.kv.paged-bf16-tiny-only.v1")}
+        if g==.LlamaExperimental&&m==.Scalar&&code==1{return .Some("cpu.kv.paged-f16-tiny-only.v1")}
+        if g==.LlamaExperimental&&m==.Scalar&&code==30{return .Some("cpu.kv.paged-bf16-tiny-only.v1")}
         return .None
     }
-    if op=="expert-router"{
+    if op==.ExpertRouter{
         if !moe||code!=0{return .None}
-        return .Some(if m=="moe-compat"{"cpu.moe.router-f32-lanes.v1"}else{"cpu.moe.router-f32-reference.v1"})
+        return .Some(if m==.Compat{"cpu.moe.router-f32-lanes.v1"}else{"cpu.moe.router-f32-reference.v1"})
     }
-    if op=="expert-projection"||op=="recurrent-projection"{
-        if (op=="expert-projection"&&!moe)||(op=="recurrent-projection"&&!dense&&!moe)||code!=8{return .None}
+    if op==.ExpertProjection||op==.RecurrentProjection{
+        if (op==.ExpertProjection&&!moe)||(op==.RecurrentProjection&&!dense&&!moe)||code!=8{return .None}
     }else{
         let name=role_name(op)
         if name==""{return .None}
         if tiny{
-            if op=="embedding"&&code!=8{return .None}
+            if op==.Embedding&&code!=8{return .None}
             if code!=0&&code!=8&&code!=12{return .None}
         }else if dense||moe||qwen2||qwen3{
             if code!=8{return .None}
         }else if !altra.llama_dense.matrix_role_supported(code,name)||(activation_q8(m)&&code!=8){return .None}
     }
-    if op=="embedding"{return .Some(if moe{"cpu.embedding.streamed-packed-row.v1"}else{"cpu.embedding.packed-row-decode.v1"})}
+    if op==.Embedding{return .Some(if moe{"cpu.embedding.streamed-packed-row.v1"}else{"cpu.embedding.packed-row-decode.v1"})}
     if code==8{
         if moe{return .Some(if lane(m){"cpu.matvec.streamed-q8-activation-lanes.v1"}else{"cpu.matvec.streamed-q8-f32-reference-or-parallel.v1"})}
-        if dense&&m=="fused"&&op=="feedforward-projection"{return .Some("cpu.matvec.q8-f32-pair.v1")}
+        if dense&&m==.Fused&&op==.FeedforwardProjection{return .Some("cpu.matvec.q8-f32-pair.v1")}
         if lane(m){return .Some("cpu.matvec.q8-activation-lanes.v1")}
-        if m=="q8a"{return .Some("cpu.matvec.q8-activation-block.v1")}
-        if m=="fast"||m=="fused"{return .Some("cpu.matvec.q8-f32-simd.v1")}
+        if m==.Q8Activation{return .Some("cpu.matvec.q8-activation-block.v1")}
+        if m==.Fast||m==.Fused{return .Some("cpu.matvec.q8-f32-simd.v1")}
         return .Some("cpu.matvec.q8-f32-reference.v1")
     }
     if code==0||code==12{return .Some("cpu.matvec.gguf-f32-reference.v1")}
     .Some("cpu.matvec.packed-block-f32-reference.v1")
 }
+pub fn kernel(g:str,m:str,op:str,code:u32,extension:str)->Option<str>{
+    let graph=family(g)
+    let .Some(mode)=mode_for(graph,m) else{return .None}
+    let .Some(operation)=operator_for(op) else{return .None}
+    let .Some(storage)=format(code,extension) else{return .None}
+    kernel_for(graph,mode,operation,storage,.Cpu)
+}
 priv fn condition(g:str,m:str,op:str,code:u32)->str{
     if op=="kv-storage"&&code!=0{return "exact-pinned-Tiny-only-scalar-original-rope"}
     if op=="rope-linear"{return "explicit-derived-generic-Llama-scalar-F32-KV-only"}
     if g=="qwen2-decoder"||g=="qwen3-decoder"{return "exact-pinned-artifact-Q8-projections"}
-    if g=="llama-decoder"&&activation_q8(m){return if m=="q8zen4"{"all-projections-Q8-and-head-dimension-64"}else{"all-projections-Q8"}}
+    if g=="llama-decoder"&&(m=="q8a"||m=="q8compat"||m=="q8zen4"){return if m=="q8zen4"{"all-projections-Q8-and-head-dimension-64"}else{"all-projections-Q8"}}
     if op=="ffn-down"&&code>=16&&code!=30{return "exact-validated-FFN-down-role-only"}
     "actual-graph-shape-source-resource-admission-required"
 }
@@ -100,8 +152,9 @@ pub fn json()->str{
     }
     out.push("],\"registrations\":[")
     let first=true
-    for g in graphs(){for m in modes(g){for op in operators(){for code in codes{
-        if kernel(g,m,op,code,ext(code)) is .Some(k){
+    for g in graphs(){let graph=family(g);for mode in modes_for(graph){let m=mode_label(graph,mode);for operation in operator_values(){let op=operator_label(operation);for code in codes{
+        let .Some(storage)=format(code,ext(code)) else{continue}
+        if kernel_for(graph,mode,operation,storage,.Cpu) is .Some(k){
             if !first{out.push(",")};first=false
             out.push("{\"graph\":${std.json.encode(g)},\"backend\":\"cpu\",\"mode\":${std.json.encode(m)},\"operator\":${std.json.encode(op)},\"type_code\":$code,\"extension\":${std.json.encode(ext(code))},\"kernel_id\":${std.json.encode(k)},\"condition\":${std.json.encode(condition(g,m,op,code))},\"runtime_validation_required\":true}")
         }
@@ -125,4 +178,24 @@ test "registry refuses incompatible versioned codec roles and absent backend com
     assert kernel("qwen2-decoder","q8zen4","head-qk-normalization",0,"-").is_none()
     assert kernel("lfm-dense","compat","expert-merge",0,"-").is_none()
     assert kernel("lfm-moe-streamed","moe-compat","expert-merge",0,"-").is_some()
+}
+
+test "typed contract refuses device or noncanonical mode and codec identities"{
+    let .Some(q8)=format(8,"-") else{assert false;return}
+    let .Some(f32format)=format(0,"-") else{assert false;return}
+    assert format(143,"-").is_none()
+    assert format(8,altra.gguf.quant_extension_id()).is_none()
+    assert format(4,"-").is_none()
+    assert kernel_for(.Tiny,.Scalar,.Output,q8,.Cpu)==.Some("cpu.matvec.q8-f32-reference.v1")
+    let targets:Vec<Placement>=[.OpenCl,.Cuda,.Metal,.Hip,.Vulkan,.Sycl];for target in targets{
+        assert kernel_for(.Tiny,.Scalar,.Output,q8,target).is_none()
+    }
+    assert kernel_for(.Unknown,.Scalar,.Output,q8,.Cpu).is_none()
+    assert kernel_for(.Tiny,.Compat,.Output,q8,.Cpu).is_none()
+    assert kernel_for(.Tiny,.Scalar,.Embedding,f32format,.Cpu).is_none()
+    assert kernel("lfm-dense","moe-compat","rope",0,"-").is_none()
+    assert kernel("qwen2-decoder","compat","rope",0,"-").is_none()
+    assert kernel("lfm-dense","compat","rope",0,"-")==.Some("cpu.rope.split-half-f32.v1")
+    assert kernel("qwen2-decoder","q8compat","rope",0,"-")==.Some("cpu.rope.split-half-f32.v1")
+    assert kernel("lfm-moe-streamed","moe-compat","rope",0,"-")==.Some("cpu.rope.split-half-compat-f32.v1")
 }
