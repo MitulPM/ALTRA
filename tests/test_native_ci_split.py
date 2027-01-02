@@ -103,6 +103,23 @@ class NativeCIContract(unittest.TestCase):
         self.assertIn("exact-tiny-runtime-witnesses",core)
         self.assertIn("exact-extended-cpu-witnesses",aux)
 
+    def test_fault_and_benchmark_receipts_are_retained_even_on_failure(self):
+        core=jobs(FLOW.read_text())["native-core"]
+        commands,retention=core.split("      - name: Retain causal mask, draft and target witnesses",1)
+        self.assertIn("set -euo pipefail",commands)
+        self.assertIn("if: always()",retention)
+        for script,receipt in (
+            ("verify_benchmark_telemetry.py","native-benchmark-telemetry.json"),
+            ("verify_gguf_endian_conversion.py","gguf-endian.json"),
+            ("verify_session_map_fault.py","session-map-fault.json"),
+            ("verify_cancel.py","cancel.json"),
+        ):
+            lines=[line for line in commands.splitlines() if script in line]
+            self.assertEqual(len(lines),1,script)
+            self.assertIn(receipt,lines[0])
+            self.assertIn("${{ runner.temp }}/"+receipt,retention)
+        self.assertIn("${{ runner.temp }}/native-candidate-identity.json",retention)
+
     def test_identical_candidate_gate_accepts_only_bound_artifact(self):
         j=jobs(FLOW.read_text())
         scripts=[]

@@ -109,6 +109,27 @@ priv fn identity_model(c:Config)->str{if c.kind=="tiny"{"stories15m-q8"}else{"qw
 priv fn arch_name()->str{match std.os.host_cpu(){.X86_64=>"x86_64",.Aarch64=>"aarch64"}}
 priv fn os_name()->str{match std.os.target(){.Linux=>"linux",.MacOs=>"macos",.Windows=>"windows",.Wasm=>"wasm"}}
 priv fn effective(c:Config)->str{if c.kind=="qwen2"{"q8zen4"}else if c.mode=="scalar"{"f32-scalar"}else{"f32-simd"}}
+// Count only completed samples; never report failed runs as comparable rates.
+priv fn rate_basis(rows:[Sample],phase:str,prompt_count:u64)->str{
+    let count:u64=0;let prompts:u64=0;let generated:u64=0;let decoded:u64=0
+    let prefill:u64=0;let decode:u64=0;let first:u64=0;let submitted:u64=0
+    let setup:u64=0;let queue:u64=0;let elapsed:u64=0
+    for r in rows{
+        if r.phase!=phase{continue}
+        count+=1;prompts+=prompt_count;generated+=r.output.len();decoded+=r.intervals.len()
+        prefill+=r.prefill;decode+=r.decode;first+=r.first
+        setup+=r.model_setup;queue+=r.queue_wait
+        submitted+=r.first+r.model_setup+r.queue_wait
+        elapsed+=r.total+r.model_setup+r.queue_wait
+    }
+    "{\"samples\":$count,\"prompt_tokens\":$prompts,\"generated_tokens\":$generated,\"decode_tokens_excluding_first\":$decoded,\"prefill_ns\":$prefill,\"decode_ns\":$decode,\"first_token_ready_ns_sum\":$first,\"first_token_from_submission_ns_sum\":$submitted,\"model_setup_ns_sum\":$setup,\"queue_wait_ns_sum\":$queue,\"end_to_end_ns_sum\":$elapsed}"
+}
+priv fn measurement_contract(c:Config,rows:[Sample],ok:bool)->str{
+    let observed=if ok{std.json.encode(c.sha)}else{"null"}
+    let cold=if ok{rate_basis(rows,"cold",c.ids.len())}else{"null"}
+    let warm=if ok{rate_basis(rows,"warm",c.ids.len())}else{"null"}
+    "{\"schema\":1,\"expected_model_sha256\":${std.json.encode(c.sha)},\"verified_complete_run_model_sha256\":$observed,\"comparable_completed_run\":$ok,\"cold_scope\":\"fresh-admitted-model-mapping-same-process\",\"cold_fresh_process\":false,\"cold_storage_cache_controlled\":false,\"setup_scope\":\"model-admission-hash-and-graph-initialization\",\"first_token_scope\":\"native-token-ready-before-display-or-network\",\"rate_basis_scope\":\"sum-of-serial-request-intervals-not-wall-throughput\",\"cold\":$cold,\"warm\":$warm}"
+}
 priv fn json(c:Config,build:altra.local_artifact.Fingerprint,scope:str,rows:[Sample],ok:bool,observations:[altra.bench_telemetry.Observation])->str{
     let out="{\"schema\":1,\"status\":${std.json.encode(if ok{"completed"}else{"refused-or-inconsistent"})},\"model\":${std.json.encode(identity_model(c))},\"model_sha256\":${std.json.encode(c.sha)},\"binary_sha256\":${std.json.encode(build.sha256)},\"binary_bytes\":${build.bytes},\"build_identity_scope\":${std.json.encode(scope)},\"os\":${std.json.encode(os_name())},\"cpu_arch\":${std.json.encode(arch_name())},\"backend\":\"cpu\",\"arithmetic\":${std.json.encode(effective(c))},\"requested_mode\":${std.json.encode(c.mode)},\"context\":${c.context},\"max_output\":${c.steps},\"prompt_ids\":[${numbers(c.ids,",")}],\"prompt_count\":${c.ids.len()},\"sampler\":\"greedy\",\"seed\":null,\"seed_used\":false,\"repeats\":${c.repeats},\"warm_offered_concurrency\":${c.clients},\"max_active_graphs\":1,\"producer_overlap_measured\":false,\"warm_fresh_kv\":true,\"cold_os_page_cache_controlled\":false,\"queue_kind\":\"bounded-in-process-fifo-independent-producers\",\"graph_workers\":1,\"external_comparison\":false,\"samples\":["
     for i in 0..rows.len(){let s=rows[i];if i>0{out.push(",")}
@@ -117,6 +138,7 @@ priv fn json(c:Config,build:altra.local_artifact.Fingerprint,scope:str,rows:[Sam
     out.push("]")
     if c.format=="json-telemetry"{
         out.push(",\"telemetry\":");out.push(altra.bench_telemetry.render(observations))
+        out.push(",\"measurement_contract\":");out.push(measurement_contract(c,rows,ok))
         let prefill:u64=0;let decode:u64=0;let prompt_steps:u64=0;let decode_steps:u64=0
         for r in rows{prefill+=r.prefill;decode+=r.decode;prompt_steps+=c.ids.len();decode_steps+=r.intervals.len()}
         out.push(",\"graph_counters\":{\"completed_samples_only\":true,\"actual_prefill_graph_tokens\":$prompt_steps,\"actual_decode_graph_steps\":$decode_steps,\"prefill_graph_elapsed_ns\":$prefill,\"decode_loop_elapsed_ns\":$decode,\"persistent_prefix_cache_tokens\":0,\"prefix_cache_active\":false,\"isolated_kernel_timing_ns\":null,\"gpu_transfer_active\":false}")

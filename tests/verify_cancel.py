@@ -20,7 +20,22 @@ def hashfile(path):
 
 def live_cancel(binary,model,stage,sig,ids):
     cmd=[str(binary),"run-ids-cancellable",str(model),"32","fast","0",*ids]
-    p=subprocess.Popen(cmd,env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    # Tiny loading may finish before the external observer is scheduled.
+    # On Linux, share one allowed CPU and lower only the disposable child
+    # priority for this boundary test. No production hooks/sleeps; the actual
+    # signal and exact observed cancellation phase still decide acceptance.
+    affinity=None
+    controlled_cpu=None
+    if stage=="loading" and hasattr(os,"sched_getaffinity") and hasattr(os,"sched_setaffinity"):
+        affinity=os.sched_getaffinity(0)
+        controlled_cpu=min(affinity)
+        os.sched_setaffinity(0,{controlled_cpu})
+    try:
+        p=subprocess.Popen(cmd,env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                           preexec_fn=(lambda:os.nice(10)) if affinity is not None else None)
+    except BaseException:
+        if affinity is not None:os.sched_setaffinity(0,affinity)
+        raise
     sel=selectors.DefaultSelector()
     sent=False
     start=time.monotonic_ns()
@@ -51,6 +66,7 @@ def live_cancel(binary,model,stage,sig,ids):
         if p.poll() is None:p.kill();p.wait()
         p.stdout.close()
         p.stderr.close()
+        if affinity is not None:os.sched_setaffinity(0,affinity)
     text=raw["stderr"].decode("utf-8",errors="replace")
     tokens=[int(b) for b in raw["stdout"].splitlines() if b.isdigit()]
     match=re.search(r"status=cancelled reason=(sigint|sigterm) phase=(loading|prefill|decode) committed_count=(\d+)",text)
@@ -59,7 +75,7 @@ def live_cancel(binary,model,stage,sig,ids):
     good=bool(sent and code==expected_code and match and match[1]==("sigint" if sig==signal.SIGINT else "sigterm")
         and match[2]==stage and int(match[3])==len(tokens)
         and (release if stage!="loading" else True) and (len(tokens)==0 if stage!="decode" else tokens==EXPECTED[:len(tokens)]))
-    return {"stage_requested":stage,"signal":sig.name,"sent":sent,"exit":code,"status":"cooperative_cancel" if good else "unqualified",
+    return {"observer_cpu":controlled_cpu,"child_nice_increment":10 if affinity is not None else None,"stage_requested":stage,"signal":sig.name,"sent":sent,"exit":code,"status":"cooperative_cancel" if good else "unqualified",
             "tokens":tokens,"stderr":text,"signal_to_exit_ns":time.monotonic_ns()-sent_ns if sent_ns else None,
             "elapsed_ns":time.monotonic_ns()-start}
 

@@ -92,3 +92,15 @@ benchmark. This is neither a device energy claim nor model speed victory.
 child process mapping and RSS, compares ordinary model output, validates
 counter and timing conservation and sensor unknown semantics. Physical
 laptop, GPU, acoustic and hardware-counter qualification are separate.
+
+The opt-in `measurement_contract` separates the expected model SHA-256 (the
+input) from the digest verified across a complete, consistent run. On refusal
+the latter and both rate bases are null, even if some requests finished.
+Cold/warm bases report separate actual prompt, generated and post-first decode
+token counts and sums of their matching intervals. Single-token output has
+zero decode tokens and zero decode time; no decode rate can be inferred.
+These are per-request sums, not concurrent wall-clock throughput. The
+legacy `model_sha256` field remains the expected digest in all formats.
+The largest observed boundary PSS is labeled as such; it is not a true
+process-lifetime PSS peak. Per-process VRAM, peak VRAM and unsampled peak PSS
+are null, with device-memory sampling explicitly false.

@@ -22,7 +22,7 @@ def snapshot(pid,identity):
     status=(proc/'status').read_text();vm=int(re.search(r'^VmSize:\s+(\d+) kB$',status,re.M)[1])*1024
     return {'total_open_fds':len(entries),'actual_model_open_fds':fds,'actual_model_mapping_regions':maps,'actual_model_mapping_virtual_bytes':mapped_bytes,'virtual_size_bytes':vm}
 
-def verify(binary,model,result):
+def verify(binary,model,result,*,mapping_only=False):
     assert platform.system()=='Linux' and platform.machine()=='x86_64' and sha(model)==MODEL_SHA
     original_model=sha(model);original_binary=sha(binary);size=model.stat().st_size
     assert 16<<20<size<64<<20
@@ -79,9 +79,11 @@ def verify(binary,model,result):
                 if pipe and not pipe.closed:pipe.close()
     # Actual existing production cancellable generation loading signal and
     # independent ordinary complete recovery. No test-only loading sleeps.
-    interrupted=live_cancel(binary,model,'loading',signal.SIGTERM,['1','9038','2501']);result['interrupted_loading_actual']=interrupted
-    assert interrupted['status']=='cooperative_cancel' and interrupted['tokens']==[] and interrupted['exit']==143
-    recovery=completed(binary,model);result['actual_generation_after_interruption']=recovery;assert recovery['status']=='completed' and recovery['tokens']==EXPECTED
+    if not mapping_only:
+        interrupted=live_cancel(binary,model,'loading',signal.SIGTERM,['1','9038','2501']);result['interrupted_loading_actual']=interrupted
+        assert interrupted['status']=='cooperative_cancel' and interrupted['tokens']==[] and interrupted['exit']==143
+    result['loading_cancellation_qualified']=not mapping_only
+    recovery=completed(binary,model);result['actual_generation_after_mapping_lifecycle' if mapping_only else 'actual_generation_after_interruption']=recovery;assert recovery['status']=='completed' and recovery['tokens']==EXPECTED
     # Previously qualified sealed-copy hostile source path is independent
     # from uncooperative default mmap writers; prove exact current binary.
     sealed=subprocess.run([sys.executable,Path(__file__).with_name('verify_sealed_mapping.py'),binary,model],capture_output=True,timeout=120)
@@ -91,8 +93,11 @@ def verify(binary,model,result):
 if __name__=='__main__':
     a=argparse.ArgumentParser()
     for k in ('binary','model','output'):a.add_argument('--'+k,type=Path,required=True)
-    q=a.parse_args();b=q.binary.resolve(strict=True);m=q.model.resolve(strict=True);r={'schema':1,'binary_sha256':sha(b),'model_sha256':sha(m),'observed_phase_markers':[],'failures':[]}
-    try:verify(b,m,r);r['qualified']=True
-    except Exception as e:r['failures'].append(repr(e));r['qualified']=False
+    a.add_argument('--mapping-only',action='store_true',help='qualify mapping lifecycle separately; cancellation remains an independent gate')
+    q=a.parse_args();b=q.binary.resolve(strict=True);m=q.model.resolve(strict=True);r={'schema':1,'binary_sha256':sha(b),'model_sha256':sha(m),'observed_phase_markers':[],'failures':[],'scope':'mapping-lifecycle' if q.mapping_only else 'mapping-lifecycle-and-loading-cancellation'}
+    try:verify(b,m,r,mapping_only=q.mapping_only);r['qualified']=True
+    except Exception as e:
+        import traceback
+        r['failures'].append(repr(e));r['failure_traceback']=traceback.format_exc();r['qualified']=False
     finally:q.output.write_text(json.dumps(r,indent=2)+'\n');print(json.dumps(r,indent=2))
     raise SystemExit(0 if r['qualified'] else 2)

@@ -94,3 +94,34 @@ are explicit in the schema; null active state in this inventory is not a
 claim that an experiment ran. GPU/automatic placement remains opt-in and
 physical acceleration must be qualified separately. Experimental options
 never become part of the ordinary default merely because they appear here.
+
+### Regression and acceptance evidence
+
+For a candidate repair, reproduce the fault on the exact prior revision;
+record source, binary and trusted model identity, configuration, exit status
+and raw failure. Review the changed ownership boundary (admission, lifetime,
+arithmetic, device or public interface) before changing it. Test the positive
+path, deliberately provoke refusal, verify no partial output or leaked state,
+and exercise recovery with the same input. A fixture is only a fixture; a
+software ICD does not establish physical GPU execution.
+
+For example, the Linux mapping fault check uses a disposable model copy and
+a child-only address-space limit to induce real kernel ENOMEM. It verifies
+that descriptors/mappings are released, the original process limit is restored,
+an active reader survives retirement, and ordinary inference recovers. The separate existing cancellation gate
+checks interruption during loading, prefill and decode. The mapping-only
+check explicitly makes no loading cancellation claim and writes a failure
+receipt as well as a successful one.
+The native reference workflow retains this receipt, cancellation, endian
+conversion and opt-in benchmark telemetry alongside the same-run binary
+identity, even when a later gate fails. A missing or failed receipt cannot
+qualify the relevant capability. Publish only disposable public reference
+evidence; keep private models and user data out of CI artifacts.
+
+The Linux loading-cancellation observer and its disposable child temporarily
+share one already-allowed CPU, with the child given lower priority. This
+prevents a very short loading phase from outrunning the signal observer;
+actual native phase, signal, exit code and committed-token count remain
+mandatory. Only the observer's affinity is temporarily changed and restored;
+no production delays or scheduling-policy changes are introduced. These
+controlled fault timings are not performance benchmarks.

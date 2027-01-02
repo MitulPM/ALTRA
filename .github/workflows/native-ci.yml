@@ -154,7 +154,7 @@ jobs:
           python3 tests/verify_cpu_topology.py --binary "$bin" --tiny "$model"
           python3 tests/verify_stochastic_model.py "$bin" "$model"
           python3 tests/verify_native_benchmark.py "$bin" --tiny "$model"
-          python3 tests/verify_benchmark_telemetry.py "$bin" --tiny "$model"
+          python3 tests/verify_benchmark_telemetry.py "$bin" --tiny "$model" | tee "$RUNNER_TEMP/native-benchmark-telemetry.json"
           python3 tests/verify_ordinary_policy.py --binary "$bin" --tiny "$model"
           python3 tests/verify_feature_schema.py --binary "$bin" --tiny "$model"
           python3 tests/verify_gated_fetch.py "$bin"
@@ -182,7 +182,7 @@ jobs:
           python3 tests/verify_plan_receipt.py "$bin" "$model"
           python3 tests/verify_gguf_inspector.py --altra "$bin" --tiny "$model"
           python3 tests/verify_gguf_defensive_admission.py --binary "$bin" --tiny "$model"
-          python3 tests/verify_gguf_endian_conversion.py --altra "$bin" --tiny "$model"
+          python3 tests/verify_gguf_endian_conversion.py --altra "$bin" --tiny "$model" | tee "$RUNNER_TEMP/gguf-endian.json"
           python3 tests/verify_split_generation.py --altra "$bin" --tiny "$model"
           python3 tests/verify_sealed_mapping.py "$bin" "$model"
           python3 tests/verify_approved_preset.py "$bin" "$model"
@@ -236,6 +236,7 @@ jobs:
           printf '%s\n' 9038 2501 263 931 29892 727 471 263 > "$RUNNER_TEMP/requant.expected"
           cmp "$RUNNER_TEMP/requant.expected" "$RUNNER_TEMP/requant.ids"
           python3 tests/verify_cancel.py --binary "$bin" --model "$model" --output "$RUNNER_TEMP/cancel.json"
+          python3 tests/verify_session_map_fault.py --mapping-only --binary "$bin" --model "$model" --output "$RUNNER_TEMP/session-map-fault.json"
           python3 tests/verify_package.py --package-script scripts/package-linux.sh --binary "$bin" --model "$model" --output "$RUNNER_TEMP/package.json"
           python3 tests/verify_installed_platform_smoke.py --binary "$bin" --tiny "$model" --output "$RUNNER_TEMP/installed-platform-smoke.json"
           python3 tests/verify_portable_installer.py "$bin" "$model"
@@ -261,6 +262,10 @@ jobs:
           path: |
             ${{ runner.temp }}/native-candidate-identity.json
             ${{ runner.temp }}/causal-key-mask.json
+            ${{ runner.temp }}/native-benchmark-telemetry.json
+            ${{ runner.temp }}/gguf-endian.json
+            ${{ runner.temp }}/session-map-fault.json
+            ${{ runner.temp }}/cancel.json
             ${{ runner.temp }}/draft-shape-preflight.json
             ${{ runner.temp }}/arm-isa-wrong-target.json
             ${{ runner.temp }}/x86-extended-isa.json

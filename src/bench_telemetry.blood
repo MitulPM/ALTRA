@@ -72,7 +72,13 @@ priv fn delta(a:Option<u64>,b:Option<u64>)->Option<u64>{
     .None
 }
 pub fn render(rows:[Observation])->str{
-    let out="{\"schema\":1,\"measurement_scope\":\"native-process-and-os-visible-boundaries\",\"sampling_inside_graph_timing\":false,\"gpu_transfer_ns\":null,\"noise_db\":null,\"whole_device_energy_uj\":null,\"physical_energy_claimed\":false,\"snapshots\":["
+    let maximum_pss:Option<u64>=.None
+    for r in rows{
+        if r.memory.pss_bytes is .Some(v){
+            if maximum_pss.is_none()||v>(maximum_pss??0){maximum_pss=.Some(v)}
+        }
+    }
+    let out="{\"max_observed_boundary_pss_bytes\":${n(maximum_pss)},\"peak_pss_bytes\":null,\"process_vram_bytes\":null,\"peak_process_vram_bytes\":null,\"device_memory_sampled\":false,\"schema\":1,\"measurement_scope\":\"native-process-and-os-visible-boundaries\",\"sampling_inside_graph_timing\":false,\"gpu_transfer_ns\":null,\"noise_db\":null,\"whole_device_energy_uj\":null,\"physical_energy_claimed\":false,\"snapshots\":["
     for i in 0..rows.len(){
         let r=rows[i]
         if i>0{out.push(",")}

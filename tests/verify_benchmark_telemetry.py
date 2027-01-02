@@ -26,11 +26,56 @@ def measured(p,model):
             peak=field(proc/"status","VmHWM",1024)
             mapped=any(str(model) in line for line in (proc/"maps").read_text().splitlines())
             io=field(proc/"io","read_bytes")
+            pss=field(proc/"smaps_rollup","Pss",1024)
             if rss is not None and peak is not None:
-                rows.append((rss,peak,mapped,io))
+                rows.append((rss,peak,mapped,io,pss))
         except OSError: pass
         time.sleep(.01)
     return rows
+
+def check_contract(report,sha):
+    c=report["measurement_contract"]
+    assert c["expected_model_sha256"]==sha
+    ok=report["status"]=="completed"
+    assert c["verified_complete_run_model_sha256"]==(sha if ok else None)
+    assert c["comparable_completed_run"] is ok
+    assert c["cold_fresh_process"] is c["cold_storage_cache_controlled"] is False
+    assert c["cold_scope"]=="fresh-admitted-model-mapping-same-process"
+    assert c["first_token_scope"]=="native-token-ready-before-display-or-network"
+    for phase in ("cold","warm"):
+        rows=[r for r in report["samples"] if r["phase"]==phase]
+        expected=dict(samples=len(rows),prompt_tokens=len(rows)*report["prompt_count"],
+                      generated_tokens=sum(len(r["output_ids"]) for r in rows),
+                      decode_tokens_excluding_first=sum(len(r["output_ids"])-1 for r in rows))
+        for key in ("prefill_ns","decode_ns"):
+            expected[key]=sum(r[key] for r in rows)
+        for key in ("first_token_ready_ns","first_token_from_submission_ns","model_setup_ns","queue_wait_ns","end_to_end_ns"):
+            expected[key+"_sum"]=sum(r[key] for r in rows)
+        assert c[phase]==(expected if ok else None),phase
+    t=report["telemetry"]
+    pss=[r["pss_bytes"] for r in t["snapshots"] if r["pss_bytes"] is not None]
+    assert t["max_observed_boundary_pss_bytes"]==(max(pss) if pss else None)
+    assert t["peak_pss_bytes"] is t["process_vram_bytes"] is t["peak_process_vram_bytes"] is None
+    assert t["device_memory_sampled"] is False
+
+def refusal_and_single_token(b,m):
+    args=[str(b),"bench-native","tiny",str(m),SHA,"128","1","1","1","json-telemetry","scalar","1"]
+    completed=subprocess.run(args,capture_output=True,timeout=120,check=True)
+    report=json.loads(completed.stdout);check_contract(report,SHA)
+    assert all(r["generated_count"]==1 and r["decode_ns"]==0 for r in report["samples"])
+    assert all(report["measurement_contract"][p]["decode_tokens_excluding_first"]==0 for p in ("cold","warm"))
+    # Corrupt a disposable copy; the pinned expected hash must not masquerade
+    # as an independently verified run digest.
+    with tempfile.TemporaryDirectory() as d:
+        bad=Path(d)/"corrupt.gguf";bad.write_bytes(m.read_bytes())
+        with bad.open("r+b") as f:
+            f.seek(-1,2);v=f.read(1);f.seek(-1,2);f.write(bytes([v[0]^1]))
+        args[3]=str(bad)
+        refused=subprocess.run(args,capture_output=True,timeout=120)
+        assert refused.returncode==2
+        invalid=json.loads(refused.stdout);check_contract(invalid,SHA)
+        assert invalid["status"]=="refused-or-inconsistent" and not invalid["samples"]
+    return dict(single_token_report=report,refused_report=invalid)
 
 def run(b,m,kind,sha,mode,ids,repeats,clients,context):
     expected=list(map(int,subprocess.check_output([str(b),"generate","--model",str(m),"--sha256",sha,"--context",str(context),"--max-tokens","4","--mode",mode,"--ids",*map(str,ids)],timeout=120).split()))
@@ -41,6 +86,7 @@ def run(b,m,kind,sha,mode,ids,repeats,clients,context):
         assert p.wait()==0
         out.seek(0);report=json.load(out)
     assert report["model_sha256"]==sha and report["binary_sha256"]==digest(b) and report["status"]=="completed"
+    check_contract(report,sha)
     rows=report["samples"];assert len(rows)==repeats*(1+clients)
     assert all(r["output_ids"]==expected for r in rows)
     t=report["telemetry"];s=t["snapshots"]
@@ -64,6 +110,8 @@ def run(b,m,kind,sha,mode,ids,repeats,clients,context):
     assert observed and any(r[2] for r in observed)
     observed_mapped=[r for r in observed if r[2]]
     assert max(r[0] for r in observed_mapped)>=m.stat().st_size//2
+    observed_pss=[r[4] for r in observed_mapped if r[4] is not None]
+    assert observed_pss and max(observed_pss)>=m.stat().st_size//2
     # Peak may change after final serialization; compare the actual loaded
     # observation against the independently observed process lifetime range.
     assert max(x["peak_rss_bytes"] for x in s)>=min(r[1] for r in observed_mapped)
@@ -91,7 +139,8 @@ def run(b,m,kind,sha,mode,ids,repeats,clients,context):
         independent_process_observations=len(observed),actual_mapping_observations=len(observed_mapped),
         observed_mapped_peak_rss_bytes=max(r[1] for r in observed_mapped),
         kernel_reported_peak_decreases=peak_decreases,
-        actual_telemetry=t,actual_graph_counters=report["graph_counters"],actual_queue_ns=[r["queue_wait_ns"] for r in rows],
+        independent_mapped_pss_range_bytes=[min(observed_pss),max(observed_pss)],
+        actual_measurement_contract=report["measurement_contract"],actual_telemetry=t,actual_graph_counters=report["graph_counters"],actual_queue_ns=[r["queue_wait_ns"] for r in rows],
         originals_unchanged=True)
 
 if __name__=="__main__":
@@ -100,4 +149,5 @@ if __name__=="__main__":
     b=a.binary.resolve();proof=[]
     if a.tiny:proof.append(run(b,a.tiny.resolve(),"tiny",SHA,"scalar",[1,9038,2501,263,931],3,2,128))
     if a.qwen:proof.append(run(b,a.qwen.resolve(),"qwen2",QSHA,"q8zen4",[9707,271,9707,271],1,2,32))
-    print(json.dumps(dict(schema=1,binary_sha256=digest(b),actual_models=proof,noise_sensor_qualified=False,physical_gpu_qualified=False,performance_win_claimed=False),indent=2))
+    extra=refusal_and_single_token(b,a.tiny.resolve()) if a.tiny else None
+    print(json.dumps(dict(schema=1,edge_cases=extra,binary_sha256=digest(b),actual_models=proof,noise_sensor_qualified=False,physical_gpu_qualified=False,performance_win_claimed=False),indent=2))
