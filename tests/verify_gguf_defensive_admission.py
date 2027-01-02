@@ -88,6 +88,12 @@ def main():
         # Only structural+direct generic execution of explicitly supported
         # mixed types claimed; generations may differ after lossy conversion.
         assert len(call('llama-run-ids',rq,128,2,'scalar',1).stdout.split())==2
+        # A local, exact hash is artifact authority, not executable-graph
+        # authority. Catalogue records explicitly remain unvalidated.
+        catalog=d/'trust-catalog';call('catalog-init',catalog)
+        receipt=json.loads(call('catalog-add-reference',catalog,'derived',src,hs(mutated)).stdout)
+        assert receipt['receipt']['runtime_validated'] is False
+        assert call('catalog-generate',catalog,'derived','--max-tokens',2,'--ids',1).stdout==pristine
         for i,(entries,drop) in enumerate((
             ([('llama.attention.sliding_window',4,16)],()),
             ([('adapter.type',8,'lora')],()),
@@ -100,6 +106,14 @@ def main():
             f=d/f'bad-execution-{i}.gguf';f.write_bytes(rewrite(original,entries,drop))
             assert json.loads(call('inspect-gguf',f).stdout)['generation_admitted'] is False
             assert not call('generate','--model',f,'--max-tokens',1,'--ids',1,ok=False).stdout
+            actual=hs(f.read_bytes())
+            assert not call('generate','--model',f,'--sha256',actual,'--max-tokens',1,'--ids',1,ok=False).stdout
+            assert not call('generate','--model',f,'--sha256',actual,'--max-tokens',1,'--prompt','Once upon','--output','text',ok=False).stdout
+            if i==0:
+                bad_receipt=json.loads(call('catalog-add-reference',catalog,'incompatible',f,actual).stdout)
+                assert bad_receipt['receipt']['runtime_validated'] is False
+                assert not call('catalog-generate',catalog,'incompatible','--max-tokens',1,'--ids',1,ok=False).stdout
+                assert json.loads(call('catalog-show',catalog,'incompatible').stdout)['receipt']['runtime_validated'] is False
         assert not call('generate','--model',tiny,'--sha256','0'*64,'--max-tokens',1,'--ids',1,ok=False).stdout
         neg=0
         for e in ('<','>'):
@@ -148,5 +162,5 @@ def main():
             refusal=json.loads(call('architecture-check',path,128,ok=False).stdout)
             assert not refusal['additional_header_preflight_passed']
             other_profiles.append({'family':'lfm2-unknown-graph-header','header_graph_preflight_refused':True,'fixture':'sparse-header-only'})
-        print(json.dumps({'other_profiles':other_profiles,'status':'pass','unknown_metadata_keys':len(extensions),'metadata_records_preserved':len(original_md),'tensor_payloads_exact':len(original_ts),'split_merge_requant_preserved':True,'mixed_role_execution':True,'unknown_executable_semantics_refused':7,'malformed_le_be_refused':neg,'retained_mapping_same_inode_and_replacement':True,'wrong_digest_refused':True,'original_unchanged':True}))
+        print(json.dumps({'other_profiles':other_profiles,'status':'pass','unknown_metadata_keys':len(extensions),'metadata_records_preserved':len(original_md),'tensor_payloads_exact':len(original_ts),'split_merge_requant_preserved':True,'mixed_role_execution':True,'unknown_executable_semantics_refused':7,'correct_local_sha_semantic_refusals':14,'catalog_reference_not_runtime_authority':True,'malformed_le_be_refused':neg,'retained_mapping_same_inode_and_replacement':True,'wrong_digest_refused':True,'original_unchanged':True}))
 if __name__=='__main__':main()

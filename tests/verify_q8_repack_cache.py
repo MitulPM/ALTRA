@@ -33,7 +33,7 @@ def verify(binary,model):
     with tempfile.TemporaryDirectory(prefix='altra-q8-soa-') as tmp:
         d=Path(tmp);cache=d/'cache';run('q8-repack-init',cache);assert cache.stat().st_mode&0o777==0o700
         assert (cache/'ALTRA-Q8-CACHE').read_bytes()==b'ALTRA-Q8-SOA-CACHE-1\n'
-        cases=[('blk.0.attn_q.weight',3,32),('blk.0.ffn_down.weight',4,17),('token_embd.weight',100,512)]
+        cases=[('blk.0.attn_q.weight',3,32),('blk.0.ffn_down.weight',4,17),('token_embd.weight',100,512),('blk.0.ffn_down.weight',285,3)]
         for tensor,first,nrows in cases:
             dims,code,off=ts[tensor];width,total_rows=dims;assert code==8 and first+nrows<=total_rows
             stride=width//32*34
@@ -89,7 +89,7 @@ def verify(binary,model):
             run('q8-repack-run',*args,x,digest(x),ok=False,prefix=('taskset','-c',min(os.sched_getaffinity(0))));affinity_test=True;refusals+=1
         for bad in [(cache,model,'0'*64,tensor,0,1),(cache,model,SHA,'output_norm.weight',0,1),(cache,model,SHA,tensor,288,1),(cache,model,SHA,tensor,0,513),(cache,model,SHA,'missing.weight',0,1)]:run('q8-repack-create',*bad,ok=False);refusals+=1
         # Exact capacity bound, no automatic eviction or hidden replacement.
-        for i in range(12):run('q8-repack-create',cache,model,SHA,tensor,i,1)
+        for i in range(15-len(cases)):run('q8-repack-create',cache,model,SHA,tensor,i,1)
         assert len(list(cache.glob('*.q8soa')))==15
         contenders=[subprocess.Popen([str(binary),'q8-repack-create',str(cache),str(model),SHA,tensor,str(i),'1'],stdout=subprocess.PIPE,stderr=subprocess.PIPE) for i in (12,13)]
         outcomes=[p.communicate(timeout=90) for p in contenders]

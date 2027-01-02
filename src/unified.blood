@@ -200,23 +200,27 @@ pub fn tokenize(path:str,prompt:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails 
 }
 pub fn decode_text(path:str,ids:[u64])->Option<str> needs {std.sys.Fs}{
     let .Some(h)=read_header(path) else{return .None}
-    if h.family==.Tiny{
-        let .Ok(v)=try altra.tokenizer.load(h.bytes,h.model) else{return .None}
+    decode_text_view(h.bytes,h.model,h.family,ids)
+}
+// Tokenizer metadata belongs to the same verified model mapping as inference.
+pub fn decode_text_view(data:[u8],header:altra.gguf.ModelHeader,family:Family,ids:[u64])->Option<str>{
+    if family==.Tiny{
+        let .Ok(v)=try altra.tokenizer.load(data,header) else{return .None}
         let .Ok(b)=try altra.tokenizer.decode(v,ids) else{return .None}
         return try std.bytes.to_str(b.view_of())
     }
-    if h.family==.Dense||h.family==.Moe{
-        let .Ok(v)=altra.lfmtokenizer.load(h.bytes,h.model) else{return .None}
+    if family==.Dense||family==.Moe{
+        let .Ok(v)=altra.lfmtokenizer.load(data,header) else{return .None}
         let .Ok(b)=altra.lfmtokenizer.decode_bytes(v,ids,false) else{return .None}
         return try std.bytes.to_str(b)
     }
-    if h.family==.LlamaExperimental{
-        let .Ok(v)=altra.lfmtokenizer.load_smol(h.bytes,h.model) else{return .None}
+    if family==.LlamaExperimental{
+        let .Ok(v)=altra.lfmtokenizer.load_smol(data,header) else{return .None}
         let .Ok(b)=altra.lfmtokenizer.decode_smol(v,ids,false) else{return .None}
         return try std.bytes.to_str(b)
     }
-    if h.family==.Qwen2Experimental{
-        let .Ok(v)=altra.lfmtokenizer.load_qwen(h.bytes,h.model) else{return .None}
+    if family==.Qwen2Experimental{
+        let .Ok(v)=altra.lfmtokenizer.load_qwen(data,header) else{return .None}
         let .Ok(b)=altra.lfmtokenizer.decode_qwen(v,ids,false) else{return .None}
         return try std.bytes.to_str(b)
     }
@@ -255,6 +259,15 @@ pub fn detokenize(path:str,raw:[str])->u8 needs {std.sys.Fs,std.sys.Stdio} fails
 
 // CPU-only explicit policy. No silent unsupported flag, model or backend fallback.
 // Output IDs are written as real committed tokens; model bytes stay mapped once.
+priv fn finish_dense(program:altra.lfm.CompiledProgram,config:Config,tokens:[u64],format:altra.generation_output.Format,eos:bool)->u8
+    needs {std.sys.Stdio,std.sys.Fs} fails {std.sys.IoError}{
+    if format!=.Text{return altra.generation_output.finish(config.model,config.expected_sha,tokens,format,eos)?}
+    if !altra.lfm.program_unchanged(program){return 2}
+    let decoded=decode_text_view(altra.lfm.program_view(program),altra.lfm.program_header(program),.Dense,tokens)
+    let .Some(after)=altra.lfm.program_digest(program) else{return 2}
+    altra.generation_output.finish_verified_text(config.expected_sha,std.enc.hex_str(after),decoded)?
+}
+
 pub fn generate(config:Config)->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Signals,std.tasks.Tasks,altra.gpu.Loader,altra.gpu.CL,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.reference.ReferenceError,altra.cpu.CpuError,altra.lfm.LfmError,altra.llama_dense.Error,altra.kv.Error} {
     generate_formatted(config,.Ids)?
@@ -321,7 +334,12 @@ pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->
             if j+1==config.steps{break}
             logits=altra.reference.step_mode(data,header,mut state,next,arithmetic)?
         }
-        let status=altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?
+        let status=if format==.Text{
+            if !altra.session.unchanged(map){return 2}
+            let decoded=decode_text_view(data,header,.Tiny,emitted)
+            let .Some(after)=altra.session.digest(map) else{return 2}
+            altra.generation_output.finish_verified_text(config.expected_sha,std.enc.hex_str(after),decoded)?
+        }else{altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?}
         if status==0{
             std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,1,128,altra.feature_flags.mode_name(config.mode))}")
             if altra.session.unchanged(map){if altra.precision_contract.report(identity,header,"tiny-reference",altra.feature_flags.mode_name(config.mode),.F32,.F32,1,1) is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}}
@@ -352,7 +370,7 @@ pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->
             if j+1==config.steps{break}
             logits=altra.lfm.step_compat_compiled(program,mut state,next,true)?
         }
-        let status=altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?
+        let status=finish_dense(program,config,emitted,format,ended)?
         if status==0{
         std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,1,config.context,"compat")}")
         if altra.lfm.program_unchanged(program){if altra.precision_contract.report(identity,altra.lfm.program_header(program),"lfm-dense","compat",.F32,.F32,1,1) is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}}
@@ -374,7 +392,7 @@ pub fn generate_formatted(config:Config,format:altra.generation_output.Format)->
         if j+1==config.steps{break}
         logits=if config.mode==.Fused{altra.lfm.step_fused_compiled(program,mut state,next,count,true)?}else{altra.lfm.step_compiled(program,mut state,next,fast,count)?}
     }
-    let status=altra.generation_output.finish(config.model,config.expected_sha,emitted,format,ended)?
+    let status=finish_dense(program,config,emitted,format,ended)?
     if status==0{
         std.sys.Stdio.eprintln("ALTRA feature-state ${altra.feature_flags.state(config,h.family,count,config.context,altra.feature_flags.mode_name(config.mode))}")
         if altra.lfm.program_unchanged(program){if altra.precision_contract.report(identity,altra.lfm.program_header(program),"lfm-dense",altra.feature_flags.mode_name(config.mode),.F32,.F32,count,1) is .Some(r){std.sys.Stdio.eprintln("ALTRA precision-state $r")}}

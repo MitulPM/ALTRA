@@ -229,3 +229,14 @@ mandatory local bearer, role/content/finish and opt-in usage. `serve-local-qwen-
 plus synchronous Count Tokens. State, tools,
 media and vendor fallback are not implemented. Other serve profiles
 retain their prior exact route inventory.
+
+### Source-bound text output
+
+Ordinary Tiny and LFM dense CPU text output decodes the generated IDs using
+the tokenizer metadata in the same retained model mapping used for inference.
+It checks the retained descriptor and pathname, then verifies the complete
+source SHA-256 again before publishing text. It does not reopen the model or
+hash the complete artifact on a separate descriptor before decoding. Source
+replacement, changed content, missing digest authority or invalid UTF-8 still
+refuse text output. The ID, JSON and JSONL wire formats are unchanged.
+Other graph families retain their existing text-output path.
