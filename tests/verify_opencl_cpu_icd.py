@@ -25,7 +25,7 @@ def get(key):
     buf=C.create_string_buffer(z.value);assert cl.clGetDeviceInfo(devices[0],key,z,buf,None)==0
     return buf.raw
 def string(key):return get(key).split(b'\0',1)[0].decode('utf8','strict')
-print(json.dumps({'device_name':string(0x102b),'driver_version':string(0x102d),'device_type':int.from_bytes(get(0x1000),'little')}))
+print(json.dumps({'device_name':string(0x102b),'driver_version':string(0x102d),'device_type':int.from_bytes(get(0x1000),'little'),'device_version':string(0x102f),'language_version':string(0x103d),'device_local_memory_bytes':int.from_bytes(get(0x1023),'little')}))
 """
     import sys
     return json.loads(subprocess.check_output([sys.executable,'-c',script],env=env,timeout=30))
@@ -67,7 +67,7 @@ def main():
         assert not got["physical_gpu_executed"] and not got["automatic_fallback"]
         independent=independent_cpu_device(env)
         assert independent["device_type"]==2 and independent["device_name"] and independent["driver_version"]
-        assert {k:got[k] for k in independent}==independent,(got,independent)
+        assert all(got[k]==independent[k] for k in ("device_name","driver_version","device_type")),(got,independent)
         assert got["reported_global_memory_bytes"]>=got["reported_max_allocation_bytes"]>=1152
         assert got["model_sha256"]==SHA and got["packed_sha256"]==sha(w)
         assert got["tensor"]=="blk.0.attn_q.weight" and (got["rows"],got["cols"])==(2,288)
@@ -82,6 +82,13 @@ def main():
         assert got["hybrid_resident_context_reuses"] == 1 and got["hybrid_resident_program_reuses"] == 1
         assert got["hybrid_stable_index_preserved"] is True
         assert got["ordered_q8_hybrid_equal"] is True and got["ordered_q8_oversized_refused"] is True
+        # Preserve the raw driver's reporting behavior explicitly. PoCL 5.0+debian
+        # can report zero for automatic locals despite its separately checked
+        # device capacity and required workgroup shape. No GPU gate is relaxed.
+        local_reports=got["ordered_q8_kernel_local_report_bytes"]
+        known_pocl=(independent["driver_version"]=="5.0+debian" and independent["device_version"].startswith("OpenCL 3.0 PoCL HSTR: ") and independent["language_version"]=="OpenCL C 1.2 PoCL")
+        assert independent["device_local_memory_bytes"]>=1024
+        assert len(local_reports)==2 and all(type(x) is int and 0<=x<=independent["device_local_memory_bytes"] and (x>=1024 or (x==0 and known_pocl)) for x in local_reports)
         def ordered_oracle(matrix, rows, cols):
             result=[]
             for phase in range(3):

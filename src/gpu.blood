@@ -30,6 +30,7 @@ pub extern service CL {
     @indirect fn device_info_bytes(fp: u64, device: u64, property: u32, bytes: u64, @ptr mut data: [u8], mut actual: u64) -> i32
     @indirect fn device_info_u64_array(fp:u64,device:u64,property:u32,bytes:u64,@ptr mut data:[u64],mut actual:u64)->i32
     @indirect fn kernel_info_u64_exact(fp:u64,kernel:u64,device:u64,property:u32,bytes:u64,mut value:u64,mut actual:u64)->i32
+    @indirect fn kernel_info_u64_array(fp:u64,kernel:u64,device:u64,property:u32,bytes:u64,@ptr mut value:[u64],mut actual:u64)->i32
     @indirect fn device_info_u32_array(fp:u64,device:u64,property:u32,bytes:u64,@ptr mut data:[u32],mut actual:u64)->i32
     @indirect fn device_info_u32_exact(fp: u64, device: u64, property: u32, bytes: u64, mut value: u32, mut actual: u64) -> i32
     @indirect fn device_info_u64_exact(fp: u64, device: u64, property: u32, bytes: u64, mut value: u64, mut actual: u64) -> i32
@@ -634,16 +635,42 @@ priv fn require_ordered_q8_device(info:u64,dev:u64,cols:u32)->u64 needs {CL} fai
     if actual!=dim.to_u64()*8||!ordered_q8_limits(cols,max_group,sizes[0],local_mem){fail KernelError.UnsupportedFormat}
     local_mem
 }
-priv fn require_ordered_q8_kernel(loader:u64,kernel:u64,dev:u64,local_memory:u64) needs {Loader,CL} fails {KernelError}{
+// PoCL 5.0 reports zero for static automatic-local allocations even
+// though its CPU kernel metadata tracks those allocations separately.
+// Allow exactly that known software-only reporting case on our explicit
+// diagnostic; retain the device capacity, compiled group shape, raw bit
+// oracle, and all ordinary physical GPU gates. No fallback is introduced.
+priv fn ordered_q8_kernel_local_ok(used:u64,capacity:u64,software_cpu_diagnostic:bool,driver:str,device_version:str,language_version:str)->bool{
+    capacity>=1024&&used<=capacity&&(used>=1024||(software_cpu_diagnostic&&driver=="5.0+debian"&&device_version.starts_with("OpenCL 3.0 PoCL HSTR: ")&&language_version=="OpenCL C 1.2 PoCL"&&used==0))
+}
+priv fn require_ordered_q8_kernel(loader:u64,kernel:u64,dev:u64,local_memory:u64,software_cpu_diagnostic:bool,driver:str,device_version:str,language_version:str)->u64 needs {Loader,CL} fails {KernelError}{
     let info=get_symbol(loader,c"clGetKernelWorkGroupInfo")?
     let group:u64=0
     let actual:u64=0
     checked_status(CL.kernel_info_u64_exact(info,kernel,dev,0x11b0,8,mut group,mut actual))?
     if actual!=8||group<32{fail KernelError.UnsupportedFormat}
+    let required=[0u64,0u64,0u64]
+    actual=0
+    checked_status(CL.kernel_info_u64_array(info,kernel,dev,0x11b1,24,mut required,mut actual))?
+    if actual!=24||required!=[32u64,1u64,1u64]{fail KernelError.UnsupportedFormat}
     let used:u64=0
     actual=0
     checked_status(CL.kernel_info_u64_exact(info,kernel,dev,0x11b2,8,mut used,mut actual))?
-    if actual!=8||used<1024||used>local_memory{fail KernelError.UnsupportedFormat}
+    if actual!=8||!ordered_q8_kernel_local_ok(used,local_memory,software_cpu_diagnostic,driver,device_version,language_version){fail KernelError.UnsupportedFormat}
+    used
+}
+test "PoCL zero local-memory report is accepted only for the bounded known CPU diagnostic"{
+    let version="OpenCL 3.0 PoCL HSTR: cpu-x86_64-pc-linux-gnu-x86-64"
+    let lang="OpenCL C 1.2 PoCL"
+    assert ordered_q8_kernel_local_ok(0,1024,true,"5.0+debian",version,lang)
+    assert !ordered_q8_kernel_local_ok(0,1024,false,"5.0+debian",version,lang)
+    assert !ordered_q8_kernel_local_ok(0,1024,true,"unknown",version,lang)
+    assert !ordered_q8_kernel_local_ok(0,1024,true,"5.0+debian","other",lang)
+    assert !ordered_q8_kernel_local_ok(0,1024,true,"5.0+debian",version,"other")
+    assert !ordered_q8_kernel_local_ok(1,1024,true,"5.0+debian",version,lang)
+    assert !ordered_q8_kernel_local_ok(0,1023,true,"5.0+debian",version,lang)
+    assert !ordered_q8_kernel_local_ok(1025,1024,true,"5.0+debian",version,lang)
+    assert ordered_q8_kernel_local_ok(1024,1024,false,"","","")
 }
 test "Strict-order Q8 group shape is bounded and requires enough work items and local memory"{
     assert ordered_q8_limits(8192,32,32,1024)
@@ -694,6 +721,7 @@ pub linear struct Q8Session {
     priv diagnostic_driver:str
     priv diagnostic_memory:u64
     priv diagnostic_max_alloc:u64
+    priv diagnostic_kernel_local_bytes:u64
 }
 
 @derive(Copy)
@@ -755,10 +783,18 @@ priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,bud
     checked_status(CL.device_info_u64(info, device, 0x101f, 8, mut total_mem, 0))?
     let diagnostic_name=""
     let diagnostic_driver=""
+    let diagnostic_device_version=""
+    let diagnostic_language_version=""
     if software_cpu_diagnostic{
         let .Ok(name)=info_string(info,device,0x102b) else{fail .UnsupportedTarget}
         let .Ok(driver)=info_string(info,device,0x102d) else{fail .UnsupportedTarget}
         diagnostic_name=name;diagnostic_driver=driver
+        // Additional identity only for the known zero-reporting diagnostic case.
+        // Unsupported identity stays empty and can never enable the exception.
+        if ordered_blocks&&diagnostic_driver=="5.0+debian"{
+            if info_string(info,device,0x102f) is .Ok(version){diagnostic_device_version=version}
+            if info_string(info,device,0x103d) is .Ok(language){diagnostic_language_version=language}
+        }
     }
     if wbytes > max_alloc || ibytes > max_alloc || obytes > max_alloc || device_bytes > total_mem {
         fail KernelError.BudgetExceeded
@@ -814,7 +850,7 @@ priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,bud
     let kernel_raw = CL.create_kernel(kernel_fn, program, c"altra_matvec", mut err)
     let kernel = checked_handle(kernel_raw, err)?
     errdefer release_native(free_kernel,kernel)
-    if ordered_blocks{require_ordered_q8_kernel(loader,kernel,device,local_memory)?}
+    let kernel_local_bytes=if ordered_blocks{require_ordered_q8_kernel(loader,kernel,device,local_memory,software_cpu_diagnostic,diagnostic_driver,diagnostic_device_version,diagnostic_language_version)?}else{0}
     let packed_raw = CL.packed_input_buffer(buffer_fn, context, 36, wbytes, weights, mut err)
     let packed = checked_handle(packed_raw, err)?
     errdefer release_native(free_buffer, packed)
@@ -870,6 +906,7 @@ priv fn open_packed_session_shared(weights:[u8],rows:u32,cols:u32,format:u32,bud
         diagnostic_driver:move diagnostic_driver
         diagnostic_memory:if software_cpu_diagnostic{total_mem}else{0}
         diagnostic_max_alloc:if software_cpu_diagnostic{max_alloc}else{0}
+        diagnostic_kernel_local_bytes:if software_cpu_diagnostic{kernel_local_bytes}else{0}
     }
 }
 
@@ -3717,7 +3754,7 @@ priv fn cpu_icd_hybrid_run(mut cache:MultiResidentCache,weights:[u8])->str needs
 // Dense signed inputs exercise strict ordered GPU block arithmetic against
 // the pre-existing scalar OpenCL kernel. Compare raw bits; independent
 // Python derives the exact same ordered arithmetic from actual packed bytes.
-priv fn cpu_icd_ordered_compare(weights:[u8],rows:u32,cols:u32)->str needs {Loader,CL} fails {KernelError}{
+priv fn cpu_icd_ordered_compare(weights:[u8],rows:u32,cols:u32)->(str,u64) needs {Loader,CL} fails {KernelError}{
     let baseline=open_packed_session_on(weights,rows,cols,8,1048576,.None,true)?
     let opened=try open_packed_session_shared(weights,rows,cols,8,1048576,.None,true,.None,false,true)
     match move opened{
@@ -3726,10 +3763,11 @@ priv fn cpu_icd_ordered_compare(weights:[u8],rows:u32,cols:u32)->str needs {Load
             fail e
         }
         .Ok(candidate)=>{
+            let reported_local_bytes=candidate.diagnostic_kernel_local_bytes
             let result=try cpu_icd_ordered_outputs(mut baseline,mut candidate,rows,cols)
             let closed_b=try close_q8_session(move baseline)
             let closed_c=try close_q8_session(move candidate)
-            closed_b?;closed_c?;result?
+            closed_b?;closed_c?;(result?,reported_local_bytes)
         }
     }
 }
@@ -3754,7 +3792,7 @@ priv fn cpu_icd_ordered_outputs(mut baseline:Q8Session,mut candidate:Q8Session,r
     result.push("]")
     result
 }
-priv fn cpu_icd_ordered_large(weights:[u8])->str needs {Loader,CL} fails {KernelError}{
+priv fn cpu_icd_ordered_large(weights:[u8])->(str,u64) needs {Loader,CL} fails {KernelError}{
     if weights.len()!=2448{fail KernelError.InvalidShape}
     // 256 blocks exceed a single batch of 32 lanes. Source blocks remain
     // actual valid Q8 data, deliberately repeated only in this test case.
@@ -3815,12 +3853,17 @@ pub fn cpu_icd_q8_audit(path:str,expected:str)->u8
     if !a.is_ok()||!bad.is_err()||!preserved||!b.is_ok()||!cpu_ok||!closed.is_ok()||
        stats.poisoned||stats.successful_dispatches!=2||stats.device_buffer_bytes!=1772||stats.host_staging_bytes!=8||
        std.f32.to_bits(second[0])!=std.f32.to_bits(cpu2[0])||std.f32.to_bits(second[1])!=std.f32.to_bits(cpu2[1]){return 2}
+    std.sys.Stdio.eprintln("OpenCL CPU diagnostic: scalar packed projection and refusal gates passed")
     let samples=bytes[offset..offset+2448]
     let hybrid=cpu_icd_hybrid_residency(samples,false)?
+    std.sys.Stdio.eprintln("OpenCL CPU diagnostic: shared indexed resident scalar projections passed")
     let ordered_hybrid=cpu_icd_hybrid_residency(samples,true)?
     if ordered_hybrid!=hybrid{fail KernelError.InvalidShape}
-    let ordered_tiny=cpu_icd_ordered_compare(samples,8,288)?
-    let ordered_large=cpu_icd_ordered_large(samples)?
+    std.sys.Stdio.eprintln("OpenCL CPU diagnostic: ordered shared resident projections passed")
+    let (ordered_tiny,tiny_reported_local)=cpu_icd_ordered_compare(samples,8,288)?
+    std.sys.Stdio.eprintln("OpenCL CPU diagnostic: ordered dense 288-column comparison passed")
+    let (ordered_large,large_reported_local)=cpu_icd_ordered_large(samples)?
+    std.sys.Stdio.eprintln("OpenCL CPU diagnostic: ordered dense 8192-column comparison passed")
     // Structurally valid Q8 rows beyond the candidate local-array bound are
     // refused on the actual software ICD before allocation/kernel launch.
     let oversized=Vec.filled<u8>(257*34,0)
@@ -3831,6 +3874,6 @@ pub fn cpu_icd_q8_audit(path:str,expected:str)->u8
     }
     let .Some(after)=altra.session.digest(model) else{return 2}
     if std.enc.hex_str(after)!=expected{return 2}
-    std.sys.Stdio.write_out("{\"schema\":1,\"backend\":\"opencl-software-cpu-diagnostic\",\"physical_gpu_executed\":false,\"automatic_fallback\":false,\"device_type\":2,\"device_name\":${std.json.encode(name)},\"driver_version\":${std.json.encode(driver)},\"reported_global_memory_bytes\":$memory,\"reported_max_allocation_bytes\":$max_alloc,\"model_sha256\":${std.json.encode(expected)},\"tensor\":\"blk.0.attn_q.weight\",\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(weights)))},\"rows\":2,\"cols\":288,\"device_buffer_bytes\":1772,\"host_staging_bytes\":8,\"successful_dispatches\":2,\"first_raw_f32_bits\":[${std.f32.to_bits(first[0])},${std.f32.to_bits(first[1])}],\"second_raw_f32_bits\":[${std.f32.to_bits(second[0])},${std.f32.to_bits(second[1])}],\"native_cpu_reference_exact\":true,\"bad_shape_preserved_output\":true,\"under_budget_refused\":true,\"all_release_statuses_successful\":true,\"hybrid_resident_raw_f32_bits\":${hybrid},\"hybrid_resident_admissions\":2,\"hybrid_resident_dispatches\":4,\"hybrid_resident_device_bytes\":3544,\"hybrid_resident_host_bytes\":32,\"hybrid_resident_context_reuses\":1,\"hybrid_resident_program_reuses\":1,\"hybrid_stable_index_preserved\":true,\"ordered_q8_hybrid_equal\":true,\"ordered_q8_oversized_refused\":true,\"ordered_q8_dense_288_bits\":${ordered_tiny},\"ordered_q8_dense_8192_bits\":${ordered_large}}\n")?
+    std.sys.Stdio.write_out("{\"schema\":1,\"backend\":\"opencl-software-cpu-diagnostic\",\"physical_gpu_executed\":false,\"automatic_fallback\":false,\"device_type\":2,\"device_name\":${std.json.encode(name)},\"driver_version\":${std.json.encode(driver)},\"reported_global_memory_bytes\":$memory,\"reported_max_allocation_bytes\":$max_alloc,\"model_sha256\":${std.json.encode(expected)},\"tensor\":\"blk.0.attn_q.weight\",\"packed_sha256\":${std.json.encode(std.enc.hex_str(std.crypto.sha256(weights)))},\"rows\":2,\"cols\":288,\"device_buffer_bytes\":1772,\"host_staging_bytes\":8,\"successful_dispatches\":2,\"first_raw_f32_bits\":[${std.f32.to_bits(first[0])},${std.f32.to_bits(first[1])}],\"second_raw_f32_bits\":[${std.f32.to_bits(second[0])},${std.f32.to_bits(second[1])}],\"native_cpu_reference_exact\":true,\"bad_shape_preserved_output\":true,\"under_budget_refused\":true,\"all_release_statuses_successful\":true,\"hybrid_resident_raw_f32_bits\":${hybrid},\"hybrid_resident_admissions\":2,\"hybrid_resident_dispatches\":4,\"hybrid_resident_device_bytes\":3544,\"hybrid_resident_host_bytes\":32,\"hybrid_resident_context_reuses\":1,\"hybrid_resident_program_reuses\":1,\"hybrid_stable_index_preserved\":true,\"ordered_q8_hybrid_equal\":true,\"ordered_q8_oversized_refused\":true,\"ordered_q8_kernel_local_report_bytes\":[$tiny_reported_local,$large_reported_local],\"ordered_q8_dense_288_bits\":${ordered_tiny},\"ordered_q8_dense_8192_bits\":${ordered_large}}\n")?
     0
 }
