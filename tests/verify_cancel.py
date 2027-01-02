@@ -68,16 +68,31 @@ def live_cancel(binary,model,stage,sig,ids):
         p.stderr.close()
         if affinity is not None:os.sched_setaffinity(0,affinity)
     text=raw["stderr"].decode("utf-8",errors="replace")
-    tokens=[int(b) for b in raw["stdout"].splitlines() if b.isdigit()]
+    lines=raw["stdout"].splitlines()
+    tokens=[int(b) for b in lines if b.isdigit()]
     match=re.search(r"status=cancelled reason=(sigint|sigterm) phase=(loading|prefill|decode) committed_count=(\d+)",text)
     release= "status=released phase=cleanup" in text
     expected_code=130 if sig==signal.SIGINT else 143
     good=bool(sent and code==expected_code and match and match[1]==("sigint" if sig==signal.SIGINT else "sigterm")
         and match[2]==stage and int(match[3])==len(tokens)
-        and (release if stage!="loading" else True) and (len(tokens)==0 if stage!="decode" else tokens==EXPECTED[:len(tokens)]))
+        and "release_failed" not in text and len(tokens)==len(lines)
+        and (release if stage!="loading" else True)
+        and (not raw["stdout"] if stage!="decode" else bool(tokens) and tokens==EXPECTED[:len(tokens)]))
     return {"observer_cpu":controlled_cpu,"child_nice_increment":10 if affinity is not None else None,"stage_requested":stage,"signal":sig.name,"sent":sent,"exit":code,"status":"cooperative_cancel" if good else "unqualified",
-            "tokens":tokens,"stderr":text,"signal_to_exit_ns":time.monotonic_ns()-sent_ns if sent_ns else None,
+            "tokens":tokens,"stdout_hex":raw["stdout"].hex(),"stderr":text,"signal_to_exit_ns":time.monotonic_ns()-sent_ns if sent_ns else None,
             "elapsed_ns":time.monotonic_ns()-start}
+
+def clean_loading_window_miss(r):
+    # A clean actual prefill cancellation can show the observer lost the
+    # tiny loading window. Only retry that precise race, retaining the
+    # complete attempt; no other failure is eligible for retry.
+    return (r["stage_requested"]=="loading" and r["signal"]=="SIGTERM" and
+            r["sent"] and r["exit"]==143 and not r["tokens"] and not r["stdout_hex"] and
+            "status=running phase=loading committed_count=0" in r["stderr"] and
+            "status=running phase=prefill committed_count=0" in r["stderr"] and
+            "status=cancelled reason=sigterm phase=prefill committed_count=0" in r["stderr"] and
+            "status=released phase=cleanup committed_count=0" in r["stderr"] and
+            "release_failed" not in r["stderr"] and r["status"]=="unqualified")
 
 def completed(binary,model):
     cmd=[str(binary),"run-ids-cancellable",str(model),"8","fast","0","1","9038","2501"]
@@ -105,12 +120,20 @@ def main():
     assert before==MODEL_SHA
     report={"schema":1,"binary_sha256":hashfile(binary),"model_sha256":before,
         "cancellation_boundaries":"synchronous loading/prefill/decode, no GPU or parallel guarantee",
-        "runs":[]}
+        "runs":[],"loading_window_misses":[]}
     # Long prefill gives a deterministic in-boundary signal window.
     for stage,sig,ids in (("loading",signal.SIGTERM,["1","9038","2501"]),
                          ("prefill",signal.SIGTERM,["1"]+["9038","2501"]*24),
                          ("decode",signal.SIGINT,["1","9038","2501"])):
-        report["runs"].append(live_cancel(binary,model,stage,sig,ids))
+        row=live_cancel(binary,model,stage,sig,ids)
+        if stage=="loading":
+            # Do not rerun real logic defects, crashes or timeouts. Bound
+            # observation retries; an exact loading cancellation is required.
+            for _ in range(5):
+                if not clean_loading_window_miss(row):break
+                report["loading_window_misses"].append(row)
+                row=live_cancel(binary,model,stage,sig,ids)
+        report["runs"].append(row)
     report["deadline"]=deadline(binary,model)
     report["clean_restart"]=completed(binary,model)
     report["model_unchanged"]=hashfile(model)==before

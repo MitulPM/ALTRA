@@ -35,25 +35,53 @@ pub struct State {
     conv_scratch:Vec<f32>
 }
 
+// One explicit admitted dense LFM2 recipe, shared by shape classification,
+// graph binding and existing state layout. Other LFM2 dimensions or optional
+// graph semantics require their own qualification; this is not family-wide.
+@derive(Copy)
+pub struct DenseRecipe {
+    pub layers:u64
+    pub embedding:u64
+    pub feedforward:u64
+    pub query_heads:u64
+    pub kv_heads:u64
+    pub head_dim:u64
+    pub taps:u64
+    pub vocabulary:u64
+    pub context:u64
+    pub rope_base:f64
+    pub epsilon:f64
+    pub attention_count:u64
+    pub tensor_count:u64
+}
+pub fn dense_recipe()->DenseRecipe{
+    DenseRecipe{layers:30,embedding:2048,feedforward:10752,query_heads:32,kv_heads:8,head_dim:64,taps:3,vocabulary:128000,context:131072,rope_base:10000000.0,epsilon:0.00001,attention_count:8,tensor_count:266}
+}
+@derive(Copy,Eq)
+pub enum DenseLayerKind{Attention,ShortConv}
+pub fn dense_layer_kind(layer:u64)->Option<DenseLayerKind>{
+    if layer>=dense_recipe().layers{return .None}
+    if layer==2||layer==5||layer==9||layer==13||layer==17||layer==21||layer==24||layer==27{return .Some(.Attention)}
+    .Some(.ShortConv)
+}
+pub fn dense_kv_width(r:DenseRecipe)->u64{r.kv_heads*r.head_dim}
+priv fn dense_conv_history(r:DenseRecipe)->u64{r.layers*(r.taps-1)*r.embedding}
+
 pub fn state_new(context: u64) -> State fails { LfmError } {
     // Explicitly bounded reference cache; caller's laptop memory plan governs.
     if context == 0 || context > altra.kv.MAX_CONTEXT { fail LfmError.Shape }
-    let .Ok(kv) = try altra.kv.new(8,512,context) else { fail LfmError.Shape }
+    let r=dense_recipe()
+    let .Ok(kv) = try altra.kv.new(r.attention_count,dense_kv_width(r),context) else { fail LfmError.Shape }
     State {
         valid:true
         position: 0
         context: context
         kv: move kv
-        conv: Vec.filled<f32>(30 * 2 * 2048, 0.0),conv_scratch:Vec.filled<f32>(30*2048,0.0)
+        conv: Vec.filled<f32>(dense_conv_history(r), 0.0),conv_scratch:Vec.filled<f32>(r.layers*r.embedding,0.0)
     }
 }
 
 pub fn state_position(state: State) -> u64 { state.position }
-
-priv fn attention_layer(layer: u64) -> bool {
-    layer == 2 || layer == 5 || layer == 9 || layer == 13 ||
-    layer == 17 || layer == 21 || layer == 24 || layer == 27
-}
 
 priv fn expect_uint(data: [u8], h: altra.gguf.ModelHeader, key: str, expected: u64) fails { LfmError } {
     let .Ok(x) = altra.gguf.metadata_uint(data, h, key) else { fail LfmError.Shape }
@@ -145,45 +173,46 @@ priv fn resolve_tensor(data: [u8], h: altra.gguf.ModelHeader, name: str, cols: u
 }
 
 priv fn compile_graph(data: [u8], h: altra.gguf.ModelHeader,header_only:bool) -> GraphPlan fails { LfmError } {
+    let r=dense_recipe()
     let .Ok(arch) = altra.gguf.metadata_string(data, h, "general.architecture") else { fail LfmError.Shape }
-    if arch != "lfm2" || h.tensor_count != 266 { fail LfmError.Shape }
+    if arch != "lfm2" || h.tensor_count != r.tensor_count { fail LfmError.Shape }
     if !altra.gguf.exact_arch_keys_allowed(data,h,"lfm2",[
       "block_count","context_length","embedding_length","feed_forward_length",
       "attention.head_count","attention.head_count_kv","rope.freq_base",
       "attention.layer_norm_rms_epsilon","vocab_size","shortconv.l_cache"
     ]) {fail LfmError.Shape}
-    expect_uint(data, h, "lfm2.block_count", 30)?
-    expect_uint(data, h, "lfm2.embedding_length", 2048)?
-    expect_uint(data, h, "lfm2.feed_forward_length", 10752)?
-    expect_uint(data, h, "lfm2.attention.head_count", 32)?
-    expect_uint(data, h, "lfm2.context_length", 131072)?
-    expect_uint(data, h, "lfm2.vocab_size", 128000)?
-    expect_uint(data, h, "lfm2.shortconv.l_cache", 3)?
+    expect_uint(data, h, "lfm2.block_count", r.layers)?
+    expect_uint(data, h, "lfm2.embedding_length", r.embedding)?
+    expect_uint(data, h, "lfm2.feed_forward_length", r.feedforward)?
+    expect_uint(data, h, "lfm2.attention.head_count", r.query_heads)?
+    expect_uint(data, h, "lfm2.context_length", r.context)?
+    expect_uint(data, h, "lfm2.vocab_size", r.vocabulary)?
+    expect_uint(data, h, "lfm2.shortconv.l_cache", r.taps)?
     let .Ok(base) = altra.gguf.metadata_float(data, h, "lfm2.rope.freq_base") else { fail LfmError.Shape }
     let .Ok(eps) = altra.gguf.metadata_float(data, h, "lfm2.attention.layer_norm_rms_epsilon") else { fail LfmError.Shape }
-    if base != 10000000.0 || !std.f64.is_finite(eps)||std.f64.abs(eps - 0.00001) > 0.000000001 { fail LfmError.Shape }
+    if base != r.rope_base || !std.f64.is_finite(eps)||std.f64.abs(eps - r.epsilon) > 0.000000001 { fail LfmError.Shape }
     let .Ok(kvh) = altra.gguf.metadata_i32s(data, h, "lfm2.attention.head_count_kv") else { fail LfmError.Shape }
-    if kvh.len() != 30 { fail LfmError.Shape }
-    let embedding = resolve_tensor(data, h, "token_embd.weight", 2048, 128000, 8,header_only)?
-    let final_norm = resolve_tensor(data, h, "token_embd_norm.weight", 2048, 1, 0,header_only)?
-    let layers = Vec.with_capacity<LayerPlan>(30)
+    if kvh.len() != r.layers { fail LfmError.Shape }
+    let embedding = resolve_tensor(data, h, "token_embd.weight", r.embedding, r.vocabulary, 8,header_only)?
+    let final_norm = resolve_tensor(data, h, "token_embd_norm.weight", r.embedding, 1, 0,header_only)?
+    let layers = Vec.with_capacity<LayerPlan>(r.layers)
     let attn_index: u64 = 0
-    for layer in 0..30 {
+    for layer in 0..r.layers {
         let prefix = "blk.${layer}"
-        let attn_norm = resolve_tensor(data, h, "${prefix}.attn_norm.weight", 2048, 1, 0,header_only)?
-        let ffn_norm = resolve_tensor(data, h, "${prefix}.ffn_norm.weight", 2048, 1, 0,header_only)?
-        let gate = resolve_tensor(data, h, "${prefix}.ffn_gate.weight", 2048, 10752, 8,header_only)?
-        let up = resolve_tensor(data, h, "${prefix}.ffn_up.weight", 2048, 10752, 8,header_only)?
-        let down = resolve_tensor(data, h, "${prefix}.ffn_down.weight", 10752, 2048, 8,header_only)?
-        let core: CorePlan = if attention_layer(layer) {
-            if kvh[layer] != 8 { fail LfmError.Shape }
+        let attn_norm = resolve_tensor(data, h, "${prefix}.attn_norm.weight", r.embedding, 1, 0,header_only)?
+        let ffn_norm = resolve_tensor(data, h, "${prefix}.ffn_norm.weight", r.embedding, 1, 0,header_only)?
+        let gate = resolve_tensor(data, h, "${prefix}.ffn_gate.weight", r.embedding, r.feedforward, 8,header_only)?
+        let up = resolve_tensor(data, h, "${prefix}.ffn_up.weight", r.embedding, r.feedforward, 8,header_only)?
+        let down = resolve_tensor(data, h, "${prefix}.ffn_down.weight", r.feedforward, r.embedding, 8,header_only)?
+        let core: CorePlan = if dense_layer_kind(layer)==.Some(.Attention) {
+            if kvh[layer] != r.kv_heads.to_i32() { fail LfmError.Shape }
             let a = AttentionPlan {
-                q_norm: resolve_tensor(data, h, "${prefix}.attn_q_norm.weight", 64, 1, 0,header_only)?
-                k_norm: resolve_tensor(data, h, "${prefix}.attn_k_norm.weight", 64, 1, 0,header_only)?
-                q: resolve_tensor(data, h, "${prefix}.attn_q.weight", 2048, 2048, 8,header_only)?
-                k: resolve_tensor(data, h, "${prefix}.attn_k.weight", 2048, 512, 8,header_only)?
-                v: resolve_tensor(data, h, "${prefix}.attn_v.weight", 2048, 512, 8,header_only)?
-                output: resolve_tensor(data, h, "${prefix}.attn_output.weight", 2048, 2048, 8,header_only)?
+                q_norm: resolve_tensor(data, h, "${prefix}.attn_q_norm.weight", r.head_dim, 1, 0,header_only)?
+                k_norm: resolve_tensor(data, h, "${prefix}.attn_k_norm.weight", r.head_dim, 1, 0,header_only)?
+                q: resolve_tensor(data, h, "${prefix}.attn_q.weight", r.embedding, r.embedding, 8,header_only)?
+                k: resolve_tensor(data, h, "${prefix}.attn_k.weight", r.embedding, dense_kv_width(r), 8,header_only)?
+                v: resolve_tensor(data, h, "${prefix}.attn_v.weight", r.embedding, dense_kv_width(r), 8,header_only)?
+                output: resolve_tensor(data, h, "${prefix}.attn_output.weight", r.embedding, r.embedding, 8,header_only)?
                 cache_index: attn_index
             }
             attn_index += 1
@@ -191,15 +220,15 @@ priv fn compile_graph(data: [u8], h: altra.gguf.ModelHeader,header_only:bool) ->
         } else {
             if kvh[layer] != 0 { fail LfmError.Shape }
             .Conv(ConvPlan {
-                taps: resolve_tensor(data, h, "${prefix}.shortconv.conv.weight", 3, 2048, 0,header_only)?
-                input_proj: resolve_tensor(data, h, "${prefix}.shortconv.in_proj.weight", 2048, 6144, 8,header_only)?
-                output_proj: resolve_tensor(data, h, "${prefix}.shortconv.out_proj.weight", 2048, 2048, 8,header_only)?
+                taps: resolve_tensor(data, h, "${prefix}.shortconv.conv.weight", r.taps, r.embedding, 0,header_only)?
+                input_proj: resolve_tensor(data, h, "${prefix}.shortconv.in_proj.weight", r.embedding, 3*r.embedding, 8,header_only)?
+                output_proj: resolve_tensor(data, h, "${prefix}.shortconv.out_proj.weight", r.embedding, r.embedding, 8,header_only)?
             })
         }
         layers.push(LayerPlan {attn_norm, ffn_norm, gate, up, down, core})
     }
-    if attn_index != 8 || layers.len() != 30 { fail LfmError.Shape }
-    let .Ok(schedule)=try altra.execution.compile(30,16*1024*1024) else {fail LfmError.Shape}
+    if attn_index != r.attention_count || layers.len() != r.layers { fail LfmError.Shape }
+    let .Ok(schedule)=try altra.execution.compile(r.layers,16*1024*1024) else {fail LfmError.Shape}
     GraphPlan {embedding, final_norm, layers: move layers,schedule:move schedule}
 }
 
@@ -982,8 +1011,9 @@ pub fn state_capacity(state: State) -> u64 { state.context }
 // Physical vector payload only (does not include allocator/scratch overhead).
 pub fn state_payload_bytes(context: u64) -> u64 fails { LfmError } {
     if context == 0 || context > altra.kv.MAX_CONTEXT { fail LfmError.Shape }
-    let .Ok(kv) = try altra.kv.new(8,512,context) else { fail LfmError.Shape }
-    altra.kv.reserved_bytes(kv) + (30 * 3 * 2048)*4
+    let r=dense_recipe()
+    let .Ok(kv) = try altra.kv.new(r.attention_count,dense_kv_width(r),context) else { fail LfmError.Shape }
+    altra.kv.reserved_bytes(kv) + (dense_conv_history(r)+r.layers*r.embedding)*4
 }
 
 test "migration preserves committed KV and shortconv, never copies tentative slots" {
@@ -1037,7 +1067,8 @@ test "compiled span validation checks exact byte extent and shape before use" {
 // Compact little-endian fp32 checkpoint state; excludes spare and pending KV.
 pub fn state_wire_bytes(position: u64) -> u64 fails {LfmError} {
     if position > altra.kv.MAX_CONTEXT { fail .Shape }
-    (8*position*512*2 + 30*2*2048)*4
+    let r=dense_recipe()
+    (r.attention_count*position*dense_kv_width(r)*2+dense_conv_history(r))*4
 }
 priv fn push_float(mut out: Vec<u8>, val: f32) fails {LfmError} {
     if !std.f32.is_finite(val) { fail .NonFinite }
@@ -1046,7 +1077,7 @@ priv fn push_float(mut out: Vec<u8>, val: f32) fails {LfmError} {
 }
 pub fn state_encode(state: State, mut out: Vec<u8>) fails {LfmError} {
     if !state.valid {fail .BadTensor}
-    for layer in 0..8 {
+    for layer in 0..dense_recipe().attention_count {
         for pos in 0..state.position {
             let .Ok(k)=try altra.kv.key(state.kv,layer,pos) else {fail LfmError.Shape}
             for val in k {push_float(mut out,val)?}
@@ -1069,15 +1100,17 @@ requires at <= bytes.len() && bytes.len()-at >= 4 {
 pub fn state_decode(bytes: [u8], position: u64, capacity: u64) -> State fails {LfmError} {
     if position > capacity || bytes.len()!=state_wire_bytes(position)? { fail .Shape }
     let state = state_new(capacity)?
+    let r=dense_recipe()
+    let width=dense_kv_width(r)
     let at:u64 = 0
-    for layer in 0..8 {
-        let half = position*512*4
+    for layer in 0..r.attention_count {
+        let half = position*width*4
         for pos in 0..position {
-            let key=Vec.filled<f32>(512,0.0)
-            let val=Vec.filled<f32>(512,0.0)
-            for d in 0..512 {
-                key[d]=wire_float(bytes,at+(pos*512+d)*4)?
-                val[d]=wire_float(bytes,at+half+(pos*512+d)*4)?
+            let key=Vec.filled<f32>(width,0.0)
+            let val=Vec.filled<f32>(width,0.0)
+            for d in 0..width {
+                key[d]=wire_float(bytes,at+(pos*width+d)*4)?
+                val[d]=wire_float(bytes,at+half+(pos*width+d)*4)?
             }
             if (try altra.kv.ensure(mut state.kv,pos)).is_err() {fail .Shape}
             if (try altra.kv.write(mut state.kv,layer,pos,key,val)).is_err() {fail .Shape}
@@ -1402,4 +1435,23 @@ pub fn enable_ordered_full_resident(mut runtime:Option<altra.gpu.Q8GraphRuntime>
 pub fn resident_summary(runtime:Option<altra.gpu.Q8GraphRuntime>)->Option<altra.gpu.MultiResidentStats> {
     if runtime is .Some(r){return altra.gpu.graph_full_resident_stats(r)}
     .None
+}
+
+
+test "admitted dense recipe binds exact topology and preserves wire state geometry"{
+    let r=dense_recipe()
+    assert r.embedding==r.query_heads*r.head_dim
+    assert r.layers==30&&r.attention_count==8&&r.taps==3
+    let count:u64=0
+    for layer in 0..r.layers{
+        if dense_layer_kind(layer)==.Some(.Attention){count+=1}
+        else{assert dense_layer_kind(layer)==.Some(.ShortConv)}
+    }
+    assert count==r.attention_count
+    assert dense_layer_kind(r.layers).is_none()
+    assert r.tensor_count==2+r.layers*5+count*6+(r.layers-count)*3
+    assert dense_kv_width(r)==512
+    assert state_wire_bytes(0)?==491520
+    assert state_wire_bytes(1)?==524288
+    assert dense_conv_history(r)==30*2*2048
 }

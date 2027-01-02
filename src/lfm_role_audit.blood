@@ -30,7 +30,8 @@ pub fn role_audit(path:str,sha:str)->u8 needs {std.sys.Fs,std.sys.Clock,std.sys.
     if std.enc.hex_str(actual)!=sha||!program_unchanged(p){return 2}
     let data=program_view(p)
     let header=program_header(p)
-    let out="{\"schema\":1,\"kind\":\"native-lfm-dense-role-audit\",\"model_sha256\":${std.json.encode(sha)},\"tensor_count\":${header.tensor_count},\"all_required_roles_validated\":true,\"tied_embedding_output\":true,\"attention_layers\":8,\"recurrent_layers\":22,\"backend\":\"cpu\",\"physical_backend_equivalence\":false,\"tensor_rows\":["
+    let r=dense_recipe()
+    let out="{\"schema\":1,\"kind\":\"native-lfm-dense-role-audit\",\"model_sha256\":${std.json.encode(sha)},\"tensor_count\":${header.tensor_count},\"all_required_roles_validated\":true,\"tied_embedding_output\":true,\"attention_layers\":${r.attention_count},\"recurrent_layers\":${r.layers-r.attention_count},\"backend\":\"cpu\",\"physical_backend_equivalence\":false,\"tensor_rows\":["
     for i in 0..header.tensors.len(){
         let t=header.tensors[i];let role=lfm_audit_role(t.name)
         if role==""||t.dims.len()==0||t.dims.len()>2{return 2}

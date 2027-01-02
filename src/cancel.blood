@@ -69,6 +69,9 @@ pub fn run_tiny(path:str,steps:u64,ids:[str],fast:bool,limit_ms:u64)->u8
     altra.reference.validate_model(bytes,header)?
     let state=altra.reference.state_new()
     let logits=Vec.filled<f32>(32000,0.0)
+    // State/graph initialization is still loading. Do not attribute a pending
+    // signal to prefill merely because the allocation boundary just completed.
+    if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"loading",0)}
     lifecycle("prefill","running",0)
     for token in tokens {
         if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"prefill",0)}
@@ -119,6 +122,9 @@ pub fn run_lfm(path:str,steps:u64,ids:[str],fast:bool,limit_ms:u64)->u8
     if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"loading",0)}
     let state=altra.lfm.state_new(128)?
     let logits=Vec.filled<f32>(128000,0.0)
+    // State/graph initialization is still loading. Do not attribute a pending
+    // signal to prefill merely because the allocation boundary just completed.
+    if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"loading",0)}
     lifecycle("prefill","running",0)
     for token in tokens {
         if inspect(watch,start,limit)? is .Some(stop) {return cancelled(stop,"prefill",0)}

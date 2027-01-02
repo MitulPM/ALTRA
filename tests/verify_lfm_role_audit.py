@@ -67,13 +67,28 @@ def verify(binary,model,libpath):
         name=b"blk.0.shortconv.conv.weight";pos=header.index(name)+len(name)
         assert struct.unpack_from("<IQQ",header,pos)==(2,3,2048)
         changed=bytearray(header);struct.pack_into("<QQ",changed,pos+4,2048,3);mutations.append(bytes(changed))
+        kvkey="lfm2.attention.head_count_kv"
+        kvcode,kvraw,kvstart,kvend=md[kvkey]
+        assert kvcode==9 and struct.unpack_from("<IQ",kvraw)==(5,30)
+        kvs=list(struct.unpack_from("<30i",kvraw,12))
+        assert [i for i,n in enumerate(kvs) if n==8]==[2,5,9,13,17,21,24,27] and all(n in (0,8) for n in kvs)
+        # Preserve total attention count but move the actual cache role,
+        # and independently test an unsupported KV width and negative value.
+        for changes in ({0:8,2:0},{2:4},{2:-1}):
+            data=bytearray(header);at=kvend-len(kvraw)+12
+            for layer,value in changes.items():struct.pack_into("<i",data,at+4*layer,value)
+            mutations.append(bytes(data))
         for data in mutations:
             assert data!=header
             with target.open("wb") as f:f.write(data);f.truncate(model.stat().st_size)
             call("inspect-gguf",target)
+            # A header-only classifier is independent of the official digest;
+            # prove the semantic recipe, not just a sparse-file hash mismatch.
+            check=subprocess.run([str(binary),"architecture-check",str(target),"128"],capture_output=True,timeout=30)
+            assert check.returncode==2 and not json.loads(check.stdout)["additional_header_preflight_passed"]
             call("lfm-role-audit",target,SHA,ok=False)
         target.unlink()
     call("lfm-role-audit",model,"0"*64,ok=False)
     assert digest(model)==SHA
-    return dict(schema=1,binary_sha256=digest(binary),model_sha256=SHA,reference_library_sha256=digest(libpath),actual_tensors=266,roles=roles,actual_independent_packed_decoded_rows=count,dual_native_cpu_decoders_exact=True,scale_payload_repack_exact=True,structural_sparse_negative_controls=3,wrong_pin_refused=True,original_model_unchanged=True,physical_gpu_moe_projector_claimed=False)
+    return dict(schema=1,binary_sha256=digest(binary),model_sha256=SHA,reference_library_sha256=digest(libpath),actual_tensors=266,roles=roles,actual_independent_packed_decoded_rows=count,dual_native_cpu_decoders_exact=True,scale_payload_repack_exact=True,structural_sparse_negative_controls=len(mutations),wrong_pin_refused=True,original_model_unchanged=True,physical_gpu_moe_projector_claimed=False)
 if __name__=="__main__":print(json.dumps(verify(*map(Path,sys.argv[1:])),indent=2))
