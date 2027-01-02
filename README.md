@@ -1,137 +1,89 @@
 <p align="center">
-  <img src="docs/assets/altra-hero.jpg" alt="ALTRA: an armored machine knight under a crimson eclipse" width="100%">
+  <img src="docs/assets/altra-hero.jpg" alt="ALTRA — a lone armored warrior beneath a crimson eclipse" width="100%">
 </p>
 
 <div align="center">
 
-### MAKE YOUR HARDWARE FIGHT ABOVE ITS WEIGHT.
+### WRING EVERY TOKEN FROM THE MACHINE.
 
-A laptop-first inference engine, written in [BLOOD](https://blood-lang.org/).
+A laptop-first, local LLM inference engine forged in [BLOOD](https://blood-lang.org/).
 
-[The blueprint](docs/PLAN.md) · [The arsenal](#the-arsenal) · [The gauntlet](#the-gauntlet) · [Handbook](docs/wiki/Home.md)
+**CPU · GPU · GGUF · Apache 2.0**
+
+[The engine](#the-engine) · [Get started](#get-started) · [The gauntlet](#the-gauntlet)
 
 </div>
 
 ---
 
-## A good machine deserves a better engine.
+## The machine is yours.
 
-Your laptop has a GPU, a CPU, RAM, and a stubborn amount of potential.
+A laptop is not a datacenter. It runs on a finite pool of memory, power and bandwidth. Every unnecessary allocation, idle core and round trip across the bus takes something away from the model.
 
-The problem is not that your hardware is weak. It's that every wasted byte, pointless transfer, idle processor and bad placement decision adds friction to local inference.
+ALTRA is built for that fight: run open-weight language models locally, place work where it belongs, and get more useful inference out of the hardware already in your hands.
 
-ALTRA is an attempt to change that.
+No cloud requirement. No rented accelerator. No surrender to wasted cycles.
 
-**Make the CPU and GPU fight as one. Make every byte count. Make the numbers speak.**
+## The engine
+
+| | |
+| :--- | :--- |
+| **One machine. Two processors.** | Native CPU execution and experimental GPU cooperation. Put compute where it pays, rather than forcing everything onto one device. |
+| **Keep the weights packed.** | Quantized GGUF loading and packed CPU kernels reduce unnecessary memory movement. |
+| **Hold the line.** | Bounded context, resource-aware execution, explicit cancellation and checkpoint mechanisms. |
+| **Make it useful.** | A native command line, model inspection, local generation and authenticated loopback serving. |
+| **Forged in BLOOD.** | The inference engine is written in BLOOD, without embedding another inference engine. |
+
+ALTRA aims to support open-weight GGUF language models across laptop hardware. Model architecture, quantization and device compatibility are qualified individually.
+
+## Get started
 
 > [!IMPORTANT]
-> ALTRA is in its experimental design phase. The engine and its GPU paths are not implemented yet. BLOOD's native toolchain has been verified; comparative performance is still unproven.
+> **Development preview.** Native CPU generation is available for supported models. Hybrid execution remains experimental, and broad model compatibility, physical GPU acceleration and comparative speed are not established. There is no stable public release yet.
 
-## The doctrine
+The [development branch](https://github.com/MitulPM/ALTRA/tree/develop) contains the native engine. Bring your own compatible GGUF model and install the pinned [BLOOD](https://blood-lang.org/) 0.0.28 toolchain.
 
-**01. Spend bandwidth like blood.** Stream packed weights, reuse state, fuse what matters. A microsecond is not free.
-
-**02. Place work where it wins.** GPU for the work it can finish faster. CPU for the work it can finish faster. Both when cooperation actually helps.
-
-**03. Cache time, not bytes.** Keep the experts and state that eliminate real stalls. Prefetch only when the payoff exceeds the cost.
-
-**04. No hollow victories.** Native model behavior remains the reference. Generated tokens must be valid. A benchmark with weaker output is a different race.
-
-**05. Survive the laptop.** A ten-second sprint proves little. Thermal saturation, memory pressure, long contexts and recovery are part of the contest.
-
-## The weapon
-
-```text
-       GGUF / native model graph
-                  |
-            ALTRA planner
-             /    |    \
-          CPU    VRAM   GPU
-           |      |      |
-           +--- RAM -----+
-                  |
-           SSD-backed weights
-                  |
-           verified generation
+```sh
+git clone --branch develop https://github.com/MitulPM/ALTRA.git
+cd ALTRA
+blood check
+blood build -o ./altra
+./altra --help
+./altra support-matrix
 ```
 
-One execution planner. One resource budget. Many ways to do the work.
+Inspect a model before using it:
 
-Planned techniques include quantized SIMD/tensor-core kernels, dynamic CPU/GPU placement, cost-weighted expert caches, asynchronous loading, shape-tuned prefill, reusable context, and verified speculative decoding. Nothing stays in the engine merely because it sounds fast.
+```sh
+./altra model-info /path/to/model.gguf
+./altra generate --model /path/to/model.gguf --max-tokens 32 --prompt "Once upon a time"
+```
 
-## The arsenal
-
-Eighteen targets. Each has a technical specification and a corresponding uncompiled BLOOD implementation sketch. This is the path into development, not a feature checklist pretending to be a finished engine.
-
-<details>
-<summary><strong>CHAPTER I — The foundation</strong></summary>
-
-- **01** Competitive benchmark harness · [Spec](docs/specs/01-competitive-benchmark-harness.md) · [BLOOD draft](docs/sketches/01-competitive-benchmark-harness.sketch.md)
-- **02** Hardware discovery & calibration · [Spec](docs/specs/02-hardware-discovery-calibration.md) · [BLOOD draft](docs/sketches/02-hardware-discovery-calibration.sketch.md)
-- **03** GGUF model loader · [Spec](docs/specs/03-gguf-model-loader.md) · [BLOOD draft](docs/sketches/03-gguf-model-loader.sketch.md)
-- **04** Model architecture & tokenizer · [Spec](docs/specs/04-model-architecture-tokenizer.md) · [BLOOD draft](docs/sketches/04-model-architecture-tokenizer.sketch.md)
-- **05** Unified memory manager · [Spec](docs/specs/05-unified-memory-manager.md) · [BLOOD draft](docs/sketches/05-unified-memory-manager.sketch.md)
-
-</details>
-
-<details>
-<summary><strong>CHAPTER II — The blade</strong></summary>
-
-- **06** CPU kernel engine · [Spec](docs/specs/06-cpu-kernel-engine.md) · [BLOOD draft](docs/sketches/06-cpu-kernel-engine.sketch.md)
-- **07** GPU kernel engine · [Spec](docs/specs/07-gpu-kernel-engine.md) · [BLOOD draft](docs/sketches/07-gpu-kernel-engine.sketch.md)
-- **08** Graph execution runtime · [Spec](docs/specs/08-graph-execution-runtime.md) · [BLOOD draft](docs/sketches/08-graph-execution-runtime.sketch.md)
-- **09** Hybrid CPU/GPU execution · [Spec](docs/specs/09-hybrid-cpu-gpu-execution.md) · [BLOOD draft](docs/sketches/09-hybrid-cpu-gpu-execution.sketch.md)
-- **10** Adaptive execution planner · [Spec](docs/specs/10-adaptive-execution-planner.md) · [BLOOD draft](docs/sketches/10-adaptive-execution-planner.sketch.md)
-
-</details>
-
-<details>
-<summary><strong>CHAPTER III — The hunt</strong></summary>
-
-- **11** Expert cache & memory placement · [Spec](docs/specs/11-expert-cache-memory-placement.md) · [BLOOD draft](docs/sketches/11-expert-cache-memory-placement.sketch.md)
-- **12** Predictive data movement · [Spec](docs/specs/12-predictive-data-movement.md) · [BLOOD draft](docs/sketches/12-predictive-data-movement.sketch.md)
-- **13** Prefill optimization · [Spec](docs/specs/13-prefill-optimization.md) · [BLOOD draft](docs/sketches/13-prefill-optimization.sketch.md)
-- **14** Attention & context management · [Spec](docs/specs/14-attention-context-management.md) · [BLOOD draft](docs/sketches/14-attention-context-management.sketch.md)
-- **15** Speculative decoding · [Spec](docs/specs/15-speculative-decoding.md) · [BLOOD draft](docs/sketches/15-speculative-decoding.sketch.md)
-
-</details>
-
-<details>
-<summary><strong>CHAPTER IV — The crucible</strong></summary>
-
-- **16** Thermal & power optimization · [Spec](docs/specs/16-thermal-power-optimization.md) · [BLOOD draft](docs/sketches/16-thermal-power-optimization.sketch.md)
-- **17** Runtime reliability & distribution · [Spec](docs/specs/17-runtime-reliability-distribution.md) · [BLOOD draft](docs/sketches/17-runtime-reliability-distribution.sketch.md)
-- **18** Integrated performance qualification · [Spec](docs/specs/18-integrated-performance-qualification.md) · [BLOOD draft](docs/sketches/18-integrated-performance-qualification.sketch.md)
-
-</details>
+The support matrix identifies admitted model and execution combinations. Unsupported inputs are refused rather than silently presented as successful inference. See the [command reference](https://github.com/MitulPM/ALTRA/blob/develop/docs/CLI-CONTRACT.md) for exact options.
 
 ## The gauntlet
 
-No self-appointed crown. ALTRA will face current, applicable builds of llama.cpp, Pithos and specialized hybrid contenders such as Strata, PolyStrata and Keyhole under matched model, quantization, hardware and quality conditions.
+No self-appointed crown.
 
-The scoreboard:
+Judge an inference engine by what it does on real hardware:
 
-- Time to first token and sustained valid tokens per second.
-- Tail latency and time to finish a real task.
-- Peak RAM, VRAM, transfer volume and energy per token where measurable.
-- Correctness, long-context behavior and recovery under pressure.
+- **Speed:** time to first token, prefill and sustained generation.
+- **Efficiency:** peak RAM and VRAM, memory transfers and energy per token.
+- **Endurance:** long contexts, repeated requests and resource pressure.
+- **Integrity:** correct tokens, equivalent quality, honest failure and recovery.
 
-If a method loses, it gets cut. If a competitor wins, we study why.
+A faster answer at the expense of correctness is a different contest. A benchmark win must be earned on matched models, settings and hardware.
 
-## Forged in BLOOD.
+## The oath
 
-Initial target: Linux x86-64, one qualified GPU backend and one model family. Pinned experimental toolchain: BLOOD v0.0.28. Read the [BLOOD language docs](https://blood-lang.org/) and [ALTRA development notes](docs/DEVELOPMENT.md).
+Spend bandwidth like blood. Move only what must move. Keep the compute that earns its place. Measure the whole task.
 
-There is no install command for ALTRA yet. The first qualifying build earns that section.
+**The hardware sets the battlefield. The engine decides how well you fight.**
 
 ---
 
 <div align="center">
 
-**The limit is not the machine. It is the work left to do.**
+[Apache 2.0](LICENSE) · [Security](SECURITY.md) · [Support](SUPPORT.md) · [Contributions currently closed](CONTRIBUTING.md)
 
 </div>
-
-[Apache 2.0](LICENSE) · [Contributions closed](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md)
-
-<sub>Research-stage project. No bundled models, binaries, benchmark wins or public release. Third-party licenses and attribution will be reviewed before reuse and redistribution.</sub>
