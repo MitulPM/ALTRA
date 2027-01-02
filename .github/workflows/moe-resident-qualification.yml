@@ -19,6 +19,8 @@ on:
       - tests/verify_openapi_contract.py
       - tests/verify_moe_transport.py
       - tests/verify_architecture_registry.py
+      - tests/verify_moe_role_audit.py
+      - src/moe_role_audit.blood
   workflow_dispatch:
 permissions:
   contents: read
@@ -70,6 +72,12 @@ jobs:
             'https://huggingface.co/LiquidAI/LFM2-8B-A1B-GGUF/resolve/145e98524a2ed11d35a45e0080febcee063749b6/LFM2-8B-A1B-Q8_0.gguf' -o "$model"
           test "$(stat -c %s "$model")" = 8868428480
           echo "3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20  $model" | sha256sum -c -
+      - name: Actual pinned MoE role, topology and structural refusal qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/verify_moe_role_audit.py --binary "$RUNNER_TEMP/altra" \
+            --model "$RUNNER_TEMP/LFM2-8B-A1B-Q8_0.gguf" --output "$RUNNER_TEMP/moe-role-audit.json"
       - name: Actual resident full-model exact tokens and matched completed-task boundaries
         shell: bash
         run: |
@@ -106,6 +114,7 @@ jobs:
           path: |
             ${{ runner.temp }}/moe-resident.json
             ${{ runner.temp }}/moe-transport.json
+            ${{ runner.temp }}/moe-role-audit.json
           if-no-files-found: warn
           retention-days: 7
 # No upload or publication of model weights, no release, no physical GPU claim.

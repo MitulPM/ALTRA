@@ -28,7 +28,8 @@ pub fn host_plan(path:str,h:altra.unified.Header,context:u64)->Option<HostPlan> 
     if h.family==.Moe{
         let fit:Option<u64>=try altra.moerun.resource_state_preflight(h.bytes,h.model,h.size,context)
         let .Some(state)=fit else{return .None}
-        let recurrent:u64=24*2*2048*4
+        let r=altra.moe.admitted_recipe()
+        let recurrent=r.config.layers*(r.taps-1)*r.config.hidden*4
         // Existing retained-FD MoE operational limits: 16 MiB per range,
         // 2 GiB cumulative per step, 512 MiB host headroom. Reserving entire
         // cumulative range cap + header + vectors is intentionally conservative,

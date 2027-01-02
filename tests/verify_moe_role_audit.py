@@ -2,7 +2,7 @@
 """Independent official MoE role/plane/row CPU oracle; no model copies."""
 import argparse,hashlib,json,math,struct,subprocess,tempfile
 from pathlib import Path
-from verify_gguf_defensive_admission import parse
+from verify_gguf_defensive_admission import parse,rewrite
 SHA="3c16f68b363abb19ce4a210e1c6814703f703a3449ca66e79132c89a506a6f20"
 SIZE=8868428480
 def h(x):return hashlib.sha256(x).hexdigest()
@@ -42,6 +42,48 @@ def decode(code,raw,cols):
             a.extend(scale*q for q in struct.unpack_from("<32b",raw,at+2))
     assert all(math.isfinite(x) for x in a)
     return struct.pack(f"<{cols}f",*(x if x else 0. for x in a))
+def verify_header_controls(binary,raw,base,*,verify_sparse_digest=False):
+    def cli(*args,ok=True):
+        r=subprocess.run([str(binary),*map(str,args)],capture_output=True,timeout=240)
+        assert r.returncode==(0 if ok else 2),(args[:2],r.returncode,r.stderr[-1000:],r.stdout[:400])
+        if not ok:assert not r.stdout
+        return r.stdout
+    def check_refusal(path,context=128):
+        proc=subprocess.run([str(binary),"architecture-check",str(path),str(context)],capture_output=True,timeout=90)
+        assert proc.returncode==2,(proc.returncode,proc.stderr)
+        report=json.loads(proc.stdout)
+        assert not report["additional_header_preflight_passed"] and not report["runtime_validated"]
+    # Sparse structural negatives only; never accepted as complete model.
+    with tempfile.TemporaryDirectory() as d:
+        bad=Path(d)/"mutated.gguf";header=raw[:base]
+        name=b"blk.2.ffn_gate_exps.weight";pos=header.index(name)+len(name)
+        assert struct.unpack_from("<IQQQ",header,pos)==(3,2048,1792,32)
+        axis=bytearray(header);struct.pack_into("<QQ",axis,pos+12,896,64)
+        dtype=bytearray(header);assert struct.unpack_from("<I",dtype,pos+28)==(8,);struct.pack_into("<I",dtype,pos+28,12)
+        old=b"blk.2.exp_probs_b.bias";new=b"blk.2.exp_probs_x.bias";assert len(old)==len(new)
+        # Real publisher header, altered topology/unknown semantics/route
+        # metadata; sparse payload is never claimed to be valid weights.
+        variants=[bytes(axis),bytes(dtype),header.replace(old,new,1)]
+        heads=[8 if i in (2,6,10,14,18,22) else 0 for i in range(24)]
+        variants += [
+            rewrite(header,[("lfm2moe.attention.head_count_kv",9,(5,heads))],drop=("lfm2moe.attention.head_count_kv",)),
+            rewrite(header,[("lfm2moe.attention.future_semantic",4,1)]),
+            rewrite(header,[("lfm2moe.expert_gating_func",4,1)],drop=("lfm2moe.expert_gating_func",)),
+            rewrite(header,[("tokenizer.ggml.eos_token_id",4,8)],drop=("tokenizer.ggml.eos_token_id",)),
+        ]
+        # A sparse exact header can satisfy the structural check only.
+        with bad.open("wb") as f:f.write(header);f.truncate(SIZE)
+        good=json.loads(cli("architecture-check",bad,128))
+        assert good["additional_header_preflight_passed"] and not good["runtime_validated"]
+        check_refusal(bad,4097)
+        if verify_sparse_digest:cli("moe-role-audit",bad,SHA,ok=False)
+        for changed in variants:
+            assert changed!=header
+            with bad.open("wb") as f:f.write(changed);f.truncate(SIZE+max(0,len(changed)-len(header)))
+            cli("inspect-gguf",bad)
+            check_refusal(bad)
+            cli("moe-role-audit",bad,SHA,ok=False)
+    return {"negatives":len(variants),"sparse_digest_refused":verify_sparse_digest,"header_only":True}
 def verify(binary,model,*,refusals_only=False):
     def cli(*args,ok=True):
         r=subprocess.run([str(binary),*map(str,args)],capture_output=True,timeout=240)
@@ -56,7 +98,21 @@ def verify(binary,model,*,refusals_only=False):
     assert model.stat().st_size==SIZE and digest(model)==SHA
     before=model.stat()
     with model.open("rb") as f:raw=f.read(16*1024*1024)
-    _,ts,_,_,base,_=parse(raw);expected=roles();assert set(ts)==set(expected)
+    md,ts,_,_,base,_=parse(raw);expected=roles();assert set(ts)==set(expected)
+    # Independent observed topology and tokenizer identities, checked before generation.
+    kv=md["lfm2moe.attention.head_count_kv"][1]
+    assert struct.unpack("<IQ24i",kv)==(5,24,*[8 if i in (2,6,10,14,18,21) else 0 for i in range(24)])
+    for k,value in (("bos_token_id",1),("eos_token_id",7),("padding_token_id",0)):
+        assert md[f"tokenizer.ggml.{k}"][:2]==(4,struct.pack("<I",value))
+    check=json.loads(cli("architecture-check",model,128))
+    assert check["core_roles_passed"] and check["additional_header_preflight_passed"] and not check["runtime_validated"]
+    assert check["stage"]=="full-moe-header-graph-preflight"
+    def check_refusal(path,context=128):
+        proc=subprocess.run([str(binary),"architecture-check",str(path),str(context)],capture_output=True,timeout=90)
+        assert proc.returncode==2,(proc.returncode,proc.stderr)
+        report=json.loads(proc.stdout)
+        assert not report["additional_header_preflight_passed"] and not report["runtime_validated"]
+    check_refusal(model,4097)
     obs=json.loads(cli("moe-role-audit",model,SHA))
     assert obs["model_sha256"]==SHA and obs["tensor_count"]==256 and obs["all_required_roles_validated"] and obs["source_unchanged"]
     assert obs["tied_embedding_output"] and obs["routed_layers"]==22 and obs["dense_leading_layers"]==2 and obs["attention_layers"]==6 and obs["recurrent_layers"]==18 and obs["experts_per_layer"]==32
@@ -81,19 +137,8 @@ def verify(binary,model,*,refusals_only=False):
                 assert r["packed_sha256"]==h(packed) and r["dual_native_decoded_f32_sha256"]==checksum and r["scale_payload_roundtrip_exact"]
                 evidence.update(bytes.fromhex(checksum));count+=1
     assert seen==set(expected) and planes==22*3*32==obs["actual_expert_plane_spans_validated"] and count==obs["actual_rows_decoded"]
-    # Sparse structural negatives only; never accepted as complete model.
-    with tempfile.TemporaryDirectory() as d:
-        bad=Path(d)/"mutated.gguf";header=raw[:base]
-        name=b"blk.2.ffn_gate_exps.weight";pos=header.index(name)+len(name)
-        assert struct.unpack_from("<IQQQ",header,pos)==(3,2048,1792,32)
-        axis=bytearray(header);struct.pack_into("<QQ",axis,pos+12,896,64)
-        old=b"blk.2.exp_probs_b.bias";new=b"blk.2.exp_probs_x.bias";assert len(old)==len(new)
-        for changed in (bytes(axis),header.replace(old,new,1)):
-            assert changed!=header
-            with bad.open("wb") as f:f.write(changed);f.truncate(SIZE)
-            cli("inspect-gguf",bad)
-            cli("moe-role-audit",bad,SHA,ok=False)
+    controls=verify_header_controls(binary,raw,base,verify_sparse_digest=True)
     assert (model.stat().st_ino,model.stat().st_size,model.stat().st_mtime_ns,model.stat().st_ctime_ns)==(before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns) and digest(model)==SHA
-    return dict(schema=1,binary_sha256=digest(binary),model_sha256=SHA,full_model_verified=True,actual_tensors=len(seen),role_counts=role_counts,actual_expert_plane_spans=planes,independent_decoded_row_checks=count,ordered_decoded_digest=evidence.hexdigest(),source_unchanged=True,structural_sparse_negative_controls=2,wrong_or_missing_pin_refusals=2,physical_backend_or_projector_claimed=False)
+    return dict(schema=1,binary_sha256=digest(binary),model_sha256=SHA,full_model_verified=True,actual_tensors=len(seen),role_counts=role_counts,actual_expert_plane_spans=planes,independent_decoded_row_checks=count,ordered_decoded_digest=evidence.hexdigest(),source_unchanged=True,structural_sparse_negative_controls=controls["negatives"],header_context_refusals=1,sparse_exact_header_does_not_admit_payload=controls["sparse_digest_refused"],wrong_or_missing_pin_refusals=2,physical_backend_or_projector_claimed=False)
 if __name__=="__main__":
     p=argparse.ArgumentParser();p.add_argument("--binary",type=Path,required=True);p.add_argument("--model",type=Path);p.add_argument("--output",type=Path,required=True);p.add_argument("--refusals-only",action="store_true");a=p.parse_args();r=verify(a.binary.resolve(),a.model.resolve() if a.model else None,refusals_only=a.refusals_only);a.output.write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,sort_keys=True))

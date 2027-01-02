@@ -19,10 +19,11 @@ pub struct Entry {
 }
 pub fn entries()->Vec<Entry>{
     let lfm=altra.lfm.dense_recipe()
+    let moe=altra.moe.admitted_recipe()
     [
       Entry{family:.Tiny,architecture:"llama",tensor_count:57,embedding:288,layers:6,context_match:128,vocabulary:32000,norm:"output_norm.weight",output:"required",validator:"reference.validate_model + native tensor role execution",graph:"reference-dense"},
       Entry{family:.Dense,architecture:"lfm2",tensor_count:lfm.tensor_count,embedding:lfm.embedding,layers:lfm.layers,context_match:0,vocabulary:lfm.vocabulary,norm:"token_embd_norm.weight",output:"tied",validator:"lfm.program_compile",graph:"hybrid-attention-shortconv"},
-      Entry{family:.Moe,architecture:"lfm2moe",tensor_count:256,embedding:2048,layers:24,context_match:0,vocabulary:65536,norm:"token_embd_norm.weight",output:"tied",validator:"moerun pinned verified streamed graph",graph:"hybrid-routed-experts"},
+      Entry{family:.Moe,architecture:"lfm2moe",tensor_count:moe.tensor_count,embedding:moe.config.hidden,layers:moe.config.layers,context_match:0,vocabulary:moe.vocab,norm:"token_embd_norm.weight",output:"tied",validator:"moerun pinned verified streamed graph",graph:"hybrid-routed-experts"},
       Entry{family:.Qwen2Experimental,architecture:"qwen2",tensor_count:291,embedding:896,layers:24,context_match:0,vocabulary:151936,norm:"output_norm.weight",output:"required",validator:"llama_dense.preflight + pinned runtime",graph:"decoder-only-gqa-qkv-bias"},
       Entry{family:.Qwen3Experimental,architecture:"qwen3",tensor_count:310,embedding:1024,layers:28,context_match:0,vocabulary:151936,norm:"output_norm.weight",output:"tied",validator:"llama_dense.preflight + pinned runtime",graph:"decoder-only-gqa-head-qk-norm"},
       Entry{family:.LlamaExperimental,architecture:"llama",tensor_count:0,embedding:0,layers:0,context_match:0,vocabulary:0,norm:"output_norm.weight",output:"tied-or-explicit",validator:"llama_dense.preflight + runtime",graph:"decoder-only-gqa"}
@@ -100,14 +101,14 @@ pub fn check(path:str,context:u64)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {s
             let ok:Option<()>=try altra.lfm.validate_sampling_header(h.bytes,h.model)
             graph=ok.is_some()&&context<=8192
             stage=if graph{"full-dense-header-graph-preflight"}else{"dense-graph-preflight-refused"}
-        }else{
-            // MoE have full graph validators whose ordinary
-            // retained weight mapping/streaming admission is separate.
-            stage="core-roles-only-full-runtime-validator-required"
+        }else if h.family==.Moe{
+            let fit:Option<u64>=try altra.moerun.resource_state_preflight(h.bytes,h.model,h.size,context)
+            graph=fit.is_some()
+            stage=if graph{"full-moe-header-graph-preflight"}else{"moe-graph-preflight-refused"}
         }
     }
     std.sys.Stdio.write_out("{\"schema\":1,\"registry_version\":$VERSION,\"family\":${std.json.encode(altra.unified.family_name(h.family))},\"core_roles_passed\":$roles,\"additional_header_preflight_passed\":$graph,\"stage\":${std.json.encode(stage)},\"runtime_validated\":false,\"numerical_execution\":false}\n")?
-    if roles&&(graph||h.family==.Moe){0}else{2}
+    if roles&&graph{0}else{2}
 }
 test "registry has canonical unique candidate names and explicit validator"{
     let rows=entries();assert rows.len()==6

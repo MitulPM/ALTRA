@@ -129,20 +129,34 @@ pub struct StepResult {
 }
 
 priv fn validate_profile(data:[u8],h:altra.gguf.ModelHeader) -> Profile fails {RunError,altra.moe.MoeError} {
+    let r=altra.moe.admitted_recipe()
+    if !altra.gguf.exact_arch_keys_allowed(data,h,"lfm2moe",[
+      "block_count","context_length","embedding_length","feed_forward_length",
+      "attention.head_count","attention.head_count_kv","rope.freq_base",
+      "attention.layer_norm_rms_epsilon","expert_used_count","expert_count",
+      "expert_feed_forward_length","leading_dense_block_count","expert_gating_func",
+      "vocab_size","shortconv.l_cache","expert_weights_scale"
+    ]){fail RunError.Unsupported}
     let c=altra.moe.config(data,h)?
-    if c.layers!=24 || c.hidden!=2048 || c.experts!=32 || c.intermediate!=1792 ||
-       c.dense_leading!=2 || c.topk!=4 || h.tensor_count!=256 { fail RunError.Unsupported }
-    expect_uint(data,h,"lfm2moe.feed_forward_length",7168)?
-    expect_uint(data,h,"lfm2moe.attention.head_count",32)?
-    expect_uint(data,h,"lfm2moe.context_length",128000)?
-    expect_uint(data,h,"lfm2moe.vocab_size",65536)?
-    expect_uint(data,h,"lfm2moe.shortconv.l_cache",3)?
+    if c.layers!=r.config.layers||c.hidden!=r.config.hidden||c.experts!=r.config.experts||
+       c.intermediate!=r.config.intermediate||c.dense_leading!=r.config.dense_leading||
+       c.topk!=r.config.topk||h.tensor_count!=r.tensor_count {fail RunError.Unsupported}
+    expect_uint(data,h,"lfm2moe.feed_forward_length",r.dense_ff)?
+    expect_uint(data,h,"lfm2moe.attention.head_count",r.heads)?
+    expect_uint(data,h,"lfm2moe.context_length",r.context)?
+    expect_uint(data,h,"lfm2moe.vocab_size",r.vocab)?
+    expect_uint(data,h,"lfm2moe.shortconv.l_cache",r.taps)?
+    expect_uint(data,h,"tokenizer.ggml.bos_token_id",r.bos)?
+    expect_uint(data,h,"tokenizer.ggml.eos_token_id",r.eos)?
+    expect_uint(data,h,"tokenizer.ggml.padding_token_id",r.pad)?
+    if altra.gguf.metadata_string(data,h,"tokenizer.ggml.model")!=.Ok("gpt2")||
+       altra.gguf.metadata_string(data,h,"tokenizer.ggml.pre")!=.Ok("lfm2"){fail RunError.Unsupported}
     let .Ok(theta)=altra.gguf.metadata_float(data,h,"lfm2moe.rope.freq_base") else {fail RunError.Shape}
-    if theta!=1000000.0 {fail RunError.Unsupported}
+    if theta!=r.rope {fail RunError.Unsupported}
     if altra.gguf.metadata_index(h,"lfm2moe.attention.sliding_window").is_some() ||
        altra.gguf.metadata_index(h,"lfm2moe.rope.scaling.type").is_some() {fail RunError.Unsupported}
-    Profile {hidden:2048,heads:32,kvheads:8,dense_ff:7168,moe:c,vocab:65536,
-             attention_count:6,rope:theta,code:8}
+    Profile {hidden:r.config.hidden,heads:r.heads,kvheads:r.kv_heads,dense_ff:r.dense_ff,moe:c,vocab:r.vocab,
+             attention_count:r.attention_count,rope:theta,code:8}
 }
 priv fn expect_uint(data:[u8],h:altra.gguf.ModelHeader,key:str,expected:u64) fails {RunError} {
     let .Ok(actual)=altra.gguf.metadata_uint(data,h,key) else {fail RunError.Shape}
@@ -171,16 +185,19 @@ priv fn resolve(h:altra.gguf.ModelHeader,name:str,cols:u64,rows:u64,
     }
     fail RunError.Missing
 }
-priv fn official_kv(layer:u64) -> i32 {
-    if layer==2 || layer==6 || layer==10 || layer==14 || layer==18 || layer==21 {8} else {0}
-}
 priv fn compile(data:[u8],h:altra.gguf.ModelHeader,file_len:u64) -> Graph
     fails {RunError,altra.moe.MoeError} {
     let p=validate_profile(data,h)?
     let .Ok(kvh)=altra.gguf.metadata_i32s(data,h,"lfm2moe.attention.head_count_kv") else {fail RunError.Shape}
-    if kvh.len()!=24 {fail RunError.Shape}
-    for layer in 0..24 {if kvh[layer]!=official_kv(layer) {fail RunError.Shape}}
-    compile_graph(h,file_len,p,kvh)?
+    if !altra.moe.recipe_topology(altra.moe.admitted_recipe(),kvh){fail RunError.Shape}
+    // A generic expert-plane decoder supports additional formats, but
+    // this exact full-model profile is Q8 expert storage only.
+    for t in h.tensors{
+        if t.name.ends_with("_exps.weight")&&t.type_code!=p.code{fail RunError.Unsupported}
+    }
+    let g=compile_graph(h,file_len,p,kvh)?
+    if g.output.offset!=g.embed.offset{fail RunError.Shape}
+    move g
 }
 priv fn compile_graph(h:altra.gguf.ModelHeader,file_len:u64,p:Profile,kvh:[i32]) -> Graph
     fails {RunError,altra.moe.MoeError} {
@@ -1018,7 +1035,8 @@ pub fn runtime_new(program:Program,source:altra.transfer.Source,cache_bytes:u64,
         fail RunError.UnverifiedModel
     }
     if (cache_bytes!=0 && cache_bytes<4*1024*1024) || cache_bytes>256*1024*1024 || (cache_bytes==0 && predict) {fail RunError.BudgetRefused}
-    let config=altra.forecast.Config{layers:24,experts:32,route_width:4,min_observations:2,
+    let r=altra.moe.admitted_recipe()
+    let config=altra.forecast.Config{layers:r.config.layers,experts:r.config.experts,route_width:r.config.topk,min_observations:2,
         recency_window:32,decay_interval:1024,max_predictions:1,metadata_limit_bytes:4*1024*1024}
     let limit:u64=4*1024*1024
     let opts=altra.expert_runtime.Options {scope:runtime_scope(),max_ranges:22*32*3,max_reuses:32,
@@ -1743,7 +1761,9 @@ pub fn resource_state_preflight(data:[u8],h:altra.gguf.ModelHeader,size:u64,capa
     if capacity==0||capacity>4096{fail RunError.ContextFull}
     let g=compile(data,h,size)?
     let p=g.profile
-    (2*p.attention_count*capacity*(p.hidden/p.heads)*p.kvheads+2*p.moe.layers*p.hidden)*4
+    let .Some(bytes)=altra.moe.recipe_state_bytes(p.moe.layers,capacity) else{fail RunError.Shape}
+    if bytes!=(2*p.attention_count*capacity*(p.hidden/p.heads)*p.kvheads+2*p.moe.layers*p.hidden)*4{fail RunError.Shape}
+    bytes
 }
 
 test "Runtime audit preserves raw F32 signed zero and route ordering"{

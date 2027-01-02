@@ -39,6 +39,59 @@ pub struct Config {
     pub dense_leading:u64
 }
 
+// Publisher configurations (LiquidAI LFM2-8B-A1B 7ed1404f and
+// LFM2.5-24B-A2B 4d5edc99), interpreted against llama.cpp c27251e0
+// src/models/lfm2moe.cpp. The 40-layer recipe is an inventory target,
+// not execution admission: current verified runtime is the pinned 8B Q8.
+@derive(Copy)
+pub struct Recipe {
+    pub config:Config
+    pub dense_ff:u64
+    pub heads:u64
+    pub kv_heads:u64
+    pub taps:u64
+    pub vocab:u64
+    pub context:u64
+    pub rope:f64
+    pub epsilon:f64
+    pub attention_count:u64
+    pub tensor_count:u64
+    pub bos:u64
+    pub eos:u64
+    pub pad:u64
+}
+pub fn recipe(layers:u64)->Option<Recipe>{
+    if layers==24{return .Some(admitted_recipe())}
+    if layers==40{return .Some(Recipe{config:Config{hidden:2048,intermediate:1536,experts:64,topk:4,layers:40,dense_leading:2},dense_ff:11776,heads:32,kv_heads:8,taps:3,vocab:128000,context:131072,rope:10000000.0,epsilon:0.00001,attention_count:10,tensor_count:428,bos:124894,eos:124900,pad:124893})}
+    .None
+}
+pub fn admitted_recipe()->Recipe{
+    // Keep the admitted pinned 8B profile separate from the catalog.
+    Recipe{config:Config{hidden:2048,intermediate:1792,experts:32,topk:4,layers:24,dense_leading:2},dense_ff:7168,heads:32,kv_heads:8,taps:3,vocab:65536,context:128000,rope:1000000.0,epsilon:0.00001,attention_count:6,tensor_count:256,bos:1,eos:7,pad:0}
+}
+pub fn recipe_kv(r:Recipe,layer:u64)->Option<i32>{
+    if layer>=r.config.layers{return .None}
+    let attention=if r.config.layers==24{layer==2||layer==6||layer==10||layer==14||layer==18||layer==21}else{layer%4==2}
+    .Some(if attention{r.kv_heads.to_i32()}else{0})
+}
+pub fn recipe_topology(r:Recipe,kv:[i32])->bool{
+    if kv.len()!=r.config.layers{return false}
+    let count:u64=0
+    for i in 0..kv.len(){
+        if recipe_kv(r,i)!=.Some(kv[i]){return false}
+        if kv[i]!=0{count+=1}
+    }
+    count==r.attention_count
+}
+pub fn recipe_state_bytes(layers:u64,capacity:u64)->Option<u64>{
+    let .Some(r)=recipe(layers) else{return .None}
+    if capacity==0||capacity>4096{return .None}
+    // F32 key/value and retained short-conv history. Allocate slots for
+    // every layer to retain the existing state contract, including attention.
+    .Some((2*r.attention_count*capacity*(r.config.hidden/r.heads)*r.kv_heads
+        +r.config.layers*(r.taps-1)*r.config.hidden)*4)
+}
+
 pub struct Route {
     pub ids:Vec<u64>
     pub weights:Vec<f32>
@@ -131,10 +184,10 @@ pub fn config(data:[u8], h:altra.gguf.ModelHeader) -> Config fails {MoeError} {
         layers:uint(data,h,"lfm2moe.block_count")?
         dense_leading:uint(data,h,"lfm2moe.leading_dense_block_count")?
     }
-    if c.hidden!=2048 || c.topk!=4 || c.dense_leading!=2 ||
-      !( (c.layers==24 && c.experts==32 && c.intermediate==1792) ||
-         (c.layers==40 && c.experts==64 && c.intermediate==1536)) ||
-      uint(data,h,"lfm2moe.expert_gating_func")?!=2 {fail .Unsupported}
+    let .Some(r)=recipe(c.layers) else{fail .Unsupported}
+    if c.hidden!=r.config.hidden||c.topk!=r.config.topk||c.dense_leading!=r.config.dense_leading||
+       c.experts!=r.config.experts||c.intermediate!=r.config.intermediate||
+       uint(data,h,"lfm2moe.expert_gating_func")?!=2 {fail .Unsupported}
     // Pinned official 8B GGUF omits weight-scale (default 0 == no scaling)
     // and normalization epsilon; norm is true in build_lfm_moe_ffn itself.
     if altra.gguf.metadata_index(h,"lfm2moe.expert_weights_scale").is_some() {
@@ -147,7 +200,7 @@ pub fn config(data:[u8], h:altra.gguf.ModelHeader) -> Config fails {MoeError} {
        altra.gguf.metadata_index(h,"lfm2moe.expert_group_used_count").is_some() ||
        altra.gguf.metadata_index(h,"lfm2moe.expert_weights_norm_eps").is_some() {fail .Unsupported}
     let .Ok(eps)=altra.gguf.metadata_float(data,h,"lfm2moe.attention.layer_norm_rms_epsilon") else {fail .Missing}
-    if !std.f64.is_finite(eps)||std.f64.abs(eps-0.00001)>0.000000001 {fail .Unsupported}
+    if !std.f64.is_finite(eps)||std.f64.abs(eps-r.epsilon)>0.000000001 {fail .Unsupported}
     c
 }
 
@@ -1191,4 +1244,26 @@ test "LFM2-MoE explicit comparator selected sigmoid weights" {
     assert selected.ids==[4u64,0,2,5]
     let expected=[0x3f08c779u32,0x3e835869,0x3d1b549f,0x3e2f5c1d]
     for i in 0..4 {assert std.f32.to_bits(selected.weights[i])==expected[i]}
+}
+
+test "MoE publisher recipes distinguish 8B and 24B topology and state"{
+    let a=admitted_recipe()
+    let b=recipe(40)??a
+    assert recipe(25).is_none()
+    assert a.tensor_count==256&&b.tensor_count==428&&a.vocab==65536&&b.vocab==128000
+    assert a.bos==1&&a.eos==7&&b.bos==124894&&b.eos==124900
+    let x=Vec.filled<i32>(24,0)
+    for i in [2u64,6,10,14,18,21]{x[i]=8}
+    assert recipe_topology(a,x)
+    x[21]=0;x[22]=8
+    assert !recipe_topology(a,x)
+    let y=Vec.filled<i32>(40,0)
+    for i in [2u64,6,10,14,18,22,26,30,34,38]{y[i]=8}
+    assert recipe_topology(b,y)&&!recipe_topology(a,y)
+    y[2]=-8
+    assert !recipe_topology(b,y)
+    assert recipe_kv(a,24).is_none()&&recipe_kv(b,40).is_none()
+    assert recipe_state_bytes(24,1)==.Some(417792)
+    assert recipe_state_bytes(40,1)==.Some(696320)
+    assert recipe_state_bytes(24,0).is_none()&&recipe_state_bytes(40,4097).is_none()
 }

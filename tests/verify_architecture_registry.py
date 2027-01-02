@@ -19,7 +19,7 @@ def main():
         (a.dense,"lfm2.5-dense-q8-reference",True),
         (a.qwen,"qwen2-pinned-raw-experimental",True),
         (a.qwen3,"qwen3-pinned-raw-experimental",True),
-        (a.moe,"lfm2-moe-pinned-q8",False),
+        (a.moe,"lfm2-moe-pinned-q8",True),
         (a.smol,"llama-dense-experimental",True),
     ]
     observed=[]
