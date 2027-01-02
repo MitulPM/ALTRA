@@ -10,10 +10,7 @@ pub fn run(c:altra.unified.Config,format:altra.generation_output.Format)->u8
     if c.rope==.Original{
         if sha!=altra.openai_subset.official_sha()||h.family!=.Tiny{return 2}
     }else if h.family!=.LlamaExperimental{return 2}
-    let workspace=if c.rope==.Original{altra.llama_dense.preflight(c.model,c.context)?.workspace_bytes}
-      else{altra.llama_dense.preflight_rope(c.model,c.context,c.rope)?.fit.workspace_bytes}
-    let m=altra.session.open(c.model,3*1024*1024*1024,workspace)?
-    let p=if c.rope==.Original{altra.llama_dense.compile(move m,c.context)?}else{altra.llama_dense.compile_rope(move m,c.context,c.rope)?}
+    let p=altra.llama_dense.open_program(c.model,c.context,c.rope,3*1024*1024*1024,0)?
     defer{let _:Option<()>=try altra.llama_dense.close(move p)}
     if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha{return 2}
     let status=altra.llama_dense.ordinary_policy_generate(p,c,format)?

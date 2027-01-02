@@ -16,6 +16,7 @@ case "${1:-}" in
     echo "$sha  $model" | sha256sum -c -
     bin="$RUNNER_TEMP/altra"
     "$bin" verify-model "$model" "$sha"
+    python3 tests/verify_descriptor_admission.py --candidate "$bin" --model "$model" --qwen | tee "$RUNNER_TEMP/descriptor-qwen.json"
     for repeat in 1 2; do
       "$bin" llama-run-ids "$model" 128 3 q8zen4 9707 > "$RUNNER_TEMP/hello"
       printf '%s\n' 271 40 1079 | cmp - "$RUNNER_TEMP/hello"

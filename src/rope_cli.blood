@@ -21,9 +21,7 @@ pub fn run(path:str,expected:str,policy_raw:str,capacity:u64,steps_raw:str,raw:[
         steps=std.num.parse_u64(steps_raw)??0
         if steps==0||steps>capacity-ids.len(){return 2}
     }
-    let fit=altra.llama_dense.preflight_rope(path,capacity,policy)?
-    let m=altra.session.open(path,3*1024*1024*1024,fit.fit.workspace_bytes)?
-    let p=altra.llama_dense.compile_rope(move m,capacity,policy)?
+    let p=altra.llama_dense.open_program(path,capacity,policy,3*1024*1024*1024,0)?
     defer{let _:Option<()>=try altra.llama_dense.close(move p)}
     if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=expected{return 2}
     let result=altra.llama_dense.rope_linear_execute(p,ids,steps,positions,score)?

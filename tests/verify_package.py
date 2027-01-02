@@ -8,6 +8,7 @@ import platform
 import subprocess
 import tarfile
 import tempfile
+from verify_offline_first_run import verify as offline_first_run
 
 EXPECTED=[263,931,29892,727,471,263,2217,7826]
 
@@ -19,7 +20,7 @@ def call(args,timeout=60,cwd=None):
     return {"argv":list(map(str,args)),"exit":p.returncode,
             "stdout":p.stdout.decode(errors="replace"),"stderr":p.stderr.decode(errors="replace")}
 
-def verify(package,binary,model):
+def verify(package,binary,model,offline_first=False):
     with tempfile.TemporaryDirectory(prefix="altra-package-proof-") as temp:
         d=Path(temp)
         builds=[call(["/bin/bash",package,binary,d/"first"]),call(["/bin/bash",package,binary,d/"second"])]
@@ -46,6 +47,7 @@ def verify(package,binary,model):
         version=call([installed,"version"])
         generation=call([installed,"run-ids-fast",model,"8","1","9038","2501"])
         tokens=[int(t) for t in generation["stdout"].splitlines() if t.isdigit()]
+        offline=offline_first_run(installed,model) if offline_first else None
         dependencies=call(["/usr/bin/readelf","-d",installed])
         binary_match=digest(installed)==digest(binary)
         quality=not generation["exit"] and tokens==EXPECTED
@@ -56,7 +58,7 @@ def verify(package,binary,model):
                 "reproducible_packaging_same_binary":reproducible,"reproducible_compiler_build":None,
                 "binary_matches_input":binary_match,"model_sha256":digest(model),"no_model_bundled":no_model_bundled,
                 "manifest":manifest,"sha_check":sha_check,"version":version,
-                "installed_generation":generation,"quality_tokens":tokens,"elf_dynamic_metadata":dependencies,
+                "installed_generation":generation,"offline_first_run":offline,"quality_tokens":tokens,"elf_dynamic_metadata":dependencies,
                 "qualification":"disposable local archive, not a public release or laptop qualification"}
 
 def main():
@@ -65,8 +67,9 @@ def main():
     p.add_argument("--binary",type=Path,required=True)
     p.add_argument("--model",type=Path,required=True)
     p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--offline-first-run",action="store_true",help="Also qualify the independent Linux child network-denial test (requires system libseccomp)")
     args=p.parse_args()
-    report=verify(args.package_script.resolve(strict=True),args.binary.resolve(strict=True),args.model.resolve(strict=True))
+    report=verify(args.package_script.resolve(strict=True),args.binary.resolve(strict=True),args.model.resolve(strict=True),args.offline_first_run)
     with args.output.open("x") as out:json.dump(report,out,indent=2)
     print(json.dumps({k:v for k,v in report.items() if k in {"passed","archive_sha256","archive_bytes","binary_sha256","reproducible_packaging_same_binary","reproducible_compiler_build","quality_tokens","no_model_bundled","status"}},indent=2))
     return 0 if report["passed"] else 1

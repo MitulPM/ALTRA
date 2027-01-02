@@ -166,9 +166,7 @@ priv fn qwen3_reasoning_policy(path:str,sha:str,request:str,context:u64,steps:u6
     let .Some(render)=qwen3_render(t,r) else{return 2};let .Some(ids):Option<Vec<u64>>=try qwen3_render_ids(t,render) else{return 2}
     if ids.len()==0||ids.len()+steps>context{return 2}
     let watch=std.sys.Signals.open([.Int,.Term])?;defer{let _=try std.sys.Signals.close(move watch)};let start=std.sys.Clock.now()
-    let f=altra.llama_dense.preflight(path,context)?
-    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes+256*1024*1024)?
-    let p=altra.llama_dense.compile(move map,context)?
+    let p=altra.llama_dense.open_program(path,context,.Original,3*1024*1024*1024,256*1024*1024)?
     let .Some(t2):Option<QwenTokenizer>=try qwen3_tokenizer(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p)) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}
     if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=sha||qwen3_render(t2,r)!=.Some(render.clone()){let _:Option<()>=try altra.llama_dense.close(move p);return 2}
     let .Some(ids2):Option<Vec<u64>>=try qwen3_render_ids(t2,render) else{let _:Option<()>=try altra.llama_dense.close(move p);return 2}

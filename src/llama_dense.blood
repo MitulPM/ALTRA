@@ -1269,7 +1269,12 @@ pub fn preflight_rope(path:str,capacity:u64,policy:RopePolicy)->RopeFit needs {s
     let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
     defer {std.sys.Fs.close_quiet(move fd)}
     let st=std.sys.Fs.stat_fd(fd)?
+    preflight_rope_fd(fd,path,st,capacity,policy)?
+}
+priv fn preflight_rope_fd(fd:std.os.Fd,path:str,st:std.sys.Stat,capacity:u64,policy:RopePolicy)->RopeFit
+    needs {std.sys.Fs} fails {Error,std.sys.IoError}{
     if st.kind!=.File || st.len==0 || st.len>3*1024*1024*1024{fail Error.Budget}
+    if std.sys.Fs.stat_fd(fd)?!=st||std.sys.Fs.lstat(path)?!=st{fail Error.StaleModel}
     let prefix=std.sys.Fs.read_exact_at(fd,0,std.num.min(st.len,16*1024*1024))?
     let .Ok(h)=altra.gguf.inspect_header(prefix,st.len) else{fail Error.BadTensor}
     let g=compile_graph_policy(prefix,h,st.len,policy)?
@@ -1284,6 +1289,26 @@ pub fn preflight_rope(path:str,capacity:u64,policy:RopePolicy)->RopeFit needs {s
     }
     if std.sys.Fs.stat_fd(fd)?!=st || std.sys.Fs.lstat(path)?!=st{fail Error.StaleModel}
     RopeFit{fit:move f,dims:g.dims, factor:g.rope_factor,original_context:g.rope_original_context}
+}
+
+
+// Fit, map, and compile share one owning read-only descriptor. Keep both
+// header/graph validation and exact mapped SHA; pre-map publisher checks
+// are retained where the model profile requires them.
+pub fn open_program(path:str,capacity:u64,policy:RopePolicy,limit:u64,extra_workspace:u64)->Program
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}
+    fails {Error,std.sys.IoError,altra.policy.AdmissionError}{
+    let (fd,st,workspace)={
+        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+        errdefer{std.sys.Fs.close_quiet(move fd)}
+        let st=std.sys.Fs.stat_fd(fd)?
+        if st.len>limit{fail Error.Budget}
+        let planned=preflight_rope_fd(fd,path,st,capacity,policy)?
+        let workspace=altra.policy.add_checked(planned.fit.workspace_bytes,extra_workspace)?
+        (move fd,st,workspace)
+    }
+    let model=altra.session.open_observed(move fd,path,st,limit,workspace)?
+    compile_rope(move model,capacity,policy)?
 }
 
 

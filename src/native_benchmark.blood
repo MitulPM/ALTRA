@@ -93,9 +93,7 @@ priv fn qwen_turn(c:Config,p:altra.llama_dense.Program,repeat:u64,phase:str,clie
 priv fn qwen_repeat(c:Config,repeat:u64,mut samples:Vec<Sample>,mut observations:Vec<altra.bench_telemetry.Observation>)->bool
     needs {std.sys.Fs,std.sys.Clock,std.tasks.Tasks,altra.host.MemoryIo}
     fails {std.sys.IoError,altra.policy.AdmissionError,altra.llama_dense.Error,altra.kv.Error,altra.cpu.CpuError}{
-    let start=std.perf.now_ns();let fit=altra.llama_dense.preflight(c.path,c.context)?
-    let raw=altra.session.open(c.path,675710816,fit.workspace_bytes)?
-    let p=altra.llama_dense.compile(move raw,c.context)?
+    let start=std.perf.now_ns();let p=altra.llama_dense.open_program(c.path,c.context,.Original,675710816,0)?
     defer{let _:Option<()>=try altra.llama_dense.close(move p)}
     if std.enc.hex_32(altra.llama_dense.model_sha256(p))!=c.sha||!altra.llama_dense.qwen_program_unchanged(p){return false}
     let cold=qwen_turn(c,p,repeat,"cold",0,start)?

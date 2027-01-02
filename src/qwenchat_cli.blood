@@ -82,9 +82,8 @@ pub fn generate(path:str,capacity:u64,steps:u64,rawmode:str,raw:[str],ids_only:b
     defer{let _=try std.sys.Signals.close(move watcher)}
     let start=std.sys.Clock.now()
     if altra.cancel.inspect(watcher,start,0)? is .Some(stop){return altra.cancel.cancelled(stop,"loading",0)}
-    let f=altra.llama_dense.preflight(path,capacity)?
-    let map=altra.session.open(path,3*1024*1024*1024,f.workspace_bytes+(if grouped{capacity*32}else if rows2{altra.llama_dense.qwen_row_extra(if rows4{4}else{2})}else{0}))?
-    let p=altra.llama_dense.compile(move map,capacity)?
+    let extra=if grouped{capacity*32}else if rows2{altra.llama_dense.qwen_row_extra(if rows4{4}else{2})}else{0}
+    let p=altra.llama_dense.open_program(path,capacity,.Original,3*1024*1024*1024,extra)?
     // Load the tokenizer + exact template from the same retained model
     // mapping that the generic Llama runtime consumes, not a second path.
     let loaded=altra.lfmtokenizer.load_qwen_chat(altra.llama_dense.model_bytes(p),altra.llama_dense.header(p))

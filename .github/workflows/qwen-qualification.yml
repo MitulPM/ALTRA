@@ -19,6 +19,7 @@ on:
       - tests/verify_cpu_calibration_matrix.py
       - src/calibration_matrix.blood
       - tests/verify_qwen3_reasoning.py
+      - tests/test_qwen_matched_policy.py
       - src/qwen3_reasoning.blood
       - src/http_qwen3_reasoning.blood
       - tests/verify_qwen3_reasoning_http.py
@@ -91,6 +92,8 @@ on:
       - src/unified.blood
       - src/architecture_registry.blood
       - src/local_artifact.blood
+      - src/session.blood
+      - tests/verify_descriptor_admission.py
       - src/plan_receipt.blood
       - tests/verify_architecture_registry.py
   workflow_dispatch:
@@ -215,6 +218,7 @@ jobs:
           path: |
             ${{ runner.temp }}/qwen-candidate-identity.json
             ${{ runner.temp }}/qwen-tokenizer.json
+            ${{ runner.temp }}/descriptor-qwen.json
             ${{ runner.temp }}/qwen-chat.json
             ${{ runner.temp }}/operator-qwen.json
             ${{ runner.temp }}/queue-admission.json
@@ -286,7 +290,15 @@ jobs:
         id: setup
         run: bash scripts/qualify-qwen.sh qwen3-setup
       - name: Strict automatic comparator parity
+        id: auto
         run: bash scripts/qualify-qwen.sh qwen3-auto
+      - name: Diagnose strict mismatch with exact mapped arithmetic policy
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.auto.outcome == 'failure' }}
+        run: |
+          set -euo pipefail
+          server=$(find "$RUNNER_TEMP/comparator" -type f -name llama-server -print -quit)
+          test -x "$server"
+          python3 tests/verify_qwen3_reasoning.py "$RUNNER_TEMP/altra" "$server" "$RUNNER_TEMP/Qwen3-0.6B-Q8_0.gguf" --matched | tee "$RUNNER_TEMP/qwen3-live-matched.json"
       - name: Independent Qwen3 HTTP, ABI, history and raw gates
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: bash scripts/qualify-qwen.sh qwen3-post
@@ -298,6 +310,7 @@ jobs:
           path: |
             ${{ runner.temp }}/qwen-candidate-identity.json
             ${{ runner.temp }}/qwen3-avx2-matched.json
+            ${{ runner.temp }}/qwen3-live-matched.json
             ${{ runner.temp }}/qwen3-multiturn.json
           if-no-files-found: warn
           retention-days: 7

@@ -235,9 +235,10 @@ jobs:
           "$bin" llama-run-ids "$RUNNER_TEMP/tiny-requant.gguf" 128 8 scalar 1 > "$RUNNER_TEMP/requant.ids"
           printf '%s\n' 9038 2501 263 931 29892 727 471 263 > "$RUNNER_TEMP/requant.expected"
           cmp "$RUNNER_TEMP/requant.expected" "$RUNNER_TEMP/requant.ids"
+          python3 tests/verify_descriptor_admission.py --candidate "$bin" --model "$RUNNER_TEMP/tiny-requant.gguf" | tee "$RUNNER_TEMP/descriptor-admission.json"
           python3 tests/verify_cancel.py --binary "$bin" --model "$model" --output "$RUNNER_TEMP/cancel.json"
           python3 tests/verify_session_map_fault.py --mapping-only --binary "$bin" --model "$model" --output "$RUNNER_TEMP/session-map-fault.json"
-          python3 tests/verify_package.py --package-script scripts/package-linux.sh --binary "$bin" --model "$model" --output "$RUNNER_TEMP/package.json"
+          python3 tests/verify_package.py --package-script scripts/package-linux.sh --binary "$bin" --model "$model" --output "$RUNNER_TEMP/package.json" --offline-first-run
           python3 tests/verify_installed_platform_smoke.py --binary "$bin" --tiny "$model" --output "$RUNNER_TEMP/installed-platform-smoke.json"
           python3 tests/verify_portable_installer.py "$bin" "$model"
           python3 tests/verify_precision_contract.py --binary "$bin" --tiny "$model"
@@ -265,6 +266,7 @@ jobs:
             ${{ runner.temp }}/native-benchmark-telemetry.json
             ${{ runner.temp }}/gguf-endian.json
             ${{ runner.temp }}/session-map-fault.json
+            ${{ runner.temp }}/descriptor-admission.json
             ${{ runner.temp }}/cancel.json
             ${{ runner.temp }}/draft-shape-preflight.json
             ${{ runner.temp }}/arm-isa-wrong-target.json

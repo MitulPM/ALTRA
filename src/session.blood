@@ -23,11 +23,22 @@ priv linear struct PendingModel {fd:std.os.Fd,path:str,observed:std.sys.Stat,wor
 priv fn prepare(path: str, limit: u64, workspace: u64) -> PendingModel
     needs { std.sys.Fs, std.sys.Clock ,altra.host.MemoryIo}
     fails {std.sys.IoError, altra.policy.AdmissionError} {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    errdefer { std.sys.Fs.close_quiet(move fd) }
-    let st = std.sys.Fs.stat_fd(fd)?
-    if st.kind != .File || st.len == 0 || st.len > limit { fail .NoCapacity }
-    if (try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
+    let (fd,st)={
+        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+        errdefer{std.sys.Fs.close_quiet(move fd)}
+        let st=std.sys.Fs.stat_fd(fd)?
+        (move fd,st)
+    }
+    prepare_observed(move fd,path,st,limit,workspace)?
+}
+// Takes the exact descriptor that metadata preflight inspected; ownership
+// is consumed on success and closed on every failure.
+priv fn prepare_observed(move fd:std.os.Fd,path:str,st:std.sys.Stat,limit:u64,workspace:u64)->PendingModel
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError}{
+    errdefer{std.sys.Fs.close_quiet(move fd)}
+    if st.kind!=.File||st.len==0||st.len>limit{fail .NoCapacity}
+    if std.sys.Fs.stat_fd(fd)?!=st||(try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
     let profile = altra.host.discover()
     let available = profile.available_ram_upper_bound_bytes ?? 0
     let budget = altra.policy.Budget {
@@ -45,6 +56,7 @@ priv fn finish(move pending:PendingModel)->MappedModel needs {std.sys.Fs} fails 
     let PendingModel{fd,path,observed:st,workspace,ledger,lease}=move pending
     errdefer{std.sys.Fs.close_quiet(move fd)}
     errdefer{let _:Option<()>=try altra.policy.retire(mut ledger,lease)}
+    if std.sys.Fs.stat_fd(fd)?!=st||(try std.sys.Fs.lstat(path))!=.Ok(st){fail .Stale}
     let mapped = std.sys.Fs.mmap_ro_fd(fd)?
     errdefer { let _ = try std.ReadMap.close(move mapped) }
     let after = std.sys.Fs.stat_fd(fd)?
@@ -56,6 +68,13 @@ priv fn finish(move pending:PendingModel)->MappedModel needs {std.sys.Fs} fails 
 }
 pub fn open(path:str,limit:u64,workspace:u64)->MappedModel needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo} fails {std.sys.IoError,altra.policy.AdmissionError}{
     let pending=prepare(path,limit,workspace)?
+    finish(move pending)?
+}
+// Internal shared descriptor transaction; no path reopen after preflight.
+pub fn open_observed(move fd:std.os.Fd,path:str,observed:std.sys.Stat,limit:u64,workspace:u64)->MappedModel
+    needs {std.sys.Fs,std.sys.Clock,altra.host.MemoryIo}
+    fails {std.sys.IoError,altra.policy.AdmissionError}{
+    let pending=prepare_observed(move fd,path,observed,limit,workspace)?
     finish(move pending)?
 }
 
@@ -376,5 +395,53 @@ pub fn mapped_same_inode_proof()->bool
 test "same inode mutation invalidates retained mapping identity" {
     provide {std.sys.Host,std.Unsafe,altra.host.MemoryIo} {
         if std.os.target() is .Linux{assert mapped_same_inode_proof()?}
+    }
+}
+
+
+test "preflight descriptor admission refuses changed pathname or in-place source and recovers"{
+    if std.os.target()!=.Linux{return}
+    provide {std.sys.Host,std.Unsafe,altra.host.MemoryIo}{
+        let dir=std.test.TempDir.new()?
+        defer{std.test.TempDir.close_quiet(move dir)}
+        let path=dir.join("checked.bin")?
+        let replacement=dir.join("other.bin")?
+        std.sys.Fs.write_durable(path,[1u8,2,3,4],.Stable)?
+        std.sys.Fs.write_durable(replacement,[9u8,8,7,6],.Stable)?
+        let (fd,snapshot)={
+            let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+            errdefer{std.sys.Fs.close_quiet(move fd)}
+            let snapshot=std.sys.Fs.stat_fd(fd)?
+            std.sys.Fs.rename(replacement,path)?
+            (move fd,snapshot)
+        }
+        let attempted:Option<MappedModel>=try open_observed(move fd,path,snapshot,16,0)
+        match move attempted{.Some(m)=>{close(move m)?;assert false},.None=>{}}
+        let (fd2,st2)={
+            let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+            errdefer{std.sys.Fs.close_quiet(move fd)}
+            let st=std.sys.Fs.stat_fd(fd)?
+            {
+                let writer=std.sys.Fs.open(path,.ReadWriteNoFollow)?
+                defer{std.sys.Fs.close_quiet(move writer)}
+                assert std.sys.Fs.write_at(writer,0,[5u8,4,3,2])?==4
+                std.sys.Fs.sync(writer,.Stable)?
+                let after=std.sys.Fs.stat_fd(writer)?
+                assert after.dev==st.dev&&after.inode==st.inode&&after.inode_hi==st.inode_hi&&after.len==st.len
+            }
+            (move fd,st)
+        }
+        let changed:Option<MappedModel>=try open_observed(move fd2,path,st2,16,0)
+        match move changed{.Some(m)=>{close(move m)?;assert false},.None=>{}}
+        let (fd3,st3)={
+            let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+            errdefer{std.sys.Fs.close_quiet(move fd)}
+            let st=std.sys.Fs.stat_fd(fd)?
+            (move fd,st)
+        }
+        let mapped=open_observed(move fd3,path,st3,16,0)?
+        assert view_of(mapped)==[5u8,4,3,2]&&unchanged(mapped)
+        assert digest(mapped)==.Some(std.crypto.sha256([5u8,4,3,2]))
+        close(move mapped)?
     }
 }
