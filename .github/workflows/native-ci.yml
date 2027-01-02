@@ -87,13 +87,12 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  native-cpu:
+  native-core:
     needs: native-build
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       BLOOD_OFFLINE: '1'
-      BLOOD_CC: /usr/bin/clang-19
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -134,25 +133,7 @@ jobs:
           install -m 755 "$d/altra" "$RUNNER_TEMP/altra"
           test "$(sha256sum "$RUNNER_TEMP/altra" | cut -d' ' -f1)" = "$EXPECTED_BINARY_SHA"
           printf '{"schema":1,"source_commit":"%s","binary_sha256":"%s","same_run_artifact_id":"%s","uploaded_archive_sha256":"%s","binary_independently_verified":true}\n' "$EXPECTED_SOURCE_SHA" "$EXPECTED_BINARY_SHA" "$EXPECTED_ARTIFACT_ID" "$EXPECTED_ARTIFACT_DIGEST" > "$RUNNER_TEMP/native-candidate-identity.json"
-      - name: Pinned compiler and toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! test -x "$BLOOD_CC"; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang-19
-          fi
-          export TOOLCHAIN="$RUNNER_TEMP/altra-blood"
-          mkdir "$TOOLCHAIN"
-          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
-            'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' \
-            --output "$RUNNER_TEMP/blood.tar.gz"
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$TOOLCHAIN"
-          echo "$TOOLCHAIN" >> "$GITHUB_PATH"
-          "$TOOLCHAIN/blood" --version
-          "$BLOOD_CC" --version
-      - name: Exact public CPU fixture and installed behavior
+      - name: Exact public CPU fixture and installed behavior (core)
         shell: bash
         run: |
           set -euo pipefail
@@ -272,6 +253,97 @@ jobs:
           python3 tests/verify_x86_extended_isa.py --binary "$bin" --probe "$RUNNER_TEMP/x86-extended-isa-probe" --output "$RUNNER_TEMP/x86-extended-isa.json"
           python3 tests/verify_hybrid_generate_refusals.py "$bin" --receipt "$RUNNER_TEMP/hybrid-generate-refusals.json"
           python3 tests/verify_lfm_hybrid_bench.py --binary "$bin" --no-device | tee "$RUNNER_TEMP/hybrid-bench-refusals.json"
+      - name: Retain causal mask, draft and target witnesses
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: exact-tiny-runtime-witnesses
+          path: |
+            ${{ runner.temp }}/native-candidate-identity.json
+            ${{ runner.temp }}/causal-key-mask.json
+            ${{ runner.temp }}/draft-shape-preflight.json
+            ${{ runner.temp }}/arm-isa-wrong-target.json
+            ${{ runner.temp }}/x86-extended-isa.json
+            ${{ runner.temp }}/hybrid-generate-refusals.json
+            ${{ runner.temp }}/hybrid-bench-refusals.json
+          if-no-files-found: ignore
+
+  native-aux:
+    needs: native-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download the exact same-run native candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.native-build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/native-candidate
+      - name: Independently verify candidate source, binary and artifact identity
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.native-build.outputs.source_sha }}
+          EXPECTED_BINARY_SHA: ${{ needs.native-build.outputs.binary_sha }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.native-build.outputs.artifact_id }}
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.native-build.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$EXPECTED_BINARY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$EXPECTED_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
+          d="$RUNNER_TEMP/native-candidate"
+          test "$(find "$d" -maxdepth 1 -mindepth 1 | wc -l)" = 3
+          for file in altra source.sha SHA256SUMS; do
+            if ! test -f "$d/$file" || test -L "$d/$file"; then exit 2; fi
+          done
+          printf '%s\n' "$EXPECTED_SOURCE_SHA" | cmp - "$d/source.sha"
+          printf '%s  altra\n' "$EXPECTED_BINARY_SHA" | cmp - "$d/SHA256SUMS"
+          (cd "$d" && sha256sum -c SHA256SUMS)
+          install -m 755 "$d/altra" "$RUNNER_TEMP/altra"
+          test "$(sha256sum "$RUNNER_TEMP/altra" | cut -d' ' -f1)" = "$EXPECTED_BINARY_SHA"
+          printf '{"schema":1,"source_commit":"%s","binary_sha256":"%s","same_run_artifact_id":"%s","uploaded_archive_sha256":"%s","binary_independently_verified":true}\n' "$EXPECTED_SOURCE_SHA" "$EXPECTED_BINARY_SHA" "$EXPECTED_ARTIFACT_ID" "$EXPECTED_ARTIFACT_DIGEST" > "$RUNNER_TEMP/native-candidate-identity.json"
+      - name: Pinned compiler and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x "$BLOOD_CC"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-19
+          fi
+          export TOOLCHAIN="$RUNNER_TEMP/altra-blood"
+          mkdir "$TOOLCHAIN"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz' \
+            --output "$RUNNER_TEMP/blood.tar.gz"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$TOOLCHAIN"
+          echo "$TOOLCHAIN" >> "$GITHUB_PATH"
+          "$TOOLCHAIN/blood" --version
+          "$BLOOD_CC" --version
+      - name: Exact public CPU fixture and installed behavior (extended, SDK and ABI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          model="$RUNNER_TEMP/stories15M-q8_0.gguf"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            'https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf' -o "$model"
+          echo "2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6  $model" | sha256sum -c -
+          bin="$RUNNER_TEMP/altra"
+          python3.12 -m venv "$RUNNER_TEMP/numeric-oracle"
+          "$RUNNER_TEMP/numeric-oracle/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r tests/reference-oracle-requirements.lock
+          # Host setuptools may predate PEP 639. Explicit checksum-pinned build-only tools.
+          python3.12 -m venv "$RUNNER_TEMP/sdk-build"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --index-url https://pypi.org/simple --no-deps --only-binary=:all: --require-hashes -r sdk/python/build-requirements.lock -r tests/jsonschema-requirements.lock
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip wheel --no-index --no-deps --no-build-isolation sdk/python -w "$RUNNER_TEMP/token-wheel"
+          "$RUNNER_TEMP/sdk-build/bin/python" -m pip install --no-index --no-deps --target "$RUNNER_TEMP/token-client" "$RUNNER_TEMP/token-wheel/"*.whl
           python3 tests/verify_context_shrink.py "$bin" "$model"
           python3 tests/verify_numerical_policy.py "$bin" "$model"
           python3 tests/verify_optimization_flags.py "$bin" "$model"
@@ -350,20 +422,33 @@ jobs:
           python3 tests/verify_c_abi_v2.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$model" "$bin"
           "$RUNNER_TEMP/numeric-oracle/bin/python" tests/verify_minilm_abi.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$bin" "$mini" "$model"
           python3 tests/verify_provider_abi.py "$RUNNER_TEMP/altra-abi-v2/lib/libaltra_v2.so" "$bin" "$model" "$mini/model.safetensors"
-      - name: Retain causal mask, draft and target witnesses
+      - name: Retain extended CPU candidate identity
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: exact-tiny-runtime-witnesses
-          path: |
-            ${{ runner.temp }}/native-candidate-identity.json
-            ${{ runner.temp }}/causal-key-mask.json
-            ${{ runner.temp }}/draft-shape-preflight.json
-            ${{ runner.temp }}/arm-isa-wrong-target.json
-            ${{ runner.temp }}/x86-extended-isa.json
-            ${{ runner.temp }}/hybrid-generate-refusals.json
-            ${{ runner.temp }}/hybrid-bench-refusals.json
-          if-no-files-found: ignore
+          name: exact-extended-cpu-witnesses
+          path: ${{ runner.temp }}/native-candidate-identity.json
+          if-no-files-found: warn
+
+  native-cpu:
+    name: native-cpu
+    needs: [native-build, native-core, native-aux]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Preserve required native CPU gate across both parallel lanes
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.native-build.result }}
+          CORE_RESULT: ${{ needs.native-core.result }}
+          AUX_RESULT: ${{ needs.native-aux.result }}
+        run: |
+          set -euo pipefail
+          printf 'build=%s core=%s extended=%s\n' "$BUILD_RESULT" "$CORE_RESULT" "$AUX_RESULT"
+          test "$BUILD_RESULT" = success
+          test "$CORE_RESULT" = success
+          test "$AUX_RESULT" = success
 
   software-icd:
     needs: native-build
