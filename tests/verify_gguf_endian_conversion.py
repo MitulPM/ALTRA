@@ -102,6 +102,10 @@ def main():
         r=invoke('convert-gguf-endian',src,dst,sha or digest(src.read_bytes()),limit if limit is not None else src.stat().st_size,ok=ok)
         if not ok:assert r.returncode==2 and not r.stdout,(r.returncode,r.stderr,r.stdout)
         return json.loads(r.stdout) if ok else r
+    def upgrade(src,dst,sha=None,limit=None,ok=True):
+        r=invoke('upgrade-gguf-v2',src,dst,sha or digest(src.read_bytes()),limit if limit is not None else src.stat().st_size,ok=ok)
+        if not ok:assert r.returncode==2 and not r.stdout,(r.returncode,r.stderr,r.stdout)
+        return json.loads(r.stdout) if ok else r
     def generate(path):return json.loads(invoke('generate','--model',path,'--sha256',digest(path.read_bytes()),'--context','16','--max-tokens','2','--output','json','--ids','1','2').stdout)
     with tempfile.TemporaryDirectory(prefix='altra-endian-convert-') as folder:
         d=Path(folder);be,tensors,nm=le_to_be(raw);assert {x[2] for x in tensors}=={0,8}
@@ -114,7 +118,26 @@ def main():
         # v2 uses the same header wire layout here; derived fixture, not an
         # official v2 publisher artifact. Proves native direct v2 generation.
         v2=d/'tiny-derived-v2.gguf';v2.write_bytes(raw[:4]+struct.pack('<I',2)+raw[8:]);assert generate(v2)==generate(tiny)
+        v2original=v2.read_bytes();v3=d/'tiny-upgraded-v3.gguf';vr=upgrade(v2,v3)
+        assert (vr['source_version'],vr['target_version'])==(2,3)
+        assert vr['readback_verified'] and vr['source_unchanged'] and not vr['generation_admitted']
+        assert vr['source_sha256']==digest(v2original) and vr['sha256']==TINY_SHA
+        assert v3.read_bytes()==raw and v2.read_bytes()==v2original and generate(v3)==generate(tiny)
+        migration_refusals=[]
+        for label,data in [('v3',raw),('v3-be',be),('v2-be',be[:4]+struct.pack('>I',2)+be[8:]),('v1',raw[:4]+struct.pack('<I',1)+raw[8:]),('ggml',b'ggml'+raw[4:]),('truncated',v2original[:-64])]:
+            bad=d/('upgrade-'+label+'.gguf');bad.write_bytes(data);target=d/('upgrade-'+label+'-out.gguf')
+            upgrade(bad,target,ok=False);assert not target.exists() and bad.read_bytes()==data
+            migration_refusals.append(label)
+        for label,kwargs in [('hash',{'sha':'0'*64}),('budget',{'limit':len(raw)-1})]:
+            target=d/('upgrade-'+label+'.gguf');upgrade(v2,target,ok=False,**kwargs);assert not target.exists();migration_refusals.append(label)
+        upgrade(v2,v3,ok=False);assert v3.read_bytes()==raw;migration_refusals.append('existing')
+        inputlink=d/'upgrade-source-link.gguf';inputlink.symlink_to(v2);target=d/'upgrade-source-link-out.gguf';upgrade(inputlink,target,ok=False);assert not target.exists();migration_refusals.append('source-symlink')
+        target=d/'upgrade-destination-link.gguf';target.symlink_to(v3);upgrade(v2,target,ok=False);assert target.is_symlink() and v3.read_bytes()==raw;migration_refusals.append('destination-symlink')
+        shared_upgrade=d/'upgrade-shared';shared_upgrade.mkdir();shared_upgrade.chmod(0o777);target=shared_upgrade/'out.gguf';upgrade(v2,target,ok=False);assert not target.exists();migration_refusals.append('shared-parent')
+        assert v2.read_bytes()==v2original and tiny.read_bytes()==raw
         m=mixed_fixture();mb,mt,mm=le_to_be(m);mbe=d/'mixed-be.gguf';mle=d/'mixed-le.gguf';mbe.write_bytes(mb)
+        mv2=d/'mixed-v2.gguf';mv2.write_bytes(m[:4]+struct.pack('<I',2)+m[8:]);mv3=d/'mixed-upgraded-v3.gguf'
+        upgrade(mv2,mv3);assert mv3.read_bytes()==m
         mr=convert(mbe,mle);assert mle.read_bytes()==m and mbe.read_bytes()==mb and mr['metadata_count']==mm and mr['tensor_count']==len(WIRE)
         failures=[]
         for label,data in [('v2-be',be[:4]+struct.pack('>I',2)+be[8:]),('v1',raw[:4]+struct.pack('<I',1)+raw[8:]),('ggml',b'ggml'+raw[4:]),('unsupported-q8_1',unsupported_be()),('truncated',be[:-64]),('unpadded-metadata-only',b'GGUF'+struct.pack('>IQQ',3,0,0)),('malformed',b'X'+be[1:]),('already-le',raw)]:
@@ -127,5 +150,5 @@ def main():
         inputlink=d/'inputlink.gguf';inputlink.symlink_to(src);target=d/'inputlink-out.gguf';convert(inputlink,target,ok=False);assert not target.exists() and inputlink.is_symlink();failures.append('source-symlink')
         shared=d/'shared';shared.mkdir(mode=0o777);shared.chmod(0o777);target=shared/'out.gguf';convert(src,target,ok=False);assert not target.exists();failures.append('shared-parent')
         assert src.read_bytes()==be and tiny.read_bytes()==raw
-        print(json.dumps({'schema':1,'source_model_sha256':TINY_SHA,'derived_be_sha256':digest(be),'normalized_sha256':receipt['sha256'],'derived_model_tensor_count':len(tensors),'derived_model_metadata_count':nm,'actual_native_direct_le_v3_v2_and_normalized_generation':generate(expected),'synthetic_wire_types':sorted(WIRE),'synthetic_metadata_count':mm,'all_synthetic_bytes_preserved':True,'refusals':failures,'source_unchanged':True,'official_be_published_model':False},sort_keys=True))
+        print(json.dumps({'schema':1,'source_model_sha256':TINY_SHA,'derived_be_sha256':digest(be),'normalized_sha256':receipt['sha256'],'derived_model_tensor_count':len(tensors),'derived_model_metadata_count':nm,'actual_native_direct_le_v3_v2_and_normalized_generation':generate(expected),'synthetic_wire_types':sorted(WIRE),'synthetic_metadata_count':mm,'all_synthetic_bytes_preserved':True,'refusals':failures,'source_unchanged':True,'official_be_published_model':False,'v2_upgrade_exact_v3_sha256':vr['sha256'],'v2_upgrade_refusals':migration_refusals,'v2_upgrade_exact_mixed_container':True},sort_keys=True))
 if __name__=='__main__':main()

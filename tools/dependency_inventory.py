@@ -455,6 +455,14 @@ def inventory(root):
             if action not in ACTIONS or not SHA1.fullmatch(action.split("@")[-1]):
                 raise ValueError("Unreviewed or floating action: "+action)
             actions.setdefault(action,[]).append(rel)
+        # Review the exact pinned shell qualification entry point as part
+        # of its invoking workflow, rather than losing its model/tool pins
+        # when extracting long commands into independently scheduled lanes.
+        if rel==".github/workflows/qwen-qualification.yml":
+            shell="scripts/qualify-qwen.sh"
+            for lane in ("qwen2","qwen3-setup","qwen3-auto","qwen3-post"):
+                if f"bash {shell} {lane}" not in s:raise ValueError("Missing Qwen qualification lane: "+lane)
+            s+="\n"+(root/shell).read_text()
         for u in sorted(set(URL.findall(s))):
             if "/releases/download/" not in u and "/resolve/" not in u and not u.startswith("https://raw.githubusercontent.com/") and not u.startswith("https://archive.ubuntu.com/ubuntu/pool/") and not u.startswith("https://snapshot.ubuntu.com/ubuntu/"):
                 continue

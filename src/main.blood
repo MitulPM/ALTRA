@@ -366,6 +366,7 @@ Usage:
   altra convert-indexed-template <bundle> <manifest> <manifest SHA> <GGUF template> <template SHA> <new GGUF> <max input bytes> <max output bytes>
   altra merge-gguf <any shard> <new output.gguf>
   altra convert-gguf-endian <absolute v3 BE input.gguf> <absolute new LE output.gguf> <expected source SHA> <max output bytes>
+  altra upgrade-gguf-v2 <absolute v2 LE input.gguf> <absolute new v3 LE output.gguf> <expected source SHA> <max output bytes>
   altra split-identity <absolute shard>
   altra inspect-tensor-range <GGUF or any shard> <tensor-name> <relative byte offset> <bytes 1..1048576>
   altra generate-split <absolute shard> <private stage directory> <ordered set SHA> <max staged bytes> <generate options without model/SHA>
@@ -1519,6 +1520,7 @@ pub fn main() -> u8 fails { altra.llama_dense.Error, altra.kv.Error, altra.sampl
         if args[0]=="split-identity"&&args.len()==2{return altra.split_generation.identify(args[1])?}
         if args[0]=="generate-split"&&args.len()>=9{return altra.split_generation.generate(args[1],args[2],args[3],std.num.parse_u64(args[4])??0,args[5..args.len()])?}
         if args[0]=="convert-gguf-endian"&&args.len()==5{return altra.gguf_merge.run_endian(args[1],args[2],args[3],std.num.parse_u64(args[4])??0)?}
+        if args[0]=="upgrade-gguf-v2"&&args.len()==5{return altra.gguf_merge.run_upgrade(args[1],args[2],args[3],std.num.parse_u64(args[4])??0)?}
         if args[0]=="merge-gguf" && args.len()==3{return altra.gguf_merge.run(args[1],args[2])?}
         if args[0]=="split-gguf" && args.len()==4{return altra.gguf_merge.run_split(args[1],args[2],std.num.parse_u64(args[3])??0)?}
         if args[0]=="llama-help" && args.len()==1{std.sys.Stdio.write_out(altra.llama_dense_cli.usage())?;return 0}

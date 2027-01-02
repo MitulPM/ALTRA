@@ -12,6 +12,20 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(dep.inventory(ROOT),expected)
         self.assertEqual(expected["runtime"]["sdk_runtime_dependencies"],[])
         self.assertFalse(expected["review"]["model_weights_bundled"])
+    def test_qwen_extracted_shell_preserves_reviewed_artifacts(self):
+        shell=ROOT/"scripts/qualify-qwen.sh"
+        with tempfile.TemporaryDirectory() as td:
+            d=pathlib.Path(td)/"repo";shutil.copytree(ROOT,d,ignore=shutil.ignore_patterns(".git","__pycache__"))
+            script=d/"scripts/qualify-qwen.sh"
+            original=script.read_text()
+            digest="ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e"
+            self.assertIn(digest,original)
+            script.write_text(original.replace(digest,"0"*64))
+            with self.assertRaisesRegex(ValueError,"Missing reviewed digest"):dep.inventory(d)
+            script.write_text(original)
+            workflow=d/".github/workflows/qwen-qualification.yml"
+            workflow.write_text(workflow.read_text().replace("bash scripts/qualify-qwen.sh qwen3-auto","echo skipped"))
+            with self.assertRaisesRegex(ValueError,"Missing Qwen qualification lane"):dep.inventory(d)
     def test_reviewed_scoop_git_source(self):
         src=dep.reviewed_git_sources(ROOT)[0]
         self.assertEqual(src["git_commit"],"b588a06e41d920d2123ec70aee682bae14935939")

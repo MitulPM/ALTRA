@@ -37,8 +37,23 @@ The explicit allowlist follows pinned llama.cpp b13368:
 Other recognized container types, including Q8_1/Q8_K and unqualified IQ
 variants, are refused rather than guessed. A normalized file is not proof of
 inference compatibility; ordinary graph/digest/type admission still applies.
-BE runtime execution, split-BE normalization, legacy migration, and unlisted
-wire types are not claimed. The test derives BE and v2 copies from a pinned
+The explicit v2 little-endian migration is:
+
+```sh
+altra upgrade-gguf-v2 /absolute/source-v2.gguf /private/new-v3.gguf \
+  EXPECTED_SOURCE_SHA256 MAX_OUTPUT_BYTES
+```
+
+The supported conventional v2 and v3 little-endian layouts share the same
+field widths. Only the version word is changed after both headers independently
+validate; the staged output is read back in full, compared against every source
+byte with the version restored, and published using the same no-replace
+transaction. Neither tensor format conversion nor semantic generation admission
+is implied. [Pinned upstream GGUF parser](https://github.com/ggml-org/llama.cpp/blob/c27251e0be69269a3b3fd356f7148fbb5df51bf7/ggml/src/gguf.cpp)
+also refuses v1; no guessed legacy GGML/v1 migrations.
+
+BE runtime execution, split-BE normalization, v2 BE, older legacy formats, and
+unlisted endian wire types are not claimed. The test derives BE and v2 copies from a pinned
 publisher LE TinyStories model; these are **not independently published BE/v2
 models**. Separate patterned synthetic containers establish all allowlisted
 wire fields, not whole-model inference with those other quant types.

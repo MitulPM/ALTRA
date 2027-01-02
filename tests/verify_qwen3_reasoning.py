@@ -20,7 +20,7 @@ def verify(binary,server,model):
     cmd=[str(server),'-m',str(model),'--host','127.0.0.1','--port',str(port),'-ngl','0','-t','1','-tb','1','-np','1','-c','512','-b','32','-ub','32','--offline','--no-prefill-assistant','--no-reasoning-preserve','--no-context-shift','--no-cache-prompt','-ctk','f32','-ctv','f32','-fa','off','--no-warmup']
     u=lambda x:{'role':'user','content':x};a=lambda x,reason=None:{'role':'assistant','content':x,**({'reasoning_content':reason} if reason is not None else {})};s=lambda x:{'role':'system','content':x}
     cases=[([u('Hello!')],True,True),([u('Hello!')],False,True),([s(''),u('नमस्ते 🌍\r\n')],True,True),([s('Be brief.'),u('One?'),a('One.','discard this older reasoning'),u('Two?')],True,True),([u('One?'),a('One.','older reasoning'),u('Two?')],False,True),([u('One?'),a('\nOne.','\nreasoning text\n')],True,False),([u('One?'),a('One.')],False,False),([u('User text.  ')],True,False)]
-    template_receipts=[];generation=[]
+    template_receipts=[];generation=[];backend_receipt={'mapped_cpu_dsos':[],'mapping_observed':False}
     with tempfile.TemporaryDirectory(prefix='altra-qwen3-reasoning-') as d,tempfile.TemporaryFile() as log:
         d=Path(d);rpath=d/'request.json'
         p=subprocess.Popen(cmd,stdout=log,stderr=log)
@@ -31,6 +31,19 @@ def verify(binary,server,model):
                 except Exception:pass
                 assert p.poll() is None;time.sleep(.2)
             else:raise AssertionError('llama reference startup')
+            # Capture loaded CPU modules, not an inference from instruction flags.
+            try:
+                mapped=set()
+                for line in Path(f'/proc/{p.pid}/maps').read_text().splitlines():
+                    parts=line.split(maxsplit=5)
+                    if len(parts)==6 and 'libggml-cpu' in parts[5]:
+                        path=Path(parts[5]).resolve(strict=True)
+                        if path.is_relative_to(server.parent.resolve()):mapped.add(path)
+                backend_receipt['mapped_cpu_dsos']=[{'name':x.name,'sha256':hashlib.file_digest(x.open('rb'),'sha256').hexdigest()} for x in sorted(mapped)]
+                backend_receipt['mapping_observed']=True
+            except (OSError,ValueError):pass
+            backend_receipt.update({'binary_sha256':sha_bytes(binary.read_bytes()),'model_sha256':SHA,'server_sha256':sha_bytes(server.read_bytes()),'server_arguments':cmd[1:]})
+            print('Qwen3 live comparator provenance',json.dumps(backend_receipt,sort_keys=True),file=sys.stderr,flush=True)
             def prepare(messages,thinking,gen):
                 r={'messages':messages,'enable_thinking':thinking,'add_generation_prompt':gen};rpath.write_text(json.dumps(r,ensure_ascii=False,separators=(',',':')))
                 ref=req('/apply-template',{'messages':messages,'add_generation_prompt':gen,'chat_template_kwargs':{'enable_thinking':thinking}})['prompt']
@@ -74,5 +87,8 @@ def verify(binary,server,model):
             p.terminate()
             try:p.wait(timeout=15)
             except subprocess.TimeoutExpired:p.kill();p.wait()
+            log.seek(0)
+            for line in log.read().decode(errors='replace').splitlines():
+                if 'load_backend' in line or 'system_info:' in line:print('Qwen3 comparator startup:',line,file=sys.stderr,flush=True)
     return {'schema':1,'binary_sha256':sha_bytes(binary.read_bytes()),'model_sha256':SHA,'template_sha256':TPL,'reference_version':subprocess.check_output([str(server),'--version'],stderr=subprocess.STDOUT).decode(errors='replace').strip(),'exact_template_cases':template_receipts,'generation':generation,'invalid_role_control_and_history_refused':4,'all_channels_actual_native_tokens':True,'thinking_disabled_no_reasoning_claim':True,'arbitrary_tools_media_or_http_reasoning_supported':False,'scope':'exact pinned Qwen3 CPU plain typed template and bounded local native channel separation, no universal quality parity claim'}
 if __name__=='__main__':print(json.dumps(verify(*sys.argv[1:]),indent=2))
